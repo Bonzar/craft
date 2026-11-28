@@ -466,7 +466,7 @@ class Viewer {
       if(epoch)globalThis.dispatchEvent(new CustomEvent('owner-live-snapshot',{detail:{epoch,queue:false}}));
       else globalThis.dispatchEvent(new CustomEvent('owner-live-offline'));
     };
-    const session=openOwnerGraphSession({selector,scope,verifiedEpoch:this.graphWireEpoch,cache:{
+    const session=openOwnerGraphSession({selector,scope,polling:caps.owner_graph_poll_v1===true,verifiedEpoch:this.graphWireEpoch,cache:{
       take:async name=>{const value=await cache.take(name);return value?.view?value:null;},
       save:(name,value)=>cache.save(name,value),clear:()=>cache.clear(),
     },onCached:(frame,s)=>apply({kind:'cached',frame},s),onSnapshot:(frame,s)=>{

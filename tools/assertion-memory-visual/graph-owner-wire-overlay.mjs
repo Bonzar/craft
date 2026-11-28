@@ -9,9 +9,9 @@ function moduleText(index,names,prepare=''){
   return '(()=>{'+prepare+source[index].replace(lineImports,'').replace(exports,'')+'\nreturn {'+names.join(',')+'};})()';
 }
 export const graphWirePrelude='const {openOwnerGraphSession,ownerGraphCache,browserOwnerTopologyStore,ownerGraphCheckpointKey,extendOwnerGraphPositions,ownerGraphDeltaIds,preserveOwnerCamera}=(()=>{'+
-  'const wire='+moduleText(0,['ownerGraphReconciler','readOwnerGraphWire'])+';'+
+  'const wire='+moduleText(0,['ownerGraphReconciler','readOwnerGraphWire','readOwnerGraphPoll'])+';'+
   'const cache='+moduleText(1,['ownerGraphCache','browserOwnerTopologyStore','ownerGraphCheckpointKey'])+';'+
-  'const session='+moduleText(2,['openOwnerGraphSession'],'const {ownerGraphReconciler,readOwnerGraphWire}=wire;')+';'+
+  'const session='+moduleText(2,['openOwnerGraphSession'],'const {ownerGraphReconciler,readOwnerGraphWire,readOwnerGraphPoll}=wire;')+';'+
   'const position='+moduleText(3,['extendOwnerGraphPositions','ownerGraphDeltaIds','preserveOwnerCamera'])+';return {...session,...cache,...position};})();\n';
 
 export const graphWireMethods=`
@@ -92,7 +92,7 @@ openGraphWire(context){
     if(epoch)globalThis.dispatchEvent(new CustomEvent('owner-live-snapshot',{detail:{epoch,queue:false}}));
     else globalThis.dispatchEvent(new CustomEvent('owner-live-offline'));
   };
-  const session=openOwnerGraphSession({selector,scope,verifiedEpoch:this.releaseGraphEpoch,cache:{
+  const session=openOwnerGraphSession({selector,scope,polling:config.owner_graph_poll_v1===true,verifiedEpoch:this.releaseGraphEpoch,cache:{
       take:async key=>{const value=await cache.take(key);return value?.view?value:null;},
       save:(key,value)=>cache.save(key,value),clear:()=>cache.clear(),
     },
@@ -143,7 +143,7 @@ async graphWirePlacement(graph,worker,options){
 
 export function patchGraphWire(script,once){
   const replace=(from,to)=>{script=once(script,from,to);};
-  replace('owner_live_bootstrap:d(c,null),capabilities:', 'owner_live_bootstrap:d(c,null),owner_live_graph_v1:d(s,!1),capabilities:');
+  replace('owner_live_bootstrap:d(c,null),capabilities:', 'owner_live_bootstrap:d(c,null),owner_live_graph_v1:d(s,!1),owner_graph_poll_v1:d(s,!1),capabilities:');
   replace('csrf_token:d(i,``)}),ue=', 'csrf_token:d(i,``),graph_cache_scope:d(c,null),graph_cache_epoch:d(c,null)}),ue=');
   replace('this.csrf=e.csrf_token,await this.start()', 'this.readOwnerGraphAuth(e),this.csrf=e.csrf_token,await this.start()');
   replace('this.csrf=t.csrf_token,e.value=``,await this.start()', 'this.readOwnerGraphAuth(t),this.csrf=t.csrf_token,e.value=``,await this.start()');

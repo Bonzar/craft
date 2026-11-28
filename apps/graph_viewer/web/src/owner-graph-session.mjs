@@ -1,4 +1,4 @@
-import {ownerGraphReconciler,readOwnerGraphWire} from './owner-graph-wire.mjs';
+import {ownerGraphReconciler,readOwnerGraphWire,readOwnerGraphPoll} from './owner-graph-wire.mjs';
 
 const FIRST_HELLO_MS=8000;
 const INITIAL_STATE_IDLE_MS=15000;
@@ -8,7 +8,7 @@ const DATA_PROGRESS=new Set(['snapshot-start','snapshot-chunk','snapshot-end','d
 // the request starts, but fresh frames are applied strictly after that paint.
 export function openOwnerGraphSession({
   selector,scope=null,verifiedEpoch=null,cache,onCached,onSnapshot,onDelta,onReset,onState=()=>{},onDiagnostic=()=>{},onAttempt=()=>{},
-  read=readOwnerGraphWire,schedule=setTimeout,cancel=clearTimeout,
+  polling=false,visibility=globalThis.document,read=polling?readOwnerGraphPoll:readOwnerGraphWire,schedule=setTimeout,cancel=clearTimeout,
   startDeadline=setTimeout,clearDeadline=clearTimeout,now=()=>performance.now(),
 }){
   let closed=false,attempt=null,timer=null,failures=0,accepted=null,attemptNumber=0;
@@ -28,15 +28,17 @@ export function openOwnerGraphSession({
     // Only authorized, fully accepted renderer state is eligible for storage.
     if(scope&&value.epoch===verifiedEpoch)await cache?.save(scope,value);
   }
+  const foreground=()=>{if(!closed&&polling&&visibility?.visibilityState!=='hidden'&&!attempt&&timer===null)void connect();};
+  if(polling)visibility?.addEventListener('visibilitychange',foreground);
   function retry(){
-    if(closed||timer!==null)return;
+    if(closed||timer!==null||polling&&visibility?.visibilityState==='hidden')return;
     const delay=Math.min(1000*2**Math.min(failures++,5),20_000);
     timer=schedule(()=>{timer=null;void connect();},delay);
   }
   async function connect(warm=null){
-    if(closed)return;
+    if(closed||polling&&visibility?.visibilityState==='hidden'&&!warm)return;
     const ac=new AbortController();attempt=ac;const {signal}=ac;
-    onState(accepted||warm?'snapshot-connecting':'connecting');
+    if(!polling||!accepted)onState(accepted||warm?'snapshot-connecting':'connecting');
     let rejectedApply=false,rejectedDelta=false,live=false,hello=false,expired=null;
     let phase='request';
     const started=now();
@@ -103,7 +105,7 @@ export function openOwnerGraphSession({
       // Keep the accepted checkpoint as a local epoch/cursor fence, even
       // when this connection must request a baseline rather than replay.
       await read({selector,checkpoint:resumeRejected?null:checkpoint,signal,onHeaders:()=>{if(current(signal)){stamp('headers_ms');report('headers');}},
-        onFirstFrame:()=>{if(current(signal))stamp('first_frame_ms');},onEvent:async(name,value)=>{
+        onFirstFrame:()=>{if(current(signal))stamp('first_frame_ms');},onBaseline:async value=>{await warmView;if(current(signal))await reader.acceptBaseline(value);},onEvent:async(name,value)=>{
         // The wire grammar validates again inside the reconciler. Stop the
         // network timer before waiting for a slow local warm paint.
         if(current(signal)&&name==='hello'&&value?.protocol==='graph-v1'&&
@@ -124,7 +126,7 @@ export function openOwnerGraphSession({
     }catch(error){
       if(closed)return;
       if(error?.status===401||error?.status===403){
-        accepted=null;closed=true;
+        accepted=null;closed=true;visibility?.removeEventListener('visibilitychange',foreground);
         // Hide an already painted warm picture before asynchronous local I/O.
         finishTiming('authorization-rejected');report('authorization-rejected',true);onState('unauthorized');finishInitial(error);
         await cache?.clear();return;
@@ -140,6 +142,11 @@ export function openOwnerGraphSession({
       if(attempt===ac)attempt=null;
     }
     if(closed)return;
+    if(polling&&live){
+      finishTiming('poll-complete');
+      if(visibility?.visibilityState!=='hidden')timer=schedule(()=>{timer=null;void connect();},2500);
+      return;
+    }
     if(expired)report(expired,true);
     else if(phase==='request'||phase==='headers')report('hello-missing',true);
     finishTiming(phase==='caught-up'?'stream-ended':phase);
@@ -157,7 +164,7 @@ export function openOwnerGraphSession({
   })();
   return {initial,close(){
     if(closed)return;
-    closed=true;attempt?.abort();if(timer!==null)cancel(timer);
+    closed=true;if(polling)visibility?.removeEventListener('visibilitychange',foreground);attempt?.abort();if(timer!==null)cancel(timer);
     finishInitial();
   }};
 }

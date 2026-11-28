@@ -52,6 +52,93 @@ export async function readOwnerGraphWire({selector,checkpoint=null,fetcher=fetch
   }finally{try{await reader.cancel()}catch{}reader.releaseLock();}
 }
 
+// Finite owner HTTP only. The bounded warm reply reuses graph-v1 event
+// semantics; cold snapshots use the existing versioned REST files.
+export async function readOwnerGraphPoll({selector,checkpoint=null,fetcher=fetch,signal,onEvent,onHeaders,onFirstFrame,onBaseline}){
+  const options={method:'GET',credentials:'same-origin',redirect:'error',cache:'no-store',signal};
+  const q=new URLSearchParams();
+  for(const k of ['mode','at','history','undated','session_id','run_id','output_snapshot_id']){
+    const value=selector[k];if(value!==null&&value!==undefined)
+      q.set(k,typeof value==='boolean'?(value?'1':'0'):String(value));
+  }
+  function check(response){
+    if(!response.ok){const error=new Error('Graph Poll: request failed');error.status=response.status;throw error;}
+    return response;
+  }
+  const json=async(url,first=false)=>{
+    const res=check(await fetcher(url,{...options,headers:{Accept:'application/json'}}));
+    if(first)onHeaders?.();
+    if(res.status===202)return null;
+    if(!/^application\/json(?:;|$)/i.test(res.headers.get('Content-Type')??''))fail('invalid poll content');
+    return res.json();
+  };
+  if(checkpoint){
+    if(!isStamp(checkpoint))fail('invalid local checkpoint');
+    q.set('wire','graph-v1');q.set('delivery','poll');q.set('epoch',checkpoint.epoch);
+    q.set('revision',checkpoint.revision);q.set('after',checkpoint.cursor);
+    const result=await json('/api/v1/events?'+q,true);
+    if(!result)return;
+    if(!has(result,['hello','events'])||!Array.isArray(result.events)||result.events.length<1||result.events.length>33)
+      fail('invalid poll result');
+    onFirstFrame?.();
+    await onEvent('hello',result.hello);
+    for(const frame of result.events){
+      if(!Array.isArray(frame)||frame.length!==2||!['reset','delta','caught-up'].includes(frame[0]))
+        fail('invalid poll frame');
+      await onEvent(...frame);
+    }
+    return;
+  }
+  const manifest=await json('/api/v1/graph?'+q,true);
+  if(!manifest)return;
+  const stamp={epoch:manifest.owner_live_epoch,revision:manifest.revision,cursor:manifest.live_cursor};
+  if(!manifest.complete_graph||!isStamp(stamp)||!Number.isSafeInteger(manifest.counts?.nodes)||
+      manifest.counts.nodes<0||manifest.counts.nodes>MAX_SNAPSHOT)fail('invalid poll manifest');
+  onFirstFrame?.();
+  await onEvent('hello',{protocol:'graph-v1',epoch:stamp.epoch});
+  const dir='/api/v1/graph/'+stamp.revision+'/';
+  const assetQuery=offset=>'?epoch='+stamp.epoch+'&offset='+offset;
+  const pageSize=1024*1024;
+  const bin=async(name,bytes,ceiling)=>{
+    if(bytes!==null&&(!Number.isSafeInteger(bytes)||bytes<0||bytes>ceiling))fail('invalid graph byte length');
+    const chunks=[];
+    let total=0;
+    for(;;){
+      const res=check(await fetcher(dir+name+assetQuery(total),options));
+      if(!/^application\/octet-stream(?:;|$)/i.test(res.headers.get('Content-Type')??''))fail('invalid graph assets');
+      const chunk=new Uint8Array(await res.arrayBuffer());
+      if(chunk.length>pageSize||total+chunk.length>ceiling)fail('invalid graph chunk');
+      chunks.push(chunk);total+=chunk.length;
+      if(chunk.length<pageSize||total===bytes)break;
+    }
+    if(bytes!==null&&total!==bytes)fail('graph byte length mismatch');
+    const joined=new Uint8Array(total);
+    let offset=0;for(const chunk of chunks){joined.set(chunk,offset);offset+=chunk.length;}
+    return joined.buffer;
+  };
+  const [nodes,edges,topicBytes]=await Promise.all([
+    bin('nodes.bin',manifest.nodes?.byte_length,MAX_SNAPSHOT),bin('edges.bin',manifest.edges?.byte_length,MAX_SNAPSHOT),
+    bin('topics',null,MAX_SEGMENT['topics.json'])]);
+  const topics=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(topicBytes));
+  if(nodes.byteLength+edges.byteLength>MAX_SNAPSHOT||topics?.revision!==stamp.revision)fail('poll graph resource mismatch');
+  const count=manifest.counts.nodes,step=256,ids=[];
+  // Keep each HTTP reply bounded even for large identity tables.
+  for(let base=0;base<count||base===0;base+=step*4){
+    const offsets=[base,base+step,base+step*2,base+step*3].filter(offset=>offset<count||offset===0);
+    const pages=await Promise.all(offsets.map(offset=>json(dir+'identities'+assetQuery(offset))));
+    for(let j=0;j<pages.length;j++){
+      const page=pages[j],offset=offsets[j],n=Math.min(step,count-offset);
+      if(!has(page,['epoch','revision','offset','ids'])||page.epoch!==stamp.epoch||page.revision!==stamp.revision
+         ||page.offset!==offset||!Array.isArray(page.ids)||page.ids.length!==n||
+         page.ids.some(id=>typeof id!=='string'||!id||id.length>1024))fail('poll identity page mismatch');
+      ids.push(...page.ids);
+    }
+  }
+  if(new Set(ids).size!==ids.length)fail('duplicate poll identity');
+  await onBaseline({...stamp,manifest,topics,ids,nodes,edges});
+  await onEvent('caught-up',stamp);
+}
+
 // All callbacks finish acceptance before the cursor moves; only an accepted
 // baseline or delta is eligible to become an atomic owner checkpoint.
 export function ownerGraphReconciler({checkpoint=null,onSnapshot,onDelta,onReset=()=>{},onCaughtUp=()=>{},onHeartbeat=()=>{},sha256=digest}){
@@ -144,5 +231,14 @@ export function ownerGraphReconciler({checkpoint=null,onSnapshot,onDelta,onReset
     }
     fail('unsupported event');
   }
-  return {accept,checkpoint:()=>activeEpoch&&revision!==null&&cursor!==null?{epoch:activeEpoch,revision,cursor}:null};
+  async function acceptBaseline(value){
+    // Snapshot came from the private immutable REST resources with matching
+    // revision and epoch, not a frame assembled by the streaming parser.
+    if(!hello||stage)fail('unexpected REST baseline');
+    stamp(value);
+    if(sameEpochCursor!==null&&cursorLess(value.cursor,sameEpochCursor))fail('older REST baseline');
+    await onSnapshot(value);
+    revision=value.revision;cursor=sameEpochCursor=value.cursor;activeEpoch=epoch;
+  }
+  return {accept,acceptBaseline,checkpoint:()=>activeEpoch&&revision!==null&&cursor!==null?{epoch:activeEpoch,revision,cursor}:null};
 }
