@@ -10,7 +10,7 @@ import re
 import stat
 import time
 
-from starlette.responses import StreamingResponse
+from starlette.responses import JSONResponse, StreamingResponse
 from .graph_response_start import admit as admit_response_start_timing
 from .auth import COOKIE
 from .common import APIError,selector
@@ -89,12 +89,13 @@ def graph_cache_fields(request,token=None):
     fields.update(graph_cache_scope=scope,graph_cache_epoch=epoch)
     return fields
 
-def parse_start(request):
+def parse_start(request, *, poll=False):
     pairs=request.query_params.multi_items()
     vals=dict(pairs)
     names=set(vals)
     if (len(vals)!=len(pairs) or len(request.scope.get('query_string',b''))>4096
-            or vals.get('wire')!=WIRE or names-SELECTOR_FIELDS-RESUME_FIELDS-{'wire'}
+            or vals.get('wire')!=WIRE or names-SELECTOR_FIELDS-RESUME_FIELDS-({'wire','delivery'} if poll else {'wire'})
+            or poll and vals.get('delivery')!='poll'
             or request.headers.getlist('last-event-id')):
         raise APIError('invalid_graph_stream','Invalid graph stream selector or resume checkpoint',400)
     selected=selector(vals)
@@ -247,9 +248,34 @@ def _topics(graph):
     if len(raw)>JSON_LIMIT:raise ValueError('topic projection too large')
     for start in range(0,len(raw),CHUNK):yield raw[start:start+CHUNK]
 
-def _identity_page(graph,offset):
+POLL_ASSET_BYTES=1_048_576
+
+
+def poll_asset_slice(graph,name,offset):
+    """Read one bounded slice of an immutable owner graph file."""
+    name={'topics':'topics.json','nodes.bin':'nodes.bin','edges.bin':'edges.bin'}[name]
+    path=graph.directory/name
+    fd=os.open(path,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW|os.O_CLOEXEC)
+    try:
+        before=os.fstat(fd)
+        cap=JSON_LIMIT if name=='topics.json' else BASE_LIMIT
+        if (not stat.S_ISREG(before.st_mode) or not 0<=offset<=before.st_size<=cap
+                or not os.path.samestat(before,path.lstat())):
+            raise ValueError('invalid immutable graph slice')
+        size=min(POLL_ASSET_BYTES,before.st_size-offset)
+        data=os.pread(fd,size,offset)
+        end=os.fstat(fd)
+        if (len(data)!=size or end.st_size!=before.st_size or end.st_mtime_ns!=before.st_mtime_ns
+                or not os.path.samestat(end,path.lstat())):
+            raise ValueError('immutable graph asset changed')
+        return data
+    finally:
+        os.close(fd)
+
+
+def _identity_page(graph,offset,limit=128):
     with closing(graph.connect()) as db:
-        return db.execute('SELECT ordinal,id FROM nodes WHERE ordinal>=? ORDER BY ordinal LIMIT 128',(offset,)).fetchall()
+        return db.execute('SELECT ordinal,id FROM nodes WHERE ordinal>=? ORDER BY ordinal LIMIT ?',(offset,limit)).fetchall()
 
 def _identities(graph):
     count=0
@@ -317,12 +343,43 @@ async def baseline(manager,gen,graph,cursor,is_valid):
     if await is_valid():
         yield _frame('snapshot-end',dict(epoch=epoch,revision=revision,cursor=str(cursor),segments=meta))
 
+async def poll_graph_events(request,selected,resume):
+    """One finite, capped delta reply through the same owner REST carrier."""
+    if resume is None:
+        raise APIError('checkpoint_required','Current graph checkpoint required',400)
+    manager=request.app.state.manager
+    generation=manager.sync_generation()
+    if generation is None:
+        raise APIError('graph_unavailable','Graph generation unavailable',503)
+    epoch=epoch_name(generation)
+    previous,revision,cursor=resume
+    hello={'protocol':WIRE,'epoch':epoch}
+    if previous!=epoch:
+        return JSONResponse({'hello':hello,'events':[['reset',{'epoch':epoch,'reason':'epoch_changed'}]]})
+    # ensure() starts an ordinary graph build if source content has advanced;
+    # no cold baseline or file bytes are sent by the poll.
+    ready=await manager.ensure(selected)
+    if manager.sync_generation()!=generation:
+        raise APIError('revision_expired','Database generation changed; reload the graph',409)
+    if ready is None:
+        return JSONResponse({'status':'preparing'},status_code=202)
+    chain=retained(manager,selected,revision,cursor,epoch)
+    if chain is None:
+        return JSONResponse({'hello':hello,'events':[['reset',{'epoch':epoch,'reason':'checkpoint_expired'}]]})
+    tip,after,events=chain
+    return JSONResponse({'hello':hello,'events':[[kind,{**value,'epoch':epoch}] for _,kind,value in events]+
+                        [['caught-up',{'epoch':epoch,'revision':tip,'cursor':str(after)}]]})
+
+
 async def owner_graph_events(request):
     if not _owner(request) or not _same_origin(request):
         raise APIError('unauthorized','Same-origin owner session required',401)
-    selected,resume=parse_start(request)
+    poll=request.query_params.get('delivery') is not None
+    selected,resume=parse_start(request,poll=poll)
     if request.method!='GET':
         raise APIError('method_not_allowed','Graph data stream requires GET',405)
+    if poll:
+        return await poll_graph_events(request,selected,resume)
     admit_response_start_timing(request.scope)
     slots=request.app.state.owner_snapshot_slots
     if slots.locked():

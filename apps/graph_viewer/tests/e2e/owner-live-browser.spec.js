@@ -7,7 +7,7 @@ import {execFileSync,spawn} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
 
 const test=baseTest.extend({
-  nativeBrowser:async({},use)=>{
+  nativeBrowser:async({},use,testInfo)=>{
     const dir=realpathSync(process.env.GRAPH_BROWSER_FIXTURE);
     const cert=new X509Certificate(readFileSync(join(dir,'cert')));
     const key=createHash('sha256').update(cert.publicKey.export({type:'spki',format:'der'})).digest('base64');
@@ -51,6 +51,23 @@ const test=baseTest.extend({
       browser=await chromium.connectOverCDP(endpoint,{noDefaults:true,timeout:8000});
       const [context]=browser.contexts(),[page]=context.pages();
       expect(page).toBeTruthy();
+      // Existing browser tests continue to exercise deployed old-Base
+      // compatibility. The poll journey below uses the ordinary unmodified
+      // capabilities response from the exact current Base.
+      if(!testInfo.title.startsWith('owner poll'))await page.addInitScript(()=>{
+        const fetchOriginal=window.fetch;
+        window.fetch=async function(input,...args){
+          const url=new URL(input instanceof Request?input.url:input,location.href);
+          const reply=await fetchOriginal.call(this,input,...args);
+          if(url.origin!==location.origin||url.pathname!=='/api/v1/capabilities'||url.search||!reply.ok)
+            return reply;
+          const value=await reply.clone().json();
+          delete value.owner_graph_poll_v1;
+          const headers=new Headers(reply.headers);
+          headers.delete('content-length');headers.delete('content-encoding');
+          return new Response(JSON.stringify(value),{status:reply.status,headers});
+        };
+      });
       await use({context,page});
     }finally{
       try{await browser?.close();}finally{await stop();}
@@ -636,4 +653,78 @@ test('packed TEST owner explicitly confirms removal through native writer',async
   expect(current.data.source_revision).not.toBe(graph.data.source_revision);
   expect((await api(at(target,current.data.revision))).status).toBe(404);
   expect((await api(at('/api/v1/nodes/'+encodeURIComponent(pins.survivor),current.data.revision))).status).toBe(200);
+});
+
+test('owner poll restores a stale cached view then applies only the new delta in place',async({nativeBrowser:{context,page}})=>{
+  const dir=realpathSync(process.env.GRAPH_BROWSER_FIXTURE),db=realpathSync(join(dir,'fixture.sqlite3'));
+  const origin='https://127.0.0.1:'+Number(readFileSync(join(dir,'fixture-port'),'utf8'));
+  const packed=process.env.GRAPH_BROWSER_VARIANT==='packed';
+  const requests=[];
+  let pausePoll=false,releasePoll;
+  try{
+    await context.route('**/*',async route=>{
+      const req=route.request(),url=new URL(req.url());
+      if(url.origin!==origin)return ['about:','blob:','data:'].includes(url.protocol)?route.continue():route.abort();
+      if(url.pathname==='/api/v1/events'||url.pathname==='/api/v1/graph'||url.pathname.startsWith('/api/v1/graph/'))
+        requests.push({path:url.pathname,delivery:url.searchParams.get('delivery'),after:url.searchParams.has('after')});
+      if(pausePoll&&url.pathname==='/api/v1/events'&&url.searchParams.get('delivery')==='poll'){
+        await new Promise(resolve=>{releasePoll=resolve;});
+      }
+      await route.continue().catch(()=>{});
+    });
+    const view=()=>page.evaluate(()=>{
+      const viewer=window.__graphViewer,{revision,nodeSlots,camera}=viewer.snapshot(),data=viewer.lodAuditData();
+      return {revision,nodeSlots,camera:[...camera.position,...camera.target,...camera.projectionMatrix],
+        positions:Array.from(new Uint32Array(data.visual_positions.buffer,data.visual_positions.byteOffset,data.visual_positions.length)),
+        edges:Array.from(data.source_edges)};
+    });
+    const rendered=()=>page.waitForFunction(()=>window.__graphViewer?.snapshot().renderedFrames>1&&Boolean(window.__graphViewer.lodAuditData()));
+    await page.goto(origin+(packed?'/visual/':'/'));
+    await page.locator('#password').fill('synthetic-only-owner');
+    await page.locator('#login-button').click();
+    await rendered();
+    const initial=await view();
+    await page.waitForFunction(rev=>new Promise(resolve=>{
+      const open=indexedDB.open('private-owner-graph-topology-v1',1);
+      open.onupgradeneeded=()=>open.transaction.abort();
+      open.onerror=()=>resolve(false);
+      open.onsuccess=()=>{
+        const db=open.result;
+        if(!db.objectStoreNames.contains('checkpoint')){db.close();resolve(false);return;}
+        const read=db.transaction('checkpoint').objectStore('checkpoint').get('latest');
+        read.onsuccess=()=>{db.close();resolve(read.result?.value?.revision===rev&&Boolean(read.result.value.view));};
+        read.onerror=()=>{db.close();resolve(false);};
+      };
+    }),initial.revision);
+    expect(requests.some(r=>r.path==='/api/v1/graph')).toBe(true);
+    expect(requests.filter(r=>r.path==='/api/v1/events').every(r=>r.delivery==='poll')).toBe(true);
+
+    pausePoll=true;requests.length=0;
+    await page.reload();
+    await expect.poll(()=>Boolean(releasePoll)).toBe(true);
+    await rendered();
+    const warm=await view();
+    expect(warm.revision).toBe(initial.revision);
+    expect(warm.positions).toEqual(initial.positions);
+    await page.getByRole('button',{name:'Приблизить',exact:true}).click();
+    await page.waitForFunction(previous=>window.__graphViewer.snapshot().camera.position.some((x,i)=>Math.abs(x-previous[i])>1e-4),warm.camera.slice(0,3));
+    const before=await view();
+    execFileSync(process.env.GRAPH_FIXTURE_PYTHON||'python3',['-c',[
+      'import sqlite3,sys',
+      "with sqlite3.connect('file:'+sys.argv[1]+'?mode=rw',uri=True) as db:",
+      " db.execute('INSERT INTO memory_assertions VALUES(?,?,?,?,?,?,?,?,?)',('zzzz-qa-poll-new','Fictional poll delta','actor','saved','session','2025-01-01T00:00:01+00:00','2025-01-01T00:00:01+00:00','s','{}'))",
+      " db.execute('UPDATE memory_state SET version=version+1 WHERE singleton=1')",
+    ].join('\n'),db]);
+    pausePoll=false;releasePoll();
+    await page.waitForFunction(({rev,n})=>{
+      const s=window.__graphViewer?.snapshot();
+      return s?.revision&&s.revision!==rev&&s.nodeSlots===n+1&&window.__graphViewer.lodAuditData()?.revision===s.revision;
+    },{rev:before.revision,n:before.nodeSlots},{timeout:15000});
+    const after=await view();
+    expect(after.positions.slice(0,before.positions.length)).toEqual(before.positions);
+    expect(after.edges.slice(0,before.edges.length)).toEqual(before.edges);
+    after.camera.forEach((value,i)=>expect(value).toBeCloseTo(before.camera[i],7));
+    expect(requests.length).toBeGreaterThan(0);
+    expect(requests.every(r=>r.path==='/api/v1/events'&&r.delivery==='poll'&&r.after)).toBe(true);
+  }finally{pausePoll=false;releasePoll?.();}
 });

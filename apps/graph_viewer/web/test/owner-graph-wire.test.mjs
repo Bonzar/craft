@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {ownerGraphReconciler,readOwnerGraphWire} from '../src/owner-graph-wire.mjs';
+import {ownerGraphReconciler,readOwnerGraphWire,readOwnerGraphPoll} from '../src/owner-graph-wire.mjs';
 const e='e'.repeat(64),nextEpoch='f'.repeat(64),a='a'.repeat(32),b='b'.repeat(32),c='c'.repeat(32);
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const names=['nodes.bin','edges.bin','topics.json','identities.json'];
@@ -70,4 +70,49 @@ test('transports exactly one same-origin request and dispatches verified frame n
       assert.equal(options.credentials,'same-origin');assert.equal(options.cache,'no-store');return stream;},
     onEvent:(name)=>events.push(name)});
   assert.equal(requests,1);assert.deepEqual(events,['hello','heartbeat']);
+});
+
+test('owner polling primes a cold view, catches stale revision with deltas, and leaves unchanged graph alone',async()=>{
+  const selector={mode:'current',history:false,undated:'separate'};
+  const cold={epoch:e,revision:a,cursor:'1'},warm={epoch:e,revision:b,cursor:'2'};
+  const requests=[],applications=[];
+  const largeGraphBytes=2*1024*1024+16;
+  const manifest={...cold,owner_live_epoch:e,live_cursor:'1',complete_graph:true,
+    nodes:{byte_length:largeGraphBytes},edges:{byte_length:0},counts:{nodes:1}};
+  let caught=warm;
+  const fetcher=async (path,options)=>{
+    const url=new URL(path,'https://fixture.test');
+    requests.push(url);
+    assert.equal(options.credentials,'same-origin');
+    assert.notEqual(options.headers?.Accept,'text/event-stream');
+    if(url.pathname==='/api/v1/graph')return Response.json(manifest);
+    if(url.pathname===`/api/v1/graph/${a}/nodes.bin`){
+      const offset=Number(url.searchParams.get('offset'));assert.equal(url.searchParams.get('epoch'),e);
+      return new Response(new Uint8Array(Math.min(1024*1024,largeGraphBytes-offset)),{headers:{'Content-Type':'application/octet-stream'}});
+    }
+    if(url.pathname===`/api/v1/graph/${a}/edges.bin`)return new Response(new Uint8Array(),{headers:{'Content-Type':'application/octet-stream'}});
+    if(url.pathname===`/api/v1/graph/${a}/topics`)return new Response(JSON.stringify({revision:a}),{headers:{'Content-Type':'application/octet-stream'}});
+    if(url.pathname===`/api/v1/graph/${a}/identities`)return Response.json({epoch:e,revision:a,offset:0,ids:['stable']});
+    assert.equal(url.pathname,'/api/v1/events');
+    assert.equal(url.searchParams.get('delivery'),'poll');
+    const events=[];
+    if(url.searchParams.get('revision')===a)
+      events.push(['delta',{...warm,base_revision:a,upsert_nodes:[],upsert_edges:[{}]}]);
+    return Response.json({hello:{protocol:'graph-v1',epoch:e},events:[...events,['caught-up',caught]]});
+  };
+  const read=async checkpoint=>{
+    const graph=ownerGraphReconciler({checkpoint,
+      onSnapshot:async s=>applications.push(['cold',s.revision,s.ids]),
+      onDelta:async d=>applications.push(['delta',d.revision]),
+    });
+    await readOwnerGraphPoll({selector,checkpoint,fetcher,onEvent:graph.accept,onBaseline:graph.acceptBaseline});
+    return graph.checkpoint();
+  };
+  assert.deepEqual(await read(null),cold);
+  assert.deepEqual(requests.filter(p=>p.pathname.endsWith('/nodes.bin')).map(p=>Number(p.searchParams.get('offset'))),[0,1024*1024,2*1024*1024]);
+  assert.deepEqual(await read(cold),warm);
+  assert.deepEqual(await read(warm),warm);
+  assert.deepEqual(applications,[['cold',a,['stable']],['delta',b]]);
+  assert.deepEqual(requests.slice(-2).map(p=>p.pathname),['/api/v1/events','/api/v1/events']);
+  assert.equal(requests.filter(p=>p.pathname==='/api/v1/graph').length,1);
 });

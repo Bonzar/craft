@@ -20,7 +20,7 @@ from . import cards
 from .search import search
 from .direct_stream import configure_test,TICKET_PATH,DIRECT_PATH,issue_ticket,direct_events
 from .owner_snapshot_stream import enabled_owner as snapshot_owner, owner_snapshot_events
-from .owner_graph_stream import owner_graph_events,graph_cache_fields
+from .owner_graph_stream import owner_graph_events,graph_cache_fields,_identity_page,poll_asset_slice
 from .graph_response_start import GraphResponseStart,GraphResponseTimings
 
 
@@ -139,7 +139,9 @@ async def session(request):
 async def graph_manifest(request):
     manager=request.app.state.manager
     direct=getattr(request.app.state,'direct_events',None)
-    track_epoch=snapshot_owner(request) or (direct is not None and direct.current()
+    graph_owner=(request.app.state.owner_graph_stream and
+                 request.app.state.owner.session(request) is not None)
+    track_epoch=graph_owner or snapshot_owner(request) or (direct is not None and direct.current()
                  and request.app.state.owner.session(request) is not None)
     # Fence the awaited graph lookup, not just header serialization. A graph
     # obtained before a reset cannot be published with the *next* epoch.
@@ -150,7 +152,7 @@ async def graph_manifest(request):
     if graph is None:
         return JSONResponse({'status':'preparing','retry_after_ms':300,'message':'Preparing complete graph and search index'},status_code=202,headers={'Retry-After':'1'})
     manifest=graph.manifest
-    if track_epoch and (snapshot_owner(request) or direct is not None and direct.current()):
+    if track_epoch and (graph_owner or snapshot_owner(request) or direct is not None and direct.current()):
         from .database_generation import epoch_name
         manifest={**manifest,'owner_live_epoch':epoch_name(generation)}
     return JSONResponse(manifest,headers={'ETag':'"'+graph.revision+'"'})
@@ -164,7 +166,42 @@ def resolve_graph(request):
 
 
 async def graph_file(request):
-    graph=resolve_graph(request); name=request.path_params['name']
+    name=request.path_params['name']
+    polling=name=='identities' or bool({'epoch','offset'} & set(request.query_params))
+    if polling:
+        if (not request.app.state.owner_graph_stream or request.app.state.owner.session(request) is None
+                or name not in {'identities','nodes.bin','edges.bin','topics'}):
+            raise APIError('not_found','Unknown graph resource',404)
+        text=request.query_params.get('offset','')
+        epoch=request.query_params.get('epoch','')
+        if not re.fullmatch(r'0|[1-9][0-9]{0,7}',text) or not re.fullmatch(r'[a-f0-9]{64}',epoch):
+            raise APIError('invalid_query','Invalid graph asset checkpoint',400)
+        from .database_generation import epoch_name
+        manager=request.app.state.manager
+        generation=manager.sync_generation()
+        if generation is None or epoch_name(generation)!=epoch:
+            raise APIError('revision_expired','Database generation changed; reload the graph',409)
+        graph=resolve_graph(request)
+        offset=int(text)
+        if name=='identities':
+            rows=await asyncio.to_thread(_identity_page,graph,offset,256)
+            if any(number!=offset+i or not isinstance(value,str) or not 0<len(value)<=1024
+                   for i,(number,value) in enumerate(rows)):
+                raise APIError('graph_unavailable','Graph identities unavailable',503)
+            out=JSONResponse({'epoch':epoch,'revision':graph.revision,'offset':offset,
+                              'ids':[value for _,value in rows]})
+            if len(out.body)>1_048_576:
+                raise APIError('graph_unavailable','Graph identity page exceeds bounds',503)
+        else:
+            try:
+                body=await asyncio.to_thread(poll_asset_slice,graph,name,offset)
+            except (OSError,ValueError) as error:
+                raise APIError('graph_unavailable','Graph asset slice unavailable',503) from error
+            out=Response(body,media_type='application/octet-stream')
+        if not manager.generation_matches(generation):
+            raise APIError('revision_expired','Database generation changed; reload the graph',409)
+        return out
+    graph=resolve_graph(request)
     if name=='topics':
         return JSONResponse(graph.topics())
     if name=='sessions':
@@ -349,6 +386,7 @@ async def capabilities(request):
     if (request.app.state.owner_graph_stream is True
             and request.app.state.owner.session(request) is not None):
         value['owner_live_graph_v1']=True
+        value['owner_graph_poll_v1']=True
         value['owner_live_response_timing']=request.app.state.graph_response_timings.summary()
     value['live_profile']=list(request.app.state.manager.live_profiles)
     value['preparation']={'pending':len(request.app.state.manager.preparing),'ready_snapshots':len(request.app.state.manager.graphs),'semantic_pending':len(request.app.state.manager.semantic_jobs)}

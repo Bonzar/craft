@@ -75,10 +75,12 @@ def validate_query(request, route, path_params):
         '/api/v1/overviews/{id:path}':{'revision','offset','limit'},
     }.get(path,set())
     if path=='/api/v1/events' and 'wire' in keys:
-        allowed={'wire','epoch','revision','after','mode','at','history','undated',
+        allowed={'wire','delivery','epoch','revision','after','mode','at','history','undated',
                  'session_id','run_id','output_snapshot_id'}
     if path=='/api/v1/graph/{revision}/{name}' and path_params.get('name')=='sessions':
         allowed={'query','limit','cursor'}
+    if path=='/api/v1/graph/{revision}/{name}' and path_params.get('name') in {'identities','nodes.bin','edges.bin','topics'}:
+        allowed={'offset','epoch'}
     if path in ('/api/v1/graph/{revision}/{kind}/{ordinal:int}',
                 '/api/v1/graph/{revision}/{kind}/{ordinal:int}/{action}'):
         allowed=({'visible','limit','cursor'} if path_params.get('action')=='edges' else {'offset','limit'}
@@ -152,7 +154,7 @@ class BrowserOwnerAPI:
                 if match==Match.FULL:
                     params=scope.get('path_params',{})
                     if ((route.path=='/api/v1/graph/{revision}/{name}'
-                         and params.get('name') not in {'topics','sessions','nodes.bin','edges.bin'})
+                         and params.get('name') not in {'topics','sessions','identities','nodes.bin','edges.bin'})
                         or (route.path.startswith('/api/v1/graph/{revision}/{kind}/')
                             and (params.get('kind') not in {'nodes','edges'}
                                  or ('action' in params and (params['kind'],params['action'])!=('nodes','edges'))))):
