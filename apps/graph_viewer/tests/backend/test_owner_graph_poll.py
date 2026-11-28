@@ -44,6 +44,22 @@ class OwnerGraphPollTest(IsolatedAsyncioTestCase):
                             'revision':self.revision,'cursor':'3'}]])
         self.assertLess(len(response.body),512)
 
+    async def test_warm_checkpoint_returns_retained_delta_and_caught_up(self):
+        request=self.fixture()
+        manager=request.app.state.manager
+        selection=selector({})
+        target='b'*32
+        manager.graphs[target]=NS(revision=target,manifest={'revision':target,'selector':selection})
+        manager.latest['view']=target
+        manager.journal=[(2,'delta',{'base_revision':self.revision,'revision':target,
+                         'cursor':'2','upsert_nodes':[{'id':'new','ordinal':1,'position':[0,0,0]}]})]
+        response=await owner_graph_events(request)
+        events=loads(response.body)['events']
+        self.assertEqual([kind for kind,_ in events],['delta','caught-up'])
+        self.assertEqual(events[0][1]['base_revision'],self.revision)
+        self.assertEqual(events[0][1]['upsert_nodes'][0]['id'],'new')
+        self.assertEqual(events[1][1]['revision'],target)
+
     async def test_changed_epoch_and_expired_checkpoint_never_send_legacy_graph(self):
         for key,value,reason in (
             ('epoch','b'*64,'epoch_changed'),('revision','b'*32,'checkpoint_expired'),

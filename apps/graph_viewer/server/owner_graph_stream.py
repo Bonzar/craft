@@ -367,7 +367,7 @@ async def poll_graph_events(request,selected,resume):
     if chain is None:
         return JSONResponse({'hello':hello,'events':[['reset',{'epoch':epoch,'reason':'checkpoint_expired'}]]})
     tip,after,events=chain
-    return JSONResponse({'hello':hello,'events':[[kind,{**value,'epoch':epoch}] for _,kind,value in events]+
+    return JSONResponse({'hello':hello,'events':[['delta',{**value,'epoch':epoch}] for value in events]+
                         [['caught-up',{'epoch':epoch,'revision':tip,'cursor':str(after)}]]})
 
 
