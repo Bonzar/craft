@@ -13,6 +13,8 @@ on:
       - "tools/assertion-memory-hosted-mcp/**"
       - "tools/assertion-memory-release/**"
       - "tests/test_model_*.py"
+      - "tests/test_thought_service.py"
+      - "tests/test_thought_provider_contract.py"
 
 permissions: {}
 
