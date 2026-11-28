@@ -7,6 +7,8 @@ on:
       - ".github/workflows/assertion-memory-visual.yml"
       - ".github/workflows/assertion-memory-native-visual.yml"
       - "tools/assertion-memory-visual/**"
+      - "apps/graph_viewer/web/src/owner-*.mjs"
+      - "apps/graph_viewer/web/src/owner-startup-loading.css"
       - "tools/assertion-memory-release/release_core.py"
       - "tools/assertion-memory-release/ssh_transport.py"
       - "tools/assertion-memory-release/receipt_proof.py"
