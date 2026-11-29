@@ -29,6 +29,11 @@ monium_operator_assets=(
   tools/assertion-memory-hosted-mcp/monium-trace-collector/common.yaml
   tools/assertion-memory-hosted-mcp/monium-trace-collector/test.yaml
   tools/assertion-memory-hosted-mcp/monium-trace-collector/prod.yaml
+  tools/assertion-memory-hosted-mcp/monium-trace-collector/logs-common.opt-in.json
+  tools/assertion-memory-hosted-mcp/monium-trace-collector/logs-test.opt-in.json
+  tools/assertion-memory-hosted-mcp/monium-trace-collector/logs-prod.opt-in.json
+  tools/assertion-memory-hosted-mcp/monium-trace-collector/logs-application-auth.json
+  tools/assertion-memory-hosted-mcp/monium-trace-collector/logs-source-manifest.json
 )
 hosted_release_files=("${hosted_runtime[@]}" "${monium_operator_assets[@]}")
 # Committed application modules, not the repository/test/web source trees.
