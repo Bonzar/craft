@@ -13,6 +13,16 @@ MAX_BATCH_CHARACTERS = 48000
 MAX_EXPLICIT_BATCH_CHARACTERS = 256000
 
 
+_CAPTURE_FACT_FIDELITY = (
+    'When retaining a supported operational fact, preserve the concrete source-supported reference '
+    'that identifies which object or event it concerns, the reported status or outcome, and an '
+    'actionable source link when it is materially useful to identify, verify, or follow up that fact. '
+    'Keep the usable link in the thought or its supporting evidence, not merely a claim that a link exists. '
+    'Do not keep arbitrary numbers, decorative labels, transient search steps, or unrelated links. '
+    'Keep supported facts separate from guesses about a different identity, match, or explanation. '
+)
+
+
 def pending_sources(queue, session_id, event_ids, *, capture_batch_id=None):
     events = []
     now = queue._time()
@@ -125,7 +135,7 @@ def generate_source_drafts(group, generate, *, max_characters=MAX_BATCH_CHARACTE
         'citation evidence for this case. Keep the wording no more specific than this case’s '
         'own records justify. If a label, identity, timing or premise appears only in another '
         'case, leave it unspecified here rather than copying or inferring it. '
-        if joint_capture else 'Apply these rules to each source independently. ')
+        + _CAPTURE_FACT_FIDELITY if joint_capture else 'Apply these rules to each source independently. ')
     instructions = (group[0][0].instructions + '\n' + analysis +
                     'Return a JSON object keyed by the supplied source names. For each retained '
                     'draft use only the records of that source as evidence. Fragment numbers are '
@@ -189,7 +199,7 @@ def verify_capture_group_coverage(group, drafts, generate, *, allow_discard=True
         cases.append({'source': source, 'records': request.records, 'proposed_thoughts': body})
         bindings.extend(source_bindings)
     task = 'Verify source thought batch'
-    instructions = SOURCE_RETENTION_RULES + RAW_PASSAGE + (
+    instructions = SOURCE_RETENTION_RULES + RAW_PASSAGE + _CAPTURE_FACT_FIDELITY + (
         'Review coverage across the complete admitted capture package, not independently per source. '
         'A retained draft may cover the same meaning repeated in another source. An empty source '
         'draft list is valid if it adds no material change or its eligible meaning is already '
