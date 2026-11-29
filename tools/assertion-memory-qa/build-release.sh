@@ -34,6 +34,7 @@ monium_operator_assets=(
   tools/assertion-memory-hosted-mcp/monium-trace-collector/logs-prod.opt-in.json
   tools/assertion-memory-hosted-mcp/monium-trace-collector/logs-application-auth.json
   tools/assertion-memory-hosted-mcp/monium-trace-collector/logs-source-manifest.json
+  tools/assertion-memory-hosted-mcp/monium-trace-collector/render_dropins.py
 )
 hosted_release_files=("${hosted_runtime[@]}" "${monium_operator_assets[@]}")
 # Committed application modules, not the repository/test/web source trees.
