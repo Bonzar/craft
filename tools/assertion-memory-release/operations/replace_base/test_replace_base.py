@@ -35,6 +35,7 @@ class ReplaceBase(unittest.TestCase):
             config=root/'config'
             state.mkdir()
             config.mkdir()
+            (root/'releases').mkdir()
             (root/'deploy.lock').touch(mode=0o600)
             data=state/'memory.sqlite3'
             data.write_bytes(b'fictional retained state')
@@ -55,8 +56,11 @@ class ReplaceBase(unittest.TestCase):
                                            root=root,config=config)
                 trusted.assert_called_once_with(config)
                 self.assertEqual(result,revision+'-'+sha256(payload).hexdigest())
-                self.assertTrue((root/'app'/('only-'+name)).is_file())
-                self.assertFalse((root/'app'/('only-'+('B' if name=='A' else 'A'))).exists())
+                active=(root/'current').resolve(strict=True)
+                self.assertEqual(active,root/'releases'/result)
+                self.assertEqual(list((root/'releases').iterdir()),[active])
+                self.assertTrue((active/('only-'+name)).is_file())
+                self.assertFalse((active/('only-'+('B' if name=='A' else 'A'))).exists())
                 self.assertEqual(data.read_bytes(),b'fictional retained state')
                 self.assertEqual(setting.read_bytes(),prior)
             self.assertEqual(launches.read_text(),'A\nB\nA\n')

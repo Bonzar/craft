@@ -1,21 +1,25 @@
 # Simple Base release
 
-For an instance configured for the managed app directory, the ordinary
-protected Base receiver admits and unpacks the chosen GitHub archive as before.
-Under its existing deploy lock it removes only `app/`, copies the unpacked
-assembly, and runs the exact configured Base launch command. TEST and PROD
-use the same function. To roll back, select a previous integrated Base
-assembly and repeat the ordinary release.
+For a managed instance, the ordinary protected Base receiver admits and unpacks
+the chosen GitHub assembly as before. Under its existing deploy lock it removes
+only the current managed app directory and any previous copy of the selected
+assembly, copies the unpacked app into `releases/<revision>-<archive SHA>`,
+points `current` there, and runs the configured Base launch command. The
+existing private controller requires this exact physical layout; no trust
+checks were changed. TEST and PROD use the same operation. To roll back, select
+an earlier integrated Base assembly and repeat the ordinary protected release.
 
 The trusted per-instance configuration is `simple-base-launch.json` in the
 existing root-managed configuration directory. It supplies one absolute
-`launch` argument vector, not a command provided by GitHub or the archive.
-The command uses the managed application's `app/` as its working directory.
-The operator must qualify that exact launcher and keep all database,
-configuration and secret paths outside the managed directory. Existing
-unconfigured installations retain their current release behavior.
+`launch` argument vector, never a command supplied by GitHub or the archive.
+The working directory is the physical installed release. Keep data, runtime
+configuration, interpreter/dependencies and secrets outside managed releases.
+For Base 9 the actual application command is the trusted Python interpreter
+with `-m prototypes.assertion_memory.portable_runtime`; the existing process
+supervisor must supply its instance settings, secrets and exact release
+identity. The runtime generation input is the inner tar archive SHA, not the
+GitHub transport ZIP SHA. Existing unconfigured installations are unchanged.
 
-No app readiness check, activation journal or automatic rollback is added
-to the simple path. GitHub admission, archive verification and the existing
-per-instance deploy lock are unchanged. No environment is configured by
-this change.
+No application readiness check, journal or automatic rollback is added to
+this path. GitHub admission, safe unpack and the per-instance deploy lock
+are unchanged. This change does not install or configure any environment.

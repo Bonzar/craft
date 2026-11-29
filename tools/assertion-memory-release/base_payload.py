@@ -11,7 +11,7 @@ import subprocess
 import stat
 import tempfile
 
-from release_core import ArchiveSpec, deploy as common_deploy, unpack
+from release_core import ArchiveSpec, RELEASE_NAME, current_target, deploy as common_deploy, swap, unpack
 from release_retention import BASE_NAME, Store, bindings
 
 
@@ -167,17 +167,26 @@ def replace_release(stream, revision, digest, *, root, command):
     root=Path(root)
     if not root.is_absolute() or root.resolve(strict=True)!=root:
         raise ValueError('untrusted Base release root')
-    target=root/'app'
+    releases=root/'releases'
+    if not releases.is_dir() or releases.resolve(strict=True)!=releases:
+        raise ValueError('untrusted managed Base release directory')
     with os.fdopen(os.open(root/'deploy.lock',os.O_RDWR|os.O_NOFOLLOW),'rb+') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        if target.is_symlink():
-            raise ValueError('untrusted managed Base application directory')
         with tempfile.TemporaryDirectory(prefix='.incoming-',dir=root) as temp:
             staged=unpack(stream,Path(temp),digest,SPEC)
             release=validate(staged,revision,digest)
-            if target.exists():
-                shutil.rmtree(target)
+            target=releases/release
+            previous=current_target(root)
+            paths={target} if previous is None else {target,Path(previous)}
+            for item in paths:
+                if (item.parent!=releases or not RELEASE_NAME.fullmatch(item.name)
+                        or item.is_symlink() or item.exists() and not item.is_dir()):
+                    raise ValueError('untrusted managed Base application directory')
+            for item in paths:
+                if item.exists():
+                    shutil.rmtree(item)
             shutil.copytree(staged,target)
+            swap(root,target)
             subprocess.run(command,cwd=target,check=True)
     return release
 
