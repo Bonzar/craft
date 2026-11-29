@@ -169,7 +169,7 @@ def main():
                 machine_devices=getattr(factory,'machine_device_registry',None))
             graph = create_app(database, state,
                 password=password if first_owner else None, public_origin=settings.origin,
-                browser_owner_api=browser, owner_snapshot_events=True)
+                browser_owner_api=browser, owner_snapshot_events=True, discover_legacy_dashboard=False)
             return browser_listener(browser_surface(graph), settings.browser_port, on_failure=stop_parent)
 
         app = create_http_app(settings.service, token, urlsplit(settings.origin).netloc,

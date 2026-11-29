@@ -444,7 +444,7 @@ def validate_static_directory(static_dir, *private_paths):
     return root
 
 
-def create_app(source_path, state_dir, *, password=None, provider_id='assertion-memory', static_dir=None, source=None, semantic_model=None, synthetic_fixture=False, public_origin=None, bridge_read_token_file=None, allowed_proxy_hosts=(), queue_dashboard=None, queue_control=False, database_clear_lane=None, database_clear_read_token_file=None, test_direct_events_origin=None, browser_owner_api=None, existing_owner_only=False, owner_snapshot_events=False, native_test_dashboard=None):
+def create_app(source_path, state_dir, *, password=None, provider_id='assertion-memory', static_dir=None, source=None, semantic_model=None, synthetic_fixture=False, public_origin=None, bridge_read_token_file=None, allowed_proxy_hosts=(), queue_dashboard=None, queue_control=False, database_clear_lane=None, database_clear_read_token_file=None, test_direct_events_origin=None, browser_owner_api=None, existing_owner_only=False, owner_snapshot_events=False, native_test_dashboard=None, discover_legacy_dashboard=True):
     if type(owner_snapshot_events) is not bool:
         raise ValueError('Expected explicit owner snapshot event flag')
     # The legacy Sites env binding is deliberately read-only. Mutation must be
@@ -467,7 +467,7 @@ def create_app(source_path, state_dir, *, password=None, provider_id='assertion-
                 or not callable(native_test_dashboard.activation)):
             raise ValueError('Native browser dashboard must be the exact TEST Base reader')
         queue_dashboard=native_test_dashboard
-    if queue_dashboard is None and not existing_owner_only and browser_owner_api is None:
+    if queue_dashboard is None and not existing_owner_only and discover_legacy_dashboard:
         from .queue_dashboard import configured_for_legacy_reader
         queue_dashboard = configured_for_legacy_reader(source_path)
     static_dir=validate_static_directory(
