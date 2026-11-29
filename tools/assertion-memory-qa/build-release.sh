@@ -90,11 +90,13 @@ tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -C "$stage" -cf
 # Qualify through the shared receiver without rewriting the immutable bytes.
 PYTHONPATH="$root/tools/assertion-memory-release:$root/tools/assertion-memory-qa" python3 - "$dest/$name" "$sha" "${committed_runtime[@]}" <<'PYQUAL'
 from hashlib import file_digest
+import json
 from pathlib import Path, PurePosixPath
 import os
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 from assembly import inspect
 from browser_contract import NAME, qualified
 from base_payload import SPEC, read_manifest, validate
@@ -142,6 +144,32 @@ def qualify(staged):
                 [sys.executable, "-B", helper, database],
                 cwd=staged, env=environment, check=True, timeout=120,
             )
+        # Exercise installed entrypoints without checkout imports or an inference provider.
+        for name in tuple(environment):
+            if name.startswith("ASSERTION_CAPTURE_APP_SERVER_") or name in (
+                "CODEX_HOME", "ASSERTION_MEMORY_LOCAL_CAPTURE_QUERY_SESSION"
+            ):
+                environment.pop(name)
+        unopened = Path(directory) / "unopened.sqlite3"
+        service = {"db": str(unopened), "provider": "codex", "model": "gpt-6.2-sol",
+                   "processing_session_ids": []}
+        worker = [sys.executable, "-B", "-m", "prototypes.assertion_memory.mcp_server"]
+        subprocess.run([*worker, "--worker-config-json", json.dumps(service)],
+                       cwd=staged, env=environment, check=True, timeout=20)
+        service.update(processing_session_ids=["package-fixture"], capture_app_server_session="package-fixture")
+        config = Path(directory) / "http.json"
+        config.write_text(json.dumps({"service": service, "public_host": "127.0.0.1:8793",
+                                      "token_env_var": "PACKAGE_FIXTURE_TOKEN"}), encoding="utf-8")
+        environment["PACKAGE_FIXTURE_TOKEN"] = str(uuid4())
+        http = [sys.executable, "-B", "-m", "prototypes.assertion_memory.http_server"]
+        for command in ([*http, "--config", str(config)],
+                        [*worker, "--worker-config-json", json.dumps(service)]):
+            refused = subprocess.run(command, cwd=staged, env=environment,
+                                     capture_output=True, timeout=20)
+            if (refused.returncode == 0 or unopened.exists()
+                    or b"App Server capture requires ASSERTION_CAPTURE_APP_SERVER_BIN" not in refused.stderr):
+                raise ValueError("packaged_capture_entry_admission")
+        print("Packaged capture entrypoints: default CLI passed; unavailable opt-in refused before SQLite.")
     return key
 inspect(path, digest, spec=SPEC, validate=qualify)
 PYQUAL
