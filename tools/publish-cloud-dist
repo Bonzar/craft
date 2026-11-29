@@ -30,6 +30,32 @@ def git(root, *args, env=None, allow=(0,)):
     return done
 
 
+def remote_git(operation, root, *args, env=None):
+    # Fixed operation labels and error classes only; do not retain Git's stderr.
+    if operation not in ('dist_lookup', 'dist_fetch', 'source_lookup', 'dist_push'):
+        raise ValueError('unsupported remote Git operation')
+    try:
+        return git(root, *args, env=env)
+    except OSError:
+        category = 'execution_failed'
+    except ValueError as error:
+        detail = str(error).lower()
+        if any(marker in detail for marker in (
+                'could not read username', 'terminal prompts disabled', 'authentication failed',
+                'invalid username or token', 'bad credentials')):
+            category = 'authentication_failed'
+        elif any(marker in detail for marker in ('403', 'permission denied', 'not authorized')):
+            category = 'access_denied'
+        elif any(marker in detail for marker in ('non-fast-forward', 'fetch first')):
+            category = 'ref_conflict'
+        elif any(marker in detail for marker in ('could not resolve host', 'connection timed out',
+                                                  'failed to connect')):
+            category = 'transport_failed'
+        else:
+            category = 'remote_git_failed'
+    raise ValueError(f'{operation}: {category}') from None
+
+
 def publish(args):
     build = builder()
     manifest = build.verify(args.dist)
@@ -58,9 +84,9 @@ def publish(args):
         root = Path(temporary)
         git(root, 'init', '-q', '--initial-branch=main', env=env)
         git(root, 'remote', 'add', 'origin', args.remote, env=env)
-        head = git(root, 'ls-remote', '--heads', 'origin', 'refs/heads/main', env=env).stdout
+        head = remote_git('dist_lookup', root, 'ls-remote', '--heads', 'origin', 'refs/heads/main', env=env).stdout
         if head.strip():
-            git(root, 'fetch', '--no-tags', '--depth=1', 'origin', 'refs/heads/main', env=env)
+            remote_git('dist_fetch', root, 'fetch', '--no-tags', '--depth=1', 'origin', 'refs/heads/main', env=env)
             git(root, 'update-ref', 'HEAD', 'FETCH_HEAD', env=env)
         git(root, 'read-tree', '--empty', env=env)
         names = sorted(set(manifest['files']) | {build.MANIFEST})
@@ -80,12 +106,12 @@ def publish(args):
             'commit', '-qm', f'Build Codex Cloud dist from Bonzar/craft@{commit}', env=env)
         if args.require_current_main:
             # Поздний повтор старого workflow не откатывает уже свежий dist.
-            current = git(args.source, 'ls-remote', '--heads', 'origin',
+            current = remote_git('source_lookup', args.source, 'ls-remote', '--heads', 'origin',
                           'refs/heads/main').stdout.split()
             if not current or current[0] != commit:
                 raise ValueError('main исходников уже изменился: устаревший dist не опубликован')
         # Обычный fast-forward push. При гонке завершаемся с текстом ошибки.
-        git(root, 'push', 'origin', 'HEAD:refs/heads/main', env=env)
+        remote_git('dist_push', root, 'push', 'origin', 'HEAD:refs/heads/main', env=env)
         print(f'Dist опубликован в main: source={commit}')
 
 
