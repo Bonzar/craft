@@ -1,45 +1,62 @@
-"""Same executable for an update and an operator-selected previous assembly."""
+"""Exercise the normal post-admission Base receiver through A, B and A again."""
+from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
-import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
-CLI = Path(__file__).with_name('replace_base.py').resolve()
+import base_payload as receiver
+
+
+def artifact(name, revision):
+    members={'REVISION':(revision+'\n').encode(),'QA_PROFILE':b'assertion-memory-synthetic-qa-v1\n',
+             'prototypes/assertion_memory/http_server.py':b'# synthetic Base\n',
+             'apps/graph_viewer/web/dist/index.html':b'<title>fixture</title>',
+             'version':name.encode(),'only-'+name:name.encode()}
+    members['SHA256SUMS']=''.join(sha256(data).hexdigest()+'  '+path+'\n' for path,data in members.items()).encode()
+    buffer=BytesIO()
+    with tarfile.open(fileobj=buffer,mode='w:gz') as archive:
+        for path,data in members.items():
+            info=tarfile.TarInfo(path)
+            info.size=len(data)
+            archive.addfile(info,BytesIO(data))
+    return buffer.getvalue()
 
 
 class ReplaceBase(unittest.TestCase):
-    def test_a_to_b_to_a_replaces_only_app_and_launches_each_time(self):
+    def test_receiver_replaces_only_app_while_running_a_b_a(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            instance = root / 'instance'
-            instance.mkdir()
-            state = instance / 'persistent' / 'memory.sqlite3'
-            state.parent.mkdir()
-            state.write_bytes(b'fictional retained state')
-            config = instance / 'release.json'
-            out = instance / 'launch.log'
-            config.write_text(json.dumps({'launch': [
-                sys.executable, '-c',
+            root=Path(folder).resolve()
+            state=root/'state'
+            config=root/'config'
+            state.mkdir()
+            config.mkdir()
+            (root/'deploy.lock').touch(mode=0o600)
+            data=state/'memory.sqlite3'
+            data.write_bytes(b'fictional retained state')
+            launches=state/'launches'
+            setting=config/'simple-base-launch.json'
+            setting.write_text(json.dumps({'launch':[sys.executable,'-c',
                 'import pathlib,sys; pathlib.Path(sys.argv[1]).open("a").write('
-                'pathlib.Path("version").read_text()+"\\n")',str(out)]}))
-            before = config.read_bytes()
-            for name in ('A', 'B'):
-                artifact = root / name
-                artifact.mkdir()
-                (artifact / 'version').write_text(name)
-                (artifact / ('only-' + name)).write_text(name)
-            for name, other in [('A','B'), ('B','A'), ('A','B')]:
-                subprocess.run([sys.executable,str(CLI),'--instance',str(instance),
-                                '--artifact',str(root/name)],check=True)
-                self.assertEqual((instance/'app'/'version').read_text(),name)
-                self.assertTrue((instance/'app'/('only-'+name)).is_file())
-                self.assertFalse((instance/'app'/('only-'+other)).exists())
-                self.assertEqual(state.read_bytes(),b'fictional retained state')
-                self.assertEqual(config.read_bytes(),before)
-            self.assertEqual(out.read_text(),'A\nB\nA\n')
-
-
-if __name__ == '__main__':
-    unittest.main()
+                'pathlib.Path("version").read_text()+"\\n")',str(launches)]}))
+            prior=setting.read_bytes()
+            releases={name:(i*40,artifact(name,i*40)) for name,i in (('A','a'),('B','b'))}
+            for name in ('A','B','A'):
+                revision,payload=releases[name]
+                command=json.loads(prior)['launch']
+                # Only the trusted UID=0 config selection is mocked for
+                # unprivileged CI. Real receiver, unpack, policy and launch run.
+                with patch.object(receiver,'simple_launcher',return_value=command) as trusted:
+                    result=receiver.deploy(BytesIO(payload),revision,sha256(payload).hexdigest(),
+                                           root=root,config=config)
+                trusted.assert_called_once_with(config)
+                self.assertEqual(result,revision+'-'+sha256(payload).hexdigest())
+                self.assertTrue((root/'app'/('only-'+name)).is_file())
+                self.assertFalse((root/'app'/('only-'+('B' if name=='A' else 'A'))).exists())
+                self.assertEqual(data.read_bytes(),b'fictional retained state')
+                self.assertEqual(setting.read_bytes(),prior)
+            self.assertEqual(launches.read_text(),'A\nB\nA\n')

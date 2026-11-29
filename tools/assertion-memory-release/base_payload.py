@@ -1,13 +1,17 @@
 """Base archive policy shared by both scopes; no authorization decisions here."""
+import fcntl
 import hashlib
 import hmac
+import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import subprocess
 import stat
+import tempfile
 
-from release_core import ArchiveSpec, deploy as common_deploy
+from release_core import ArchiveSpec, deploy as common_deploy, unpack
 from release_retention import BASE_NAME, Store, bindings
 
 
@@ -134,9 +138,56 @@ def retention_candidate(path):
     validate_retained(path,path)
 
 
+def simple_launcher(config):
+    path=Path(config)/'simple-base-launch.json'
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd,'rb') as stream:
+        info=os.fstat(stream.fileno())
+        parent=path.parent.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022
+                or info.st_nlink!=1 or not os.path.samestat(info,path.lstat())
+                or not stat.S_ISDIR(parent.st_mode) or parent.st_uid!=0 or parent.st_mode&0o022
+                or path.resolve(strict=True)!=path):
+            raise ValueError('untrusted Base launcher configuration')
+        raw=stream.read(8193)
+    if len(raw)>8192:
+        raise ValueError('oversized Base launcher configuration')
+    document=json.loads(raw)
+    command=document.get('launch') if type(document) is dict and document.keys()=={'launch'} else None
+    if (type(command) is not list or not command or not all(type(x) is str and x for x in command)
+            or not Path(command[0]).is_absolute()):
+        raise ValueError('invalid managed Base launch command')
+    return command
+
+
+def replace_release(stream, revision, digest, *, root, command):
+    root=Path(root)
+    if not root.is_absolute() or root.resolve(strict=True)!=root:
+        raise ValueError('untrusted Base release root')
+    target=root/'app'
+    with os.fdopen(os.open(root/'deploy.lock',os.O_RDWR|os.O_NOFOLLOW),'rb+') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        if target.is_symlink():
+            raise ValueError('untrusted managed Base application directory')
+        with tempfile.TemporaryDirectory(prefix='.incoming-',dir=root) as temp:
+            staged=unpack(stream,Path(temp),digest,SPEC)
+            release=validate(staged,revision,digest)
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(staged,target)
+            subprocess.run(command,cwd=target,check=True)
+    return release
+
+
 def deploy(stream, revision, digest, *, root, config, hook=None):
     if not re.fullmatch(r'[0-9a-f]{40}',revision):
         raise ValueError('invalid_release_revision')
+    command=simple_launcher(config)
+    if command is not None:
+        return replace_release(stream,revision,digest,root=root,command=command)
     checked_hook=Path(config)/'service-hook.sh'
     if hook is not None:
         factory=None

@@ -1,21 +1,21 @@
-# Base release
+# Simple Base release
 
-The existing protected GitHub receiver chooses an authenticated, already unpacked
-Base assembly (with integrated Graph) and the configured destination. The apply
-command is the same for every destination and for selecting an older release:
+For an instance configured for the managed app directory, the ordinary
+protected Base receiver admits and unpacks the chosen GitHub archive as before.
+Under its existing deploy lock it removes only `app/`, copies the unpacked
+assembly, and runs the exact configured Base launch command. TEST and PROD
+use the same function. To roll back, select a previous integrated Base
+assembly and repeat the ordinary release.
 
-```sh
-python3 replace_base.py --instance /private/base-instance --artifact /private/unpacked-assembly
-```
+The trusted per-instance configuration is `simple-base-launch.json` in the
+existing root-managed configuration directory. It supplies one absolute
+`launch` argument vector, not a command provided by GitHub or the archive.
+The command uses the managed application's `app/` as its working directory.
+The operator must qualify that exact launcher and keep all database,
+configuration and secret paths outside the managed directory. Existing
+unconfigured installations retain their current release behavior.
 
-Only the dedicated `app/` subdirectory is replaced. Keep the database, secrets,
-configuration, and other persistent data outside it. The host-owned
-`release.json` in the instance directory supplies one `launch` argument list
-for the ordinary Base service. It is never read from the artifact. This command
-does not download, authenticate, or unpack GitHub artifacts; the existing
-GitHub protection remains the caller’s responsibility. Do not expose this
-entrypoint as an unrestricted remote command.
-
-No health check, activation journal, automatic retry/restore, or special
-rollback command. An explicit rollback selects the previous integrated Base
-assembly and runs the same command. Locally: `python3 -B -m unittest test_replace_base`.
+No app readiness check, activation journal or automatic rollback is added
+to the simple path. GitHub admission, archive verification and the existing
+per-instance deploy lock are unchanged. No environment is configured by
+this change.
