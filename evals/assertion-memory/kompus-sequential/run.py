@@ -85,10 +85,11 @@ def run(args, turns, progressive):
 
     with tempfile.TemporaryDirectory(prefix='kompus-sequential-eval-') as d:
         work=Path(d)
-        if args.case in ('kompus','all'):
+        if args.case in ('kompus','kompus-continuation','all'):
             fixture=Eval(work/'kompus.sqlite3',['kompus-sequential'])
+            captured=[]
             for i,message in enumerate(turns):
-                fixture.turn('kompus-sequential', i, message)
+                captured.append(fixture.turn('kompus-sequential', i, message)['event']['id'])
             fixture.turn('kompus-sequential', 9, turns[-1], replay=True)
             require(fixture.counts()[:4] == (10,10,0,0),'ten terminal independent source turns')
             view=fixture.graph()
@@ -112,6 +113,47 @@ def run(args, turns, progressive):
                             'unsupported assertion about what the warehouse stores')
             print(json.dumps(dict(case='kompus',raw=10,thoughts=len(head),projected_edges=len(view['edges']),
                                   completed_maintenance=fixture.counts()[4]),ensure_ascii=False))
+            if args.case in ('kompus-continuation','all'):
+                choices=json.loads((HERE/'continuations.json').read_text())
+                unknown=r'не указ|неизвест|не установлен|не подтверж|не определ|нет сведений|пока неяс|не зафиксирован'
+                def inspect(service):
+                    def roots(row, ancestors=()):
+                        require(row is not None,'canonical exact ancestor exists')
+                        pin=(row.id,row.version)
+                        require(pin not in ancestors and len(ancestors)<32,'acyclic exact answer bases')
+                        found=set()
+                        for b in row.bases:
+                            if 'event_id' in b:found.add(b['event_id'])
+                            elif 'thought_id' in b:
+                                found.update(roots(service.thoughts.get(b['thought_id'],b['version']),(*ancestors,pin)))
+                        return found
+                    return [(r,tuple(service.engine.question_texts(r)),roots(r))
+                            for r in service.thoughts.list_thoughts()]
+                def matching(rows,choice,*,looking_for_unknown):
+                    expected=captured[choice['old_basis_position']]
+                    return [(r,qs,roots) for r,qs,roots in rows if expected in roots
+                        and any(contains(q,*choice['question_terms']) for q in qs)
+                        and (not looking_for_unknown or contains(r.text,unknown)
+                             and not contains(r.text,choice['answer_value']))]
+                prior=fixture.service(inspect)
+                pair=next(((choice,result[0][0]) for choice in choices
+                           if len(result:=matching(prior,choice,looking_for_unknown=False))==1
+                           and matching(prior,choice,looking_for_unknown=True)),None)
+                require(pair is not None,'after unchanged ten: no naturally published unambiguous, scoped, eligible unknown')
+                choice,old=pair
+                event=fixture.turn('kompus-sequential',10,choice['message'])['event']['id']
+                follow=matching(fixture.service(inspect),choice,looking_for_unknown=False)
+                require(len(follow)==1,'no duplicate answer head for this pre-existing question')
+                updated,_,roots=follow[0]
+                require(updated.id==old.id and updated.version>old.version,'continuation revises the exact prior head')
+                require(contains(updated.text,choice['answer_value']) and event in roots,
+                        'updated answer is supported by the continuation')
+                archived=fixture.service(lambda service:service.source(old.id,section='text',snapshot_id=old.version,
+                                                                         limit=12000))
+                require(archived['response_complete'] and archived['snapshot_id']==old.version
+                        and archived['content']==old.text,'old version still reads unchanged over standard source API')
+                print(json.dumps(dict(case='kompus-continuation',target=choice['key'],same_head=True,
+                    single_answer=True,prior_version_readable=True,continuation_in_provenance=True)))
         if args.case in ('progression','all'):
             shop,other='kompus-shop','kompus-beta'
             fixture=Eval(work/'progression.sqlite3',[shop,other])
@@ -147,7 +189,7 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--repo',type=Path)
     ap.add_argument('--model',help='explicit already-authorized normal Codex model')
-    ap.add_argument('--case',choices=('kompus','progression','all'),default='all')
+    ap.add_argument('--case',choices=('kompus','kompus-continuation','progression','all'),default='all')
     ap.add_argument('--check-fixture',action='store_true')
     args=ap.parse_args()
     turns,extra=inputs()

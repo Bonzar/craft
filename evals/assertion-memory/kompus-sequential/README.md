@@ -17,6 +17,7 @@ Run against a checkout or exact Base application build using an existing
 authorized Codex model environment:
 
     python3 evals/assertion-memory/kompus-sequential/run.py --repo <checkout> --model <authorized-model> --case kompus
+    python3 evals/assertion-memory/kompus-sequential/run.py --repo <checkout> --model <authorized-model> --case kompus-continuation
     python3 evals/assertion-memory/kompus-sequential/run.py --repo <checkout> --model <authorized-model> --case progression
 
 No live host, data, local SQLite path, service tokens, or database imports
@@ -39,9 +40,20 @@ as RED, not skipped or simulated as success. Private operational credential
 values are never unauthenticated fixture inputs.
 
 `facet-candidates.json` is independent input for the retrieval seam.
-The expected one final review over the union is a behavioral contract,
+The expected one final review of every ranked occurrence is a behavioral contract,
 not an assertion that a semantic search model ranks all independently
 grounded records identically. The fixture is not yet driven by `run.py`;
 a runtime trace/controlled retrieval adapter must expose exact candidates
-and facet calls before asserting it. Do not pass using made-up final
+and facet calls before asserting it. Repeat appearances on distinct facets
+remain distinct occurrences, even if identical immutable ID/version payload
+is represented once; only final verification decides semantic dedup.
+Do not pass using made-up final
 thought rows or candidate ranking text alone.
+
+The same-corpus continuation uses the original ten unchanged. It reads
+current published question-bearing thoughts directly, chooses one fixed
+continuation only for one unambiguous naturally persisted unknown with
+exact fixture provenance, and otherwise reports RED before any extra
+input. A matching extra turn must revise that exact answer head, retain
+its prior text, and become a version-pinned documentary basis. Separate
+raw-derived facts are allowed, but duplicate answers are not.
