@@ -63,6 +63,74 @@ class FrozenOrdinary(unittest.TestCase):
                 self.assertEqual(row.version,1)
                 self.assertTrue(any(b.get('event_id')==raw.id for b in row.bases))
 
+    def test_real_application_gate_revokes_retained_callback_on_worker_handoff(self):
+        import json
+        from ..frozen_application_cycle import FrozenApplicationCycle
+
+        text = 'The fictional bookshop opens Thursday.'
+        repair_text = 'The fictional bookshop opens Friday.'
+        seen = []
+        dispatches = []
+        sessions = []
+        call = {'jsonrpc':'2.0','id':1,'method':'tools/call',
+                'params':{'name':'frozen_capture','arguments':{}}}
+
+        def body(text):
+            return {'thoughts':[{'text':text,'question':None,'support_fragments':[0]}],
+                    'needs_detail':None}
+
+        class Generator:
+            def turn(inner, request, *, tools, dispatch):
+                seen.append((request['operation'], inner))
+                if request['operation'] == 'construct':
+                    self.assertEqual([tool['name'] for tool in tools], ['frozen_capture'])
+                    self.assertEqual(json.loads(dispatch(call)['result']['content'][0]['text']), request['snapshot'])
+                    dispatches.append(dispatch)
+                    return body(repair_text)
+                self.assertEqual(request['operation'], 'repair')
+                self.assertEqual(tools, ())
+                self.assertIn('error', dispatch(call))
+                self.assertEqual(set(request), {'operation','snapshot_sha256','objections'})
+                return {'0': body(text)}
+
+        class Reviewer:
+            def turn(inner, request, *, tools, dispatch):
+                seen.append((request['operation'], inner))
+                self.assertEqual(tools, ())
+                self.assertIn('error', dispatches[0](call))
+                self.assertIn('error', dispatch(call))
+                self.assertEqual(request['snapshot_sha256'], inner.digest)
+                draft = request['offered'][0][1]['text']
+                return ({'accepted':[0],'objections':[]} if draft == text else
+                        {'accepted':[],'objections':[{'slot':0,'option':0,'reason':'scope_mismatch'}]})
+
+        def open_review():
+            reviewer = Reviewer()
+            reviewer.digest = digests[0]
+            sessions.append(reviewer)
+            return nullcontext(reviewer)
+
+        digests = []
+        class GeneratorWithPin(Generator):
+            def turn(inner, request, **kw):
+                if request['operation'] == 'construct':
+                    digests.append(request['snapshot_sha256'])
+                return super().turn(request, **kw)
+        generator = GeneratorWithPin()
+        with tempfile.TemporaryDirectory() as tmp, MemoryStore(Path(tmp)/'f.sqlite') as db:
+            q=CaptureQueue(db); store=ThoughtStore(db)
+            with db.transaction(write=True) as connection: q._scheduler_schema(connection)
+            q.capture_event('session','turn',text,source='fixture')
+            worker=ThoughtWorker(q, ThoughtEngine(store,lambda _:self.fail('legacy model called')),lane='source',
+                source_extractor_factory=lambda e:FrozenSingleSource(e,lambda:FrozenApplicationCycle(
+                    lambda:nullcontext(generator),open_review)))
+            result=worker.run_once()
+            self.assertEqual(result.status,'completed',result.error)
+            self.assertEqual(seen,[('construct',generator),('verify',sessions[0]),
+                                   ('repair',generator),('verify',sessions[1])])
+            self.assertIsNot(sessions[0],sessions[1])
+            self.assertEqual([thought.text for thought in store.list_thoughts()],[text])
+
     def test_residual_three_repairs_then_checkpoint_without_new_cycle(self):
         text='The fictional shelf opens Thursday.'
         calls=[]
