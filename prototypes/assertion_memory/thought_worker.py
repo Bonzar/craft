@@ -335,7 +335,25 @@ class ThoughtWorker:
 
     def _process_source_claim(self, claim, event, context, replay, *, resumed):
         from .thought_engine import SourceDraftRepairPending
+        from .frozen_single_source import FrozenSingleSource
         carried, prepared, changed, pending = [], [], [], None
+        frozen_digest = None
+
+        def arm_frozen_dispatch(digest):
+            nonlocal frozen_digest
+            if frozen_digest is not None or type(digest) is not str or len(digest)!=64 or any(
+                    c not in '0123456789abcdef' for c in digest):
+                raise ValueError('invalid frozen source dispatch digest')
+            progress = {'frozen_dispatch': digest, 'context_ids': [row.id for row in context],
+                        'accepted': [], 'feedback': []}
+            # Same existing claim and checkpoint, committed before any provider I/O.
+            with self.queue.store.transaction(write=True) as c:
+                self.queue._assert_owned(c, claim)
+                c.execute('INSERT INTO memory_source_draft_checkpoints(job_id,progress) VALUES (?,?)',
+                          (claim.job.id, json.dumps(progress)))
+                c.execute("UPDATE memory_capture_jobs SET phase='partial_source' WHERE id=?",
+                          (claim.job.id,))
+            frozen_digest = digest
         try:
             if resumed:
                 context, carried, feedback = self._load_source_draft_checkpoint(claim)
@@ -346,7 +364,8 @@ class ThoughtWorker:
                 changed = self.engine.reusable_source_thoughts(event_id, origin)
                 if not changed:
                     with self._source_extractor(event, claim) as extractor:
-                        drafts = extractor.extract(event, context)
+                        drafts = (extractor.extract(event, context, arm_dispatch=arm_frozen_dispatch)
+                                  if type(extractor) is FrozenSingleSource else extractor.extract(event, context))
                     if self.claim_bound_source_extractor_factory is not None:
                         preflight=getattr(extractor,'publication_preflight',None)
                         if preflight is not None:preflight()
@@ -374,6 +393,8 @@ class ThoughtWorker:
             if pending is not None:
                 progress = {'context_ids': [row.id for row in context], 'feedback': pending.feedback,
                             'accepted': [self.engine._basis(row) for row in [*carried, *changed]]}
+                if frozen_digest is not None:
+                    progress['frozen_dispatch'] = frozen_digest
                 c.execute('INSERT INTO memory_source_draft_checkpoints(job_id,progress) VALUES (?,?) '
                           'ON CONFLICT(job_id) DO UPDATE SET progress=excluded.progress',
                           (claim.job.id, json.dumps(progress)))
@@ -387,7 +408,7 @@ class ThoughtWorker:
                     'lease_token=NULL,lease_until=NULL,extracted_ids=?,updated_at=?,available_at=? WHERE id=?',
                     (json.dumps(ids), self.queue._time(), self.queue._time(), claim.job.id))
                 replay.clear(c,'memory_refresh_generations')
-                if resumed:
+                if resumed or frozen_digest is not None:
                     c.execute('DELETE FROM memory_source_draft_checkpoints WHERE job_id=?', (claim.job.id,))
         for row in extra:
             self.engine._emit('publication', thought=self.engine._basis(row), bases=row.bases)
@@ -401,6 +422,9 @@ class ThoughtWorker:
         checkpoint = json.loads(saved[0])
         if checkpoint.get('kind')=='capture-review-v1':
             raise RuntimeError('Capture review checkpoint cannot resume as a standalone source')
+        # This applies before selecting any adapter, including legacy fallback.
+        if 'frozen_dispatch' in checkpoint:
+            raise RuntimeError('frozen source checkpoint requires explicit recovery')
         if [ref['thought_id'] for ref in checkpoint['accepted']] != claim.job.extracted_ids:
             raise RuntimeError('Pending source draft repair lost its accepted thought references')
         context = [self.queue.get_event(event_id) for event_id in checkpoint['context_ids']]
