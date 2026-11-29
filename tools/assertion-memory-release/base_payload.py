@@ -11,8 +11,9 @@ import subprocess
 import stat
 import tempfile
 
-from release_core import ArchiveSpec, RELEASE_NAME, current_target, deploy as common_deploy, swap, unpack
+from release_core import ArchiveSpec, RELEASE_NAME, current_target, deploy as common_deploy, is_prepared, prepare, swap, unpack
 from release_retention import BASE_NAME, Store, bindings
+import release_retention
 
 
 def permitted(item, path):
@@ -69,6 +70,13 @@ def validate(staged, revision, digest):
         raise ValueError('release_profile')
     verify_manifest(staged)
     return f'{revision}-{digest}'
+
+
+def require_native_artifact(staged):
+    flag=PurePosixPath('BASE_BROWSER_LISTENER_CONTRACT')
+    if (flag not in read_manifest(staged)
+            or (staged/flag).read_bytes()!=b'assertion-memory-base-browser-listener-v1\n'):
+        raise ValueError('native_base_artifact_required')
 
 
 def validate_retained(incoming,release):
@@ -175,7 +183,27 @@ def protect_removal(path):
     retention_candidate(path)
 
 
-def replace_release(stream, revision, digest, *, root, command):
+def base_current_only_present(root):
+    for scope in ('base-test','base-prod'):
+        if release_retention.SCOPES[scope][0]==Path(root):
+            try:
+                (release_retention.CONFIG/(scope+'.enabled')).lstat()
+            except FileNotFoundError:
+                return False
+            return True
+    return False
+
+
+def recheck_mode(root, config, selected):
+    # Caller holds this lane's ordinary deploy.lock, before any app mutation.
+    observed=simple_launcher(config)
+    if observed is not None and base_current_only_present(root):
+        raise ValueError('base_release_mode_conflict')
+    if observed!=selected:
+        raise ValueError('base_release_mode_changed')
+
+
+def replace_release(stream, revision, digest, *, root, config, command, prepare_hook):
     root=Path(root)
     if not root.is_absolute() or root.resolve(strict=True)!=root:
         raise ValueError('untrusted Base release root')
@@ -184,9 +212,11 @@ def replace_release(stream, revision, digest, *, root, command):
         raise ValueError('untrusted managed Base release directory')
     with os.fdopen(os.open(root/'deploy.lock',os.O_RDWR|os.O_NOFOLLOW),'rb+') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
+        recheck_mode(root,config,command)
         with tempfile.TemporaryDirectory(prefix='.incoming-',dir=root) as temp:
             staged=unpack(stream,Path(temp),digest,SPEC)
             release=validate(staged,revision,digest)
+            require_native_artifact(staged)
             target=releases/release
             previous=current_target(root)
             paths={target} if previous is None else {target,Path(previous)}
@@ -197,15 +227,23 @@ def replace_release(stream, revision, digest, *, root, command):
             for item in paths:
                 if item.exists():
                     protect_removal(item)
-            for item in paths:
-                if item.exists():
-                    shutil.rmtree(item)
-            shutil.copytree(staged,target)
-            swap(root,target)
+            if target.exists():
+                validate_retained(staged,target)
+                if previous is not None and Path(previous)==target and not is_prepared(target):
+                    raise ValueError('current Base target is not prepared')
+            prepare(staged,target,root,
+                    lambda action, location: prepare_hook(lock.fileno(),location),
+                    validate_retained)
+            if not (target/'venv/bin/python').is_file():
+                raise ValueError('existing Base target has no prepared Python')
+            if previous is None or Path(previous) != target:
+                swap(root,target)
             # Wait for the existing supervisor command to acknowledge handoff,
             # never for the Base service to exit.
             subprocess.run(command,cwd=target,check=True,timeout=30,
                            env=os.environ|{'PYTHONDONTWRITEBYTECODE':'1'})
+            # An acknowledged handoff is not health: leave the last prepared
+            # archive and interpreter available for an explicit manual release.
     return release
 
 
@@ -213,17 +251,25 @@ def deploy(stream, revision, digest, *, root, config, hook=None):
     if not re.fullmatch(r'[0-9a-f]{40}',revision):
         raise ValueError('invalid_release_revision')
     command=simple_launcher(config)
-    if command is not None:
-        return replace_release(stream,revision,digest,root=root,command=command)
     checked_hook=Path(config)/'service-hook.sh'
-    if hook is not None:
-        factory=None
-    else:
+    if hook is None:
         data=checked_hook.lstat()
         if not stat.S_ISREG(data.st_mode) or data.st_uid!=0 or data.st_mode&0o022:
             raise ValueError('untrusted_hook')
-        def factory(fd):
-            return lambda action,release: run_hook(checked_hook,action,release,lock_fd=fd)
-    retention=bindings(root,(Store('base',retention_candidate),))
+    if command is not None:
+        def prepare_hook(fd, target):
+            if hook is not None:
+                return hook('prepare',target)
+            return run_hook(checked_hook,'prepare',target,lock_fd=fd)
+        return replace_release(stream,revision,digest,root=root,config=config,command=command,prepare_hook=prepare_hook)
+    def checked_dispatch(fd):
+        recheck_mode(root,config,None)
+        if hook is not None:
+            return hook
+        return lambda action,release: run_hook(checked_hook,action,release,lock_fd=fd)
+    def checked_retention(fd):
+        factory=bindings(root,(Store('base',retention_candidate),))
+        return factory(fd) if factory is not None else None
     return common_deploy(stream,digest,root=root,spec=SPEC,
-        validate=lambda staged:validate(staged,revision,digest),hook=hook,retained=validate_retained,hook_factory=factory,retention_factory=retention)
+        validate=lambda staged:validate(staged,revision,digest),hook=None,retained=validate_retained,
+        hook_factory=checked_dispatch,retention_factory=checked_retention)

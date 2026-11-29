@@ -1,4 +1,5 @@
 """Exercise the normal post-admission Base receiver through A, B and A again."""
+from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -15,11 +16,14 @@ from unittest.mock import patch
 import base_payload as receiver
 
 
-def artifact(name, revision):
+@lru_cache(maxsize=None)
+def artifact(name, revision, *, native=True):
     members={'BASE_RELEASE_TAG':b'assertion-memory-v9.0.0\n','REVISION':(revision+'\n').encode(),'QA_PROFILE':b'assertion-memory-synthetic-qa-v1\n',
              'prototypes/assertion_memory/http_server.py':b'# synthetic Base\n',
              'apps/graph_viewer/web/dist/index.html':b'<title>fixture</title>',
              'version':name.encode(),'only-'+name:name.encode()}
+    if native:
+        members['BASE_BROWSER_LISTENER_CONTRACT']=b'assertion-memory-base-browser-listener-v1\n'
     members['SHA256SUMS']=''.join(sha256(data).hexdigest()+'  '+path+'\n' for path,data in members.items()).encode()
     buffer=BytesIO()
     with tarfile.open(fileobj=buffer,mode='w:gz') as archive:
@@ -28,6 +32,13 @@ def artifact(name, revision):
             info.size=len(data)
             archive.addfile(info,BytesIO(data))
     return buffer.getvalue()
+
+
+def fixture_prepare(action, release):
+    assert action=='prepare'
+    bindir=release/'venv'/'bin'
+    bindir.mkdir(parents=True)
+    (bindir/'python').symlink_to(sys.executable)
 
 
 class ReplaceBase(unittest.TestCase):
@@ -56,17 +67,43 @@ class ReplaceBase(unittest.TestCase):
                 # unprivileged CI. Real receiver, unpack, policy and launch run.
                 with patch.object(receiver,'simple_launcher',return_value=command) as trusted:
                     result=receiver.deploy(BytesIO(payload),revision,sha256(payload).hexdigest(),
-                                           root=root,config=config)
-                trusted.assert_called_once_with(config)
+                                           root=root,config=config,hook=fixture_prepare)
+                self.assertEqual(trusted.call_args_list,[unittest.mock.call(config)]*2)
                 self.assertEqual(result,revision+'-'+sha256(payload).hexdigest())
                 active=(root/'current').resolve(strict=True)
                 self.assertEqual(active,root/'releases'/result)
-                self.assertEqual(list((root/'releases').iterdir()),[active])
+                self.assertIn(active,(root/'releases').iterdir())
                 self.assertTrue((active/('only-'+name)).is_file())
                 self.assertFalse((active/('only-'+('B' if name=='A' else 'A'))).exists())
                 self.assertEqual(data.read_bytes(),b'fictional retained state')
                 self.assertEqual(setting.read_bytes(),prior)
             self.assertEqual(launches.read_text(),'A\nB\nA\n')
+
+            revision,payload=releases['A']
+            digest=sha256(payload).hexdigest()
+            pointer=root/'current'
+            inode=pointer.lstat().st_ino
+            with patch.object(receiver,'simple_launcher',return_value=command), \
+                 patch.object(receiver,'swap',wraps=receiver.swap) as swap:
+                receiver.deploy(BytesIO(payload),revision,digest,
+                                root=root,config=config,hook=fixture_prepare)
+                swap.assert_not_called()
+            self.assertEqual(pointer.lstat().st_ino,inode)
+            self.assertEqual(launches.read_text(),'A\nB\nA\nA\n')
+
+            # Unsupported archives must not prepare, switch or start.
+            revision='c'*40
+            unsupported=artifact('C',revision,native=False)
+            with patch.object(receiver,'simple_launcher',return_value=command), \
+                 patch.object(receiver,'swap',wraps=receiver.swap) as swap, \
+                 patch.object(receiver,'prepare',wraps=receiver.prepare) as prepare:
+                with self.assertRaisesRegex(ValueError,'native_base_artifact_required'):
+                    receiver.deploy(BytesIO(unsupported),revision,sha256(unsupported).hexdigest(),
+                                    root=root,config=config,hook=fixture_prepare)
+                swap.assert_not_called()
+                prepare.assert_not_called()
+            self.assertEqual(pointer.lstat().st_ino,inode)
+            self.assertEqual(launches.read_text(),'A\nB\nA\nA\n')
 
             # A stray data file is not an application artifact; refuse before
             # changing either directory or launching anything.
@@ -76,10 +113,110 @@ class ReplaceBase(unittest.TestCase):
             with patch.object(receiver,'simple_launcher',return_value=command):
                 with self.assertRaisesRegex(ValueError,'retained_release_changed'):
                     receiver.deploy(BytesIO(payload),revision,sha256(payload).hexdigest(),
-                                    root=root,config=config)
+                                    root=root,config=config,hook=fixture_prepare)
             self.assertEqual(protected.read_bytes(),b'outside the app manifest')
-            self.assertEqual(launches.read_text(),'A\nB\nA\n')
+            self.assertEqual(launches.read_text(),'A\nB\nA\nA\n')
 
+
+    def test_failed_prepare_can_retry_without_touching_current_or_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            (root/'releases').mkdir()
+            (root/'deploy.lock').touch()
+            config=root/'control.json'
+            state=root/'memory.sqlite3'
+            config.write_text('fixed')
+            state.write_text('fictional')
+            argv=[sys.executable,'-B','-c','pass']
+            def release(label, hook, command=argv):
+                rev=label.lower()*40
+                body=artifact(label,rev)
+                with patch.object(receiver,'simple_launcher',return_value=command):
+                    return receiver.deploy(BytesIO(body),rev,sha256(body).hexdigest(),
+                                           root=root,config=root,hook=hook)
+            release('A',fixture_prepare)
+            a=(root/'current').resolve()
+            def failed_prepare(action,target):
+                fixture_prepare(action,target)
+                raise RuntimeError('prepare refused')
+            with self.assertRaisesRegex(RuntimeError,'prepare refused'):
+                release('B',failed_prepare)
+            self.assertEqual((root/'current').resolve(),a)
+            self.assertTrue((a/'venv/bin/python').is_file())
+            from subprocess import CalledProcessError, TimeoutExpired
+            with self.assertRaises(CalledProcessError):
+                release('B',fixture_prepare,[sys.executable,'-c','raise SystemExit(9)'])
+            self.assertTrue((a/'venv/bin/python').is_file())
+            self.assertNotEqual((root/'current').resolve(),a)
+            release('A',fixture_prepare)
+            with patch.object(receiver.subprocess,'run',side_effect=TimeoutExpired(argv,30)):
+                with self.assertRaises(TimeoutExpired):
+                    release('B',fixture_prepare)
+            self.assertTrue((a/'venv/bin/python').is_file())
+            release('A',fixture_prepare)
+            release('B',fixture_prepare)  # successful handoff receipt only
+            self.assertTrue((a/'venv/bin/python').is_file())
+            self.assertEqual(config.read_text(),'fixed')
+            self.assertEqual(state.read_text(),'fictional')
+
+
+    def test_conflicting_modes_refuse_under_lane_lock_without_side_effects(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            (root/'releases').mkdir()
+            (root/'deploy.lock').touch()
+            state=root/'state.sqlite3'
+            state.write_bytes(b'unchanged')
+            data=artifact('E','e'*40)
+            argv=[sys.executable,'-c','raise AssertionError("not launched")']
+            marker=root/'base-test.enabled'
+            marker.symlink_to(root/'missing-retention-marker')  # present, not valid
+            def invoke(sequence, conflict=True):
+                def lookup():
+                    with (root/'deploy.lock').open('rb') as f:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    return next(sequence)
+                first=next(sequence)
+                values=iter((first,))
+                def selector(config):
+                    try: return next(values)
+                    except StopIteration: return lookup()
+                config=receiver.release_retention
+                scoped=dict(config.SCOPES)
+                scoped['base-test']=(root,0)
+                with patch.object(config,'SCOPES',scoped),patch.object(config,'CONFIG',root), \
+                     patch.object(receiver,'simple_launcher',side_effect=selector), \
+                     patch.object(receiver,'prepare',wraps=receiver.prepare) as prepare:
+                    if conflict:
+                        with self.assertRaisesRegex(ValueError,'base_release_mode_conflict'):
+                            receiver.deploy(BytesIO(data),'e'*40,sha256(data).hexdigest(),root=root,
+                                            config=root,hook=fixture_prepare)
+                        prepare.assert_not_called()
+                    else:
+                        receiver.deploy(BytesIO(data),'e'*40,sha256(data).hexdigest(),root=root,
+                                        config=root,hook=lambda action,path: fixture_prepare(action,path)
+                                        if action=='prepare' else None)
+            invoke(iter([argv,argv]))   # simple dispatch
+            invoke(iter([None,argv]))  # normal dispatch selected just before competing config
+            self.assertFalse((root/'current').exists())
+            self.assertEqual(list((root/'releases').iterdir()),[])
+            self.assertEqual(state.read_bytes(),b'unchanged')
+            self.assertTrue(marker.is_symlink())
+            marker.unlink()
+            invoke(iter([None,None]),conflict=False)
+            self.assertEqual(((root/'current').resolve()/'version').read_text(),'E')
+            self.assertEqual(state.read_bytes(),b'unchanged')
+            marker.write_bytes(b'on\n')
+            real_retention_calls=[]
+            class Policy:
+                stores=[object()]
+                def preflight(self): real_retention_calls.append('preflight')
+                def sweep(self, phase): real_retention_calls.append(phase)
+            with patch.object(receiver,'bindings',return_value=lambda fd:Policy()):
+                invoke(iter([None,None]),conflict=False)
+            self.assertEqual(real_retention_calls,['preflight','after_commit'])
 
     def test_supervisor_ack_releases_lock_while_runtime_is_still_running(self):
         import fcntl
@@ -141,7 +278,7 @@ class ReplaceBase(unittest.TestCase):
                     archive=artifact(letter,revision)
                     with patch.object(receiver,'simple_launcher',return_value=command):
                         receiver.deploy(BytesIO(archive),revision,sha256(archive).hexdigest(),
-                                        root=root,config=root)
+                                        root=root,config=root,hook=fixture_prepare)
                     self.assertEqual(ready.read_text(),letter)
                     self.assertIsNone(children[-1].poll())
                     with (root/'deploy.lock').open('rb') as f:
