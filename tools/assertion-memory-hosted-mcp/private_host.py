@@ -188,7 +188,7 @@ def private_sites_profile(stage, tag, caps, catalog):
             'catalog_sha256':catalog['catalog_sha256'],'require_catalog_identity':True,
             'sites_full_catalog':'intake_process' in caps}
 
-def factory(stage,root,config_dir,legacy_token):
+def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected_artifact=None):
     from compile_functional_release import compile_release
     from policy import digest
     from vm_relay import make_app
@@ -198,7 +198,8 @@ def factory(stage,root,config_dir,legacy_token):
         raise ValueError('Launcher is not the current release source')
     files=manifest_files(release)
     tag=files['BASE_RELEASE_TAG'].decode('ascii').strip()
-    if not TAG.fullmatch(tag) or files['REVISION'].decode('ascii').strip()!=revision:
+    if (not TAG.fullmatch(tag) or files['REVISION'].decode('ascii').strip()!=revision
+            or portable_database is not None and expected_artifact!=(tag,archive)):
         raise ValueError('Tag/source pointer mismatch')
     source=json.loads(files['mcp-tool-schema.json'])
     pins=catalog_pins(revision,files,source)
@@ -222,7 +223,7 @@ def factory(stage,root,config_dir,legacy_token):
 
     from prototypes.assertion_memory import native_pause
     try:
-        native_pause_config=native_pause.configured(stage,root,config_dir,read_regular=read_regular,
+        native_pause_config=None if portable_database is not None else native_pause.configured(stage,root,config_dir,read_regular=read_regular,
             reserved=set(machine)|{sha256(v.encode('ascii')).hexdigest() for v in (legacy_token,read,effect) if v is not None})
     except (OSError,ValueError,UnicodeError):
         native_pause_config=None
@@ -239,7 +240,15 @@ def factory(stage,root,config_dir,legacy_token):
         paths.add(f'/memory-mcp-{stage}-effects')
 
     def mount(config,store,service,background):
-        require_scoped_database(stage,root,config.db)
+        if portable_database is None:
+            require_scoped_database(stage,root,config.db)
+        else:
+            # Browser and private operations are both bound by the same local
+            # startup object, which received its DB from trusted configuration.
+            from prototypes.assertion_memory.queue_rest import exact_database
+            if Path(config.db) != portable_database:
+                raise ValueError('Private database is not the selected Base database')
+            exact_database(portable_database)
         if config.auto_process_fresh_mac and (stage != 'prod' or personal_mac is None):
             raise ValueError('fresh Mac processing requires the configured production Mac credential')
         from prototypes.assertion_memory import genai_traces, query_timing as timing
@@ -309,10 +318,12 @@ def factory(stage,root,config_dir,legacy_token):
                     config,lambda selected:WorkerLauncher(selected).start() if control.can_change_pause() else {})
         handler.query_jobs = jobs
         from prototypes.assertion_memory.dashboard_projection import publish
-        handler.queue_dashboard_projection = lambda: publish(
-            stage=stage,config=config,release=tag,generation=generation,
-            interactive_enabled=jobs is not None)
+        if portable_database is None:
+            handler.queue_dashboard_projection = lambda: publish(
+                stage=stage,config=config,release=tag,generation=generation,
+                interactive_enabled=jobs is not None)
         return frozenset(paths),handler
+    mount.release_identity=live_identity
     if managed_devices is not None:
         mount.machine_device_registry=managed_devices
     return mount

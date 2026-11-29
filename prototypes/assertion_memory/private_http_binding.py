@@ -26,6 +26,10 @@ def configured_neutral_factory(config_path, legacy_token):
     marker=protected/'private-operations.json'
     if not marker.exists() and not marker.is_symlink():
         return None
+    return _factory(stage,root,protected,legacy_token)
+
+
+def _factory(stage,root,protected,legacy_token,**options):
     directory=Path(__file__).resolve().parents[2]/'tools/assertion-memory-hosted-mcp'
     expected=directory/'private_host.py'
     if not expected.is_file() or expected.is_symlink():
@@ -35,4 +39,19 @@ def configured_neutral_factory(config_path, legacy_token):
         module=importlib.import_module(name)
         if Path(module.__file__).resolve()!=directory/(name+'.py'):
             raise ValueError('Wrong private operation source identity')
-    return sys.modules['private_host'].factory(stage,root,protected,legacy_token)
+    return sys.modules['private_host'].factory(stage,root,protected,legacy_token,**options)
+
+def portable_neutral_factory(stage,root,protected,database,legacy_token,*,artifact):
+    """Explicit destinations only; private_host retains release and key admission."""
+    import stat
+    if stage not in ('test','prod'):
+        raise ValueError('Invalid private operations scope')
+    for path in (root,protected):
+        if not path.is_absolute() or path.resolve(strict=True)!=path:
+            raise ValueError('Noncanonical private operations destination')
+    # The injected path cannot stand in for a new authority. Its root-managed
+    # selector and custody checks must still pass the existing factory.
+    info=protected.stat()
+    if info.st_uid!=0 or info.st_mode&0o022 or not stat.S_ISDIR(info.st_mode):
+        raise ValueError('Untrusted private operations authority directory')
+    return _factory(stage,root,protected,legacy_token,portable_database=database,expected_artifact=artifact)

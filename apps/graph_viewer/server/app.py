@@ -467,7 +467,7 @@ def create_app(source_path, state_dir, *, password=None, provider_id='assertion-
                 or not callable(native_test_dashboard.activation)):
             raise ValueError('Native browser dashboard must be the exact TEST Base reader')
         queue_dashboard=native_test_dashboard
-    if queue_dashboard is None and not existing_owner_only:
+    if queue_dashboard is None and not existing_owner_only and browser_owner_api is None:
         from .queue_dashboard import configured_for_legacy_reader
         queue_dashboard = configured_for_legacy_reader(source_path)
     static_dir=validate_static_directory(
