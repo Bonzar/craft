@@ -146,12 +146,23 @@ def retention_candidate(path):
     validate_retained(path,path)
 
 
-def simple_launcher(config):
-    path=Path(config)/'simple-base-launch.json'
+BASE_CONTROL=Path('/etc/assertion-release')
+BASE_LANES={'test':'test','production':'prod'}
+_ABSENT=object()
+
+
+def distinct_launcher_fields(items):
+    result=dict(items)
+    if len(result)!=len(items):
+        raise ValueError('duplicate Base launcher field')
+    return result
+
+
+def read_launcher_document(path):
     try:
         fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
     except FileNotFoundError:
-        return None
+        return _ABSENT
     with os.fdopen(fd,'rb') as stream:
         info=os.fstat(stream.fileno())
         parent=path.parent.lstat()
@@ -163,12 +174,50 @@ def simple_launcher(config):
         raw=stream.read(8193)
     if len(raw)>8192:
         raise ValueError('oversized Base launcher configuration')
-    document=json.loads(raw)
-    command=document.get('supervisor') if type(document) is dict and document.keys()=={'supervisor'} else None
-    if (type(command) is not list or not command or not all(type(x) is str and x for x in command)
+    return json.loads(raw,object_pairs_hook=distinct_launcher_fields)
+
+
+def checked_launcher_command(command):
+    if (type(command) is not list or not command
+            or not all(type(x) is str and x and chr(0) not in x for x in command)
             or not Path(command[0]).is_absolute()):
         raise ValueError('invalid managed Base supervisor command')
+    try:
+        for arg in command:
+            arg.encode('utf-8', errors='strict')
+    except UnicodeEncodeError:
+        raise ValueError('invalid managed Base supervisor command') from None
     return command
+
+
+def simple_launcher(config):
+    config=Path(config)
+    lane=BASE_LANES.get(config.name) if config.parent==BASE_CONTROL else None
+    if lane is None:
+        # Noncanonical callers are unchanged; no production pair access.
+        document=read_launcher_document(config/'simple-base-launch.json')
+        if document is _ABSENT:
+            return None
+        return checked_launcher_command(document.get('supervisor')
+            if type(document) is dict and document.keys()=={'supervisor'} else None)
+
+    # Canonical lanes never independently opt in. A stale one-lane selector,
+    # even a broken symlink, is drift rather than a fallback.
+    for name in BASE_LANES:
+        try:
+            (BASE_CONTROL / name / 'simple-base-launch.json').lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError('base_release_unpaired_selector')
+    document=read_launcher_document(BASE_CONTROL/'simple-base-launch-pair-v1.json')
+    if document is _ABSENT:
+        return None
+    if type(document) is not dict or document.keys()!={'test','prod'}:
+        raise ValueError('invalid paired Base launcher configuration')
+    commands={name:checked_launcher_command(argv) for name,argv in document.items()}
+    if any(base_current_only_present(release_retention.SCOPES['base-'+name][0]) for name in commands):
+        raise ValueError('base_release_mode_conflict')
+    return commands[lane]
 
 
 def protect_removal(path):
