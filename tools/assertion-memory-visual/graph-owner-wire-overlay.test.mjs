@@ -22,6 +22,7 @@ test('actual packed graph-v1 adapter stays on one graph stream, retains world en
   const parse={parse:v=>v};
   const Runtime=vm.runInNewContext('class Viewer{'+graphWireMethods+'}; Viewer',{
     Symbol,Float32Array,Uint8Array,Uint32Array,DOMException,
+    document:{documentElement:{dataset:{}}},
     location:{origin:'https://owner.invalid'},CustomEvent:class{constructor(type){this.type=type}},
     dispatchEvent:e=>events.push(e.type),w:parse,j:parse,ue:parse,
     lm:class {constructor(){workers++;} async load(value){return value;}
