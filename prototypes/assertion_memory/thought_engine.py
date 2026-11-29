@@ -347,7 +347,7 @@ class ThoughtEngine:
         return verified
 
     def _construct_drafts(self, catalog, request_records, instructions, *, question=None, whole=False, correction=''):
-        records, bases = catalog.records, catalog.bases
+        bases = catalog.bases
         single_thought = question is not None or whole
         response = self._call('Construct thought', request_records, bases, instructions,
             support_count=len(catalog.fragments), single_thought=single_thought, repair_instructions=correction)
@@ -359,6 +359,10 @@ class ThoughtEngine:
             raise ThoughtDetailNeeded(semantic_text(detail.get('question'), 'missing question'),
                                       semantic_text(detail.get('text')))
         drafts = thought_drafts(response, support_count=len(catalog.fragments),single_thought=single_thought)
+        return self._bind_constructed_drafts(drafts, catalog, question=question, whole=whole)
+
+    def _bind_constructed_drafts(self, drafts, catalog, *, question=None, whole=False):
+        records, bases = catalog.records, catalog.bases
         verified, selections = [], []
         primary_ids = {basis.get('event_id') for record, basis in zip(records, bases)
                        if record.get('role') == 'source'}
