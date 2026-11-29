@@ -168,8 +168,12 @@ def fence_interrupted(db):
                    "WHERE state='dispatching'")
 
 
-def run_next(config, store, is_pausing):
+def run_next(config, store, is_pausing, *, offline_repair=None):
     """Use the existing exclusive worker. Unknown interrupted provider outcome is never retried."""
+    if offline_repair is not None:
+        from .turn_source.capture_repair import OfflineCapturePipeline
+        if type(offline_repair) is not OfflineCapturePipeline:
+            raise ValueError('isolated capture repair transport is unavailable')
     if is_pausing():
         return False
     from .processing_control import paused as processing_paused
@@ -196,7 +200,8 @@ def run_next(config, store, is_pausing):
         event_ids=[r[0] for r in rows]
     current=config.service(store)
     worker=TracedThoughtWorker(current.queue,current.engine,lock_owned=True,
-                                processing_session_ids=(session,),is_pausing=is_pausing)
+                                processing_session_ids=(session,),is_pausing=is_pausing,
+                                offline_capture_repair=offline_repair)
     state,code='blocked','provider_outcome_or_review_unconfirmed'
     try:
         worker.process_source_group(event_ids,len(event_ids),capture_batch_id=batch_id)

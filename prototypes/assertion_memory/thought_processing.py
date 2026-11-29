@@ -59,8 +59,13 @@ class _VerifiedCaptureExtractor:
 
 
 class TracedThoughtWorker(ThoughtWorker):
-    def __init__(self, *args, source_batch=None, **kwargs):
+    def __init__(self, *args, source_batch=None, offline_capture_repair=None, **kwargs):
         super().__init__(*args, **kwargs)
+        if offline_capture_repair is not None:
+            from .turn_source.capture_repair import OfflineCapturePipeline
+            if type(offline_capture_repair) is not OfflineCapturePipeline:
+                raise ValueError('isolated capture repair transport is unavailable')
+        self.offline_capture_repair = offline_capture_repair
         self.source_batch = source_batch
         self.batch_contexts = {}
         self.capture_batch_id = None
@@ -117,14 +122,15 @@ class TracedThoughtWorker(ThoughtWorker):
 
         return gateway
 
-    def _generate_source_batch(self, request, bindings):
+    def _generate_source_batch(self, request, bindings, *, provider=None, repair=False):
         source_ids = list(self.batch_contexts) or list(dict.fromkeys(
             row['event_id'] for row in bindings if 'event_id' in row))
-        batch_trace = ThoughtTrace(self.queue.store, 'source_model_batch',
+        batch_trace = ThoughtTrace(self.queue.store,
+                                   'source_model_batch_repair' if repair else 'source_model_batch',
                                    {'source_event_ids': source_ids,
                                     **({'capture_batch_id':self.capture_batch_id} if self.capture_batch_id else {})})
         try:
-            result = batch_trace.call(self.model, request, bindings)
+            result = batch_trace.call(self.model if provider is None else provider, request, bindings)
         except ProcessingCancelled:
             batch_trace.finish('interrupted')
             raise
@@ -218,6 +224,9 @@ class TracedThoughtWorker(ThoughtWorker):
                 capture_batch_id = events[0].metadata.get('capture_batch_id')
                 joint_capture = bool(capture_batch_id) and all(
                     event.metadata.get('capture_batch_id') == capture_batch_id for event in events)
+                if joint_capture and self.offline_capture_repair is not None:
+                    self._run_sealed_capture(claims, events, requests, renewal, active_claims)
+                    return
                 drafts = generate_source_drafts(requests, self._generate_source_batch,
                                                max_characters=MAX_EXPLICIT_BATCH_CHARACTERS, exact=True,
                                                joint_capture=joint_capture)
@@ -237,9 +246,49 @@ class TracedThoughtWorker(ThoughtWorker):
             self.source_batch = None
             self.batch_contexts = {}
 
-    def _verify_and_publish_capture(self, claims, events, requests, drafts, renewal, active_claims):
+    def _run_sealed_capture(self, claims, events, requests, renewal, active_claims):
+        from copy import deepcopy
+        from functools import partial
+        from .source_model_batch import (CaptureCoverageRejected, generate_source_drafts,
+                                         verify_capture_group_coverage, MAX_EXPLICIT_BATCH_CHARACTERS)
+        # Freeze before provider I/O. The admitted context contains visible raw events
+        # only; derived bases requiring a later provenance read fail closed.
+        requests=tuple(deepcopy(requests))
+        if any(set(basis)!={'event_id'} for _,bases in requests for basis in bases):
+            raise ModelError('Sealed capture requires raw-only provenance')
+        events=tuple(deepcopy(events))
+        self.batch_contexts=deepcopy(self.batch_contexts)
+        def check_lease():
+            check_processing_cancelled()
+            if renewal.done():
+                renewal.result()
+        with self.offline_capture_repair as session:
+            def generate(provider, *, repair=False):
+                check_lease()
+                value=generate_source_drafts(requests,partial(self._generate_source_batch,provider=provider,repair=repair),
+                        max_characters=MAX_EXPLICIT_BATCH_CHARACTERS,exact=True,joint_capture=True)
+                if any(draft is None for draft in value):
+                    raise ModelError('Malformed sealed capture draft')
+                return value
+            check=partial(self._generate_source_batch,provider=session.verify)
+            draft=generate(session.construct)
+            check_lease()
+            try:
+                selected=verify_capture_group_coverage(requests,draft,check)
+            except CaptureCoverageRejected:
+                # A completed structured semantic rejection only; never retry
+                # a failed/unknown provider call, malformed verdict or lease.
+                fixed=generate(session.repair,repair=True)
+                selected=verify_capture_group_coverage(requests,fixed,check)
+            self._verify_and_publish_capture(claims,events,requests,selected,renewal,active_claims,
+                    verifier=session.verify, already_checked=True)
+
+    def _verify_and_publish_capture(self, claims, events, requests, drafts, renewal, active_claims, *,
+                                    verifier=None, already_checked=False):
+        from functools import partial
         from .source_model_batch import verify_capture_group_coverage
-        selected = verify_capture_group_coverage(requests, drafts, self._generate_source_batch)
+        check=partial(self._generate_source_batch,provider=verifier)
+        selected = drafts if already_checked else verify_capture_group_coverage(requests,drafts,check)
         prepared = {}
         origins = {}
         retained = []
@@ -249,18 +298,26 @@ class TracedThoughtWorker(ThoughtWorker):
                 renewal.result()
             context = tuple(self.batch_contexts[event.id])
             with processing_cohort((canonical_session_id(event),)), diagnostic_scope():
-                filtered, verified = self._verify_local_capture_source(event, context, request, bindings, draft)
+                filtered, verified = self._verify_local_capture_source(event, context, request, bindings, draft,
+                    verifier=verifier)
             retained.append(filtered)
             prepared[event.id] = (event, context, verified)
             origins[event.id] = (filtered, bindings)
         if retained != selected:
             # This single conditional check covers only the already grounded subset. The
             # provider cannot rewrite drafts, exclude anything else, or generate again.
-            verify_capture_group_coverage(requests, retained, self._generate_source_batch, allow_discard=False)
+            verify_capture_group_coverage(requests,retained,check,allow_discard=False)
         check_processing_cancelled()
         if renewal.done():
             renewal.result()
         previous = self.source_extractor_factory
+        orig_engine=self.engine
+        if verifier is not None:
+            def deny_after_handoff(_request):
+                raise ModelError('Provider call is not allowed inside sealed publication')
+            from copy import copy
+            self.engine=copy(orig_engine)
+            self.engine.model=deny_after_handoff
         self.source_extractor_factory = lambda _engine: _VerifiedCaptureExtractor(prepared)
         self._verified_capture_trace = origins
         try:
@@ -277,13 +334,15 @@ class TracedThoughtWorker(ThoughtWorker):
         finally:
             self.source_extractor_factory = previous
             self._verified_capture_trace = {}
+            self.engine=orig_engine
 
-    def _verify_local_capture_source(self, event, context, expected, expected_bindings, draft):
+    def _verify_local_capture_source(self, event, context, expected, expected_bindings, draft, *, verifier=None):
         from .source_model_batch import SourceDraft
         trace = ThoughtTrace(self.queue.store, 'source_batch_local_verify',
                              {'event_id':event.id, 'batch_run_id':draft.run_id})
         original = self.engine
-        engine = traced_engine(original.thoughts, original.model, original.candidates, trace)
+        engine = traced_engine(original.thoughts, original.model if verifier is None else verifier,
+                               original.candidates, trace)
         fallback = engine.gateway
         def gateway(task, request, bindings):
             if task == 'Construct thought':

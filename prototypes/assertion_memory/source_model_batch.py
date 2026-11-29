@@ -171,6 +171,10 @@ def _share_fragment_text(cases):
     return [{'fragment_texts': list(text_ids)}, *shared_cases]
 
 
+
+class CaptureCoverageRejected(ModelError):
+    """The independent reviewer returned a valid semantic rejection."""
+
 def verify_capture_group_coverage(group, drafts, generate, *, allow_discard=True):
     """Check omission once against the exact batch; do not alter any source's evidence."""
     from .thought_engine_contract import RAW_PASSAGE
@@ -236,7 +240,7 @@ def verify_capture_group_coverage(group, drafts, generate, *, allow_discard=True
     if discarded and not allow_discard:
         raise ModelError('Capture package coverage-only recheck cannot change drafts')
     if response['verdict'] != 'accept':
-        raise ModelError('Capture package omitted eligible meaning')
+        raise CaptureCoverageRejected('Capture package omitted eligible meaning')
     return [SourceDraft(json.dumps(dict(body,thoughts=[item for j,item in enumerate(body['thoughts'])
                         if (i,j) not in discarded]),ensure_ascii=False),draft.run_id,draft.source)
             for i,(body,draft) in enumerate(zip(proposed,drafts,strict=True))]

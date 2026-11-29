@@ -201,3 +201,102 @@ def review_fixture(command, offline_launcher, *, records, instructions, schema, 
         if check(fixed) is not None:
             raise RepairDenied('bounded repair did not pass independent verification')
         return fixed
+
+
+class OfflineCapturePipeline:
+    """Explicit test-only injection; not a production provider or config flag."""
+    def __init__(self, command, *, timeout=15):
+        self._command=tuple(command)
+        self._timeout=timeout
+        self._generator=None
+        self._snapshot=None
+        self._schema=None
+        self._instructions=None
+        self._digest=None
+        self._repaired=False
+
+    def __enter__(self):
+        if self._snapshot is not None:
+            raise RepairDenied('not reusable across batches')
+        return self
+
+    def __exit__(self,*_):
+        if self._generator is not None:
+            self._generator.__exit__()
+            self._generator=None
+
+    def _wire(self):
+        return StdioTransport(self._command,timeout=self._timeout,allow_spawn=True,
+                              offline_test_process=OfflineTestProcess())
+
+    def construct(self, request):
+        if self._snapshot is not None or request.task!='Construct thoughts for multiple source messages':
+            raise RepairDenied('expected one initial batch construct')
+        self._snapshot=_json(request.records)
+        self._schema=_json(request.response_schema)
+        self._instructions=request.instructions
+        self._digest=hashlib.sha256(self._snapshot).hexdigest()
+        broker=ReadBroker(self._snapshot,allow_frozen_reads=True)
+        self._generator=Session(self._wire(),broker,('frozen_capture',)).__enter__()
+        return self._generator.turn({'operation':'construct','instructions':request.instructions,
+             'snapshot':_decode(self._snapshot),'snapshot_digest':self._digest},
+             _decode(self._schema),seal_on_draft=True).decode()
+
+    def repair(self, request):
+        if (self._generator is None or self._repaired
+                or request.task!='Construct thoughts for multiple source messages'
+                or request.instructions!=self._instructions
+                or _json(request.records)!=self._snapshot
+                or _json(request.response_schema)!=self._schema):
+            raise RepairDenied('repair input differs from admitted capture')
+        self._repaired=True
+        return self._generator.turn({'operation':'repair','reason':'missing_supported_meaning',
+            'snapshot_digest':self._digest},_decode(self._schema)).decode()
+
+    def _verify_projection(self, request):
+        snapshot=_decode(self._snapshot)
+        if request.task=='Verify source thought batch':
+            projected=[request.records[0],*[
+                {k:v for k,v in row.items() if k!='proposed_thoughts'}
+                for row in request.records[1:]]]
+            if _json(projected)!=self._snapshot:
+                raise RepairDenied('batch verifier evidence differs from frozen capture')
+            return
+        def normalize(row,text=None):
+            fragments=tuple((f['option'],f['text'] if text is None else text[f['text_index']])
+                            for f in row['fragments'])
+            return (row['role'],_json(row['origin']),frozenset(fragments))
+        observed=[]
+        for row in request.records:
+            if row.get('role')=='draft':
+                if not set(row)<={'role','text','question','draft','support_fragments','origin'}:
+                    raise RepairDenied('unrecognized draft fields in sealed verification')
+                continue
+            if (row.get('role') not in ('source','context') or set(row)!={'role','origin','fragments'}
+                    or any(not set(f)<={'option','text','selected_for_grounding','selected_by'}
+                           for f in row['fragments'])):
+                raise RepairDenied('verifier requested unsealed evidence')
+            observed.append(normalize(row))
+        if not any(role=='source' for role,_,_ in observed):
+            raise RepairDenied('verifier omitted sealed primary evidence')
+        for case in snapshot[1:]:
+            offered=[normalize(row,snapshot[0]['fragment_texts']) for row in case['records']]
+            if all(any(role==orole and origin==oorigin and shards<=oshards
+                       for orole,oorigin,oshards in offered)
+                   for role,origin,shards in observed):
+                return
+        raise RepairDenied('source-local verifier evidence differs from frozen capture')
+
+    def verify(self, request):
+        if self._generator is None or request.task not in ('Verify source thought batch','Verify thought'):
+            raise RepairDenied('unexpected capture review task')
+        self._verify_projection(request)
+        with Session(self._wire(),ReadBroker(self._snapshot),()) as checker:
+            if checker.process.pid==self._generator.process.pid or checker.thread_id==self._generator.thread_id:
+                raise RepairDenied('verifier is not independent')
+            result=checker.turn({'operation':'pipeline_review','task':request.task,
+                'instructions':request.instructions,'records':request.records,
+                'snapshot_digest':self._digest},request.response_schema).decode()
+            if _decode(result).get('verdict')=='drill':
+                raise RepairDenied('sealed verifier cannot request additional evidence')
+            return result
