@@ -253,6 +253,9 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
             raise ValueError('fresh Mac processing requires the configured production Mac credential')
         from prototypes.assertion_memory import genai_traces, query_timing as timing
         genai_traces.configure(stage)
+        if os.environ.get('ASSERTION_MEMORY_MONIUM_LOGS') == '1':
+            from prototypes.assertion_memory import query_log_export
+            query_log_export.configure(stage, enabled=True)
         from prototypes.assertion_memory.mcp_server import WorkerLauncher, _query_with_connection
         from prototypes.assertion_memory.query_jobs import QueryJobs
         from prototypes.assertion_memory.storage import MemoryStore
