@@ -147,7 +147,7 @@ def run(args, turns, progressive):
             if args.case in ('kompus-continuation','all'):
                 choices=json.loads((HERE/'continuations.json').read_text())
                 unknown=r'не указ|неизвест|не установлен|не подтверж|не определ|нет сведений|пока неяс|не зафиксирован'
-                def inspect(service):
+                def inspect_thought_lineage(service):
                     def roots(row, ancestors=()):
                         require(row is not None,'canonical exact ancestor exists')
                         pin=(row.id,row.version)
@@ -166,14 +166,14 @@ def run(args, turns, progressive):
                         and any(contains(q,*choice['question_terms']) for q in qs)
                         and (not looking_for_unknown or contains(r.text,unknown)
                              and not contains(r.text,choice['answer_value']))]
-                prior=fixture.service(inspect)
+                prior=fixture.service(inspect_thought_lineage)
                 pair=next(((choice,result[0][0]) for choice in choices
                            if len(result:=matching(prior,choice,looking_for_unknown=False))==1
                            and matching(prior,choice,looking_for_unknown=True)),None)
                 require(pair is not None,'after unchanged ten: no naturally published unambiguous, scoped, eligible unknown')
                 choice,old=pair
                 event=fixture.turn('kompus-sequential',10,choice['message'])['event']['id']
-                follow=matching(fixture.service(inspect),choice,looking_for_unknown=False)
+                follow=matching(fixture.service(inspect_thought_lineage),choice,looking_for_unknown=False)
                 require(len(follow)==1,'no duplicate answer head for this pre-existing question')
                 updated,_,roots=follow[0]
                 require(updated.id==old.id and updated.version>old.version,'continuation revises the exact prior head')
