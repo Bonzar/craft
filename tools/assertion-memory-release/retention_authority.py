@@ -429,10 +429,35 @@ def witness(conn, scope):
         for fd in fds:
             os.close(fd)
 
+def load_portable_support():
+    """Load only the two installed siblings under the root witness's -I."""
+    from importlib.util import module_from_spec, spec_from_file_location
+    directory = Path(__file__).absolute().parent
+    for parent in (*reversed(directory.parents), directory):
+        real_dir(parent, {0})
+    for name in ('release_retention', 'portable_retention'):
+        path = directory / (name + '.py')
+        metadata = path.lstat()
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0
+                and metadata.st_nlink == 1 and not metadata.st_mode & 0o022
+                and Path(path.resolve(strict=True)) == path and name not in sys.modules)
+        spec = spec_from_file_location(name, path)
+        require(spec is not None and spec.loader is not None)
+        module = module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules[name]
+            raise
+
+
 def main():
     # systemd Accept=yes, socket unit delivers the exact connection on stdin.
     require(len(sys.argv) == 2 and sys.argv[1] in SCOPES.keys() | PORTABLE and os.geteuid() == 0)
     scope = sys.argv[1]
+    if scope in PORTABLE:
+        load_portable_support()
     real_dir(SOCKET_ROOT,{0})
     path = SOCKET_ROOT/(scope+'.sock')
     st = path.lstat()
