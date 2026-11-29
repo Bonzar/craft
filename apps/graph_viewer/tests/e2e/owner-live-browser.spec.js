@@ -315,7 +315,7 @@ test('authenticated warm cache then exact graph delta on one SSE, with no camera
   console.info('Browser verified real graph recovery from one rejected worker apply without scene movement');
 });
 
-test('packed queue remains visible and readable after WebGL creation fails',async({nativeBrowser:{context,page}})=>{
+test('owner poll packed queue remains visible and readable after WebGL creation fails',async({nativeBrowser:{context,page}})=>{
   test.skip(process.env.GRAPH_BROWSER_VARIANT!=='packed','queue overlay is present only in the packaged release');
   const base=realpathSync(process.env.GRAPH_BROWSER_FIXTURE);
   const origin='https://127.0.0.1:'+Number(readFileSync(join(base,'fixture-port'),'utf8'));
@@ -341,13 +341,18 @@ test('packed queue remains visible and readable after WebGL creation fails',asyn
   const login=page.locator('#password');
   await login.fill('synthetic-only-owner');
   await page.locator('#login-button').click();
-  await expect(page.locator('html')).toHaveAttribute('data-owner-graph-failure','baseline-render-failed');
+  await expect(page.locator('html')).toHaveAttribute('data-owner-graph-failure','renderer-unavailable');
+  await expect(page.locator('html')).toHaveAttribute('data-owner-graph-render','scene-init-unavailable');
+  await expect(page.locator('#loading-detail')).toHaveText('Не удалось запустить карту. Проверьте WebGL 2 и аппаратное ускорение.');
   await page.locator('#visual-queue-open').click();
   await expect(page.locator('#visual-queue')).toBeVisible();
   await expect(page.locator('#visual-queue .queue-meta')).toHaveText('TEST · База fixture-base');
   expect(queue.length).toBeGreaterThan(0);
-  expect(wire.length).toBeGreaterThan(0);
-  expect(graph).toEqual([]);
+  expect(wire).toEqual([]);
+  expect(graph).toContain('/api/v1/graph');
+  expect(graph.some(path=>path.endsWith('/identities'))).toBe(true);
+  await page.waitForTimeout(1300);
+  expect(graph.filter(path=>path==='/api/v1/graph')).toHaveLength(1);
 });
 
 test('TEST owner can use visible node preview without any mutation authority',async({nativeBrowser:{context,page}})=>{

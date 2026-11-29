@@ -12,7 +12,7 @@ export function openOwnerGraphSession({
   startDeadline=setTimeout,clearDeadline=clearTimeout,now=()=>performance.now(),
 }){
   let closed=false,attempt=null,timer=null,failures=0,accepted=null,attemptNumber=0;
-  let resumeRejected=false;
+  let resumeRejected=false,rendererUnavailable=false;
   let initialResolve,initialReject,initialSettled=false;
   const initial=new Promise((resolve,reject)=>{initialResolve=resolve;initialReject=reject});
   function finishInitial(error){
@@ -28,7 +28,7 @@ export function openOwnerGraphSession({
     // Only authorized, fully accepted renderer state is eligible for storage.
     if(scope&&value.epoch===verifiedEpoch)await cache?.save(scope,value);
   }
-  const foreground=()=>{if(!closed&&polling&&visibility?.visibilityState!=='hidden'&&!attempt&&timer===null)void connect();};
+  const foreground=()=>{if(!closed&&!rendererUnavailable&&polling&&visibility?.visibilityState!=='hidden'&&!attempt&&timer===null)void connect();};
   if(polling)visibility?.addEventListener('visibilitychange',foreground);
   function retry(){
     if(closed||timer!==null||polling&&visibility?.visibilityState==='hidden')return;
@@ -130,6 +130,12 @@ export function openOwnerGraphSession({
         // Hide an already painted warm picture before asynchronous local I/O.
         finishTiming('authorization-rejected');report('authorization-rejected',true);onState('unauthorized');finishInitial(error);
         await cache?.clear();return;
+      }
+      if(rejectedApply&&error?.name==='OwnerGraphRendererUnavailable'){
+        rendererUnavailable=true;
+        finishTiming('renderer-unavailable');report('renderer-unavailable',true);
+        onState(accepted?'snapshot-offline':'offline');finishInitial();
+        return;
       }
       // A rejected cached picture/delta is never an unbounded replay loop.
       if(rejectedApply){

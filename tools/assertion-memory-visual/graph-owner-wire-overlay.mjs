@@ -71,7 +71,16 @@ openGraphWire(context){
           ids.length!==graph.flags.length||manifest.counts.nodes!==graph.flags.length||manifest.counts.edges!==graph.edgeActive.length||
           manifest.counts.visible_nodes!==graph.visible.reduce((a,x)=>a+x,0)||manifest.counts.visible_edges!==graph.visibleEdges.length/2)
         throw Error('Graph data differs from authenticated view');
-      this.ensureReleaseScene();
+      try{this.ensureReleaseScene();}
+      catch{
+        // Keep the already verified owner queue independent. Only the fixed
+        // scene-init message is exposed, never a renderer exception payload.
+        if(current(signal)){
+          this.failLoad('Не удалось запустить карту. Проверьте WebGL 2 и аппаратное ускорение.');
+          document.documentElement.dataset.ownerGraphRender='scene-init-unavailable';
+        }
+        throw new DOMException('Graph scene initialization failed','OwnerGraphRendererUnavailable');
+      }
       const placement={scope:viewKey,epoch:frame.epoch,ids,previous,
         cachedPositions:kind==='cached'?frame.visualPositions:null,result:null};
       const preserve=previous?.scope===viewKey&&previous?.epoch===frame.epoch&&!!this.graph;
@@ -82,6 +91,7 @@ openGraphWire(context){
       this.selector={...manifest.selector};this.acceptedContext={selector:{...manifest.selector},day:context.day,zone:context.zone};
       this.sessionFilter?.bind(manifest);this.applyContextInputs(this.acceptedContext);this.updateCounts();
       this.selectedOrdinal=rebound??null;this.updateReaderConnections();this.loading.hidden=true;
+      delete document.documentElement.dataset.ownerGraphRender;
       return {epoch:frame.epoch,revision:frame.revision,cursor:frame.cursor,ids,graph,visualPositions:placement.result,view:{manifest,topics}};
     }catch(error){if(this.worker!==next)next.dispose();throw error;}
   };
@@ -92,6 +102,7 @@ openGraphWire(context){
     if(epoch)globalThis.dispatchEvent(new CustomEvent('owner-live-snapshot',{detail:{epoch,queue:false}}));
     else globalThis.dispatchEvent(new CustomEvent('owner-live-offline'));
   };
+  delete document.documentElement.dataset.ownerGraphRender;
   const session=openOwnerGraphSession({selector,scope,polling:config.owner_graph_poll_v1===true,verifiedEpoch:this.releaseGraphEpoch,cache:{
       take:async key=>{const value=await cache.take(key);return value?.view?value:null;},
       save:(key,value)=>cache.save(key,value),clear:()=>cache.clear(),
