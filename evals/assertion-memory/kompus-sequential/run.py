@@ -1,6 +1,9 @@
 """Run ordinary Base capture/worker and query against disposable synthetic databases."""
-import argparse, hashlib, json, re, sys, tempfile, time
+import argparse, hashlib, inspect, json, re, sys, tempfile, time
+from contextlib import nullcontext
+from resume_checkpoint import admit, checkpoint
 from worker_drain import emit, settle
+from repair_diagnostics import summary as repair_summary
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -25,6 +28,8 @@ def run(args, turns, progressive):
     sys.path.insert(0, str(args.repo.resolve(strict=True)))
     from prototypes.assertion_memory.mcp_server import ServiceConfig, run_worker
     from prototypes.assertion_memory.storage import MemoryStore
+    from prototypes.assertion_memory.queue import CaptureQueue
+    from prototypes.assertion_memory.thought_processing_selection import maintenance_predicate
     from apps.graph_viewer.server.providers.canonical_thoughts import capture
 
     class Eval:
@@ -62,8 +67,13 @@ def run(args, turns, progressive):
 
         def drain(self, turn=None):
             observe=lambda stage,rows,now:emit(stage,rows,now,turn)
-            settle(self.work_rows,lambda:run_worker(self.cfg,limit=8),observe,
-                   attempts_limit=self.attempts_limit)
+            try:
+                settle(self.work_rows,lambda:run_worker(self.cfg,limit=8),observe,
+                       attempts_limit=self.attempts_limit)
+            except AssertionError:
+                with MemoryStore(self.cfg.db) as store, store.transaction() as db:
+                    print(json.dumps({'stage':'durable_repair_receipt','turn':turn,**repair_summary(db)}),flush=True)
+                raise
             observe('terminal',self.work_rows(),time.time())
             return self.counts()
 
@@ -89,14 +99,29 @@ def run(args, turns, progressive):
                     'answer comes from ordinary versioned head')
             return out
 
-    with tempfile.TemporaryDirectory(prefix='kompus-sequential-eval-') as d:
+    def eligible(db,thought):
+        predicate,params=maintenance_predicate(db,('kompus-sequential',),'w')
+        return db.execute('SELECT 1 FROM memory_thought_work w WHERE w.thought_id=? AND '+predicate,
+                          (thought,*params)).fetchone() is not None
+
+    resume=args.resume_db
+    if resume and args.case not in ('kompus','kompus-continuation'):
+        raise AssertionError('resume admits only the original Kompus case')
+    stage=nullcontext(str(resume.parent)) if resume else tempfile.TemporaryDirectory(prefix='kompus-sequential-eval-')
+    with stage as d:
         work=Path(d)
         if args.case in ('kompus','kompus-continuation','all'):
-            fixture=Eval(work/'kompus.sqlite3',['kompus-sequential'])
-            captured=[]
-            for i,message in enumerate(turns):
+            captured=(admit(resume,turns,args.resume_checkpoint,
+                            inspect.signature(CaptureQueue).parameters['max_attempts'].default,eligible=eligible)
+                      if resume else [])
+            fixture=Eval(resume if resume else work/'kompus.sqlite3',['kompus-sequential'])
+            if resume:
+                print(json.dumps(dict(stage='resumed_exact_prefix',inputs=len(captured))),flush=True)
+                fixture.drain(len(captured)-1)
+            for i,message in enumerate(turns[len(captured):],len(captured)):
                 captured.append(fixture.turn('kompus-sequential', i, message)['event']['id'])
-            fixture.turn('kompus-sequential', 9, turns[-1], replay=True)
+            if not resume:
+                fixture.turn('kompus-sequential', 9, turns[-1], replay=True)
             require(fixture.counts()[:4] == (10,10,0,0),'ten terminal independent source turns')
             view=fixture.graph()
             require(bool(view['nodes']),'observable graph from live worker')
@@ -197,11 +222,20 @@ def main():
     ap.add_argument('--model',help='explicit already-authorized normal Codex model')
     ap.add_argument('--case',choices=('kompus','kompus-continuation','progression','all'),default='all')
     ap.add_argument('--check-fixture',action='store_true')
+    ap.add_argument('--resume-db',type=Path)
+    ap.add_argument('--resume-checkpoint')
+    ap.add_argument('--inspect-resume',action='store_true')
     args=ap.parse_args()
     turns,extra=inputs()
     if args.check_fixture:
         print(f'OK: {len(turns)} exact sequential inputs sha256={SOURCE_SHA}')
         return 0
+    if args.inspect_resume:
+        if not args.resume_db or args.resume_checkpoint:ap.error('inspect requires only --resume-db')
+        print(json.dumps(checkpoint(args.resume_db,turns)))
+        return 0
+    if bool(args.resume_db) != bool(args.resume_checkpoint):ap.error('resume requires database and checkpoint digest')
+    if args.resume_db:args.resume_db=args.resume_db.absolute()
     if not args.repo or not args.model:
         ap.error('--repo and --model are required for actual worker run')
     return run(args,turns,extra)
