@@ -584,7 +584,7 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
 
         def model(request):
             self.assertIn('give that detail its own question', request.instructions)
-            self.assertIn('Do not treat mere silence as a gap', request.instructions)
+            self.assertIn('Do not treat unrelated silence as a gap', request.instructions)
             return json.dumps({'questions': questions})
 
         self.assertEqual(formulate_capture_questions(model, source), questions)
