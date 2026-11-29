@@ -1,7 +1,7 @@
 """Persistent capture-repair protocol for an independently isolated launcher."""
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
 
 from .extractor import ContinuingSourceExtractor
@@ -17,6 +17,13 @@ FEEDBACK_FIELDS = ('reason','action','source','record','option','draft','start',
 
 class RepairDenied(ValueError):
     pass
+
+
+class CaptureLocalRejected(RepairDenied):
+    """A fresh local checker supplied a frozen, selected objection."""
+    def __init__(self, feedback):
+        super().__init__('selected local grounding objection')
+        self.feedback = feedback
 
 
 class RepairBudgetExceeded(RepairDenied):
@@ -314,6 +321,8 @@ class OfflineCapturePipeline:
         self._slots={}
         self._repairs={}
         self._protected=set()
+        self._excluded={}
+        self._selected={}
         self._seen_objections=set()
         self.duplicate_objections=0
 
@@ -390,7 +399,37 @@ class OfflineCapturePipeline:
             raise RepairRegression('independently approved part is outside stable slots')
         self._protected.update(qualifying)
 
-    def repair(self, request, *, feedback):
+    def admit_local_selection(self, selected):
+        """Bind the selected proposal before any local reviewer runs."""
+        mapping = {}
+        excluded = {}
+        for part in selected:
+            name = part.source
+            original = self._proposal[name]['thoughts']
+            signatures = [_json(item) for item in original]
+            retained = [_json(item) for item in _decode(part.body)['thoughts']]
+            if len(signatures)!=len(set(signatures)):
+                raise RepairUngroundedFeedback('ambiguous duplicate local slots')
+            positions = {signature:i for i,signature in enumerate(signatures)}
+            try:
+                indices = tuple(positions[item] for item in retained)
+            except KeyError as error:
+                raise RepairUngroundedFeedback('local selection changed draft') from error
+            if tuple(sorted(set(indices)))!=indices:
+                raise RepairUngroundedFeedback('local selection reordered or repeated slots')
+            mapping[name] = indices
+            for i, signature in enumerate(signatures):
+                if i not in indices:
+                    slot = self._slots[name][i]
+                    if slot in self._protected:
+                        raise RepairRegression('package discarded protected draft')
+                    excluded[slot] = signature
+        if set(mapping)!=set(self._proposal):
+            raise RepairUngroundedFeedback('local selection changed sources')
+        self._selected = mapping
+        self._excluded.update(excluded)
+
+    def repair(self, request, *, feedback, preserve_selected=False):
         if (self._generator is None
                 or request.task!='Construct thoughts for multiple source messages'
                 or request.instructions!=self._instructions
@@ -403,7 +442,7 @@ class OfflineCapturePipeline:
         admitted=[]
         for ref in typed:
             slot=self._slots[ref['source']][ref['draft']]
-            if slot in self._protected:
+            if slot in self._protected or slot in self._excluded:
                 raise RepairInvalidReviewer('reviewer targeted an already approved draft')
             if self._repairs[slot]>=self.limits.per_thought:
                 continue
@@ -420,8 +459,13 @@ class OfflineCapturePipeline:
         for slot in actions:
             self._repairs[slot]+=1
         self._rounds+=1
-        value=self._call(self._generator,{'operation':'repair','feedback':admitted,
-            'snapshot_digest':self._digest},_decode(self._schema))
+        excluded=[{'source':name,'draft':index,'slot':slot[1]}
+                  for name,slots in self._slots.items() for index,slot in enumerate(slots)
+                  if slot in self._excluded]
+        operation={'operation':'repair','feedback':admitted,'snapshot_digest':self._digest}
+        if excluded:
+            operation['excluded_slots']=excluded
+        value=self._call(self._generator,operation,_decode(self._schema))
         proposal=_decode(value)
         if type(proposal) is not dict or set(proposal)!=set(self._proposal):
             raise RepairRegression('repair changed source membership')
@@ -433,10 +477,16 @@ class OfflineCapturePipeline:
                     new.get('needs_detail')!=old.get('needs_detail') or type(new.get('thoughts')) is not list):
                 raise RepairRegression('repair changed untargeted source envelope')
             kept=[(slot,item) for slot,item in zip(slots,old['thoughts'],strict=True)
-                  if actions.get(slot)!='drop_claim']
+                  if actions.get(slot)!='drop_claim' and slot not in self._excluded]
             if len(kept)!=len(new['thoughts']):
                 raise RepairRegression('repair changed stable draft membership')
             for (slot,prior),candidate in zip(kept,new['thoughts'],strict=True):
+                if any(dead[0]==name and old_signature==_json(candidate)
+                       for dead,old_signature in self._excluded.items()):
+                    raise RepairRegression('repair resurrected excluded content')
+                if (preserve_selected and slot in actions and
+                        (type(candidate) is not dict or candidate.get('support_fragments')!=prior['support_fragments'])):
+                    raise RepairRegression('local repair changed selected original grounds')
                 if slot not in actions and prior!=candidate:
                     raise RepairRegression('repair changed a non-targeted draft')
             next_slots[name]=[slot for slot,_ in kept]
@@ -444,7 +494,7 @@ class OfflineCapturePipeline:
         self._proposal=proposal
         return value.decode()
 
-    def _verify_projection(self, request):
+    def _verify_projection(self, request, *, expected_source=None):
         snapshot=_decode(self._snapshot)
         if request.task=='Verify source thought batch':
             projected=[request.records[0],*[
@@ -471,12 +521,71 @@ class OfflineCapturePipeline:
         if not any(role=='source' for role,_,_ in observed):
             raise RepairDenied('verifier omitted sealed primary evidence')
         for case in snapshot[1:]:
+            if expected_source is not None and case['source']!=expected_source:
+                continue
             offered=[normalize(row,snapshot[0]['fragment_texts']) for row in case['records']]
             if all(any(role==orole and origin==oorigin and shards<=oshards
                        for orole,oorigin,oshards in offered)
                    for role,origin,shards in observed):
                 return
         raise RepairDenied('source-local verifier evidence differs from frozen capture')
+
+    def verify_local(self, request, source):
+        if request.task != 'Verify thought':
+            raise RepairDenied('local grounding review requires Verify thought')
+        snapshot = _decode(self._snapshot)
+        case = next((item for item in snapshot[1:] if item['source']==source), None)
+        if case is None:
+            raise RepairDenied('local grounding source is not frozen')
+        self._verify_projection(request, expected_source=source)
+        local = [item for item in request.records if item.get('role')=='draft']
+        original = self._proposal[source]['thoughts']
+        indices = self._selected.get(source, ())
+        proposal = [original[i] for i in indices]
+        if not local or len(local)!=len(proposal) or any(
+            any(row.get(k)!=draft[k] for k in ('text','question','support_fragments'))
+            for row,draft in zip(local,proposal,strict=True)):
+            raise RepairUngroundedFeedback('local draft projection differs from frozen slots')
+        fields = {'reason':{'type':'string','enum':['meaning_changed','unsupported_claim']},
+                  'action':{'type':'string','enum':sorted(REPAIR_ACTIONS)},
+                  **{k:{'type':'integer','minimum':0}
+                     for k in ('record','option','draft','start','end')}}
+        obj = request.response_schema
+        schema = {**obj,'properties':{**obj['properties'],'local_feedback':{
+            'type':'array','maxItems':MAX_FEEDBACK,'items':{'type':'object',
+            'properties':fields,'required':list(fields),'additionalProperties':False}}},
+            'required':[*obj['required'],'local_feedback']}
+        response = _decode(self.verify(replace(request,response_schema=schema,
+            instructions=request.instructions + (
+                ' In local_feedback identify only an asserted grounding discrepancy against '
+                'selected original evidence, not package completeness. Use the local draft '
+                'index and exact character span, zero-based original record and selected '
+                'fragment option. If not certain, return an empty list; that does not accept '
+                'the draft. Do not include feedback on accept or drill.'))))
+        if set(response)!=set(schema['required']):
+            raise RepairInvalidReviewer('invalid local verifier feedback envelope')
+        raw = response.pop('local_feedback')
+        if type(raw) is not list or len(raw)>MAX_FEEDBACK:
+            raise RepairInvalidReviewer('invalid local objection count')
+        if not raw:
+            return _json(response).decode()
+        if (response['verdict']!='reject' or not isinstance(response['text'],str)
+                or not response['text'].strip() or response.get('missing_meaning') is not None
+                or any(type(item) is not dict or set(item)!=set(fields) for item in raw)):
+            raise RepairInvalidReviewer('only rejected local grounds permit repair')
+        typed = validate_feedback([{**item,'source':source} for item in raw
+            if type(item) is dict], [snapshot[0],case], rejected=True,
+            proposed={source:{'thoughts':proposal}})
+        if len(typed)!=len(raw):
+            raise RepairInvalidReviewer('malformed local objection')
+        rejected = response.get('rejected_drafts')
+        if rejected is not None and {p[5] for p in typed}!={x['draft'] for x in rejected}:
+            raise RepairInvalidReviewer('local objections do not match rejected drafts')
+        if any(p[0] not in ('meaning_changed','unsupported_claim')
+               or p[4] not in proposal[p[5]]['support_fragments']
+               or case['records'][p[3]]['role']!='source' for p in typed):
+            raise RepairUngroundedFeedback('local objection lacks selected original ground')
+        raise CaptureLocalRejected(tuple((*p[:5],indices[p[5]],*p[6:]) for p in typed))
 
     def verify(self, request):
         if self._generator is None or request.task not in ('Verify source thought batch','Verify thought'):
