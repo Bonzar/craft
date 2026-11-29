@@ -1,49 +1,56 @@
 # Simple Base release
 
-For a managed instance, the ordinary protected Base receiver admits and unpacks
-the chosen GitHub assembly as before. Under its existing deploy lock it removes
-only the current managed app directory and any previous copy of the selected
-assembly, copies the unpacked app into `releases/<revision>-<archive SHA>`,
-points `current` there, and runs the configured Base launch command. The
-existing private controller requires this exact physical layout; no trust
-checks were changed. TEST and PROD use the same operation. To roll back, select
-an earlier integrated Base assembly and repeat the ordinary protected release.
+TEST and PROD use the same protected Base receiver. The receiver admits the
+selected GitHub assembly as before. Under the existing instance deploy lock, it
+rechecks the launch selector and refuses a conflict with that instance's
+current-only retention marker before touching application files.
 
-The trusted per-instance configuration is `simple-base-launch.json` in the
-existing root-managed configuration directory. It supplies one absolute
-`supervisor` argument vector for the already authorized runtime supervisor.
-It must submit the Base launch/restart and return promptly; never provide a
-foreground app command. The receiver waits at most 30 seconds for that handoff,
-not service readiness. The archive never supplies the command.
-The working directory is the physical installed release. Keep data, runtime
-configuration, interpreter/dependencies and secrets outside managed releases.
-For Base 9 the supervisor's service definition starts the trusted Python
-interpreter with `-B -m prototypes.assertion_memory.portable_runtime`. The
-interpreter policy is essential: app code must not write bytecode into managed
-releases. The supervisor, not the receiver, supplies instance settings,
-secrets and exact release identity. Verify the installed manager and its
-existing approved bounded handoff on each instance before configuring this;
-changing a service definition or launch configuration is a separate operation. The runtime generation input is the inner tar archive SHA, not the
-GitHub transport ZIP SHA. Existing unconfigured installations are unchanged.
+The receiver stages and verifies the exact archive and refuses a build without
+the manifest-covered integrated Graph contract before preparing or switching
+anything. It uses the physical installed path
+`releases/<revision>-<inner archive SHA-256>`. A verified, already prepared
+copy of the selected build is reused. Otherwise, the existing protected
+`prepare` hook provisions that target's `venv` from the approved dependencies.
+A failed preparation leaves the running release and `current` unchanged.
+Only a different prepared target changes the `current` symlink.
 
-No application readiness check, journal or automatic rollback is added to
-this path. GitHub admission, safe unpack and the per-instance deploy lock
-are unchanged. This change does not install or configure any environment.
+The existing supervisor receives a bounded command in the target directory to
+start or restart **only Base**, including its integrated Graph. The receiver
+waits up to 30 seconds for the supervisor command, not for application
+readiness or exit. A successful handoff is not a health result. This path does
+not prune the previous prepared release, add an activation journal or switch
+back automatically. For manual rollback, select an earlier compatible
+integrated-Graph assembly and run the same protected release operation. Keep
+the predecessor available; do not use current-only retention with this path.
+
+## Launch configuration
+
+The root-owned per-instance `simple-base-launch.json` supplies one absolute
+`supervisor` argument vector for the existing, already authorized supervisor.
+The archive cannot choose this command. A missing selector leaves the ordinary
+release behavior unchanged. The two selectors must not coexist for a lane;
+updates to either selector should take that lane's existing deploy lock.
+Installing the receiver file alone does not activate this mode.
+
+Runtime data, configuration and secrets stay outside managed release
+directories. The receiver/bootstrap Python is separate from the prepared
+target's `venv/bin/python`. The actual service launch must use that prepared
+interpreter with `-B` (or an equivalent policy applied to the actual Python
+process). A flag or variable on the receiver or on the supervisor request alone
+does not stop a separately supervised runtime from writing bytecode into the
+manifest-controlled application files. Use the instance's existing approved
+Base startup command with the selected release's working directory and
+identity; the runtime generation is the inner tar SHA-256, not the GitHub
+transport ZIP SHA-256. Confirm the existing Base-only handoff on both lanes
+before setting either selector; this PR does not install or configure them.
 
 ## Existing installations
 
-Both fixed receiver entrypoints import root-owned code from
-`/etc/assertion-release/shared`. An ordinary app release never updates that
-code. The source adoption helper's `--check` is read-only and can identify an
-already installed package; its first-adoption `--apply` rejects a different
-shared package. Do not use it as an in-place upgrade. The existing trusted
-operations owner must stage and atomically publish a reviewed complete shared
-receiver package (with exact current inverse and the same admission entrypoints)
-under the established host-owned provisioning procedure before separately
-setting the managed launch configuration. No GitHub workflow/operator gains a
-host write capability here. Use ordinary protected TEST then the same built
-archive on protected PROD only after that versioned receiver is installed.
-
-Before deleting an old app copy, refuse mounted contents or files outside the
-existing Base manifest and its managed runtime directory. This is deliberately
-a deletion-scope check, not application readiness or rollback behavior.
+Both fixed receivers import root-owned code from
+`/etc/assertion-release/shared`. An ordinary application release does not
+update it. The adoption helper's `--check` is read-only, and its first-adoption
+`--apply` rejects a different existing shared package; it is not an upgrade path.
+The trusted operations owner must install the exact independently reviewed
+shared receiver via the existing protected host provisioning path. Enabling
+the selector afterward is a separate operation. No caller permissions,
+credentials, application databases or workflow triggers change.
