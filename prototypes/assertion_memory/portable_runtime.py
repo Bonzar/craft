@@ -1,0 +1,185 @@
+"""Portable Base entry point: private MCP and owner Graph share one Base DB."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+from urllib.parse import urlsplit
+
+from .http_server import create_http_app, load_token
+from .mcp_server import ServiceConfig
+
+
+def _distinct(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError('duplicate Base setting')
+    return value
+
+
+@dataclass(frozen=True)
+class Settings:
+    stage: str
+    state: Path
+    origin: str
+    browser_port: int
+    private_port: int
+    service: ServiceConfig
+    identity: tuple[str, str]
+    private_binding: tuple[Path, Path] | None
+    owner_state: Path
+
+    @classmethod
+    def load(cls, environ):
+        from apps.graph_viewer.server.auth import validate_public_origin
+
+        path = Path(environ['ASSERTION_RUNTIME_CONFIG'])
+        with os.fdopen(os.open(path, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC), 'rb') as stream:
+            config_stat = os.fstat(stream.fileno())
+            if not stat.S_ISREG(config_stat.st_mode) or config_stat.st_mode&0o022:
+                raise ValueError('untrusted Base runtime configuration')
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ValueError('oversized Base runtime config')
+        value = json.loads(raw, object_pairs_hook=_distinct)
+        required = {'stage', 'state_directory', 'public_origin', 'browser_port', 'private_port', 'service'}
+        if type(value) is not dict or not required <= set(value) <= required | {'private_operations'}:
+            raise ValueError('invalid Base runtime config')
+        if value['stage'] not in ('test', 'prod'):
+            raise ValueError('invalid Base instance protocol label')
+        state = Path(value['state_directory'])
+        if not state.is_absolute() or state.resolve() != state or state == Path('/'):
+            raise ValueError('expected canonical absolute Base state directory')
+        origin = validate_public_origin(value['public_origin'])
+        if not origin or not urlsplit(origin).netloc:
+            raise ValueError('expected explicit Base browser HTTPS origin')
+        ports = value['browser_port'], value['private_port']
+        if ports[0] == ports[1] or not all(type(p) is int and 1024 <= p <= 65535 for p in ports):
+            raise ValueError('expected two distinct Base loopback ports')
+        service = value['service']
+        if type(service) is not dict or 'db' in service:
+            raise ValueError('Base state determines the only database')
+        release = environ['ASSERTION_RUNTIME_RELEASE']
+        digest = environ['ASSERTION_RUNTIME_GENERATION']
+        if not re.fullmatch(r'assertion-memory-v[0-9]+\.[0-9]+\.[0-9]+', release) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise ValueError('expected admitted Base release identity')
+        database, owner_state = state/'memory.sqlite3', state/'graph-state'
+        private_binding = None
+        if 'private_operations' in value:
+            binding = value['private_operations']
+            if (config_stat.st_uid != 0 or type(binding) is not dict
+                    or set(binding) != {'release_root','authority_directory','database_path','owner_state_directory'}):
+                raise ValueError('expected explicit root-owned private Base binding')
+            release_root, authority, database, owner_state = (
+                Path(binding[k]) for k in ('release_root','authority_directory','database_path','owner_state_directory'))
+            for destination in (release_root, authority, database, owner_state):
+                if not destination.is_absolute() or destination.resolve(strict=True) != destination:
+                    raise ValueError('wrong private Base destination')
+            private_binding = release_root, authority
+        return cls(value['stage'], state, origin, *ports,
+                   ServiceConfig(db=str(database), **service), (release, digest), private_binding, owner_state)
+
+
+@contextmanager
+def exclusive_instance(state):
+    state.mkdir(mode=0o700, exist_ok=True)
+    info = state.lstat()
+    if (state.resolve(strict=True) != state or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError('expected private instance state directory')
+    path = state / '.base-runtime.lock'
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+            raise ValueError('untrusted Base instance lock')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def main():
+    import uvicorn
+    from apps.graph_viewer.server.app import create_app
+    from apps.graph_viewer.server.existing_owner_store import ExistingOwnerStore
+    from .browser_listener import browser_listener
+    from .browser_owner_binding import NativeOwnerAuthority, base_owner_browser
+    from .browser_surface import browser_surface
+    from .queue_rest import exact_database
+    from .processing_control import Conflict
+
+    settings = Settings.load(os.environ)
+    token = load_token(env_var='ASSERTION_RUNTIME_PRIVATE_TOKEN')
+    os.environ.pop('ASSERTION_RUNTIME_PRIVATE_TOKEN')
+    # Do not pass the owner bootstrap secret to Base's model subprocess.
+    password = os.environ.pop('ASSERTION_RUNTIME_OWNER_PASSWORD', None)
+    if password is not None and not 12 <= len(password) <= 4096:
+        raise ValueError('invalid Base owner enrollment credential')
+    database = Path(settings.service.db)
+    state = settings.owner_state
+    with exclusive_instance(settings.state):
+        if database.exists() or database.is_symlink():
+            exact_database(database)
+        owner_db = state / 'viewer.sqlite3'
+        first_owner = not (owner_db.exists() or owner_db.is_symlink())
+        if first_owner and (not password or state.is_symlink()):
+            raise ValueError('initial Base owner enrollment credential required')
+        if not first_owner:
+            ExistingOwnerStore(state)  # Verify metadata before opening the existing owner store.
+        factory = None
+        if settings.private_binding is not None:
+            from .private_http_binding import portable_neutral_factory
+            factory = portable_neutral_factory(settings.stage,*settings.private_binding,
+                                               database,token,artifact=settings.identity)
+        identity = factory.release_identity if factory is not None else lambda: settings.identity
+        parent = None
+        failed = False
+        expected_file = None
+
+        def stop_parent():
+            nonlocal failed
+            failed = True
+            parent.should_exit = True
+
+        @contextmanager
+        def release_lease():
+            # The parent holds the process-lifetime exclusive state lock. This
+            # read lease inherits its lifetime; it is not an OS privilege grant.
+            identity()
+            if exact_database(database) != expected_file:
+                raise Conflict('Base database identity changed')
+            yield
+
+        def browser_lifespan(*, interactive_active, private_owner_queue):
+            nonlocal expected_file
+            expected_file = exact_database(database)
+            def ready():
+                identity()
+                return exact_database(database) == expected_file
+
+            browser = base_owner_browser(stage=settings.stage, config=settings.service,
+                verified_identity=identity, release_lease=release_lease,
+                interactive_enabled=interactive_active,
+                authority=NativeOwnerAuthority(database, ready, True, True, True),
+                machine_devices=getattr(factory,'machine_device_registry',None))
+            graph = create_app(database, state,
+                password=password if first_owner else None, public_origin=settings.origin,
+                browser_owner_api=browser, owner_snapshot_events=True, discover_legacy_dashboard=False)
+            return browser_listener(browser_surface(graph), settings.browser_port, on_failure=stop_parent)
+
+        app = create_http_app(settings.service, token, urlsplit(settings.origin).netloc,
+                              port=settings.private_port, browser_lifespan=browser_lifespan, neutral_factory=factory)
+        parent = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=settings.private_port,
+            lifespan='on', workers=1, access_log=False, log_level='warning', proxy_headers=False))
+        parent.run()
+        if failed or not parent.started:
+            raise RuntimeError('Base runtime listeners failed')
+
+
+if __name__ == '__main__':
+    main()
