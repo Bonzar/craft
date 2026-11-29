@@ -41,13 +41,15 @@ jobs:
           python -m pip install --no-index --require-hashes --only-binary=:all: --no-deps --find-links "$work/wheelhouse" -r "$lock"
           npm --prefix apps/graph_viewer ci --no-audit --no-fund
           npm --prefix apps/graph_viewer run build
+          # Publish nothing: both fixture packs use one locally committed exact derivative.
+          git apply --index "$boot/visual-portable-fixture.review.patch"
+          git -c user.name=Fixture -c user.email=fixture@example.invalid commit --no-gpg-sign -m 'Reviewed Visual portability overlay for isolated rehearsal'
           rev="$(git rev-parse --verify HEAD)"
           bash tools/assertion-memory-qa/build-release.sh "$work/base"
           tag=assertion-memory-visual-v98.0.0-review
           GITHUB_EVENT_NAME=release GITHUB_REF_NAME="$tag" GITHUB_REF="refs/tags/$tag" \
             node tools/assertion-memory-visual/build-archive.mjs tools/assertion-memory-visual "$work/visual.tar" > "$work/static-receipt.json"
           PYTHONPATH=tools/assertion-memory-release python -B tools/assertion-memory-visual/visual_assemble.py "$work/visual.tar" "$work/static-receipt.json"
-          git apply "$boot/visual-portable-fixture.review.patch"
           python -B tools/assertion-memory-visual/runtime_companion.py --tag "$tag" --revision "$rev" \
             --release-id 100 --build-run-id 101 --static-sha "$(sha256sum "$work/visual.tar" | cut -d' ' -f1)" --out "$work/runtime"
           python -B "$boot/prepare_portable_nginx_pair.py" "$work" "$rev" "$lock"
