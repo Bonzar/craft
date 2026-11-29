@@ -23,7 +23,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: "22"
+          node-version: "24"
       - name: Install stock nginx on disposable runner only
         run: |
           sudo apt-get update -qq
@@ -39,8 +39,8 @@ jobs:
           mkdir "$work/wheelhouse"
           python -m pip download --require-hashes --only-binary=:all: --no-deps -r "$lock" --dest "$work/wheelhouse"
           python -m pip install --no-index --require-hashes --only-binary=:all: --no-deps --find-links "$work/wheelhouse" -r "$lock"
-          npm --prefix apps/graph_viewer/web ci
-          npm --prefix apps/graph_viewer/web run build
+          npm --prefix apps/graph_viewer ci --no-audit --no-fund
+          npm --prefix apps/graph_viewer run build
           rev="$(git rev-parse --verify HEAD)"
           bash tools/assertion-memory-qa/build-release.sh "$work/base"
           tag=assertion-memory-visual-v98.0.0-review
