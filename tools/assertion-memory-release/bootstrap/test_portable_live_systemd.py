@@ -154,7 +154,7 @@ http {{
                 assert browser.post('/api/v1/session',headers={'Origin':origin},
                                     json={'password':password}).status_code==200
                 assert browser.get('/api/v1/capabilities').json()['owner_live_graph_v1']
-                def receive(params):
+                def receive(params, *, resets=None):
                     started=time.monotonic(); event=None;kinds=[];hello_ms=None
                     with browser.stream('GET','/api/v1/events',params=params,headers={
                         'Accept':'text/event-stream','Sec-Fetch-Site':'same-origin'}) as r:
@@ -165,6 +165,8 @@ http {{
                             elif line.startswith('data: ') and event=='hello':
                                 assert json.loads(line[6:])['protocol']=='graph-v1'
                                 hello_ms=round((time.monotonic()-started)*1000)
+                            elif line.startswith('data: ') and event=='reset' and resets is not None:
+                                resets.append(json.loads(line[6:]))
                             elif line.startswith('data: ') and event=='caught-up':
                                 return kinds,json.loads(line[6:]),hello_ms
                     raise AssertionError('owner stream ended without caught-up')
@@ -199,9 +201,17 @@ http {{
                 after=database.stat()
                 assert (before.st_dev,before.st_ino)==(after.st_dev,after.st_ino)
                 assert browser.get('/api/v1/capabilities',params={'queue_status':'1'}).status_code==200
+                resets=[]
                 kinds,resumed,_=receive(dict(wire='graph-v1',epoch=stamp['epoch'],
-                                              revision=stamp['revision'],after=stamp['cursor']))
-                assert kinds==['hello','caught-up'] and resumed==stamp
+                                              revision=stamp['revision'],after=stamp['cursor']),resets=resets)
+                # Process-local resume history is not durable. Require an
+                # explicit checkpoint reset and rebuilt same-database baseline.
+                assert resets==[dict(epoch=stamp['epoch'],reason='checkpoint_expired')], resets
+                assert kinds[:2]==['hello','reset'] and 'snapshot-start' in kinds and 'snapshot-end' in kinds, kinds
+                assert resumed['epoch']==stamp['epoch']
+                stable,new_stamp,_=receive(dict(wire='graph-v1',epoch=resumed['epoch'],
+                                                 revision=resumed['revision'],after=resumed['cursor']))
+                assert stable==['hello','caught-up'] and new_stamp==resumed, stable
                 private()
 
                 print(json.dumps(dict(lane=args.lane,nginx=True,cold_hello_ms=cold_ms,warm_hello_ms=warm_ms,
