@@ -11,13 +11,19 @@ an earlier integrated Base assembly and repeat the ordinary protected release.
 
 The trusted per-instance configuration is `simple-base-launch.json` in the
 existing root-managed configuration directory. It supplies one absolute
-`launch` argument vector, never a command supplied by GitHub or the archive.
+`supervisor` argument vector for the already authorized runtime supervisor.
+It must submit the Base launch/restart and return promptly; never provide a
+foreground app command. The receiver waits at most 30 seconds for that handoff,
+not service readiness. The archive never supplies the command.
 The working directory is the physical installed release. Keep data, runtime
 configuration, interpreter/dependencies and secrets outside managed releases.
-For Base 9 the actual application command is the trusted Python interpreter
-with `-m prototypes.assertion_memory.portable_runtime`; the existing process
-supervisor must supply its instance settings, secrets and exact release
-identity. The runtime generation input is the inner tar archive SHA, not the
+For Base 9 the supervisor's service definition starts the trusted Python
+interpreter with `-B -m prototypes.assertion_memory.portable_runtime`. The
+interpreter policy is essential: app code must not write bytecode into managed
+releases. The supervisor, not the receiver, supplies instance settings,
+secrets and exact release identity. Verify the installed manager and its
+existing approved bounded handoff on each instance before configuring this;
+changing a service definition or launch configuration is a separate operation. The runtime generation input is the inner tar archive SHA, not the
 GitHub transport ZIP SHA. Existing unconfigured installations are unchanged.
 
 No application readiness check, journal or automatic rollback is added to

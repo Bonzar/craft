@@ -2,10 +2,13 @@
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import sys
 import tarfile
 import tempfile
+import time
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -41,14 +44,14 @@ class ReplaceBase(unittest.TestCase):
             data.write_bytes(b'fictional retained state')
             launches=state/'launches'
             setting=config/'simple-base-launch.json'
-            setting.write_text(json.dumps({'launch':[sys.executable,'-c',
+            setting.write_text(json.dumps({'supervisor':[sys.executable,'-c',
                 'import pathlib,sys; pathlib.Path(sys.argv[1]).open("a").write('
                 'pathlib.Path("version").read_text()+"\\n")',str(launches)]}))
             prior=setting.read_bytes()
             releases={name:(i*40,artifact(name,i*40)) for name,i in (('A','a'),('B','b'))}
             for name in ('A','B','A'):
                 revision,payload=releases[name]
-                command=json.loads(prior)['launch']
+                command=json.loads(prior)['supervisor']
                 # Only the trusted UID=0 config selection is mocked for
                 # unprivileged CI. Real receiver, unpack, policy and launch run.
                 with patch.object(receiver,'simple_launcher',return_value=command) as trusted:
@@ -76,3 +79,80 @@ class ReplaceBase(unittest.TestCase):
                                     root=root,config=config)
             self.assertEqual(protected.read_bytes(),b'outside the app manifest')
             self.assertEqual(launches.read_text(),'A\nB\nA\n')
+
+
+    def test_supervisor_ack_releases_lock_while_runtime_is_still_running(self):
+        import fcntl
+        import subprocess
+        import textwrap
+
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder).resolve()
+            (root/'releases').mkdir()
+            (root/'deploy.lock').touch(mode=0o600)
+            request=root/'request'
+            ack=root/'ack'
+            runner=root/'enqueue.py'
+            runner.write_text(textwrap.dedent("""
+                import os,pathlib,sys,time
+                assert os.environ['PYTHONDONTWRITEBYTECODE']=='1'
+                request,ack=map(pathlib.Path,sys.argv[1:])
+                request.write_text(str(pathlib.Path.cwd()))
+                for _ in range(100):
+                    if ack.is_file():break
+                    time.sleep(.02)
+                assert ack.is_file()
+                ack.unlink()
+                """))
+            command=[sys.executable,str(runner),str(request),str(ack)]
+            ready=root/'active'
+            children=[]
+            errors=[]
+            def supervisor():
+                try:
+                    for _ in range(2):
+                        for _ in range(200):
+                            if request.is_file() and request.stat().st_size>0:break
+                            time.sleep(.02)
+                        app=Path(request.read_text())
+                        request.unlink()
+                        if children:
+                            children[-1].terminate()
+                            children[-1].wait(timeout=3)
+                        ready.unlink(missing_ok=True)
+                        code=("import sys,time,pathlib; "
+                              "import prototypes.assertion_memory.http_server; "
+                              "pathlib.Path(sys.argv[1]).write_text(pathlib.Path('version').read_text()); "
+                              "time.sleep(15)")
+                        child=subprocess.Popen([sys.executable,'-B','-c',code,str(ready)],cwd=app)
+                        children.append(child)
+                        for _ in range(100):
+                            if ready.is_file() and ready.stat().st_size>0:break
+                            if child.poll() is not None:raise RuntimeError('fixture service exited')
+                            time.sleep(.02)
+                        assert ready.is_file()
+                        ack.touch()
+                except Exception as exc:
+                    errors.append(exc)
+            server=threading.Thread(target=supervisor,daemon=True)
+            server.start()
+            try:
+                for letter,revision in [('A','a'*40),('B','b'*40)]:
+                    archive=artifact(letter,revision)
+                    with patch.object(receiver,'simple_launcher',return_value=command):
+                        receiver.deploy(BytesIO(archive),revision,sha256(archive).hexdigest(),
+                                        root=root,config=root)
+                    self.assertEqual(ready.read_text(),letter)
+                    self.assertIsNone(children[-1].poll())
+                    with (root/'deploy.lock').open('rb') as f:
+                        fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    active=(root/'current').resolve(strict=True)
+                    self.assertEqual(list(active.rglob('__pycache__')),[])
+                server.join(timeout=5)
+                self.assertFalse(server.is_alive())
+                self.assertEqual(errors,[])
+            finally:
+                for process in children:
+                    if process.poll() is None:
+                        process.terminate()
+                        process.wait(timeout=3)

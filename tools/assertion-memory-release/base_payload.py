@@ -156,10 +156,10 @@ def simple_launcher(config):
     if len(raw)>8192:
         raise ValueError('oversized Base launcher configuration')
     document=json.loads(raw)
-    command=document.get('launch') if type(document) is dict and document.keys()=={'launch'} else None
+    command=document.get('supervisor') if type(document) is dict and document.keys()=={'supervisor'} else None
     if (type(command) is not list or not command or not all(type(x) is str and x for x in command)
             or not Path(command[0]).is_absolute()):
-        raise ValueError('invalid managed Base launch command')
+        raise ValueError('invalid managed Base supervisor command')
     return command
 
 
@@ -202,7 +202,10 @@ def replace_release(stream, revision, digest, *, root, command):
                     shutil.rmtree(item)
             shutil.copytree(staged,target)
             swap(root,target)
-            subprocess.run(command,cwd=target,check=True)
+            # Wait for the existing supervisor command to acknowledge handoff,
+            # never for the Base service to exit.
+            subprocess.run(command,cwd=target,check=True,timeout=30,
+                           env=os.environ|{'PYTHONDONTWRITEBYTECODE':'1'})
     return release
 
 
