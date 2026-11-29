@@ -23,3 +23,21 @@ GitHub transport ZIP SHA. Existing unconfigured installations are unchanged.
 No application readiness check, journal or automatic rollback is added to
 this path. GitHub admission, safe unpack and the per-instance deploy lock
 are unchanged. This change does not install or configure any environment.
+
+## Existing installations
+
+Both fixed receiver entrypoints import root-owned code from
+`/etc/assertion-release/shared`. An ordinary app release never updates that
+code. The source adoption helper's `--check` is read-only and can identify an
+already installed package; its first-adoption `--apply` rejects a different
+shared package. Do not use it as an in-place upgrade. The existing trusted
+operations owner must stage and atomically publish a reviewed complete shared
+receiver package (with exact current inverse and the same admission entrypoints)
+under the established host-owned provisioning procedure before separately
+setting the managed launch configuration. No GitHub workflow/operator gains a
+host write capability here. Use ordinary protected TEST then the same built
+archive on protected PROD only after that versioned receiver is installed.
+
+Before deleting an old app copy, refuse mounted contents or files outside the
+existing Base manifest and its managed runtime directory. This is deliberately
+a deletion-scope check, not application readiness or rollback behavior.

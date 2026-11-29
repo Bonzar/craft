@@ -163,6 +163,18 @@ def simple_launcher(config):
     return command
 
 
+def protect_removal(path):
+    # Scope guard only, not a product readiness test. Do not traverse a
+    # bind mount or an unknown payload sitting in a digest-shaped directory.
+    for line in Path('/proc/self/mountinfo').read_bytes().splitlines():
+        mount=re.sub(rb'\\([0-7]{3})',lambda m:bytes((int(m[1],8),)),line.split()[4])
+        if Path(os.fsdecode(mount)).is_relative_to(path):
+            raise ValueError('mounted content is not a managed Base application file')
+    if any(not permitted(None, member) for member in read_manifest(path)):
+        raise ValueError('non-application Base release file')
+    retention_candidate(path)
+
+
 def replace_release(stream, revision, digest, *, root, command):
     root=Path(root)
     if not root.is_absolute() or root.resolve(strict=True)!=root:
@@ -182,6 +194,9 @@ def replace_release(stream, revision, digest, *, root, command):
                 if (item.parent!=releases or not RELEASE_NAME.fullmatch(item.name)
                         or item.is_symlink() or item.exists() and not item.is_dir()):
                     raise ValueError('untrusted managed Base application directory')
+            for item in paths:
+                if item.exists():
+                    protect_removal(item)
             for item in paths:
                 if item.exists():
                     shutil.rmtree(item)

@@ -13,7 +13,7 @@ import base_payload as receiver
 
 
 def artifact(name, revision):
-    members={'REVISION':(revision+'\n').encode(),'QA_PROFILE':b'assertion-memory-synthetic-qa-v1\n',
+    members={'BASE_RELEASE_TAG':b'assertion-memory-v9.0.0\n','REVISION':(revision+'\n').encode(),'QA_PROFILE':b'assertion-memory-synthetic-qa-v1\n',
              'prototypes/assertion_memory/http_server.py':b'# synthetic Base\n',
              'apps/graph_viewer/web/dist/index.html':b'<title>fixture</title>',
              'version':name.encode(),'only-'+name:name.encode()}
@@ -63,4 +63,16 @@ class ReplaceBase(unittest.TestCase):
                 self.assertFalse((active/('only-'+('B' if name=='A' else 'A'))).exists())
                 self.assertEqual(data.read_bytes(),b'fictional retained state')
                 self.assertEqual(setting.read_bytes(),prior)
+            self.assertEqual(launches.read_text(),'A\nB\nA\n')
+
+            # A stray data file is not an application artifact; refuse before
+            # changing either directory or launching anything.
+            protected=(root/'current').resolve(strict=True)/'stray.sqlite3'
+            protected.write_bytes(b'outside the app manifest')
+            revision,payload=releases['B']
+            with patch.object(receiver,'simple_launcher',return_value=command):
+                with self.assertRaisesRegex(ValueError,'retained_release_changed'):
+                    receiver.deploy(BytesIO(payload),revision,sha256(payload).hexdigest(),
+                                    root=root,config=config)
+            self.assertEqual(protected.read_bytes(),b'outside the app manifest')
             self.assertEqual(launches.read_text(),'A\nB\nA\n')
