@@ -91,7 +91,15 @@ def snapshot(service,event_id,scope,offset,limit):
 
 def job(service,identity,scope,rows=None):
     if service.queue.get(identity) is not None:
-        return service._status_job(identity,scope)
+        value=service._status_job(identity,scope)
+        event_id=value.get('event_id')
+        if event_id is not None:
+            from .capture_batch import review_checkpoint
+            with service.store.transaction() as db:
+                checkpoint=review_checkpoint(db,event_id)
+            if checkpoint is not None:
+                value['capture_review']=checkpoint
+        return value
     with service.store.transaction() as db:
         values=_work(service,db,scope,thought_ids=[identity]) if rows is None else rows
     row=next((row for row in values if row['thought_id']==identity),None)

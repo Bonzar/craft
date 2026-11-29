@@ -174,8 +174,13 @@ def _share_fragment_text(cases):
 
 class CaptureCoverageRejected(ModelError):
     """The independent reviewer returned a valid semantic rejection."""
+    def __init__(self, message, *, feedback=(), approved=()):
+        super().__init__(message)
+        self.feedback=tuple(feedback)
+        self.approved=tuple(approved)
 
-def verify_capture_group_coverage(group, drafts, generate, *, allow_discard=True):
+
+def verify_capture_group_coverage(group, drafts, generate, *, allow_discard=True, grounded_repair=False):
     """Check omission once against the exact batch; do not alter any source's evidence."""
     from .thought_engine_contract import RAW_PASSAGE
     from .dialogue import SOURCE_RETENTION_RULES
@@ -219,28 +224,83 @@ def verify_capture_group_coverage(group, drafts, generate, *, allow_discard=True
     schema={'type':'object','properties':{'verdict':{'type':'string','enum':['accept','reject']},'text':{'type':'string'},
                                          'discard_drafts':{'type':'array','items':discard}},
             'required':['verdict','text','discard_drafts'],'additionalProperties':False}
-    result, _ = generate(ModelRequest(task, _share_fragment_text(cases), instructions,
+    snapshot=_share_fragment_text(cases)
+    if grounded_repair:
+        from .turn_source.capture_repair import REASON_CODES, REPAIR_ACTIONS, MAX_FEEDBACK
+        schema['properties']['repair_feedback']={'type':'array','maxItems':MAX_FEEDBACK,
+            'items':{'type':'object','properties':{
+                'reason':{'type':'string','enum':sorted(REASON_CODES)},
+                'action':{'type':'string','enum':sorted(REPAIR_ACTIONS)},
+                'source':{'type':'string','enum':list(labels)},
+                **{key:{'type':'integer','minimum':0} for key in
+                   ('record','option','draft','start','end')}},
+                'required':['reason','action','source','record','option','draft','start','end'],
+                'additionalProperties':False}}
+        schema['properties']['approved_drafts']={'type':'array','maxItems':64,'items':discard}
+        schema['required'].extend(('repair_feedback','approved_drafts'))
+        instructions += (' On a semantic rejection give one or more repair_feedback entries; '
+            'each entry identifies a reason and bounded action, the exact existing source, zero-based '
+            'record and fragment option, and zero-based draft index with start/end character offsets '
+            'in that draft (end exclusive). No quoted material or proposed facts in feedback. '
+            'On rejection list only individually supported and admissible drafts in approved_drafts, '
+            'using their exact source and draft index. Do not approve anything uncertain. '
+            'On acceptance repair_feedback and approved_drafts are empty.')
+    result, _ = generate(ModelRequest(task, snapshot, instructions,
                                      usage_task='Verify thought', response_schema=schema), bindings)
     response = json.loads(result)
-    if (not isinstance(response, dict) or set(response) != {'verdict', 'text', 'discard_drafts'}
+    expected_fields={'verdict','text','discard_drafts'}
+    if grounded_repair:
+        expected_fields.update(('repair_feedback','approved_drafts'))
+    if (not isinstance(response, dict) or set(response) != expected_fields
             or response['verdict'] not in ('accept', 'reject')
             or not isinstance(response['text'], str) or not response['text'].strip()
             or not isinstance(response['discard_drafts'],list)):
+        if grounded_repair:
+            from .turn_source.capture_repair import RepairInvalidReviewer
+            raise RepairInvalidReviewer('invalid independent coverage verdict')
         raise ModelError('Invalid capture package coverage verdict')
-    discarded=set()
-    for point in response['discard_drafts']:
-        if (not isinstance(point,dict) or set(point)!={'source','index'}
-                or not isinstance(point['source'],str) or point['source'] not in labels
-                or type(point['index']) is not int):
-            raise ModelError('Invalid capture package draft selection')
-        i,j=labels[point['source']],point['index']
-        if (i,j) in discarded or not 0<=j<len(proposed[i]['thoughts']):
-            raise ModelError('Invalid capture package draft selection')
-        discarded.add((i,j))
+    feedback=()
+    if grounded_repair:
+        from .turn_source.capture_repair import validate_feedback
+        feedback=validate_feedback(response['repair_feedback'],snapshot,
+                     rejected=response['verdict']=='reject',
+                     proposed=dict(zip(labels,proposed,strict=True)))
+    def selection(items, message):
+        if type(items) is not list:
+            raise ModelError(message)
+        result=set()
+        for point in items:
+            if (not isinstance(point,dict) or set(point)!={'source','index'}
+                    or not isinstance(point['source'],str) or point['source'] not in labels
+                    or type(point['index']) is not int):
+                raise ModelError(message)
+            i,j=labels[point['source']],point['index']
+            if (i,j) in result or not 0<=j<len(proposed[i]['thoughts']):
+                raise ModelError(message)
+            result.add((i,j))
+        return result
+
+    try:
+        discarded=selection(response['discard_drafts'],'Invalid capture package draft selection')
+        approved=(selection(response['approved_drafts'],'Invalid reviewer-approved draft selection')
+                  if grounded_repair else set())
+        targeted={(labels[entry[2]],entry[5]) for entry in feedback}
+        if (approved & (discarded|targeted) or len(approved)>64 or
+                response['verdict']=='accept' and approved):
+            raise ModelError('Inconsistent reviewer approval')
+    except ModelError as exc:
+        if grounded_repair:
+            from .turn_source.capture_repair import RepairInvalidReviewer
+            raise RepairInvalidReviewer('invalid reviewer disposition') from exc
+        raise
     if discarded and not allow_discard:
         raise ModelError('Capture package coverage-only recheck cannot change drafts')
     if response['verdict'] != 'accept':
-        raise CaptureCoverageRejected('Capture package omitted eligible meaning')
+        subset=tuple(SourceDraft(json.dumps(dict(body,thoughts=[item for j,item in enumerate(body['thoughts'])
+                    if (i,j) in approved]),ensure_ascii=False),draft.run_id,draft.source)
+                    for i,(body,draft) in enumerate(zip(proposed,drafts,strict=True)))
+        raise CaptureCoverageRejected('Capture package omitted eligible meaning',
+                                      feedback=feedback,approved=subset)
     return [SourceDraft(json.dumps(dict(body,thoughts=[item for j,item in enumerate(body['thoughts'])
                         if (i,j) not in discarded]),ensure_ascii=False),draft.run_id,draft.source)
             for i,(body,draft) in enumerate(zip(proposed,drafts,strict=True))]

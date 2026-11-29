@@ -1,6 +1,7 @@
 """Persistent capture-repair protocol for an independently isolated launcher."""
 import hashlib
 import json
+from dataclasses import dataclass
 from threading import Lock
 
 from .extractor import ContinuingSourceExtractor
@@ -9,10 +10,101 @@ from .transport import StdioTransport
 
 REASON_CODES = frozenset(('missing_supported_meaning','meaning_changed','unsupported_claim'))
 MAX_INPUT_BYTES = 700_000
+MAX_FEEDBACK = 8
+REPAIR_ACTIONS = frozenset(('drop_claim','narrow_claim','fix_wording'))
+FEEDBACK_FIELDS = ('reason','action','source','record','option','draft','start','end')
 
 
 class RepairDenied(ValueError):
     pass
+
+
+class RepairBudgetExceeded(RepairDenied):
+    pass
+
+
+class RepairUngroundedFeedback(RepairDenied):
+    pass
+
+
+class RepairProviderUncertain(RepairDenied):
+    pass
+
+
+class RepairForbiddenTool(RepairDenied):
+    pass
+
+
+class RepairInvalidReviewer(RepairDenied):
+    pass
+
+
+class RepairInvalidDraft(RepairDenied):
+    pass
+
+
+class RepairRegression(RepairDenied):
+    pass
+
+
+@dataclass(frozen=True)
+class RepairLimits:
+    per_thought: int=3
+
+    def __post_init__(self):
+        if type(self.per_thought) is not int or not 1<=self.per_thought<=3:
+            raise ValueError('invalid per-thought capture repair ceiling')
+
+
+def validate_feedback(value,snapshot,*,rejected,proposed):
+    if (type(value) is not list or not 0<=len(value)<=MAX_FEEDBACK
+            or rejected != bool(value)):
+        raise RepairInvalidReviewer('semantic feedback not consistent with verdict')
+    cases={case['source']:case['records'] for case in snapshot[1:]}
+    result=[]
+    for ref in value:
+        if (type(ref) is not dict or set(ref)!=set(FEEDBACK_FIELDS)
+                or type(ref['reason']) is not str or ref['reason'] not in REASON_CODES
+                or type(ref['action']) is not str or ref['action'] not in REPAIR_ACTIONS
+                or type(ref['source']) is not str or ref['source'] not in cases
+                or any(type(ref[k]) is not int or ref[k]<0 for k in
+                    ('record','option','draft','start','end'))):
+            raise RepairUngroundedFeedback('feedback does not identify admitted evidence')
+        records=cases[ref['source']]
+        drafts=proposed[ref['source']]['thoughts']
+        if (ref['record']>=len(records) or ref['option'] not in
+                {f['option'] for f in records[ref['record']].get('fragments',())}
+                or ref['draft']>=len(drafts)
+                or type(drafts[ref['draft']].get('text')) is not str
+                or not 0<=ref['start']<ref['end']<=len(drafts[ref['draft']]['text'])):
+            raise RepairUngroundedFeedback('feedback span or fragment not in frozen capture and draft')
+        result.append(tuple(ref[k] for k in FEEDBACK_FIELDS))
+    if len(set(result))!=len(result):
+        raise RepairInvalidReviewer('duplicate independent feedback reference')
+    return tuple(sorted(result))
+
+
+def checked_parts(drafts):
+    return {(draft.source,_json(item)) for draft in drafts for item in _decode(draft.body)['thoughts']}
+
+
+
+def checkpoint_drafts(events,drafts):
+    result={}
+    for event,draft in zip(events,drafts,strict=True):
+        data=_decode(draft.body)
+        if (type(data) is not dict or set(data)!={'thoughts','needs_detail'}
+                or type(data['thoughts']) is not list or data['needs_detail'] is not None):
+            raise RepairDenied('invalid draft checkpoint shape')
+        for item in data['thoughts']:
+            if (type(item) is not dict or set(item)!={'text','question','support_fragments'}
+                    or type(item['text']) is not str
+                    or item['question'] is not None and type(item['question']) is not str
+                    or type(item['support_fragments']) is not list
+                    or any(type(i) is not int or i<0 for i in item['support_fragments'])):
+                raise RepairDenied('invalid draft checkpoint fields')
+        result[event.id]=data['thoughts']
+    return result
 
 
 def _json(value):
@@ -140,7 +232,7 @@ class Session:
                 continue
             completed=params['turn']
             if completed.get('id')!=turn or completed.get('status')!='completed':
-                raise RepairDenied('provider outcome uncertain')
+                raise RepairProviderUncertain('provider outcome uncertain')
             for item in completed.get('items',[]):
                 observe(item)
             if len(final)!=1 or wire.process is not self.process or self.process.poll() is not None:
@@ -166,7 +258,7 @@ def verdict(raw):
     raise RepairDenied('invalid independent verdict')
 
 
-def review_fixture(command, offline_launcher, *, records, instructions, schema, timeout=15):
+def review_fixture(command, offline_launcher, *, records, instructions, schema, timeout=None):
     """Opt-in offline protocol seam; no live launcher, DB or fallback.
 
     Return an accepted immutable draft or raise. Caller may publish only after
@@ -205,15 +297,25 @@ def review_fixture(command, offline_launcher, *, records, instructions, schema, 
 
 class OfflineCapturePipeline:
     """Explicit test-only injection; not a production provider or config flag."""
-    def __init__(self, command, *, timeout=15):
+    def __init__(self, command, *, transport_timeout=None, limits=None):
         self._command=tuple(command)
-        self._timeout=timeout
+        self._transport_timeout=transport_timeout
+        self.limits=RepairLimits() if limits is None else limits
+        if type(self.limits) is not RepairLimits:
+            raise ValueError('unrecognized capture limits')
+        self._calls=0
         self._generator=None
         self._snapshot=None
         self._schema=None
         self._instructions=None
         self._digest=None
-        self._repaired=False
+        self._proposal=None
+        self._rounds=0
+        self._slots={}
+        self._repairs={}
+        self._protected=set()
+        self._seen_objections=set()
+        self.duplicate_objections=0
 
     def __enter__(self):
         if self._snapshot is not None:
@@ -221,13 +323,41 @@ class OfflineCapturePipeline:
         return self
 
     def __exit__(self,*_):
+        self.close_for_checkpoint()
+
+    def _wire(self):
+        return StdioTransport(self._command,timeout=self._transport_timeout,allow_spawn=True,
+                              offline_test_process=OfflineTestProcess())
+
+    def _call(self, session, value, schema, *, seal=False):
+        self._calls+=1
+        try:
+            result=session.turn(value,schema,seal_on_draft=seal)
+        except TimeoutError as exc:
+            raise RepairProviderUncertain('native turn timed out without completion') from exc
+        except (EOFError,OSError,RuntimeError) as exc:
+            raise RepairProviderUncertain('native turn ended without completion') from exc
+        except (ValueError,KeyError,TypeError) as exc:
+            if isinstance(exc,RepairDenied):
+                raise
+            invalid=RepairInvalidDraft if session is self._generator else RepairInvalidReviewer
+            raise invalid('native output did not match the sealed protocol') from exc
+        if session.broker.denied:
+            raise RepairForbiddenTool('sealed participant requested a forbidden read')
+        return result
+
+    def close_for_checkpoint(self):
         if self._generator is not None:
             self._generator.__exit__()
             self._generator=None
 
-    def _wire(self):
-        return StdioTransport(self._command,timeout=self._timeout,allow_spawn=True,
-                              offline_test_process=OfflineTestProcess())
+    def finish(self):
+        if self._generator is None:
+            raise RepairDenied('generator no longer available at commit gate')
+        broker=self._generator.broker
+        self.close_for_checkpoint()
+        if broker.denied:
+            raise RepairForbiddenTool('generator requested a forbidden read before commit')
 
     def construct(self, request):
         if self._snapshot is not None or request.task!='Construct thoughts for multiple source messages':
@@ -238,20 +368,81 @@ class OfflineCapturePipeline:
         self._digest=hashlib.sha256(self._snapshot).hexdigest()
         broker=ReadBroker(self._snapshot,allow_frozen_reads=True)
         self._generator=Session(self._wire(),broker,('frozen_capture',)).__enter__()
-        return self._generator.turn({'operation':'construct','instructions':request.instructions,
+        value=self._call(self._generator,{'operation':'construct','instructions':request.instructions,
              'snapshot':_decode(self._snapshot),'snapshot_digest':self._digest},
-             _decode(self._schema),seal_on_draft=True).decode()
+             _decode(self._schema),seal=True)
+        self._proposal=_decode(value)
+        if type(self._proposal) is not dict or set(self._proposal)!=set(_decode(self._schema)['properties']):
+            raise RepairInvalidDraft('invalid sealed initial source membership')
+        for name,source in self._proposal.items():
+            if type(source) is not dict or type(source.get('thoughts')) is not list:
+                raise RepairInvalidDraft('invalid sealed initial draft list')
+            self._slots[name]=[(name,i) for i in range(len(source['thoughts']))]
+        self._repairs={slot:0 for group in self._slots.values() for slot in group}
+        return value.decode()
 
-    def repair(self, request):
-        if (self._generator is None or self._repaired
+    def protect(self, accepted):
+        approved=checked_parts((accepted,))
+        name=accepted.source
+        qualifying={slot for slot,item in zip(self._slots[name],self._proposal[name]['thoughts'],strict=True)
+                    if (name,_json(item)) in approved}
+        if not qualifying and approved:
+            raise RepairRegression('independently approved part is outside stable slots')
+        self._protected.update(qualifying)
+
+    def repair(self, request, *, feedback):
+        if (self._generator is None
                 or request.task!='Construct thoughts for multiple source messages'
                 or request.instructions!=self._instructions
                 or _json(request.records)!=self._snapshot
                 or _json(request.response_schema)!=self._schema):
             raise RepairDenied('repair input differs from admitted capture')
-        self._repaired=True
-        return self._generator.turn({'operation':'repair','reason':'missing_supported_meaning',
-            'snapshot_digest':self._digest},_decode(self._schema)).decode()
+        typed=[dict(zip(FEEDBACK_FIELDS,entry,strict=True)) for entry in feedback]
+        validate_feedback(typed,_decode(self._snapshot),rejected=True,proposed=self._proposal)
+        actions={}
+        admitted=[]
+        for ref in typed:
+            slot=self._slots[ref['source']][ref['draft']]
+            if slot in self._protected:
+                raise RepairInvalidReviewer('reviewer targeted an already approved draft')
+            if self._repairs[slot]>=self.limits.per_thought:
+                continue
+            if actions.setdefault(slot,ref['action'])!=ref['action']:
+                raise RepairInvalidReviewer('conflicting actions for same stable draft')
+            item=self._proposal[ref['source']]['thoughts'][ref['draft']]
+            fingerprint=(slot,_json(item),_json(ref))
+            if fingerprint in self._seen_objections:
+                self.duplicate_objections+=1
+            self._seen_objections.add(fingerprint)
+            admitted.append({**ref,'slot':slot[1]})
+        if not admitted:
+            raise RepairBudgetExceeded('no objected draft has repairs remaining')
+        for slot in actions:
+            self._repairs[slot]+=1
+        self._rounds+=1
+        value=self._call(self._generator,{'operation':'repair','feedback':admitted,
+            'snapshot_digest':self._digest},_decode(self._schema))
+        proposal=_decode(value)
+        if type(proposal) is not dict or set(proposal)!=set(self._proposal):
+            raise RepairRegression('repair changed source membership')
+        next_slots={}
+        for name,slots in self._slots.items():
+            old=self._proposal[name]
+            new=proposal[name]
+            if (type(new) is not dict or set(new)!=set(old) or
+                    new.get('needs_detail')!=old.get('needs_detail') or type(new.get('thoughts')) is not list):
+                raise RepairRegression('repair changed untargeted source envelope')
+            kept=[(slot,item) for slot,item in zip(slots,old['thoughts'],strict=True)
+                  if actions.get(slot)!='drop_claim']
+            if len(kept)!=len(new['thoughts']):
+                raise RepairRegression('repair changed stable draft membership')
+            for (slot,prior),candidate in zip(kept,new['thoughts'],strict=True):
+                if slot not in actions and prior!=candidate:
+                    raise RepairRegression('repair changed a non-targeted draft')
+            next_slots[name]=[slot for slot,_ in kept]
+        self._slots=next_slots
+        self._proposal=proposal
+        return value.decode()
 
     def _verify_projection(self, request):
         snapshot=_decode(self._snapshot)
@@ -294,9 +485,15 @@ class OfflineCapturePipeline:
         with Session(self._wire(),ReadBroker(self._snapshot),()) as checker:
             if checker.process.pid==self._generator.process.pid or checker.thread_id==self._generator.thread_id:
                 raise RepairDenied('verifier is not independent')
-            result=checker.turn({'operation':'pipeline_review','task':request.task,
-                'instructions':request.instructions,'records':request.records,
-                'snapshot_digest':self._digest},request.response_schema).decode()
-            if _decode(result).get('verdict')=='drill':
-                raise RepairDenied('sealed verifier cannot request additional evidence')
-            return result
+            try:
+                result=self._call(checker,{'operation':'pipeline_review','task':request.task,
+                    'instructions':request.instructions,'records':request.records,
+                    'snapshot_digest':self._digest},request.response_schema).decode()
+                verdict=_decode(result)
+                if type(verdict) is not dict or verdict.get('verdict') not in ('accept','reject'):
+                    raise RepairInvalidReviewer('sealed verifier returned no supported verdict')
+                return result
+            except (ValueError,TypeError,AttributeError) as exc:
+                if isinstance(exc,RepairDenied):
+                    raise
+                raise RepairInvalidReviewer('sealed verifier returned invalid output') from exc

@@ -158,6 +158,39 @@ def needs_wake(db):
                       "OR (state='pending'"+scope+") LIMIT 1",args).fetchone() is not None
 
 
+
+def save_review_checkpoint(db, batch_id, *, reason, drafts):
+    """Review-only operational state, never a source or a publication."""
+    raw=json.dumps(drafts,ensure_ascii=False,separators=(',',':'))
+    if len(raw.encode())>750_000:
+        raise ValueError('capture review checkpoint exceeds bound')
+    if db.execute("SELECT state FROM memory_capture_batches WHERE batch_id=?",(batch_id,)).fetchone()[0]!='dispatching':
+        raise ValueError('capture batch is no longer dispatching')
+    db.executemany("INSERT INTO memory_source_draft_checkpoints(job_id,progress) VALUES (?,?)",
+        ((event_id,json.dumps({'kind':'capture-review-v1','reason':reason,'unverified_draft':draft},
+                              ensure_ascii=False,separators=(',',':')))
+         for event_id,draft in drafts.items()))
+    db.execute("UPDATE memory_capture_batches SET state='partial',error_code=? WHERE batch_id=?",
+               (reason,batch_id))
+
+
+def review_checkpoint(db,event_id):
+    if not batch_table_exists(db):
+        return None
+    row=db.execute("SELECT c.progress,j.extracted_ids "
+                   "FROM memory_source_draft_checkpoints c JOIN memory_capture_jobs j ON j.id=c.job_id "
+                   "JOIN memory_capture_batch_members m ON m.event_id=j.event_id "
+                   "JOIN memory_capture_batches b USING(batch_id) WHERE j.event_id=? "
+                   "AND b.state='partial'",(event_id,)).fetchone()
+    if row is None:
+        return None
+    payload=json.loads(row[0])
+    if payload.get('kind')!='capture-review-v1':
+        return None
+    return {'status':'partial','reason':payload['reason'],'verified_thought_ids':json.loads(row[1]),
+            'unverified_draft':payload['unverified_draft']}
+
+
 def fence_interrupted(db):
     if batch_table_exists(db):
         db.execute("UPDATE memory_capture_jobs SET status='failed',lease_token=NULL,lease_until=NULL,"
@@ -212,6 +245,9 @@ def run_next(config, store, is_pausing, *, offline_repair=None):
         # exception text in group state or automatic per-message fallback.
         code='batch_'+type(exc).__name__[:70]
     with store.transaction(write=True) as db:
+        existing=db.execute('SELECT state FROM memory_capture_batches WHERE batch_id=?',(batch_id,)).fetchone()
+        if existing and existing[0]=='partial':
+            return True  # the worker already atomically committed the review checkpoint
         db.execute('UPDATE memory_capture_batches SET state=?,error_code=? WHERE batch_id=?',
                    (state,code,batch_id))
         if state=='blocked':

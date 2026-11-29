@@ -54,8 +54,21 @@ class SealedCaptureRepair(TestCase):
         from prototypes.assertion_memory.capture_batch import run_next
         from prototypes.assertion_memory.mcp_server import ServiceConfig
         from prototypes.assertion_memory.tests.test_capture_batch import CaptureBatchTest
-        from prototypes.assertion_memory.turn_source.capture_repair import OfflineCapturePipeline
-        for outcome, wanted in (('accept','completed'),('reject','blocked'),('unknown','blocked')):
+        from prototypes.assertion_memory.turn_source.capture_repair import OfflineCapturePipeline, RepairLimits
+        cases=(('accept','completed',None,2,3),('third-accept','completed',None,3,4),('multi','completed',None,4,5),('drop','completed',None,3,4),
+               ('reject','partial','batch_RepairBudgetExceeded',3,4),
+               ('unknown','blocked','batch_RepairProviderUncertain',0,0),
+               ('stall','partial','batch_RepairBudgetExceeded',3,4),
+               ('budget','partial','batch_RepairBudgetExceeded',1,2),
+               ('ungrounded','partial','batch_RepairUngroundedFeedback',0,1),
+               ('invalid-span','partial','batch_RepairUngroundedFeedback',0,1),
+               ('regression','partial','batch_RepairRegression',1,1),
+               ('forbidden','partial','batch_RepairForbiddenTool',1,1),
+               ('reviewer-forbidden','partial','batch_RepairForbiddenTool',0,1),
+               ('invalid-review','partial','batch_RepairInvalidReviewer',0,1),
+               ('partial','partial','batch_RepairBudgetExceeded',1,2),
+               ('unknown-after-repair','partial','batch_RepairProviderUncertain',1,1))
+        for outcome,wanted,code,repairs,checks in cases:
             with self.subTest(outcome=outcome):
                 fixture=Path(__file__).with_name('capture_app_server_fixture.py').resolve()
                 t=CaptureBatchTest()
@@ -65,22 +78,69 @@ class SealedCaptureRepair(TestCase):
                            'Fictional laboratory uses the backup room on Fridays.')
                     rows=[self_row|{'role':'user','actor_id':'fiction-user','text':text}
                           for self_row,text in zip(t.messages,texts,strict=True)]
-                    t.capture(rows)
+                    receipts=t.capture(rows)['receipts']
                     def no_legacy(*_):
                         raise AssertionError('activated repair may not call the legacy provider')
+                    limits=RepairLimits(per_thought=1) if outcome in ('budget','partial') else RepairLimits()
+                    session=OfflineCapturePipeline(('/usr/bin/python3',str(fixture),
+                                                    'pipeline-'+outcome),limits=limits)
                     with patch.object(ServiceConfig,'components',lambda *_:(no_legacy,None,'fixture')):
-                        self.assertTrue(run_next(t.config,t.store,lambda:False,
-                            offline_repair=OfflineCapturePipeline(('/usr/bin/python3',str(fixture),
-                                                                   'pipeline-'+outcome))))
-                    self.assertEqual(t.status()[0],wanted)
+                        self.assertTrue(run_next(t.config,t.store,lambda:False,offline_repair=session))
+                        self.assertFalse(run_next(t.config,t.store,lambda:False,offline_repair=session))
+                    self.assertEqual(tuple(t.status()),(wanted,code))
                     saved={row.text for row in t.service.thoughts.list_thoughts()}
-                    self.assertEqual(saved,set(texts) if wanted=='completed' else set())
+                    expected=(set(texts) if wanted=='completed' else
+                              ({texts[0]} if outcome in ('partial','unknown-after-repair','regression') else set()))
+                    self.assertEqual(saved,expected)
+                    self.assertEqual(session._rounds,repairs)
+                    if outcome=='third-accept':
+                        self.assertEqual(session._repairs,{('source_1',0):0,('source_2',0):3})
+                    if outcome=='multi':
+                        self.assertEqual(session._repairs,{('source_1',0):2,('source_2',0):2})
+                    if outcome=='drop':
+                        self.assertEqual(session._repairs,{('source_1',0):1,('source_1',1):2,('source_2',0):0})
+                        self.assertEqual(session._slots['source_1'],[('source_1',1)])
+                    if outcome=='stall':
+                        self.assertGreaterEqual(session.duplicate_objections,2)
                     with t.store.transaction() as db:
                         stages=dict(db.execute('SELECT stage,count(*) FROM memory_thought_model_calls GROUP BY stage'))
-                        self.assertEqual(stages.get('Construct thoughts for multiple source messages'),1 if outcome=='unknown' else 2)
-                        self.assertEqual(stages.get('Verify source thought batch',0),0 if outcome=='unknown' else 2)
-                        self.assertEqual(db.execute("SELECT count(*) FROM memory_thought_runs WHERE "
-                            "operation='source_model_batch_repair'").fetchone()[0], int(outcome!='unknown'))
+                        self.assertEqual(stages.get('Verify source thought batch',0),checks)
+                    event_id=receipts[1]['event']['id']
+                    from prototypes.assertion_memory.thought_status import job
+                    details=job(t.service,event_id,None)
+                    if wanted=='partial':
+                        self.assertEqual(details['capture_review']['status'],'partial')
+                        self.assertEqual(details['capture_review']['reason'],code)
+                        self.assertTrue(details['capture_review']['unverified_draft'])
+                        self.assertFalse(details['capture_review']['verified_thought_ids'])
+                        first=job(t.service,receipts[0]['event']['id'],None)
+                        self.assertEqual(bool(first['capture_review']['verified_thought_ids']),bool(expected))
+                        # Re-delivery is idempotent; no native operation can be inferred from it.
+                        repeated=t.capture(rows)['receipts']
+                        self.assertEqual([x['event']['id'] for x in repeated],
+                                         [x['event']['id'] for x in receipts])
+                        self.assertEqual(tuple(t.status()),(wanted,code))
+                        from prototypes.assertion_memory.thought_graph import export_graph
+                        self.assertEqual(len(export_graph(t.service.thoughts)['nodes']),len(expected))
+                        # Existing authorization on the exact job precedes checkpoint lookup.
+                        with self.assertRaisesRegex(ValueError,'unknown job or event'):
+                            job(t.service,event_id,'different-scope')
+                        from prototypes.assertion_memory import database_clear
+                        with t.store.transaction(write=True) as db:
+                            db.execute('SAVEPOINT known_job_removal')
+                            db.execute('DELETE FROM memory_capture_jobs WHERE id=?',(event_id,))
+                            self.assertIsNone(db.execute('SELECT job_id FROM memory_source_draft_checkpoints '
+                                                        'WHERE job_id=?',(event_id,)).fetchone())
+                            db.execute('ROLLBACK TO known_job_removal')
+                            db.execute('RELEASE known_job_removal')
+                            revision=database_clear.request_revision(db,stage='test')
+                            database_clear.clear(db,stage='test',expected_revision=revision)
+                            self.assertEqual(db.execute('SELECT count(*) FROM memory_source_draft_checkpoints')
+                                               .fetchone()[0],0)
+
+                    else:
+                        self.assertNotIn('capture_review',details)
+
                 finally:
                     t.doCleanups()
 
