@@ -1,0 +1,38 @@
+name: Assertion Base first-image systemd rehearsal
+on:
+  pull_request:
+    paths:
+      - .github/workflows/assertion-fresh-base-image-pr.yml
+      - tools/assertion-memory-release/bootstrap/fresh-base-image/**
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fresh-base-image:
+    if: github.repository == 'Bonzar/craft' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Download the retained official Base ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/fresh-base.XXXXXXXX")"
+          printf 'FRESH_BASE_WORK=%s\n' "$work" >> "$GITHUB_ENV"
+          gh api repos/Bonzar/craft/actions/artifacts/15292576089/zip > "$work/base.zip"
+      - name: Verify actual first-image startup and empty inverse
+        run: |
+          set -euo pipefail
+          trap 'rm -rf -- "$FRESH_BASE_WORK"' EXIT
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-venv
+          mkdir "$FRESH_BASE_WORK/wheelhouse"
+          cp tools/assertion-memory-release/bootstrap/portable-review-wheels.lock "$FRESH_BASE_WORK/locked.txt"
+          python3 -m pip download --require-hashes --only-binary=:all: --no-deps \
+            -r "$FRESH_BASE_WORK/locked.txt" --dest "$FRESH_BASE_WORK/wheelhouse"
+          PYTHONPATH=tools/assertion-memory-release python3 -B \
+            tools/assertion-memory-release/bootstrap/fresh-base-image/smoke_bootstrap_systemd.py "$FRESH_BASE_WORK"

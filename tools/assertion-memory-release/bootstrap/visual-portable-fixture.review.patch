@@ -1,0 +1,101 @@
+--- a/tools/assertion-memory-visual/asset-origin.py
++++ b/tools/assertion-memory-visual/asset-origin.py
+@@ -456,8 +456,9 @@
+     return ' ' + origin
+ 
+ 
+-def make_server(root, token, port=8829, *, environment='test', queue_origin=None, queue_token=None, runtime_health=None, standalone=None, pause=None, clock=time.time, owner_live_origin=None):
+-    if environment not in ('test', 'prod') or not HEX.fullmatch(token):
++def make_server(root, token, port=8829, *, environment='test', queue_origin=None, queue_token=None, runtime_health=None, standalone=None, pause=None, clock=time.time, owner_live_origin=None, portable_static=False):
++    if (environment not in ('test', 'prod') or (portable_static and token is not None)
++            or (not portable_static and (not isinstance(token,str) or not HEX.fullmatch(token)))):
+         raise ValueError('invalid dedicated TEST token')
+     live_csp=owner_live_csp_origin(environment,standalone,owner_live_origin)
+ 
+@@ -904,8 +905,38 @@
+             finally:
+                 conn.close()
+ 
++        def portable_static(self, path):
++            if self.command not in ('GET', 'HEAD') or self.headers.get_all('Transfer-Encoding') or self.headers.get_all('Content-Length'):
++                return self.respond(405)
++            match=re.fullmatch(r'/visual/([a-f0-9]{64})/(.*)',path)
++            entry=path in ('/visual','/visual/')
++            if not (entry or match or path=='/healthz'):
++                return self.respond(404)
++            try:
++                release=current_release(root)
++                if match and match[1]!=release:
++                    return self.respond(404)
++                name=match[2] if match else 'index.html'
++                directory,files=manifest(root,release)
++                if not ITEM.fullmatch(name) or name not in files:
++                    return self.respond(404)
++                data=read_small(directory/name,LIMIT)
++                if digest(data)!=files[name] or release!=current_release(root):
++                    return self.respond(503)
++                if path=='/healthz':
++                    return self.respond(200,b'ok\n','text/plain')
++                if entry:
++                    data=standalone_entry_html(data,release,files)
++                safe={'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
++                      'Referrer-Policy':'no-referrer','X-Frame-Options':'DENY'}
++                return self.respond(200,data,MIME[Path(name).suffix],headers=safe)
++            except (ValueError,OSError,UnicodeError):
++                return self.respond(503)
++
+         def dispatch(self):
+             raw = self.requestline.split()
++            if portable_static:
++                return self.portable_static(raw[1]) if len(raw)==3 else self.respond(400)
+             if standalone is not None and len(raw)==3 and self.headers.get_all('Host',[])==[public_host]:
+                 return self.standalone(raw[1])
+             if self.headers.get_all(STANDALONE_AUTH,[]) or self.headers.get_all(PAUSE_OWNER_AUTH,[]):
+@@ -1019,15 +1050,43 @@
+     return BoundedServer(('127.0.0.1', port), Handler)
+ 
+ 
++def process_settings(argv, env):
++    """One launcher shape; positional arguments remain for installed releases."""
++    stage, port = env.get('MEMORY_VISUAL_STAGE'), env.get('MEMORY_VISUAL_PORT')
++    if argv:
++        if len(argv) != 2 or any(value is not None and value != arg
++                                 for value, arg in zip((stage, port), argv)):
++            raise SystemExit('conflicting isolated service settings')
++        stage, port = argv
++    if (stage not in ('test', 'prod') or not isinstance(port, str)
++            or not re.fullmatch(r'[1-9][0-9]{0,4}', port) or int(port) > 65535):
++        raise SystemExit('invalid isolated service settings')
++    return stage, port
++
++
+ if __name__ == '__main__':
+     import sys
+-    mode, port = sys.argv[1:]
+-    if mode not in ('test','prod') or not re.fullmatch(r'[1-9][0-9]{0,4}',port) or int(port)>65535:
+-        raise SystemExit('invalid isolated service settings')
++    mode, port = process_settings(sys.argv[1:], os.environ)
++    selected_root=os.environ.get('MEMORY_VISUAL_STATE_ROOT')
++    if selected_root is not None:
++        root=Path(selected_root)
++        if (not root.is_absolute() or not root.is_dir() or root.resolve(strict=True)!=root
++                or root.stat().st_uid!=os.geteuid() or root.stat().st_mode&0o022):
++            raise SystemExit('invalid portable Visual state root')
++        # Visual serves only static assets here. Route browser /api/v1 directly
++        # to Base in the generic same-origin ingress, never through this port.
++        with make_server(root, None, int(port), environment=mode, portable_static=True) as server:
++            server.serve_forever()
++        raise SystemExit
+     credential = Path(os.environ['CREDENTIALS_DIRECTORY']) / 'asset-token'
+     secret = read_small(credential, 66).decode('ascii').strip()
+     site_origin=os.environ.get('MEMORY_VISUAL_STANDALONE_ORIGIN')
+-    queue_origin=os.environ.get('MEMORY_VISUAL_BASE_ORIGIN') if site_origin else os.environ.get('MEMORY_VISUAL_'+mode.upper()+'_BASE_ORIGIN')
++    queue_origin=os.environ.get('MEMORY_VISUAL_BASE_ORIGIN')
++    if not site_origin:
++        legacy_origin=os.environ.get('MEMORY_VISUAL_'+mode.upper()+'_BASE_ORIGIN')
++        if legacy_origin and queue_origin and legacy_origin != queue_origin:
++            raise SystemExit('conflicting Visual Base destinations')
++        queue_origin=queue_origin or legacy_origin
+     standalone=(site_origin,read_small(credential.with_name('standalone-ingress-token'),66).decode('ascii').strip(),
+                 os.environ['MEMORY_VISUAL_GRAPH_ORIGIN'],
+                 read_small(credential.with_name('standalone-graph-token'),66).decode('ascii').strip()) if site_origin else None
