@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-loader=SourceFileLoader('publish_cloud_dist_diagnostics',str(Path(__file__).with_name('publish-cloud-dist')))
+loader=SourceFileLoader('publish_cloud_dist_diagnostics',str(Path(__file__).resolve().parents[1]/'tools'/'publish-cloud-dist'))
 module=module_from_spec(spec_from_loader(loader.name,loader))
 loader.exec_module(module)
 
