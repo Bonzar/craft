@@ -1,31 +1,21 @@
-# Monium Logs credential boot binding (opt-in)
-Do not install this unit or selectors as part of Base activation. The archive is
-source only. A separate authorized Collector operator verifies the signed release,
-copies the loader to /usr/local/lib/assertion-monium and the .service.opt-in file
-to /etc/systemd/system/assertion-monium-logs-lockbox.service. There is no [Install]
-and nothing touches the existing Traces template or current selectors.
+# Monium Logs Collector credentials (opt-in; no deployment by archive)
+The ordinary signed Base archive delivers configuration source only. The existing
+Collector root operator owns configuration deployment; Base deploy rights cannot
+authorize it. Existing per-instance Traces unit and EnvFile stay unchanged.
 
-Before switching either lane, configure both exact Lockbox versions in root-owned
-/etc/assertion-monium/logs-lockbox-v1.json with schema monium-logs-lockbox/v1 and
-versions.test and versions.prod. The existing project-specific secret IDs are pinned
-in code. Verify the official yc executable at /usr/local/bin/yc and root-controlled
-profiles assertion-monium-logs-test and assertion-monium-logs-prod. Each must already
-authenticate as its distinct scoped principal with lockbox.payloadViewer on its one
-secret (plus documented custom KMS access, if applicable); do not use broad admin
-or an implicit ambient profile. Profile identity, binary and ACL are not established
-by installing this package. No tokens or payload values in Git or logs.
+With prior approval and an authenticated audit-safe ingress, use native host
+systemd-creds to stage one credential per instance. Encrypt a small YAML overlay
+for otlphttp/monium_logs.headers.Authorization (the complete Application-Key
+header string), named monium-logs-test.yaml or monium-logs-prod.yaml respectively.
+Neither value nor ciphertext belongs in the release. Use exact per-lane Lockbox
+version pins and store each ciphertext at the renderer's private path. Restore
+confirmed defaults rather than guessing if either private upload is unavailable.
+Never use printable stdin, env, process arguments, debug, or logs for the key.
 
-The separately approved per-instance Logs drop-in starts with
-[Unit] Requires=assertion-monium-logs-lockbox.service and
-After=assertion-monium-logs-lockbox.service. Under [Service] set a mandatory
-EnvironmentFile to /run/assertion-monium-lockbox/<lane>/<pinned-version>.env,
-and append only the same-lane Logs overlays to the existing Traces config args.
-systemd reads the root-only 0600 files; the Collector UID has no Lockbox access.
-The oneshot has no RemainAfterExit, so a new boot or isolated subsequent start
-can stage both versions again without persistent payload; staging is idempotent.
-If the loader or either identity is unavailable, the opted-in service start
-fails closed. Restore both exact Traces-only selectors if paired rollout fails.
-
-Pre-stage and validate both lanes, verify synthetic delivery in TEST then move
-immediately to PROD, restore TEST on PROD failure. Source delivery does not
-turn on app Logs sender or collect real data. No new resident daemon.
+render_dropins.py renders both per-instance opt-in additions from the verified
+release digest and two distinct credential versions. Collector receives the
+decrypted YAML by systemd's %d path and has no provider/Lockbox rights; no loader,
+extra unit, app credential env var, or intermediary plaintext file required.
+Before enabling delivery, ensure the current process/config and independent
+readback for both projects; TEST then immediately PROD, revert both if either
+does not become healthy. Actual binary/systemd validation is not a build claim.

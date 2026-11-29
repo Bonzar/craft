@@ -12,6 +12,9 @@ class ConfigProof(unittest.TestCase):
             self.assertNotIn(pins[other],result)
             self.assertNotIn(PROJECTS[other],result)
             self.assertNotIn("EnvironmentFile=",result)
+            self.assertIn(f"--config=%d/monium-logs-{lane}.yaml", result)
+            self.assertNotIn("credential_exec.py",result)
+            self.assertNotIn("MONIUM_LOGS_APPLICATION_KEY",result)
 
     def test_reject_unpaired_and_injected_pins(self):
         for p in ({"test":"a"*20},{"test":"a"*20,"prod":"a"*20},{"test":"../x","prod":"b"*20}):
