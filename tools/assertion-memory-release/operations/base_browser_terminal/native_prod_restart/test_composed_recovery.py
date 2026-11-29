@@ -48,7 +48,7 @@ if __name__ == '__main__':
         self.assertEqual(env['receive_start'](),'original first commissioning')
 
     def test_hook_uses_existing_credentials_both_branches(self):
-        original=['\n']*320
+        original=['\n']*334
         original[153]='class Smoke:\n'
         original[154]='    def run(self, token, graph_password):\n'
         original[164]='        self.audit.append(("private", token))\n'
@@ -56,13 +56,16 @@ if __name__ == '__main__':
         original[308]='def check_live(policy, release, uid):\n'
         original[309]='    ss = []\n'
         original[310]='    pids = []\n'
-        original[311]="    for i,role in enumerate(('mcp','graph')):\n"
-        original[312]='        pids.append(730+i)\n'
-        original[313]='    need(pids[0]!=pids[1])\n'
-        original[314]='    return tuple(pids)\n'
-        original[316]='if __name__ == "__main__":\n'
-        original[317]='    pass\n'
+        original[315]="    for i,role in enumerate(('mcp','graph')):\n"
+        original[316]='        pids.append(730+i)\n'
+        original[329]="    need(pids[0]!=pids[1], 'fixture legacy PID error')\n"
+        original[330]='    return tuple(pids)\n'
+        original[331]='if __name__ == "__main__":\n'
+        original[332]='    pass\n'
         original=''.join(original).encode()
+        bad=original.replace(b", 'fixture legacy PID error'",b"")
+        with self.assertRaisesRegex(ValueError,'legacy owner listener proof'):
+            _transform_hook(bad,sha256(bad).hexdigest())
         result=_append_before_main(_transform_hook(original,sha256(original).hexdigest()),
                                    Path('exact_hook_adapter.py').read_bytes())
         env={'__name__':'test_read_only'}
