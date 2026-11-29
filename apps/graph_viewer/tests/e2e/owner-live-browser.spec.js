@@ -215,6 +215,9 @@ test('authenticated warm cache then exact graph delta on one SSE, with no camera
   requests.length=0;
   await page.reload();
   await page.waitForFunction(()=>typeof window.__fixtureRelease==='function',null,{timeout:10000});
+  // The in-page fetch gate may be armed before Playwright delivers the
+  // out-of-process Chromium request notification. Wait for that observation.
+  await expect.poll(()=>eventReq().length,{timeout:5000}).toBeGreaterThan(0);
   const resumeAttempt=eventReq();
   if(packed&&resumeAttempt[0]?.after!==true){
     console.info('Packed warm checkpoint diagnostic '+JSON.stringify(await page.evaluate(()=>window.__fixtureCache)));
