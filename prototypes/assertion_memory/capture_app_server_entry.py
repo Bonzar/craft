@@ -1,0 +1,55 @@
+"""Operator-only assembly for the optional deferred App Server capture lane."""
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+def configured_capture_cycle(config):
+    """Preflight the pinned factory before accepting or claiming deferred captures."""
+    if config.capture_app_server_session is None:
+        return None
+    from .frozen_craft_runner import serve_cycle
+
+    def required(name):
+        value = os.environ.get(name)
+        if not value:
+            raise ValueError(f'App Server capture requires {name}')
+        return value
+
+    def path(name):
+        value = Path(required(name))
+        if not value.is_absolute() or value.resolve(strict=True) != value:
+            raise ValueError(f'App Server capture requires a canonical absolute {name}')
+        return value
+
+    binary = path('ASSERTION_CAPTURE_APP_SERVER_BIN')
+    catalog = path('ASSERTION_CAPTURE_APP_SERVER_CATALOG')
+    home = path('CODEX_HOME')
+    if not home.is_dir() or not os.access(binary, os.X_OK):
+        raise ValueError('App Server capture requires an executable binary and existing profile')
+    trust = (required('ASSERTION_CAPTURE_APP_SERVER_HOOK_KEY'),
+             required('ASSERTION_CAPTURE_APP_SERVER_HOOK_HASH'))
+
+    def assemble(work):
+        return serve_cycle(binary, home, work, {
+            'operations': [], 'turn_ids': {}, 'tool_results': [],
+        }, stock_catalog=catalog, hook_trust=trust)
+
+    def factory(_context_id):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def opened():
+            with TemporaryDirectory(prefix='base-frozen-capture-') as work:
+                with assemble(Path(work)) as cycle:
+                    yield cycle
+        return opened()
+
+    from .model import ModelError
+    try:
+        with TemporaryDirectory(prefix='base-frozen-preflight-') as work:
+            with assemble(Path(work))._open_generator():
+                pass
+    except ModelError as error:
+        raise ValueError('App Server capture preflight failed') from error
+    return factory
