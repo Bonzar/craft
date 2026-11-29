@@ -148,8 +148,43 @@ async def _error_response(status,code,scope,receive,send):
 
 def create_http_app(config: ServiceConfig, token: str, public_host: str, *, port=8793, background=True,
                     additional_hosts=(), neutral_factory=None, queue_rest_factory=None, queue_pause_factory=None,
-                    browser_lifespan=None):
+                    browser_lifespan=None, capture_query_jobs=None, capture_query_session=None,
+                    capture_query_cycle=None):
     from mcp.server.transport_security import TransportSecuritySettings
+    if capture_query_cycle is not None and (
+            capture_query_session is None or not callable(capture_query_cycle)):
+        raise ValueError('Frozen capture query cycle requires an explicitly admitted capture session')
+    if capture_query_session is not None and capture_query_cycle is None:
+        raise ValueError('Capture query opt-in requires an admitted frozen cycle factory')
+    process_session = os.environ.get('ASSERTION_MEMORY_LOCAL_CAPTURE_QUERY_SESSION')
+    if process_session is not None:
+        if (capture_query_session is not None or capture_query_jobs is not None or background
+                or config.processing_session_ids != (process_session,)
+                or not re.fullmatch(r'(?:127\.0\.0\.1|localhost):[0-9]+', public_host)):
+            raise ValueError('Local capture query opt-in requires one matching loopback cohort')
+        # The normal drain owns the query worker after the short HTTP intake returns.
+    if capture_query_session is not None:
+        if capture_query_jobs is not None or config.provider == 'none':
+            raise ValueError('Capture query session requires the configured model and query worker')
+        from functools import partial
+        from .mcp_server import _query_with_connection
+        from .query_jobs import QueryJobs, formulate_capture_questions
+        from .thought_processing_selection import normalize_session_ids
+        session, = normalize_session_ids((capture_query_session,))
+
+        def formulate(prompt):
+            with MemoryStore(config.db) as model_store:
+                model, _, _ = config.components(model_store)
+                return formulate_capture_questions(model, prompt)
+
+        capture_query_jobs = QueryJobs(config.db, partial(_query_with_connection, config, capture_bound=True,
+                                                        capture_query_cycle=capture_query_cycle),
+                                       lambda **_: None, capture_session_id=session,
+                                       capture_question=formulate, capture_multiple=True)
+    if capture_query_jobs is not None and (
+            Path(capture_query_jobs.db).resolve() != Path(config.db).resolve()
+            or capture_query_jobs.capture_session_id is None or not callable(capture_query_jobs.capture_question)):
+        raise ValueError('Capture query handoff requires an admitted session on this database')
     if browser_lifespan is not None and not callable(browser_lifespan):
         raise ValueError('Invalid browser-only lifespan')
     if (not isinstance(token, str) or len(token) < MIN_TOKEN_LENGTH
@@ -171,7 +206,8 @@ def create_http_app(config: ServiceConfig, token: str, public_host: str, *, port
     try:
         service = config.service(store) if neutral_factory is not None else None
         server = create_server(config, background=background, store=store, start_on_session=False,
-                               service=service)
+                               service=service, capture_query_jobs=capture_query_jobs,
+                               deferred_capture_query_session=process_session)
         neutral = (neutral_factory(config, store, service, background)
                    if neutral_factory is not None else None)
         if config.auto_process_fresh_mac and (neutral is None or '/memory-api-prod' not in neutral[0]):
@@ -212,6 +248,8 @@ def create_http_app(config: ServiceConfig, token: str, public_host: str, *, port
                 if background:
                     WorkerLauncher(config).start()
                 await stack.enter_async_context(inner.router.lifespan_context(inner))
+                if capture_query_jobs is not None:
+                    await stack.enter_async_context(capture_query_jobs.lifespan())
                 if background:
                     from .processing_control import restart_on_resume
                     await stack.enter_async_context(restart_on_resume(config.db,WorkerLauncher(config).start))

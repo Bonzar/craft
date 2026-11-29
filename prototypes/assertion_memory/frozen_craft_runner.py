@@ -1,0 +1,471 @@
+"""Opt-in disposable Base smoke with an unmodified Codex app-server.
+
+Use an independently admitted, clean and already authorized CODEX_HOME. This
+runner never enrolls, reads credentials, copies credentials or changes config.
+"""
+import argparse
+from contextlib import contextmanager
+import hashlib
+from io import BufferedReader
+import json
+import os
+import re
+import shlex
+from pathlib import Path
+import subprocess
+import tempfile
+from threading import Thread
+import tomllib
+import time
+
+from . import query_timing as timing
+from .frozen_application_cycle import FrozenApplicationCycle, frozen_capture_tool
+from .frozen_single_source import FrozenSingleSource
+from .model import ModelError
+from .queue import CaptureQueue
+from .storage import MemoryStore
+from .thought_engine import ThoughtEngine
+from .thought_store import ThoughtStore
+from .thought_worker import ThoughtWorker
+from .turn_source.capture_repair import Session
+from .turn_source.transport import StdioTransport
+
+PROFILE = {'features': {'shell_tool':False, 'hooks':False, 'plugins':False, 'apps':False}}
+OPTS = {
+    'web_search':'"disabled"', 'project_doc_max_bytes':'0',
+    'check_for_update_on_startup':'false','skills.include_instructions':'false',
+    **{f'features.{key}':'false' for key in (
+        'shell_tool','hooks','plugins','apps','unified_exec','multi_agent','multi_agent_v2',
+        'view_image','goals','image_generation','default_mode_request_user_input','remote_plugin',
+        'skill_search','skill_mcp_dependency_install')},
+}
+SCHEMA = dict(type='object', additionalProperties=True)
+CONSTRUCT_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'thoughts': {'type': 'array', 'items': {
+            'type': 'object',
+            'properties': {
+                'text': {'type': 'string'},
+                'question': {'type': ['string', 'null']},
+                'support_fragments': {'type': 'array', 'items': {'type': 'integer'}},
+            },
+            'required': ['text', 'question', 'support_fragments'],
+            'additionalProperties': False,
+        }},
+        'needs_detail': {'type': 'null'},
+    },
+    'required': ['thoughts', 'needs_detail'],
+    'additionalProperties': False,
+}
+
+VERIFY_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'accepted': {'type': 'array', 'items': {'type': 'integer'}},
+        'objections': {'type': 'array', 'items': {
+            'type': 'object',
+            'properties': {
+                'slot': {'type': 'integer'},
+                'option': {'type': 'integer'},
+                'reason': {'type': 'string', 'enum': [
+                    'unsupported_claim', 'missing_meaning', 'scope_mismatch',
+                ]},
+            },
+            'required': ['slot', 'option', 'reason'],
+            'additionalProperties': False,
+        }},
+    },
+    'required': ['accepted', 'objections'],
+    'additionalProperties': False,
+}
+# A strict root object cannot use anyOf or omit properties. Represent
+# absent existing fields with null on the wire; keep domain shapes intact.
+RESEARCH_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'reuse_id': {'type': ['string', 'null']},
+        'target_id': {'type': ['string', 'null']},
+        'thoughts': {**CONSTRUCT_SCHEMA['properties']['thoughts'], 'type': ['array', 'null']},
+        'needs_detail': CONSTRUCT_SCHEMA['properties']['needs_detail'],
+    },
+    'required': ['reuse_id', 'target_id', 'thoughts', 'needs_detail'],
+    'additionalProperties': False,
+}
+OUTPUT_SCHEMAS = {
+    'construct': CONSTRUCT_SCHEMA, 'verify': VERIFY_SCHEMA, 'research': RESEARCH_SCHEMA,
+    'verify_target': {
+        'type': 'object', 'properties': {'verdict': {
+            'type': 'string', 'enum': ['same', 'different', 'ambiguous'],
+        }},
+        'required': ['verdict'], 'additionalProperties': False,
+    },
+}
+
+
+def research_decision(response):
+    if (type(response) is not dict or set(response) != set(RESEARCH_SCHEMA['required'])
+            or response['needs_detail'] is not None):
+        raise ModelError('invalid structured research response')
+    reuse, target, thoughts = response['reuse_id'], response['target_id'], response['thoughts']
+    if isinstance(reuse, str) and target is None and thoughts is None:
+        return {'reuse_id': reuse}
+    if reuse is None and type(thoughts) is list and (target is None or isinstance(target, str)):
+        draft = {'thoughts': thoughts, 'needs_detail': None}
+        if target is not None:
+            draft['target_id'] = target
+        return draft
+    raise ModelError('invalid structured research decision')
+
+
+
+def repair_schema(objections):
+    # The existing repair response maps each rejected slot to a construct envelope.
+    slots = [str(item['slot']) for item in objections]
+    return {'type': 'object', 'properties': dict.fromkeys(slots, CONSTRUCT_SCHEMA),
+            'required': slots, 'additionalProperties': False}
+
+STOCK_CATALOG_SHA256 = 'd50b6749506d97e5f334dbabcb666eb1689f423cf3e88cfabdcf3c536b873068'
+QUALIFIED_BINARY_SHA256 = 'b8c20a7af7f4608bd02dea61981fa42de10e49101ae19bfa9bff1ed6bc400ec0'
+
+
+def verify_profile(home):
+    path = home / 'config.toml'
+    if not path.is_symlink() and (not path.exists() or tomllib.loads(path.read_text()) in ({}, PROFILE)):
+        return
+    raise ModelError('smoke requires an independently approved clean profile; existing configuration was not modified')
+
+
+class NativeSession:
+    def __init__(self, wire, thread, stats, role):
+        self.wire, self.thread, self.stats, self.role = wire, thread, stats, role
+
+    def turn(self, request, *, tools, dispatch):
+        original = self.wire._notification
+        def notification(message):
+            if 'id' not in message:
+                return original(message)
+            if message.get('method') != 'item/tool/call':
+                # No authorization, human input or builtin callbacks available.
+                return original(message)
+            params = message['params']
+            if params.get('threadId') != self.thread or params.get('namespace') is not None:
+                raise ModelError('dynamic request escaped the admitted scope')
+            result = dispatch({'jsonrpc':'2.0','id':message['id'],'method':'tools/call',
+                               'params':{'name':params.get('tool'),'arguments':params.get('arguments')}})
+            success = self.role == 'generator' and 'result' in result
+            self.stats['tool_results'].append(success)
+            self.wire._send({'jsonrpc':'2.0','id':message['id'],'result':{
+                'success':success,'contentItems':[{'type':'inputText','text':
+                    result['result']['content'][0]['text'] if success else 'Tool not available'}]}})
+            return None
+        self.wire._notification = notification
+        error_counts = {}
+        try:
+            session = Session(self.wire, None, ())
+            session.process = self.wire.process
+            session.thread_id = self.thread
+            session.turn_ids = self.stats['turn_ids'][self.thread]
+            self.stats['operations'].append((self.role,request['operation']))
+            try:
+                operation = request['operation']
+                schema = (repair_schema(request['objections']) if operation == 'repair'
+                          else OUTPUT_SCHEMAS.get(operation, SCHEMA))
+                raw = session.turn(request, schema, error_counts=error_counts,
+                                   transport_observation=self.stats)
+            except Exception as error:
+                known = {'provider outcome uncertain': 'provider_outcome_uncertain',
+                         'provider completion turn identity mismatch': 'completion_turn_mismatch',
+                         'provider turn failed': 'provider_turn_failed',
+                         'provider turn interrupted': 'provider_turn_interrupted',
+                         'provider completion status unexpected': 'completion_status_unexpected',
+                         'unsettled single final result': 'unsettled_final',
+                         'provider completion missing': 'completion_missing',
+                         'persistent process lost': 'process_lost',
+                         'Turn deadline expired': 'transport_deadline',
+                         'App-server exited before replying': 'transport_eof',
+                         'App-server rejected request or replied out of order': 'rpc_rejected_or_out_of_order'}
+                reason = known.get(str(error), 'unclassified')
+                self.stats.setdefault('failures', []).append(
+                    (self.role, request['operation'], 'native_turn', type(error).__name__, reason,
+                     getattr(error, 'provider_category', None)))
+                raise
+            try:
+                if request['operation'] == 'verify':
+                    with timing.span('capture_verify_json'):
+                        return json.loads(raw)
+                response = json.loads(raw)
+                return research_decision(response) if operation == 'research' else response
+            except ValueError as error:
+                self.stats.setdefault('failures', []).append(
+                    (self.role, request['operation'], 'json_decode', type(error).__name__, 'invalid_json'))
+                raise
+        finally:
+            self.wire._notification = original
+            if error_counts:
+                self.stats.setdefault('turn_error_counts', []).extend(
+                    {'event': event, 'category': category, 'httpStatusCode': code,
+                     'willRetry': retry, 'count': count,
+                     **({'detailClass': detail} if detail is not None else {})}
+                    for (event, category, code, retry, detail), count in error_counts.items())
+
+
+def stock_sol_options(catalog):
+    """Use the exact bundled catalog and the tested stock 6.2 launch options."""
+    catalog = Path(catalog).resolve(strict=True)
+    if hashlib.sha256(catalog.read_bytes()).hexdigest() != STOCK_CATALOG_SHA256:
+        raise ModelError('stock 6.2 launch requires the exact bundled catalog')
+    options = {key: value for key, value in OPTS.items() if key != 'features.multi_agent_v2'}
+    options.update({key: json.dumps(value) for key, value in {
+        'model_catalog_json': str(catalog), 'model': 'gpt-6.2-sol', 'model_provider': 'openai',
+        'agents.enabled': False, 'features.multi_agent_v2.enabled': False,
+        'features.multi_agent_v2.disable_native_tools': True,
+        'tools.experimental_request_user_input.enabled': False,
+        'analytics.enabled': False, 'otel.exporter': 'none',
+        'otel.trace_exporter': 'none', 'otel.metrics_exporter': 'none',
+    }.items()})
+    disabled = ('shell_tool', 'plugins', 'apps', 'unified_exec', 'multi_agent',
+                'default_mode_request_user_input', 'send_message_to_user_async',
+                'sleep_tool', 'current_time_reminder', 'code_mode')
+    return options, disabled
+
+
+FROZEN_HOOK_SHA256 = '87495867c87f49cfebf2ff4c7b486383fba4e5f3ed024f8d34f2598dafcbb5f8'
+
+
+def frozen_hook_options(trust):
+    """SessionFlags trust is exact and never persisted to CODEX_HOME."""
+    program = Path(__file__).with_name('frozen_hook.py').resolve(strict=True)
+    if hashlib.sha256(program.read_bytes()).hexdigest() != FROZEN_HOOK_SHA256:
+        raise ModelError('unexpected frozen hook program')
+    key, digest = trust
+    if not isinstance(key, str) or not key or not isinstance(digest, str) or not re.fullmatch(
+            r'sha256:[0-9a-f]{64}', digest):
+        raise ModelError('expected an independently admitted hook key and hash')
+    command = f'python3 {shlex.quote(str(program))}'
+    table = ('{ PreToolUse = [{ matcher = "frozen_capture", hooks = [{ type = "command", command = '
+             + json.dumps(command) + ', timeout = 1 }] }], state = { ' + json.dumps(key)
+             + ' = { trusted_hash = ' + json.dumps(digest) + ' } } }')
+    return command, table
+
+
+def confirm_frozen_hook(wire, thread, command, trust):
+    listed = wire.call('hooks/list', {'threadId': thread})
+    entries = [entry for group in listed['data'] for entry in group['hooks'] if entry['enabled']]
+    if len(entries) != 1:
+        raise ModelError('expected exactly one enabled frozen hook')
+    entry = entries[0]
+    if (entry['eventName'], entry['matcher'], entry['command'], entry['key'],
+            entry['currentHash'], entry['trustStatus']) != (
+            'preToolUse', 'frozen_capture', command, *trust, 'trusted'):
+        raise ModelError('frozen capture hook is not admitted for this session')
+
+
+TRACE_TARGET = 'codex_otel.trace_safe'
+TRACE_LINE_LIMIT = 16384
+TRACE_COUNT_LIMIT = 65535
+
+
+def collect_transport_trace(stream, counts):
+    with stream:
+        _collect_transport_trace(stream, counts)
+
+
+def _collect_transport_trace(stream, counts):
+    """Read only the child stderr pipe. Retain fixed keys and bounded counts."""
+    while line := stream.readline(TRACE_LINE_LIMIT + 1):
+        if len(line) > TRACE_LINE_LIMIT:
+            # Never interpret a suffix of a discarded record as a new frame.
+            while line and not line.endswith(b'\n'):
+                line = stream.readline(TRACE_LINE_LIMIT + 1)
+            continue
+        try:
+            frame = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if (type(frame) is not dict or frame.get('target') != TRACE_TARGET
+                or frame.get('level') != 'INFO' or type(frame.get('fields')) is not dict):
+            continue
+        fields = frame['fields']
+        event = fields.get('event.name')
+        if event == 'codex.websocket_connect':
+            stage, transport = 'connect', 'ws'
+        elif event == 'codex.websocket_request':
+            stage, transport = 'request', 'ws'
+        elif event == 'codex.api_request' and fields.get('endpoint') == '/responses':
+            stage, transport = 'request', 'http'
+        elif (event == 'codex.startup_phase'
+              and fields.get('startup.phase') == 'startup_prewarm_total'):
+            stage, transport = 'prewarm', 'unknown'
+        else:
+            continue
+        status = fields.get('http.response.status_code')
+        if stage == 'prewarm':
+            outcome = fields.get('startup.status')
+            kind, value = ('startup', outcome if outcome in ('ready', 'failed') else 'unknown')
+        elif (stage, transport) == ('request', 'ws'):
+            # The pinned event describes the local WebSocket send, not its reply.
+            outcome = fields.get('success')
+            kind, value = 'ws_send', {'true': 'sent', 'false': 'failed'}.get(
+                outcome if type(outcome) is str else '', 'unknown')
+        elif type(status) is int and 100 <= status <= 599:
+            kind, value = 'http_status', status
+        else:
+            kind, value = 'unknown', None
+        key = (stage, transport, kind, value)
+        counts[key] = min(counts.get(key, 0) + 1, TRACE_COUNT_LIMIT)
+
+
+def serve_cycle(binary, home, cwd, stats, *, stock_catalog=None, hook_trust=None):
+    transport_trace = os.environ.get('CRAFT_STOCK_TRANSPORT_TRACE') == '1'
+    options, disabled = ((OPTS, ()) if stock_catalog is None else stock_sol_options(stock_catalog))
+
+    if hook_trust is not None and stock_catalog is None:
+        raise ModelError('process-local hook requires the pinned stock catalog')
+    hook = frozen_hook_options(hook_trust) if hook_trust is not None else None
+    if transport_trace and stock_catalog is None:
+        raise ModelError('transport trace requires the pinned stock catalog')
+    if hook is not None or transport_trace:
+        with Path(binary).open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != QUALIFIED_BINARY_SHA256:
+                raise ModelError('stock diagnostics or hook require the qualified binary')
+
+    @contextmanager
+    def open_session(role):
+        if hook is None:
+            with launch_session(role, cwd) as session:
+                yield session
+            return
+        with tempfile.TemporaryDirectory(prefix='frozen-thread-', dir=cwd) as scratch:
+            with launch_session(role, Path(scratch)) as session:
+                yield session
+
+    @contextmanager
+    def launch_session(role, cwd):
+        verify_profile(home)
+        settings = options
+        if hook is not None and role == 'generator':
+            settings = {**options, 'features.hooks': 'true', 'hooks': hook[1]}
+        command=[str(binary),'app-server','--strict-config','--listen','stdio://']
+        for key,value in settings.items():
+            command+=['-c',f'{key}={value}']
+        for flag in disabled:
+            command += ['--disable', flag]
+        wire=StdioTransport(command,allow_spawn=True)
+        wire.deadline=time.monotonic()+300
+        # Keep the managed TLS trust and proxy routing as a set. Do not
+        # inherit ambient provider, credential, exec or plugin overrides.
+        network_keys = ('SSL_CERT_FILE', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+                        'http_proxy', 'https_proxy', 'no_proxy')
+        network_env = {key: os.environ[key] for key in network_keys if key in os.environ}
+        trace_env = {'LOG_FORMAT': 'json', 'RUST_LOG': f'off,{TRACE_TARGET}=info'} if transport_trace else {}
+        wire.process=subprocess.Popen(command,cwd=cwd,
+            env={**network_env, **trace_env, 'CODEX_HOME':str(home),'HOME':str(cwd),
+                 'PATH':'/usr/local/bin:/usr/bin:/bin','LANG':'C.UTF-8'},
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE if transport_trace else subprocess.DEVNULL,
+            start_new_session=True,bufsize=0)
+        trace_thread = None
+        trace_counts = {}
+        if transport_trace:
+            trace_thread = Thread(target=collect_transport_trace,
+                                  args=(BufferedReader(wire.process.stderr), trace_counts), daemon=True)
+            trace_thread.start()
+        try:
+            os.set_blocking(wire.process.stdout.fileno(),False)
+            os.set_blocking(wire.process.stdin.fileno(),False)
+            wire.call('initialize',{'clientInfo':{'name':'base-frozen-smoke','version':'1'},
+                 'capabilities':{'experimentalApi':True}})
+            wire.notify('initialized',{})
+            params={'ephemeral':True,'sandbox':'read-only','approvalPolicy':'never',
+                    'environments':[],'cwd':str(cwd)}
+            if role=='generator':
+                params['dynamicTools']=[{'type': 'function', **frozen_capture_tool()}]
+            started=wire.call('thread/start',params)
+            thread=started['thread']['id']
+            sandbox=started.get('sandbox',{})
+            if (started['thread'].get('ephemeral') is not True or sandbox.get('type')!='readOnly'
+                or sandbox.get('networkAccess') is not False or thread in stats['turn_ids']):
+                raise ModelError('native app-server did not confirm the expected scope')
+            if transport_trace and hook is not None and (
+                    started.get('model') != 'gpt-6.2-sol'
+                    or started.get('modelProvider') != 'openai'
+                    or started.get('approvalPolicy') != 'never'
+                    or started.get('instructionSources') != []):
+                raise ModelError('native diagnostic thread scope mismatch')
+            stats['turn_ids'][thread]=[]
+            session = NativeSession(wire, thread, stats, role)
+            if hook is not None:
+                mcp = wire.call('mcpServerStatus/list', {
+                    'threadId': thread, 'limit': 1, 'detail': 'toolsAndAuthOnly'})
+                if mcp.get('data') != [] or mcp.get('nextCursor') is not None:
+                    raise ModelError('process-local hook requires an empty MCP registry')
+            if hook is not None and role == 'generator':
+                confirm_frozen_hook(wire, thread, hook[0], hook_trust)
+                phase_file = cwd / '.frozen-capture-phase.json'
+                def set_phase(phase):
+                    pending = phase_file.with_suffix('.tmp')
+                    pending.write_text(json.dumps({'session': thread, 'phase': phase}))
+                    pending.replace(phase_file)
+                set_phase('research')
+                session.seal_reads = lambda: set_phase('frozen')
+            yield session
+        finally:
+            try:
+                wire.close()
+            finally:
+                if trace_thread is not None:
+                    trace_thread.join(1)
+                    if not trace_thread.is_alive():
+                        stats.setdefault('stock_transport', {})[role] = [
+                            {'stage': stage, 'transport': transport, 'statusType': kind,
+                             'status': value, 'count': count}
+                            for (stage, transport, kind, value), count in trace_counts.items()
+                        ]
+                    else:
+                        stats.setdefault('stock_transport', {})[role] = None
+    return FrozenApplicationCycle(lambda:open_session('generator'),lambda:open_session('reviewer'))
+
+
+def run(binary, home):
+    fixture=('The fictional community print shop moved Saturday pickup to the west entrance. '
+             'Pickup details: https://example.invalid/fixture/pickup.')
+    stats={'tool_results':[],'operations':[],'turn_ids':{}}
+    with tempfile.TemporaryDirectory(prefix='frozen-base-craft-') as temp:
+        cwd=Path(temp)/'work'; cwd.mkdir()
+        def no_fallback(_):
+            raise ModelError('legacy inference is not admitted')
+        with MemoryStore(Path(temp)/'fixture.sqlite') as db:
+            queue=CaptureQueue(db); store=ThoughtStore(db)
+            with db.transaction(write=True) as c: queue._scheduler_schema(c)
+            queue.capture_event('fictional-session','fixture',fixture,source='fixture')
+            worker=ThoughtWorker(queue,ThoughtEngine(store,no_fallback),lane='source',
+                source_extractor_factory=lambda engine:FrozenSingleSource(engine,
+                    lambda:serve_cycle(binary,home,cwd,stats)))
+            result=worker.run_once()
+            verdict={'completed':result.status=='completed','published':len(store.list_thoughts()),
+                     'generator_turns':len(next(iter(stats['turn_ids'].values()),())),
+                     'reviewer_sessions':max(0,len(stats['turn_ids'])-1),'operations':stats['operations'],
+                     'tool_results':stats['tool_results'], 'turn_error_counts':stats.get('turn_error_counts', []),
+                     'ws_to_https_observed':stats.get('ws_to_https_observed', False)}
+            print(json.dumps(verdict))
+            # Merely accepting on first review isn't proof of repair continuity.
+            return 0 if verdict['completed'] and verdict['published'] and verdict['generator_turns']>1 else 2
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--codex',type=Path,required=True)
+    parser.add_argument('--approved-clean-codex-home',type=Path,required=True)
+    args=parser.parse_args()
+    binary = args.codex.resolve(strict=True)
+    with binary.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != QUALIFIED_BINARY_SHA256:
+            parser.error('native binary not qualified by the capability canary')
+    home = args.approved_clean_codex_home.resolve(strict=True)
+    if not home.is_dir():
+        parser.error('expected an approved profile directory')
+    return run(binary, home)
+
+
+if __name__=='__main__':
+    raise SystemExit(main())

@@ -20,7 +20,9 @@ STAGES = frozenset(('submission', 'ready_probe', 'queue_wait', 'job_total', 'res
     'navigation', 'draft_generation', 'readiness_check', 'answer_verification', 'other_model',
     'gap_search', 'answer_neighborhood', 'model_contract_validation', 'query_outcome',
     'vm_http_submission', 'query_response_wait', 'answer_persist', 'answer_check_write',
-    'model_step_replay', 'ready_result_persist', 'sufficiency', 'relation_neighborhood', 'relation_frontier'))
+    'model_step_replay', 'ready_result_persist', 'sufficiency', 'relation_neighborhood', 'relation_frontier',
+    'capture_verify_json', 'capture_verify_contract', 'capture_bind_verdict', 'capture_bind_drafts', 'capture_repair',
+    'capture_formulator_provider', 'capture_formulator_contract', 'capture_formulator_validate', 'capture_enqueue', 'capture_publication'))
 # Journal-only measurements gain one OTLP record here. Ordinary timing.span
 # already exports independently; do not add its stages to this set.
 _MEASURED = frozenset(('submission', 'ready_probe', 'queue_wait', 'result_persist',
@@ -66,6 +68,10 @@ def capture_transport_trace(trace_id):
     capture = _TRANSPORT.get()
     if capture is not None and not capture and isinstance(trace_id, str) and _ID.fullmatch(trace_id):
         capture.append(trace_id)
+
+
+def current_trace_id():
+    return _CONTEXT.get().get('trace_id')
 
 
 def active():

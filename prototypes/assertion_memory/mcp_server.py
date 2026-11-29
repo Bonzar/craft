@@ -266,9 +266,17 @@ def _idle_handoff(lock, next_deadline):
     return False
 
 
-def run_worker(config: ServiceConfig, limit: int = 0) -> None:
+def run_worker(config: ServiceConfig, limit: int = 0, *, capture_query_cycle=None) -> None:
     if type(limit) is not int or limit < 0:
         raise ValueError('worker limit must be a nonnegative shared attempt budget')
+    query_session = os.environ.get('ASSERTION_MEMORY_LOCAL_CAPTURE_QUERY_SESSION')
+    if query_session is not None:
+        if config.processing_session_ids != (query_session,) or config.provider == 'none':
+            raise ValueError('Local capture query worker requires one admitted model-backed cohort')
+        if not callable(capture_query_cycle):
+            raise ValueError('Local capture query worker requires an admitted frozen cycle factory')
+    elif capture_query_cycle is not None:
+        raise ValueError('Frozen cycle factory requires a local capture query cohort')
     if config.processing_session_ids == () and not _eligible_processing_work(config,include_batches=not limit):
         return
     from .queue_session_control import worker_selection_changed
@@ -278,6 +286,11 @@ def run_worker(config: ServiceConfig, limit: int = 0) -> None:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            return
+        if query_session is not None:
+            from .query_jobs import drain_capture_queries
+            asyncio.run(drain_capture_queries(config, query_session, limit,
+                                              capture_query_cycle=capture_query_cycle))
             return
         with MemoryStore(config.db) as store:
             from .thought_runtime import initialize_empty
@@ -324,7 +337,8 @@ def run_worker(config: ServiceConfig, limit: int = 0) -> None:
 
 
 def create_server(config: ServiceConfig, *, background: bool = True, store: MemoryStore | None = None,
-                  start_on_session: bool = True, service=None):
+                  start_on_session: bool = True, service=None, capture_query_jobs=None,
+                  deferred_capture_query_session=None):
     from mcp.server.fastmcp import FastMCP
 
     if store is not None and Path(store.path).resolve() != Path(config.db).resolve():
@@ -379,12 +393,14 @@ def create_server(config: ServiceConfig, *, background: bool = True, store: Memo
         'appendices. Explicit full-proof QA still reads all proof. Required source reads and unresolved material '
         'conditions are never optional. For any requested JSON section concatenate EVERY page in offset order '
         'and decode together; qualifications may appear on later pages. Snapshot version IDs remain pinned.'))
-    _register_write_tools(mcp, service, launcher, background)
+    _register_write_tools(mcp, service, launcher, background, capture_query_jobs=capture_query_jobs,
+                          deferred_capture_query_session=deferred_capture_query_session)
     _register_read_tools(mcp, service, config, launcher if background else None)
     return mcp
 
 
-def _register_write_tools(mcp, service, launcher, background):
+def _register_write_tools(mcp, service, launcher, background, *, capture_query_jobs=None,
+                          deferred_capture_query_session=None):
     @mcp.tool()
     async def memory_ingest_register(producer_id: str, session_id: str, replace_epoch: str | None = None,
             previous_stream_id: str | None = None, previous_epoch: str | None = None) -> dict:
@@ -444,7 +460,13 @@ def _register_write_tools(mcp, service, launcher, background):
         """
         value = service.capture_message(session_id, message_id, actor_id, role, text, position, source, scope,
             source_message_at=source_message_at, source_message_clock_basis=source_message_clock_basis,
-            timezone=timezone, delivery=delivery, artifact_ids=artifact_ids)
+            timezone=timezone, delivery=delivery, artifact_ids=artifact_ids,
+            **({'_defer_to_query': True} if session_id == deferred_capture_query_session else {}))
+        if capture_query_jobs is not None:
+            try:
+                await capture_query_jobs.submit_capture(value['event']['id'])
+            except PermissionError:
+                pass  # The capture receipt is independent of internal query admission.
         if background:
             value['processing'] = launcher.start()
         return value
@@ -723,7 +745,8 @@ def _register_source_tools(mcp,service):
 
 
 
-def _query_with_connection(config, query, scope, valid_as_of, recorded_as_of, request_session_id=None):
+def _query_with_connection(config, query, scope, valid_as_of=None, recorded_as_of=None, request_session_id=None, *,
+                           capture_bound=False, capture_query_cycle=None):
     """A slow model call never borrows the stdio event loop's SQLite connection."""
     from . import query_timing as timing
     from contextlib import ExitStack
@@ -731,6 +754,13 @@ def _query_with_connection(config, query, scope, valid_as_of, recorded_as_of, re
         with timing.span('service_setup'):
             store = stack.enter_context(MemoryStore(config.db))
             service = config.service(store)
+        if capture_query_cycle is not None:
+            if not capture_bound or not hasattr(service, 'capture_query_cycle'):
+                raise ValueError('Frozen capture query cycle requires the canonical capture route')
+            service.capture_query_cycle = capture_query_cycle
+        if capture_bound:
+            return service.query(query, scope, valid_as_of, recorded_as_of, request_session_id=request_session_id,
+                                 capture_bound=True)
         return service.query(query, scope, valid_as_of, recorded_as_of,request_session_id=request_session_id)
 
 

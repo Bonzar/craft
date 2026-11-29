@@ -15,7 +15,7 @@ class ThoughtSelection:
     """
     def __init__(self, thoughts, *, scope=None, scopes=None, valid_as_of=None,
                  recorded_as_of=None, max_snapshot_versions=10000, thought_ids=None, lexical_retrieval=None,
-                 session_id=None, current_only=False):
+                 session_id=None, current_only=False, capture_bound=False):
         if scope is not None and scopes is not None:
             raise ValueError('use scope or scopes, not both')
         values = scopes if scopes is not None else (scope,) if scope is not None else None
@@ -26,7 +26,12 @@ class ThoughtSelection:
             raise ValueError('scopes must contain nonempty text')
         if type(max_snapshot_versions) is not int or max_snapshot_versions < 1:
             raise ValueError('snapshot version budget must be positive')
+        if capture_bound and (session_id is None or scope is None or recorded_as_of is None):
+            raise ValueError('Capture selection requires session, scope and cutoff')
         self._session_id = session_id
+        self.capture_bound = capture_bound
+        self.capture_reads_closed = False
+        self._capture_versions = set()
         self.thoughts, self.store = thoughts, thoughts.store
         if lexical_retrieval is None:
             from .model import CandidateSearch
@@ -36,10 +41,17 @@ class ThoughtSelection:
         self.context = {'scopes': sorted(set(values)) if values is not None else None,
             'valid_as_of': _timestamp(valid_as_of) if valid_as_of is not None else None,
             'recorded_as_of': _timestamp(recorded_as_of) if recorded_as_of is not None else None}
+        if capture_bound:
+            self.context['capture_session_id'] = session_id
         self._selected, self._observed_heads, self._nodes, self._attributes = {}, {}, {}, {}
         self._max_snapshot_versions = max_snapshot_versions
         self._question_proofs = {}
         with self.store.transaction() as c:
+            if capture_bound:
+                self._capture_events = frozenset(row[0] for row in c.execute(
+                    "SELECT e.id FROM memory_raw_events e JOIN memory_capture_jobs j ON j.event_id=e.id "
+                    "WHERE e.session_id=? AND e.scope=? AND e.recorded_at<=? AND j.phase!='excluded'",
+                    (session_id, scope, self.context['recorded_as_of'])))
             from .thought_store import Thought
             if thought_ids is not None and (not isinstance(thought_ids,(list,tuple))
                     or any(not isinstance(key,str) or not key for key in thought_ids)):
@@ -66,10 +78,14 @@ class ThoughtSelection:
                 self._nodes.update({(row.id, row.version): row for row in versions})
                 for candidate in versions:
                     if self._eligible(candidate, c):
+                        self._capture_versions.add((candidate.id, candidate.version))
                         self._selected[candidate.id] = candidate
                         from .thought_questions import proof_rows
                         self._question_proofs[(candidate.id,candidate.version)]=proof_rows(c,candidate.id,candidate.version)
                         break
+
+            if capture_bound:
+                self._capture_links = tuple(self._selected_links(self.thoughts.links()))
 
     def _node(self, key):
         if key not in self._nodes:
@@ -80,7 +96,15 @@ class ThoughtSelection:
                 self._nodes[key] = node
         return self._nodes.get(key)
 
+    def capture_event_ids(self):
+        return tuple(sorted(self._capture_events))
+
+    def permits_capture_event(self, event_id):
+        return event_id in self._capture_events
+
     def _raw_attributes(self, c, basis):
+        if self.capture_bound and not self.permits_capture_event(basis['event_id']):
+            return set(), None, {None}
         exists = c.execute("SELECT 1 FROM sqlite_master WHERE name='memory_raw_events'").fetchone()
         row = c.execute('SELECT scope,metadata,session_id FROM memory_raw_events WHERE id=?', (basis['event_id'],)).fetchone() if exists else None
         if row is None:
@@ -88,7 +112,9 @@ class ThoughtSelection:
         metadata = json.loads(row['metadata'])
         valid = metadata.get('valid_at')
         sessions = set()
-        if self._session_id is not None:
+        if self.capture_bound:
+            sessions = {row['session_id']}
+        elif self._session_id is not None:
             from .thought_processing_selection import canonical_session_id
             sessions = {row['session_id'], canonical_session_id({'session_id':row['session_id'],'metadata':metadata})}
         return {row['scope']}, _timestamp(valid) if valid is not None else None, sessions
@@ -157,6 +183,8 @@ class ThoughtSelection:
             if any(value and _timestamp(value) > cutoff for value in clocks):
                 return False
         scopes, valid, sessions = self._derived_attributes(thought, c)
+        if self.capture_bound and sessions != {self._session_id}:
+            return False
         if self._session_id is not None and self._session_id not in sessions:
             return False
         wanted = self.context['scopes']
@@ -168,7 +196,12 @@ class ThoughtSelection:
         return True
 
     def get(self, thought_id, version=None):
-        return self.thoughts.get(thought_id, version) if version is not None else self._selected.get(thought_id)
+        if version is None:
+            return self._selected.get(thought_id)
+        if self.capture_bound:
+            key = (thought_id, version)
+            return self._nodes.get(key) if key in self._capture_versions else None
+        return self.thoughts.get(thought_id, version)
 
     def list_thoughts(self, *, limit=None, after_id=None, **_):
         result = [self._selected[key] for key in sorted(self._selected) if key > (after_id or '')]
@@ -179,6 +212,11 @@ class ThoughtSelection:
         pinned = []
         for raw in bases:
             basis = dict(raw)
+            if self.capture_bound:
+                if 'event_id' in basis and not self.permits_capture_event(basis['event_id']):
+                    raise PermissionError('Raw evidence is outside the capture snapshot')
+                if 'thought_id' in basis and self.get(basis['thought_id'], basis.get('version')) is None:
+                    raise PermissionError('Thought evidence is outside the capture snapshot')
             if 'thought_id' in basis:
                 key = basis['thought_id']
                 if key not in self._observed_heads:
@@ -187,11 +225,17 @@ class ThoughtSelection:
                 if 'version' not in basis:
                     basis['version'] = self._selected[key].version
             pinned.append(basis)
-        metadata = {**(metadata or {}), 'selection_context': self.context}
-        original = self._selected.get(thought_id)
-        if original is not None and original.metadata.get('selection_context') != self.context:
-            metadata['selection_target'] = {'thought_id': original.id, 'version': original.version}
-            thought_id, expected_version = None, None
+        if self.capture_bound:
+            if not self.capture_reads_closed:
+                raise PermissionError('Capture answer must pass the draft handoff before publication')
+            if thought_id is not None and thought_id not in self._selected:
+                raise PermissionError('Publication target is outside the capture snapshot')
+        else:
+            metadata = {**(metadata or {}), 'selection_context': self.context}
+            original = self._selected.get(thought_id)
+            if original is not None and original.metadata.get('selection_context') != self.context:
+                metadata['selection_target'] = {'thought_id': original.id, 'version': original.version}
+                thought_id, expected_version = None, None
         thought = self.thoughts.publish(text, question, origin, pinned, metadata, thought_id, expected_version)
         self._selected[thought.id] = thought
         self._observed_heads[thought.id] = thought.version
@@ -221,6 +265,8 @@ class ThoughtSelection:
                 for row in self.list_thoughts()]
 
     def versions(self, thought_id):
+        if self.capture_bound:
+            return [row for key,row in self._nodes.items() if key[0]==thought_id and key in self._capture_versions]
         return self.thoughts.versions(thought_id)
 
     def search_text(self, query, limit=10):
@@ -229,8 +275,17 @@ class ThoughtSelection:
         return [self._selected[row.id] for row in ranked]
 
     def links(self, thought_id=None):
+        if self.capture_bound:
+            if self.capture_reads_closed:
+                raise PermissionError('Capture reads are closed after draft submission')
+            from copy import deepcopy
+            return [deepcopy(link) for link in self._capture_links
+                    if thought_id is None or thought_id in (link['source_id'], link['target_id'])]
+        return self._selected_links(self.thoughts.links(thought_id))
+
+    def _selected_links(self, links):
         cutoff = self.context['recorded_as_of']
-        return [link for link in self.thoughts.links(thought_id)
+        return [link for link in links
                 if link['source_id'] in self._selected and link['target_id'] in self._selected
                 and self._selected[link['source_id']].version == link['source_version']
                 and self._selected[link['target_id']].version == link['target_version']

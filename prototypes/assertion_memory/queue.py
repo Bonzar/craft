@@ -209,7 +209,7 @@ class CaptureQueue:
         self, session_id: str, turn_id: str, prompt: str, *, source: str,
         scope: str = "default", actor: str = "user", metadata: Mapping[str, Any] | None = None,
         await_origin: bool = False, message_id: str | None = None, position: int | None = None,
-        recorded_at: str | datetime | None = None,
+        recorded_at: str | datetime | None = None, defer_to_query: bool = False,
     ) -> RawEvent:
         """Save raw intake; recorded_at optionally preserves authenticated source availability."""
         fields = (session_id, turn_id, prompt, actor, source, scope)
@@ -231,7 +231,8 @@ class CaptureQueue:
         if message_id is not None or role in ("assistant", "tool"):
             identity += (actor, message_id or "")
         event_id = _identity("event", *identity)
-        status = "waiting_origin" if await_origin else "waiting_model"
+        status = "pending" if defer_to_query else "waiting_origin" if await_origin else "waiting_model"
+        phase = "capture_query" if defer_to_query else "extract"
         with self.store.transaction(write=True) as connection:
             from .queue_item_removal import source_tombstoned
             if source_tombstoned(connection,event_id):
@@ -261,12 +262,12 @@ class CaptureQueue:
                     raise ValueError("raw event has a different immutable dialogue position")
             connection.execute("""
                 INSERT INTO memory_capture_jobs(id, event_id, status, phase, updated_at, available_at, created_at)
-                VALUES (?, ?, ?, 'extract', ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at,
                     available_at = excluded.available_at
                 WHERE memory_capture_jobs.event_id = excluded.event_id
                   AND memory_capture_jobs.status = 'waiting_origin' AND excluded.status != 'waiting_origin'
-            """, (event_id, event_id, status, now, now, now))
+            """, (event_id, event_id, status, phase, now, now, now))
             if self.get(event_id).event_id != event_id:
                 raise ValueError(f"capture job ID {event_id!r} belongs to an assertion")
             if (existing is None or (position is not None and previous_position is None)
