@@ -274,11 +274,20 @@ class TracedThoughtWorker(ThoughtWorker):
                     raise RepairInvalidDraft('malformed sealed capture draft')
                 return value
             check=partial(self._generate_source_batch,provider=session.verify)
-            from .turn_source.capture_repair import RepairDenied, checkpoint_drafts
+            from .turn_source.capture_repair import CaptureLocalRejected, RepairDenied, checkpoint_drafts
             last=None
             approved={}
             approved_origins={}
             protected_parts=set()
+
+            def remember(event,context,verified,filtered,bindings):
+                if not verified:
+                    return
+                session.protect(filtered)
+                protected_parts.update(checked_parts((filtered,)))
+                approved[event.id]=(event,context,verified)
+                approved_origins[event.id]=(filtered,bindings)
+
             try:
                 draft=generate(session.construct)
                 while True:
@@ -289,12 +298,9 @@ class TracedThoughtWorker(ThoughtWorker):
                     last=candidate
                     try:
                         selected=verify_capture_group_coverage(requests,draft,check,grounded_repair=True)
-                        break
                     except CaptureCoverageRejected as rejected:
                         # A rejected coverage check can explicitly approve some
                         # candidates. Only source-local entailment can admit them.
-                        approved={}
-                        approved_origins={}
                         for event,(request,bindings),part in zip(events,requests,rejected.approved,strict=True):
                             if not json.loads(part.body)['thoughts']:
                                 continue
@@ -303,16 +309,24 @@ class TracedThoughtWorker(ThoughtWorker):
                             with processing_cohort((canonical_session_id(event),)), diagnostic_scope():
                                 filtered,verified=self._verify_local_capture_source(
                                     event,context,request,bindings,part,verifier=session.verify)
-                            if verified:
-                                approved[event.id]=(event,context,verified)
-                                approved_origins[event.id]=(filtered,bindings)
-                                session.protect(filtered)
-                                protected_parts.update(checked_parts((filtered,)))
+                            if event.id not in approved:
+                                remember(event,context,verified,filtered,bindings)
                         # Only completed structured semantic rejection can
                         # continue. All other outcomes stop without replay.
                         draft=generate(partial(session.repair,feedback=rejected.feedback),repair=True)
-                self._verify_and_publish_capture(claims,events,requests,selected,renewal,active_claims,
-                        verifier=session.verify,already_checked=True,before_publish=session.finish)
+                    else:
+                        session.admit_local_selection(selected)
+                        try:
+                            self._verify_and_publish_capture(claims,events,requests,selected,renewal,active_claims,
+                                verifier=session.verify,already_checked=True,before_publish=session.finish,
+                                local_verifier=session.verify_local, remember=remember,
+                                confirmed=(approved,approved_origins))
+                        except CaptureLocalRejected as rejected:
+                            check_lease()
+                            draft=generate(partial(session.repair,feedback=rejected.feedback,
+                                                   preserve_selected=True),repair=True)
+                            continue
+                        break
             except (RepairDenied,CaptureCoverageRejected) as stopped:
                 if last is None:
                     raise
@@ -322,25 +336,47 @@ class TracedThoughtWorker(ThoughtWorker):
                     sealed=True, review=('batch_'+type(stopped).__name__,last))
 
     def _verify_and_publish_capture(self, claims, events, requests, drafts, renewal, active_claims, *,
-                                    verifier=None, already_checked=False, before_publish=None):
+                                    verifier=None, already_checked=False, before_publish=None, local_verifier=None,
+                                    remember=None, confirmed=None):
         from functools import partial
         from .source_model_batch import verify_capture_group_coverage
+        from .turn_source.capture_repair import CaptureLocalRejected
         check=partial(self._generate_source_batch,provider=verifier)
         selected = drafts if already_checked else verify_capture_group_coverage(requests,drafts,check)
         prepared = {}
         origins = {}
         retained = []
+        objections = []
         for event, (request, bindings), draft in zip(events, requests, selected, strict=True):
             check_processing_cancelled()
             if renewal.done():
                 renewal.result()
             context = tuple(self.batch_contexts[event.id])
-            with processing_cohort((canonical_session_id(event),)), diagnostic_scope():
-                filtered, verified = self._verify_local_capture_source(event, context, request, bindings, draft,
-                    verifier=verifier)
+            cached, cached_origins = confirmed if confirmed is not None else ({},{})
+            previous = cached.get(event.id)
+            prior = cached_origins.get(event.id)
+            if (previous is not None and previous[:2]==(event,context)
+                    and prior is not None and prior[0].body==draft.body
+                    and prior[0].source==draft.source and prior[1]==bindings):
+                filtered,verified=draft,previous[2]
+            else:
+                try:
+                    with processing_cohort((canonical_session_id(event),)), diagnostic_scope():
+                        filtered, verified = self._verify_local_capture_source(
+                            event,context,request,bindings,draft,
+                            verifier=(partial(local_verifier,source=draft.source) if local_verifier else verifier))
+                except CaptureLocalRejected as exc:
+                    if local_verifier is None:
+                        raise
+                    objections.extend(exc.feedback)
+                    continue
             retained.append(filtered)
             prepared[event.id] = (event, context, verified)
             origins[event.id] = (filtered, bindings)
+            if remember is not None:
+                remember(event,context,verified,filtered,bindings)
+        if objections:
+            raise CaptureLocalRejected(tuple(objections))
         if retained != selected:
             # This single conditional check covers only the already grounded subset. The
             # provider cannot rewrite drafts, exclude anything else, or generate again.
