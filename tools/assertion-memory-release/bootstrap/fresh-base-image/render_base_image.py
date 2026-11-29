@@ -1,9 +1,12 @@
 """Render the fixed Base receiver hook and one user unit for a trusted new image."""
+import fcntl
 import json
+import os
+from pathlib import Path
 from pathlib import PurePosixPath
 import re
 
-from base_image_hook import UNIT
+from base_image_hook import UNIT, binding, lock_identity, protected
 
 
 def path(raw):
@@ -47,14 +50,58 @@ Restart=on-failure
 WantedBy=default.target
 '''}
 
+def commission(spec):
+    """Commit only the fixed root-owned marker, on a pristine locked lane."""
+    render(spec)
+    if os.geteuid()!=0:
+        raise ValueError('trusted image owner required')
+    root=Path(spec['root'])
+    config=Path(spec['dependencies'])
+    marker=config/'portable-base-commissioned-v1.json'
+    lock=root/'deploy.lock'
+    with os.fdopen(os.open(lock,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as stream:
+        if not os.path.samestat(os.fstat(stream.fileno()),lock_identity(root,spec['uid'])):
+            raise ValueError('Base lock changed')
+        fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        data=binding(spec)
+        if (os.path.lexists(root/'current') or os.path.lexists(root/'.activation-pending-v1')
+                or (root/'releases').resolve(strict=True)!=root/'releases'
+                or any((root/'releases').iterdir())):
+            raise ValueError('refusing existing Base lane')
+        expected=config/'portable-base-image.json'
+        protected(expected)
+        if expected.read_bytes()!=render(spec)['portable-base-image.json'].encode():
+            raise ValueError('rendered Base declaration not installed exactly')
+        flags=os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW
+        with os.fdopen(os.open(marker,flags,0o644),'w',encoding='ascii') as out:
+            json.dump(data,out,sort_keys=True)
+            out.write('\n')
+            out.flush()
+            os.fsync(out.fileno())
+        parent=os.open(config,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+
+
 if __name__=='__main__':
     import argparse
     from pathlib import Path
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('declaration',type=Path)
-    parser.add_argument('staging',type=Path)
+    parser.add_argument('staging',type=Path,nargs='?')
+    parser.add_argument('--commission',action='store_true')
     args=parser.parse_args()
-    result=render(json.loads(args.declaration.read_bytes()))
+    spec=json.loads(args.declaration.read_bytes())
+    if args.commission:
+        if args.staging is not None:
+            parser.error('commission does not stage files')
+        commission(spec)
+        raise SystemExit(0)
+    if args.staging is None:
+        parser.error('staging destination required')
+    result=render(spec)
     args.staging.mkdir(mode=0o700)
     for name, data in result.items():
         f=args.staging/name

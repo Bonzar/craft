@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import pwd
 import stat
 import subprocess
 import time
@@ -22,6 +23,48 @@ def protected(path, directory=False):
             or info.st_uid!=0 or info.st_mode&0o022 or
             (not directory and info.st_nlink!=1) or path.resolve(strict=True)!=path):
         raise ValueError('untrusted installed Base image input')
+
+
+def ancestry(path):
+    for parent in reversed(path.parents):
+        protected(parent, True)
+
+
+def lock_identity(root, uid):
+    info=(root/'deploy.lock').lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid!=uid
+            or info.st_mode&0o077 or info.st_nlink!=1):
+        raise ValueError('untrusted Base release lock')
+    return info
+
+
+def binding(spec):
+    root=Path(spec['root'])
+    config=Path(spec['dependencies'])
+    env=Path(spec['runtime_env'])
+    for path in (root,config,env):
+        ancestry(path)
+    r=root.lstat()
+    if (root.resolve(strict=True)!=root or not stat.S_ISDIR(r.st_mode)
+            or r.st_uid!=spec['uid'] or r.st_mode&0o022):
+        raise ValueError('untrusted scoped Base release root')
+    protected(config, True)
+    protected(env)
+    info=env.lstat()
+    if stat.S_IMODE(info.st_mode)!=0o640 or info.st_gid!=pwd.getpwuid(spec['uid']).pw_gid:
+        raise ValueError('Base environment file must be root:service-group 0640')
+    lock=lock_identity(root,spec['uid'])
+    return {'schema':1,'spec':spec,'root_inode':[r.st_dev,r.st_ino],
+            'lock_inode':[lock.st_dev,lock.st_ino],'unit':UNIT}
+
+
+def require_binding(spec, config):
+    if config!=Path(spec['dependencies'])/'portable-base-image.json':
+        raise ValueError('Base configuration path does not match immutable binding')
+    marker=config.with_name('portable-base-commissioned-v1.json')
+    protected(marker)
+    if marker.stat().st_size>4096 or json.loads(marker.read_bytes())!=binding(spec):
+        raise ValueError('wrong fresh-image commissioning binding')
 
 
 def selected(root, path):
@@ -137,8 +180,11 @@ def run(spec, verb, supplied=None):
 if __name__=='__main__':
     import sys
     config=Path(__file__).parent/'portable-base-image.json'
+    ancestry(config)
     protected(config)
     if not ((len(sys.argv)==2 and sys.argv[1]=='launch') or
             (len(sys.argv)==3 and sys.argv[1] in ('prepare','restart','restore','smoke','stop'))):
         raise SystemExit('fixed Base lifecycle action required')
-    run(json.loads(config.read_bytes()),*sys.argv[1:])
+    spec=json.loads(config.read_bytes())
+    require_binding(spec,config)
+    run(spec,*sys.argv[1:])

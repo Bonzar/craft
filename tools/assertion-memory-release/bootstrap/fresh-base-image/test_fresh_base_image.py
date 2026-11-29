@@ -41,3 +41,54 @@ class FirstImage(TestCase):
                                       [*hook.CONTROL,'stop',hook.UNIT]])
             self.assertFalse((root/'current').exists())
             self.assertFalse((root/release_core.PENDING).exists())
+
+    def test_existing_lane_refuses_and_commissioned_lane_can_change_current(self):
+        import json
+        import os
+        with TemporaryDirectory() as tmp:
+            d=Path(tmp).resolve()
+            root=d/'lane'
+            config=d/'policy'
+            config.mkdir()
+            root.mkdir()
+            (root/'releases').mkdir()
+            (root/'deploy.lock').touch(mode=0o600)
+            env=config/'base.env'
+            env.write_bytes(b'synthetic')
+            env.chmod(0o640)
+            spec=dict(uid=os.getuid(),root=str(root),dependencies=str(config),
+                      wheels=str(config/'wheels'),wheel_lock=str(config/'locked.txt'),
+                      runtime_env=str(env),browser_port=10089)
+            declaration=config/'portable-base-image.json'
+            # Only fixture ownership/path checks substitute the root installer.
+            with mock.patch.object(render,'render',return_value={
+                    'portable-base-image.json':json.dumps(spec,sort_keys=True)+'\n'}), \
+                 mock.patch.object(render,'protected'),mock.patch.object(hook,'protected'), \
+                 mock.patch.object(hook,'ancestry'),mock.patch.object(render.os,'geteuid',return_value=0):
+                declaration.write_text(render.render(spec)['portable-base-image.json'])
+                marker=config/'portable-base-commissioned-v1.json'
+                current=root/'current'
+                current.symlink_to('legacy')
+                with self.assertRaisesRegex(ValueError,'existing Base lane'):
+                    render.commission(spec)
+                self.assertFalse(marker.exists())
+                current.unlink()
+                env.chmod(0o644)
+                with self.assertRaisesRegex(ValueError,'0640'):
+                    render.commission(spec)
+                env.chmod(0o640)
+                render.commission(spec)
+                first=root/'releases'/('a'*40+'-'+'b'*64)
+                second=root/'releases'/('c'*40+'-'+'d'*64)
+                for release in (first,second):
+                    release.mkdir()
+                    current.unlink(missing_ok=True)
+                    current.symlink_to(release)
+                    hook.require_binding(spec,declaration)
+                with self.assertRaises((FileExistsError,ValueError)):
+                    render.commission(spec)
+                old=root/'old-lock'
+                (root/'deploy.lock').rename(old)
+                (root/'deploy.lock').touch(mode=0o600)
+                with self.assertRaisesRegex(ValueError,'wrong fresh-image'):
+                    hook.require_binding(spec,declaration)
