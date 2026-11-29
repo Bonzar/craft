@@ -1,5 +1,6 @@
 """Run ordinary Base capture/worker and query against disposable synthetic databases."""
-import argparse, hashlib, json, re, sys, tempfile
+import argparse, hashlib, json, re, sys, tempfile, time
+from worker_drain import emit, settle
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -32,7 +33,7 @@ def run(args, turns, progressive):
                                      embedding_mode='lexical', source_workers=1,
                                      worker_idle_seconds=1, processing_session_ids=tuple(sessions))
             with MemoryStore(db) as store:
-                self.cfg.service(store)
+                self.attempts_limit=self.cfg.service(store).queue._max_attempts
 
         def service(self, fn):
             with MemoryStore(self.cfg.db) as store:
@@ -48,24 +49,29 @@ def run(args, turns, progressive):
                     "SELECT count(*) FROM memory_thought_work WHERE status='completed'",
                 ))
 
-        def drain(self):
-            for _ in range(5):
-                before = self.counts()
-                if not (before[2] or before[3]):
-                    return before
-                run_worker(self.cfg, limit=8)
-                after = self.counts()
-                if before == after:
-                    break
-            result = self.counts()
-            require(result[2:4] == (0,0), 'ordinary worker reached terminal success')
-            return result
+        def work_rows(self):
+            with MemoryStore(self.cfg.db) as store, store.transaction() as db:
+                raw=db.execute("SELECT 'raw' AS lane,j.id AS identity,p.position,j.phase,j.status,j.attempts,"
+                    "j.available_at,j.lease_until,j.error FROM memory_capture_jobs j "
+                    "LEFT JOIN memory_event_positions p ON j.event_id=p.event_id "
+                    "WHERE j.event_id IS NOT NULL ORDER BY p.position,j.id").fetchall()
+                work=db.execute("SELECT 'maintenance' AS lane,thought_id AS identity,NULL AS position,"
+                    "action AS phase,status,attempts,available_at,lease_until,error "
+                    "FROM memory_thought_work ORDER BY thought_id").fetchall()
+                return [dict(r) for r in (*raw,*work)]
+
+        def drain(self, turn=None):
+            observe=lambda stage,rows,now:emit(stage,rows,now,turn)
+            settle(self.work_rows,lambda:run_worker(self.cfg,limit=8),observe,
+                   attempts_limit=self.attempts_limit)
+            observe('terminal',self.work_rows(),time.time())
+            return self.counts()
 
         def turn(self, scope, position, text, *, replay=False):
             old=self.counts()
             written=self.service(lambda s:s.capture_message(scope, f'{scope}-{position:02}',
                 OWNER,'user',text,position,f'urn:assertion-memory-eval:{scope}:{position}',scope))
-            now=self.drain()
+            now=self.drain(position)
             require(now[0] == old[0]+(not replay) and now[1] == old[1]+(not replay),'exact single-source ingestion')
             if replay:
                 require(old == now, 'immutable upstream retry does not enqueue new work')
