@@ -177,3 +177,52 @@ class FrozenOrdinary(unittest.TestCase):
             self.assertEqual(store.list_thoughts(),[kept])
             self.assertEqual((kept.version,len(observed)),(1,1))
             self.assertEqual(q.get_event(source.id).scope,'one-scope')
+
+    def test_input7_independently_accepts_sibling_then_repairs_exact_remaining_fact(self):
+        import json
+        delivery='«Лист» подтвердил поставку картона во вторник, но цветная бумага приедет не раньше четверга.'
+        shelf='Решили перенести обновление всей полки для творчества на четверг, а картон принять отдельно.'
+        repairs=[]; reviews=[]
+        class Cycle:
+            def construct(self,snapshot):
+                self.snapshot=snapshot
+                records=next(iter(json.loads(snapshot.payload)['slots'].values()))
+                opts={f['text'].strip():f['option'] for r in records for f in r.get('fragments',[])}
+                self.a,self.b=opts[delivery],opts[shelf]
+                return self.body(('All supplies arrive Tuesday.',self.a),('Update the shelf Tuesday.',self.b))
+            def body(self,*entries):
+                return {'thoughts':[{'text':fact,'question':None,'support_fragments':[option]}
+                                    for fact,option in entries],'needs_detail':None}
+            def verify(self,snapshot,offered):
+                self_case.assertEqual(snapshot,self.snapshot)
+                reviews.append(tuple(i for i,_ in offered))
+                expected={0:delivery,1:shelf}
+                return [FrozenObjection(i,[self.a,self.b][i],['scope_mismatch','missing_meaning'][i])
+                        for i,row in offered if row['text']!=expected[i]]
+            def repair(self,digest,objections):
+                self_case.assertEqual(digest,self.snapshot.digest)
+                repairs.append(tuple(ref.slot for ref in objections))
+                if len(repairs)==1:
+                    return {0:self.body((delivery,self.a)),1:self.body(('The shelf update follows the early delivery.',self.b))}
+                if len(repairs)==2:
+                    return {1:self.body(('Update the shelf Thursday; accept all deliveries then.',self.b))}
+                return {1:self.body((shelf,self.b))}
+        self_case=self
+        with tempfile.TemporaryDirectory() as tmp, MemoryStore(Path(tmp)/'f.sqlite') as db:
+            q=CaptureQueue(db); store=ThoughtStore(db)
+            with db.transaction(write=True) as c: q._scheduler_schema(c)
+            raw=q.capture_event('kompus-sequential','kompus-sequential-06',delivery+' '+shelf,
+                                source='fixture',scope='kompus-sequential')
+            worker=ThoughtWorker(q,ThoughtEngine(store,lambda _: self.fail('fallback generation invoked')),
+                lane='source',source_extractor_factory=lambda e:FrozenSingleSource(e,lambda:nullcontext(Cycle())))
+            result=worker.run_once()
+            self.assertEqual((result.status,result.phase),('completed','done'),result.error)
+            self.assertEqual(reviews,[(0,1),(0,1),(1,),(1,)])
+            self.assertEqual(repairs,[(0,1),(1,),(1,)])
+            rows=store.list_thoughts()
+            self.assertEqual(sorted(row.text for row in rows),sorted([delivery,shelf]))
+            self.assertTrue(all(row.version==1 and any(b.get('event_id')==raw.id for b in row.bases)
+                                for row in rows))
+            with db.transaction() as c:
+                self.assertIsNone(c.execute('SELECT 1 FROM memory_source_draft_checkpoints WHERE job_id=?',
+                                            (raw.id,)).fetchone())
