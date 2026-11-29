@@ -261,3 +261,22 @@ test('a reset on an already live stream bounds the replacement baseline too',asy
     assert.equal(states.at(-1),'offline');
   }finally{c.close();}
 });
+
+test('verified poll baseline with unavailable renderer stops automatically; foreground does not fetch it again',async()=>{
+  const visibility=new EventTarget();visibility.visibilityState='visible';
+  let requests=0,retries=0;
+  const phases=[],states=[],outcomes=[];
+  const session=openOwnerGraphSession({selector:{},polling:true,visibility,
+    onState:state=>states.push(state),onDiagnostic:phase=>phases.push(phase),onAttempt:attempt=>outcomes.push(attempt.outcome),
+    schedule:()=>{retries++;return 1;},
+    onSnapshot:()=>{throw new DOMException('fixture unavailable','OwnerGraphRendererUnavailable');},
+    read:async ({onHeaders,onEvent,onBaseline})=>{
+      requests++;onHeaders();await onEvent('hello',{protocol:'graph-v1',epoch:e});
+      await onBaseline({epoch:e,revision:r,cursor:'5',manifest:{},topics:{},ids:[],nodes:new ArrayBuffer(0),edges:new ArrayBuffer(0)});
+    }});
+  await session.initial;visibility.dispatchEvent(new Event('visibilitychange'));await settle();
+  assert.equal(requests,1);assert.equal(retries,0);
+  assert.ok(phases.includes('baseline-accepted'));assert.equal(phases.at(-1),'renderer-unavailable');
+  assert.equal(outcomes.at(-1),'renderer-unavailable');assert.equal(states.at(-1),'offline');assert.ok(!states.includes('live'));
+  session.close();
+});
