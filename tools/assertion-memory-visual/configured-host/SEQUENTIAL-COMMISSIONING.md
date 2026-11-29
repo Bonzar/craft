@@ -23,3 +23,25 @@ wire its callback. A trusted fresh-host provisioning lane has to include the
 reviewed receiver code and render the drop-in before accepting artifacts. The
 test supplies simulated manager/address witnesses; it does not attest a
 live systemd or a specific provider host. No live configuration is implied.
+
+## Exact image inputs and enablement
+
+- Retain the configured forced-command receiver, signer file, scoped writer,
+  and existing zero-argument restart helper. Package the reviewed product
+  modules `runtime_host.py`, `runtime_joint.py`, `runtime_receive.py`,
+  `runtime_companion.py`, `runtime_switch.py`, `runtime_bootstrap.py`, and
+  the installed sibling `sequential_fresh_unit.py` under the existing
+  root-owned product module path. Keep the stock Visual policy, auth and
+  shared release modules already required by that receiver.
+- The image owner installs the fixed unit drop-in above and provisions both
+  owned release stores, their existing deployment lock, existing
+  `runtime-enabled` and `runtime-health-token` references, and the normal
+  protected TLS route. Both `current` pointers must be absent. Do not
+  combine with `legacy-runtime-bootstrap.json` or enable retention yet.
+- Only after those prerequisites and effective-unit review, publish a
+  root-owned non-writable-by-others regular
+  `/etc/assertion-memory-visual/configured/<lane>/sequential-fresh-v1`
+  containing exactly `on` plus LF. The next normal signed Visual artifact
+  invokes the fresh path without a new command or grant. Without the marker
+  the receiver uses its ordinary existing path. Base still uses its existing
+  provisioned receiver/hook and independent release.
