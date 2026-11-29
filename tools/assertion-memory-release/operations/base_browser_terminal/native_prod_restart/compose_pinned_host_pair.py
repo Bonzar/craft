@@ -53,12 +53,17 @@ def _transform_hook(raw,expected):
     # Locate digest-pinned legacy resource checks, not just candidate words.
     roles=[n for n in ast.walk(check) if isinstance(n,ast.Tuple)
            and [el.value if isinstance(el,ast.Constant) else None for el in n.elts]==['mcp','graph']]
-    distinct=ast.dump(ast.parse('need(pids[0]!=pids[1])',mode='eval').body)
-    checks=[n for n in check.body if isinstance(n,ast.Expr) and ast.dump(n.value)==distinct]
+    distinct=ast.dump(ast.parse('pids[0]!=pids[1]',mode='eval').body)
+    checks=[n for n in check.body if (isinstance(n,ast.Expr) and isinstance(n.value,ast.Call)
+            and isinstance(n.value.func,ast.Name) and n.value.func.id=='need'
+            and len(n.value.args)==2 and not n.value.keywords
+            and ast.dump(n.value.args[0])==distinct
+            and isinstance(n.value.args[1],ast.Constant) and type(n.value.args[1].value) is str)]
     if len(roles)!=1 or len(checks)!=1:
         raise ValueError('unexpected legacy owner listener proof')
     role, require=roles[0],checks[0]
-    if role.lineno!=role.end_lineno or require.lineno!=require.end_lineno:
+    if (role.lineno!=316 or require.lineno!=330
+            or role.lineno!=role.end_lineno or require.lineno!=require.end_lineno):
         raise ValueError('unexpected multiline listener proof')
     # Preserve ordinary private MCP proof. The native branch must perform
     # its own positive owner read proof, not skip post-restart validation.
