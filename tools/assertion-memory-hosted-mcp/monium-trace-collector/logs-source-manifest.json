@@ -1,0 +1,28 @@
+{
+  "apply": false,
+  "config_order_after_existing_traces": {
+    "prod": [
+      "logs-common.opt-in.json",
+      "logs-prod.opt-in.json",
+      "logs-application-auth.json"
+    ],
+    "test": [
+      "logs-common.opt-in.json",
+      "logs-test.opt-in.json",
+      "logs-application-auth.json"
+    ]
+  },
+  "content_sha256": {
+    "logs-application-auth.json": "5a302919f94e620acfbbf025dab58eb69b86d0906f62585efb1cfa105a4969d8",
+    "logs-common.opt-in.json": "3153450ad1eb99c806d459fed9a26bb4fd3c9d7c54e9590c0e99e8cd40ef1012",
+    "logs-prod.opt-in.json": "d01abb96c9209673ae8fdbd621d02d909ae5c5e5e54a7780b5d6cf5fe974b547",
+    "logs-test.opt-in.json": "0bb2773960310acf7ce0c76155daa54ecb3645e66309a852ee56b51a2cdd73de"
+  },
+  "mode": "application-key",
+  "project_bindings": {
+    "prod": "monmr1v8fq060idasqvb",
+    "test": "monkqtd8gcc63d2qvsm8"
+  },
+  "schema": "monium-collector-logs-source/v1",
+  "traces": "unchanged"
+}
