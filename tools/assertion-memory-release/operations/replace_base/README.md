@@ -25,12 +25,21 @@ the predecessor available; do not use current-only retention with this path.
 
 ## Launch configuration
 
-The root-owned per-instance `simple-base-launch.json` supplies one absolute
-`supervisor` argument vector for the existing, already authorized supervisor.
-The archive cannot choose this command. A missing selector leaves the ordinary
-release behavior unchanged. The two selectors must not coexist for a lane;
-updates to either selector should take that lane's existing deploy lock.
-Installing the receiver file alone does not activate this mode.
+The canonical TEST and PROD receivers use one root-owned file,
+`/etc/assertion-release/simple-base-launch-pair-v1.json`, with exactly the
+keys `test` and `prod`, each containing the absolute supervisor argv for
+its existing, independently authorized Base supervisor. Both commands are
+validated before either can be selected. A missing file leaves both in
+ordinary mode. Invalid, one-lane legacy selectors and current-only for
+either lane refuse both. The archive cannot select a command.
+
+At commissioning only, the trusted host owner must prove both fixed
+Base supervisors (including the existing TEST migration prerequisite),
+hold both canonical deploy locks, and publish the whole pair by one atomic
+rename. Remove the pair under these same locks to disable it. Writers must
+coordinate with these locks; REVIEW DOES NOT install a host writer, update
+systemd, or prove commissioning on live TEST. Installing the receiver
+file alone does not activate this mode.
 
 Runtime data, configuration and secrets stay outside managed release
 directories. The receiver/bootstrap Python is separate from the prepared

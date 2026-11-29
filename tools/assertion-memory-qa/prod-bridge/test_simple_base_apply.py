@@ -293,3 +293,70 @@ class ReplaceBase(unittest.TestCase):
                     if process.poll() is None:
                         process.terminate()
                         process.wait(timeout=3)
+
+
+class PairedCanonicalSelector(unittest.TestCase):
+    def test_atomic_manifest_enables_both_or_refuses_both(self):
+        with tempfile.TemporaryDirectory() as temp:
+            control=Path(temp)
+            test=control/'test'; test.mkdir()
+            prod=control/'production'; prod.mkdir()
+            shared=control/'simple-base-launch-pair-v1.json'
+            proposed=control/'candidate.json'
+            real_stat,real_fstat=Path.lstat,os.fstat
+
+            def fixture_root(st):
+                fields=list(st); fields[4]=0
+                return os.stat_result(fields)
+
+            def fstat(fd):
+                meta=real_fstat(fd)
+                return fixture_root(meta) if os.readlink('/proc/self/fd/'+str(fd))==str(shared) else meta
+
+            def lstat(path):
+                meta=real_stat(path)
+                return fixture_root(meta) if path in (shared,control) else meta
+
+            def publish(value):
+                proposed.write_text(value)
+                os.replace(proposed,shared)
+
+            def both_refuse(pattern):
+                for lane in (test,prod):
+                    with self.assertRaisesRegex(ValueError,pattern):
+                        receiver.simple_launcher(lane)
+
+            with patch.object(receiver,'BASE_CONTROL',control), patch.object(os,'fstat',fstat), \
+                 patch.object(Path,'lstat',lstat), patch.object(receiver,'base_current_only_present',return_value=False) as retention:
+                self.assertEqual([receiver.simple_launcher(lane) for lane in (test,prod)],[None,None])
+                publish('null')
+                both_refuse('invalid paired Base')
+                publish('{"test":["/test-base"],"test":["/different"],"prod":["/prod-base"]}')
+                both_refuse('duplicate Base')
+                publish('{"test":["/test-base"]}')
+                both_refuse('invalid paired Base')
+                publish('{"test":["/test-base"],"prod":["not-absolute"]}')
+                both_refuse('invalid managed Base')
+                for malformed in (['/prod-base', 'arg'+chr(0)+'suffix'],
+                                  ['/prod'+chr(0)+'-base'],
+                                  ['/prod-base', chr(0xd800)]):
+                    publish(json.dumps({'test':['/test-base'],'prod':malformed}))
+                    both_refuse('invalid managed Base')
+                    with patch.object(receiver,'prepare') as prepare, patch.object(receiver,'swap') as swap,                          patch.object(receiver.subprocess,'run') as run:
+                        for lane in (test,prod):
+                            with self.assertRaisesRegex(ValueError,'invalid managed Base'):
+                                receiver.deploy(BytesIO(b''),'a'*40,'b'*64,root=lane,config=lane)
+                        prepare.assert_not_called()
+                        swap.assert_not_called()
+                        run.assert_not_called()
+                publish(json.dumps({'test':['/test-base'],'prod':['/prod-base','кириллица']}))
+                self.assertEqual([receiver.simple_launcher(lane) for lane in (test,prod)],
+                                 [['/test-base'],['/prod-base','кириллица']])
+                retention.side_effect=lambda r:r==receiver.release_retention.SCOPES['base-prod'][0]
+                both_refuse('base_release_mode_conflict')
+                retention.side_effect=None
+                (test/'simple-base-launch.json').symlink_to(control/'missing')
+                both_refuse('base_release_unpaired_selector')
+                (test/'simple-base-launch.json').unlink()
+                shared.unlink()
+                self.assertEqual([receiver.simple_launcher(lane) for lane in (test,prod)],[None,None])
