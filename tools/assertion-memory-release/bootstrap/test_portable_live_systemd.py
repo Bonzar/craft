@@ -3,6 +3,8 @@ Inputs are local *verified package directories* and exact #437 renderer source.
 No production config, deployment permissions, release secret or writes to those dirs.
 """
 import argparse
+import base64
+import hashlib
 import contextlib
 import json
 import os
@@ -116,8 +118,8 @@ http {{
             ([ng,'-p',tmp,'-c',str(conf),'-g','daemon off;'],work,{}),
             ([str(base/'venv/bin/python'),'-B','-m','prototypes.assertion_memory.portable_runtime'],base,
              dict(ASSERTION_RUNTIME_CONFIG=str(config),ASSERTION_RUNTIME_PRIVATE_TOKEN=token,
-                  ASSERTION_RUNTIME_OWNER_PASSWORD=password,ASSERTION_RUNTIME_RELEASE='assertion-memory-v98.0.0',
-                  ASSERTION_RUNTIME_GENERATION='a'*64)),
+                  ASSERTION_RUNTIME_OWNER_PASSWORD=password,ASSERTION_RUNTIME_RELEASE=os.environ.get('FIXTURE_BASE_TAG','assertion-memory-v98.0.0'),
+                  ASSERTION_RUNTIME_GENERATION=os.environ.get('FIXTURE_BASE_SHA','a'*64))),
             ([sys.executable,'-B',str(visual/'asset-origin.py')],visual,
              dict(MEMORY_VISUAL_STAGE=args.lane,MEMORY_VISUAL_PORT=str(vp),MEMORY_VISUAL_STATE_ROOT=str(visual))),
         ]
@@ -176,6 +178,14 @@ http {{
                                                     revision=stamp['revision'],after=stamp['cursor']))
                 assert warm==['hello','caught-up'] and recovered==stamp
                 assert cold_ms is not None and warm_ms is not None
+                if chrome:=os.environ.get('FIXTURE_CHROME'):
+                    public_key=subprocess.check_output(['openssl','x509','-in',str(crt),'-pubkey','-noout'])
+                    public_der=subprocess.check_output(['openssl','pkey','-pubin','-outform','DER'],input=public_key)
+                    pin=base64.b64encode(hashlib.sha256(public_der).digest()).decode()
+                    witness=Path(__file__).with_name('official_fixture_chromium.cjs')
+                    subprocess.run(['node',str(witness)],env=os.environ|{'FIXTURE_CERT_PIN':pin,
+                        'FIXTURE_ORIGIN':origin,'FIXTURE_OWNER':password,'FIXTURE_CHROME':chrome},
+                        check=True,timeout=45)
                 def private():
                     with httpx.Client(trust_env=False,timeout=3) as client:
                         url=f'http://127.0.0.1:{mp}/memory/mcp'
