@@ -16,3 +16,48 @@ jobs:
       - name: Validate both isolated deployment destinations
         working-directory: tools/assertion-memory-release/bootstrap
         run: python3 -B -m unittest -q test_inputs
+  same-origin-nginx:
+    # Non-deploy smoke on the ordinary PR runner, no environments/keys/approval token.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
+      - name: Install stock nginx on disposable runner only
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nginx
+      - name: Build and stage real Base and Visual packages, then check owner SSE
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/portable-nginx.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          boot=tools/assertion-memory-release/bootstrap
+          lock="$boot/portable-review-wheels.lock"
+          mkdir "$work/wheelhouse"
+          python -m pip download --require-hashes --only-binary=:all: --no-deps -r "$lock" --dest "$work/wheelhouse"
+          python -m pip install --no-index --require-hashes --only-binary=:all: --no-deps --find-links "$work/wheelhouse" -r "$lock"
+          npm --prefix apps/graph_viewer ci --no-audit --no-fund
+          npm --prefix apps/graph_viewer run build
+          rev="$(git rev-parse --verify HEAD)"
+          bash tools/assertion-memory-qa/build-release.sh "$work/base"
+          tag=assertion-memory-visual-v98.0.0-review
+          GITHUB_EVENT_NAME=release GITHUB_REF_NAME="$tag" GITHUB_REF="refs/tags/$tag" \
+            node tools/assertion-memory-visual/build-archive.mjs tools/assertion-memory-visual "$work/visual.tar" > "$work/static-receipt.json"
+          PYTHONPATH=tools/assertion-memory-release python -B tools/assertion-memory-visual/visual_assemble.py "$work/visual.tar" "$work/static-receipt.json"
+          python -B tools/assertion-memory-visual/runtime_companion.py --tag "$tag" --revision "$rev" \
+            --release-id 100 --build-run-id 101 --static-sha "$(sha256sum "$work/visual.tar" | cut -d' ' -f1)" --out "$work/runtime"
+          python -B "$boot/prepare_portable_nginx_pair.py" "$work" "$rev" "$lock"
+          python -B "$boot/test_portable_live_nginx.py" --base "$work/installed/base" --visual "$work/installed/visual" \
+            --renderer "$boot/deployment_templates.py" --lane test
