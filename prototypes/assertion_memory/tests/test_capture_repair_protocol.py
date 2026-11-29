@@ -55,7 +55,12 @@ class SealedCaptureRepair(TestCase):
         from prototypes.assertion_memory.mcp_server import ServiceConfig
         from prototypes.assertion_memory.tests.test_capture_batch import CaptureBatchTest
         from prototypes.assertion_memory.turn_source.capture_repair import OfflineCapturePipeline, RepairLimits
-        cases=(('accept','completed',None,2,3),('third-accept','completed',None,3,4),('multi','completed',None,4,5),('drop','completed',None,3,4),
+        cases=(('local-reject-third','completed',None,3,4),
+               ('local-reject-exhausted','partial','batch_RepairBudgetExceeded',3,4),('local-reject','completed',None,1,2),
+               ('local-reject-forged','partial','batch_RepairUngroundedFeedback',0,1),
+               ('local-reject-swapped','partial','batch_RepairRegression',1,1),
+               ('local-reject-excluded','completed',None,1,2),
+               ('local-reject-ambiguous','partial','batch_RepairUngroundedFeedback',0,1),('accept','completed',None,2,3),('third-accept','completed',None,3,4),('multi','completed',None,4,5),('drop','completed',None,3,4),
                ('reject','partial','batch_RepairBudgetExceeded',3,4),
                ('unknown','blocked','batch_RepairProviderUncertain',0,0),
                ('stall','partial','batch_RepairBudgetExceeded',3,4),
@@ -90,9 +95,16 @@ class SealedCaptureRepair(TestCase):
                     self.assertEqual(tuple(t.status()),(wanted,code))
                     saved={row.text for row in t.service.thoughts.list_thoughts()}
                     expected=(set(texts) if wanted=='completed' else
-                              ({texts[0]} if outcome in ('partial','unknown-after-repair','regression') else set()))
+                              ({texts[0]} if outcome in ('partial','unknown-after-repair','regression','local-reject-exhausted','local-reject-forged','local-reject-swapped') else set()))
                     self.assertEqual(saved,expected)
+                    if outcome.startswith('local-reject'):
+                        bound={text: receipt['event']['id'] for text,receipt in zip(texts,receipts,strict=True)}
+                        for thought in t.service.thoughts.list_thoughts():
+                            self.assertEqual({basis['event_id'] for basis in thought.bases},
+                                             {bound[thought.text]})
                     self.assertEqual(session._rounds,repairs)
+                    if outcome in ('local-reject-third','local-reject-exhausted'):
+                        self.assertEqual(session._repairs,{('source_1',0):0,('source_2',0):3})
                     if outcome=='third-accept':
                         self.assertEqual(session._repairs,{('source_1',0):0,('source_2',0):3})
                     if outcome=='multi':
@@ -105,6 +117,8 @@ class SealedCaptureRepair(TestCase):
                     with t.store.transaction() as db:
                         stages=dict(db.execute('SELECT stage,count(*) FROM memory_thought_model_calls GROUP BY stage'))
                         self.assertEqual(stages.get('Verify source thought batch',0),checks)
+                        if outcome in ('local-reject-third','local-reject-exhausted'):
+                            self.assertEqual(stages.get('Verify thought',0),5)  # sibling once; challenged four times
                     event_id=receipts[1]['event']['id']
                     from prototypes.assertion_memory.thought_status import job
                     details=job(t.service,event_id,None)
