@@ -97,8 +97,61 @@ def before_packed_spool(visual, ready=None):
         os.close(fd)
 
 
+def fresh_activation(visual, runtime, marker, candidate, *, restart, smoke, stop_and_verify):
+    """Handle empty-state apply and its durable inverse under the existing lock."""
+    roots = {'static': visual, 'runtime': runtime}
+    record = {'schema': 1, 'old': None, 'new': candidate}
+    paths = {kind: root/'current' for kind, root in roots.items()}
+
+    def inverse():
+        # Do not unlink a foreign pointer, even on recovery.
+        for kind, path in paths.items():
+            if os.path.lexists(path) and (not path.is_symlink() or
+                                         os.readlink(path) != candidate[kind]):
+                raise ValueError('Fresh Visual pointer drift')
+        for path in paths.values():
+            path.unlink(missing_ok=True)
+            sync_directory(path.parent)
+        # Trusted fixed launcher must stop the exact unit and attest it.
+        if stop_and_verify() is not True:
+            raise RuntimeError('Fresh Visual stop not verified')
+
+    if os.path.lexists(marker):
+        with os.fdopen(os.open(marker,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as f:
+            st=os.fstat(f.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid()
+                    or st.st_nlink!=1 or st.st_size>4096):
+                raise ValueError('Untrusted fresh Visual journal')
+            if json.loads(f.read(4097))!=record:
+                raise ValueError('Fresh Visual journal identity mismatch')
+        inverse()
+        marker.unlink()
+        sync_directory(runtime)
+        raise RuntimeError('Interrupted first Visual activation recovered empty')
+    if not all(not os.path.lexists(path) for path in paths.values()):
+        raise ValueError('Fresh Visual requires both pointers absent')
+    with marker.open('x',encoding='ascii') as f:
+        json.dump(record,f,sort_keys=True,separators=(',',':'))
+        f.flush()
+        os.fsync(f.fileno())
+    sync_directory(runtime)
+    try:
+        for kind,root in roots.items():
+            move(root,candidate[kind])
+        restart()
+        smoke(candidate)
+    except Exception:
+        inverse()
+        marker.unlink()
+        sync_directory(runtime)
+        raise RuntimeError('First Visual activation failed; empty state restored') from None
+    marker.unlink()
+    sync_directory(runtime)
+    return candidate
+
+
 def run(visual, runtime, candidate, *, validate, restart, smoke, bootstrap=None,
-        retention_factory=None, prepared=None):
+        retention_factory=None, prepared=None, stop_and_verify=None):
     """Both candidates must already be prepared and immutable; use canonical Visual lock."""
     visual,runtime=Path(visual),Path(runtime)
     if any(root.resolve(strict=True)!=root for root in (visual,runtime)) or visual==runtime:
@@ -117,7 +170,7 @@ def run(visual, runtime, candidate, *, validate, restart, smoke, bootstrap=None,
             raise ValueError('Unsettled static release requires protected recovery')
         if bootstrap is not None and os.path.lexists(seal):
             raise ValueError('Legacy PROD Visual bootstrap already used')
-        if bootstrap is None and os.path.lexists(marker):
+        if bootstrap is None and stop_and_verify is None and os.path.lexists(marker):
             raise ValueError('Unsettled Visual release requires protected recovery')
         if retention_factory:
             legacy=_optional_legacy_lock(runtime)
@@ -127,6 +180,13 @@ def run(visual, runtime, candidate, *, validate, restart, smoke, bootstrap=None,
                 retention.preflight()
         candidate_args=candidate(retention) if prepared is not None else (candidate() if callable(candidate) else candidate)
         candidate=pair(candidate_args,visual,runtime,validate)
+        if stop_and_verify is not None and bootstrap is None:
+            pointers = [os.path.lexists(root/'current') for root in (visual,runtime)]
+            if os.path.lexists(marker) or not any(pointers):
+                return fresh_activation(visual,runtime,marker,candidate,restart=restart,
+                                        smoke=smoke,stop_and_verify=stop_and_verify)
+            if not all(pointers):
+                raise ValueError('Mixed Visual pointer state')
         def static_current():
             old_static=os.readlink(visual/'current')
             return old_static.removeprefix(str(visual)+'/')
@@ -166,6 +226,9 @@ def run(visual, runtime, candidate, *, validate, restart, smoke, bootstrap=None,
             bootstrap.health(bootstrap.before,None)
             bootstrap.seed_old_entry(runtime)
         before=current()
+        if stop_and_verify is not None and bootstrap is None and before==candidate:
+            smoke(candidate)
+            return candidate
         record={'old':before,'new':candidate}
         if bootstrap:
             bootstrap.old_verified(runtime,before)
@@ -214,7 +277,7 @@ def run(visual, runtime, candidate, *, validate, restart, smoke, bootstrap=None,
             os.close(legacy)
         os.close(fd)
 
-def activate_verified(visual, runtime, expected, archive, runtime_sha, files, *, restart, smoke, bootstrap=None, retention_ready=None):
+def activate_verified(visual, runtime, expected, archive, runtime_sha, files, *, restart, smoke, bootstrap=None, retention_ready=None, stop_and_verify=None):
     """Connect authenticated receiver bytes to prepared files and joint rollback."""
     import release_core
     import visual_policy
@@ -271,4 +334,5 @@ def activate_verified(visual, runtime, expected, archive, runtime_sha, files, *,
     if bootstrap:
         bootstrap.authorize(expected,runtime_sha)
     return run(visual,runtime,prepare,validate=static_validate,restart=restart,smoke=smoke,bootstrap=bootstrap,
-               retention_factory=retention_config(visual,retention_ready),prepared=prepared)
+               retention_factory=retention_config(visual,retention_ready),prepared=prepared,
+               stop_and_verify=stop_and_verify)

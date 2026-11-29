@@ -1,6 +1,7 @@
 """Closed Visual host bindings; invoked by the configured unprivileged writer."""
 from hashlib import sha256
 from http.client import HTTPConnection
+from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
@@ -164,6 +165,44 @@ def prod_legacy_health(visual, key):
         raise ValueError('Authenticated legacy PROD service recovery not proven')
     return probe
 
+def _root_owned(st):
+    return st.st_uid==0
+
+
+def load_commissioning(module):
+    spec=spec_from_file_location('sequential_fresh_unit',module)
+    if spec is None or spec.loader is None:
+        raise ValueError('Cannot bind installed fresh commissioning code')
+    loaded=module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    return loaded
+
+
+def commissioned_inverse(stage, policy, visual, port, helper):
+    """Opt in from installed host policy, never from an archive or wire field."""
+    marker=policy/'sequential-fresh-v1'
+    try:
+        fd=os.open(marker,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd,'rb') as f:
+        st=os.fstat(f.fileno())
+        if (not stat.S_ISREG(st.st_mode) or not _root_owned(st) or st.st_nlink!=1
+                or st.st_mode&0o022 or f.read(4)!=b'on\n'):
+            raise ValueError('Untrusted fresh Visual commissioning policy')
+    module=Path(__file__).parent/'sequential_fresh_unit.py'
+    for path in (module,module.parent,policy):
+        st=path.lstat()
+        want=stat.S_ISREG if path==module else stat.S_ISDIR
+        if not want(st.st_mode) or not _root_owned(st) or st.st_mode&0o022:
+            raise ValueError('Untrusted fresh Visual commissioning code')
+    fresh=load_commissioning(module)
+    if (Path(fresh.__file__)!=module or visual!=fresh.ROOT/stage
+            or port!=fresh.SCOPE[stage][1]):
+        raise ValueError('Fresh commissioning scope mismatch')
+    return fresh.bind_empty_inverse(stage,fixed_restart=lambda:restart(policy/helper))
+
+
 def receive(stage, command, stream):
     if stage not in HOST_SCOPE:
         raise ValueError('Wrong configured Visual stage')
@@ -172,7 +211,10 @@ def receive(stage, command, stream):
         raise ValueError('Scoped Visual runtime is not provisioned')
     runtime=visual/'runtime'
     key=health_credential(policy)
+    inverse=commissioned_inverse(stage,policy,visual,port,helper)
     legacy=policy/'legacy-runtime-bootstrap.json'
+    if inverse is not None and os.path.lexists(legacy):
+        raise ValueError('Fresh and legacy Visual commissioning are mutually exclusive')
     bootstrap=None
     if stage=='prod' and os.path.lexists(legacy):
         legacy_key=health_credential(policy,'legacy-runtime-asset-token')
@@ -183,10 +225,11 @@ def receive(stage, command, stream):
     def ready():
         return retention_reader_ready(stage,visual,runtime,port,key)
     def activate(expected, archive, runtime_sha, files):
+        options={} if inverse is None else {'stop_and_verify':inverse}
         pair=joint.activate_verified(visual,runtime,expected,archive,runtime_sha,files,
                                      restart=lambda:restart(policy/helper),
                                      smoke=lambda state:smoke(stage,runtime,port,state,key),bootstrap=bootstrap,
-                                     retention_ready=ready)
+                                     retention_ready=ready,**options)
         static=Path(pair['static']).name
         return {'environment':stage,'revision':expected['revision'],'archive_sha256':expected['static_sha'],
                 'release':static,'runtime_sha256':runtime_sha}
