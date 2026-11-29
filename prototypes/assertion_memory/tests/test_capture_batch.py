@@ -233,7 +233,7 @@ class CaptureBatchTest(unittest.TestCase):
                     for case, text in zip(request.records[1:], expected, strict=True)
                 })
             if request.task == 'Verify source thought batch':
-                self.assertIn('Uncertainty about one claim is not a missing qualification of another',
+                self.assertIn('uncertainty about one claim does not',
                               request.instructions)
                 return json.dumps({'verdict': 'accept', 'text': 'Covered after discard.',
                                    'discard_drafts': [{'source': 'source_3', 'index': 0}]})
@@ -277,7 +277,7 @@ class CaptureBatchTest(unittest.TestCase):
             if request.task == 'Construct thoughts for multiple source messages':
                 # A controlled provider models the observed omission in the previous
                 # contract; this is a dispatch regression, not a live model score.
-                keep_locator = 'the concrete source-supported reference' in request.instructions
+                keep_locator = 'details from its source without which its meaning changes' in request.instructions
                 draft = status if keep_locator else 'The repair shipment is in transit.'
                 return json.dumps({'source_1': {'thoughts': [{'text': draft,
                     'question': None, 'support_fragments': [0]}], 'needs_detail': None},

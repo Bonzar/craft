@@ -14,12 +14,10 @@ MAX_EXPLICIT_BATCH_CHARACTERS = 256000
 
 
 _CAPTURE_FACT_FIDELITY = (
-    'When retaining a supported operational fact, preserve the concrete source-supported reference '
-    'that identifies which object or event it concerns, the reported status or outcome, and an '
-    'actionable source link when it is materially useful to identify, verify, or follow up that fact. '
-    'Keep the usable link in the thought or its supporting evidence, not merely a claim that a link exists. '
-    'Do not keep arbitrary numbers, decorative labels, transient search steps, or unrelated links. '
-    'Keep supported facts separate from guesses about a different identity, match, or explanation. '
+    'Keep a supported claim that remains useful beyond the immediate step together with the '
+    'details from its source without which its meaning changes or it cannot be used. '
+    'Assess support for each claim independently: uncertainty about one claim does not '
+    'make neighboring supported claims uncertain. '
 )
 
 
@@ -127,10 +125,7 @@ def generate_source_drafts(group, generate, *, max_characters=MAX_BATCH_CHARACTE
         'Read the primary records of the complete capture together. Keep each distinct '
         'retention-eligible durable meaning once under the source that directly established it, '
         'not under an echo, paraphrase, or acknowledgment. Apply the shared retention rule even '
-        'to unique content. When retaining an observed outcome, keep the source-provided identity '
-        'of the execution or observation if it distinguishes that specific result from another '
-        'execution of the same activity. Keep the measured outcome and explicit coverage limits '
-        'with it. Omit identifiers that only label a display or message. Other cases may help '
+        'to unique content. Other cases may help '
         'compare meanings but never supply separate '
         'citation evidence for this case. Keep the wording no more specific than this case’s '
         'own records justify. If a label, identity, timing or premise appears only in another '
@@ -205,10 +200,7 @@ def verify_capture_group_coverage(group, drafts, generate, *, allow_discard=True
         'draft list is valid if it adds no material change or its eligible meaning is already '
         'represented with appropriate scope and qualifications by another source draft. '
         + ('First list any ineligible or unsupported draft in discard_drafts by source and zero-based index. '
-           'A speculative match or a task-only search update with no lasting significance '
-           'does not contribute to material coverage. Judge completeness after discarding '
-           'ineligible drafts. Assess each remaining meaning and its qualifications on its own '
-           'evidence. Uncertainty about one claim is not a missing qualification of another. '
+           'Judge completeness after discarding ineligible drafts. '
            if allow_discard else
            'These selected drafts already passed source-local entailment. This is a coverage-only recheck. '
            'Do not remove any further drafts: discard_drafts must be empty. ')
