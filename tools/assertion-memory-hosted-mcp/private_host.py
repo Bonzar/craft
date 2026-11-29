@@ -47,6 +47,42 @@ def active(root):
     return destination,match[1],match[2]
 
 
+def paired_active(root):
+    """Resolve the paired receiver's existing sealed current pointer."""
+    root=Path(root)
+    releases=root/'releases'
+    current=root/'current'
+    def trusted_directory(path):
+        info=path.lstat()
+        if (path.resolve(strict=True)!=path or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid not in (0,os.geteuid()) or info.st_mode&0o022):
+            raise ValueError('Untrusted portable pair directory')
+    trusted_directory(root)
+    trusted_directory(releases)
+    link=current.lstat()
+    target=Path(os.readlink(current))
+    if (not stat.S_ISLNK(link.st_mode) or link.st_uid not in (0,os.geteuid())
+            or not target.is_absolute() or target.parent!=releases):
+        raise ValueError('Invalid portable current pointer')
+    trusted_directory(target)
+    seal=target/'.portable-pair-v1.json'
+    raw=read_regular(seal,1024,owner=target.stat().st_uid)
+    value=json.loads(raw)
+    fields={'base_revision','base_sha','visual_revision','visual_sha','runtime_sha','requirements_sha'}
+    if (type(value) is not dict or set(value)!=fields
+            or not all(type(v) is str and re.fullmatch(
+                r'[0-9a-f]{40}' if k.endswith('_revision') else r'[0-9a-f]{64}',v)
+                for k,v in value.items())
+            or raw!=json.dumps(value,sort_keys=True,separators=(',',':')).encode('ascii')+b'\n'
+            or target.name!=value['base_revision']+'-'+sha256(raw).hexdigest()):
+        raise ValueError('Invalid portable pair seal')
+    base=target/'base'
+    trusted_directory(base)
+    if not os.path.samestat(link,current.lstat()) or Path(os.readlink(current))!=target:
+        raise ValueError('Portable current pointer changed')
+    return base,value['base_revision'],value['base_sha']
+
+
 def manifest_files(release):
     manifest=read_regular(release/'SHA256SUMS',5*1024**2).decode('ascii')
     pins={}
@@ -188,17 +224,19 @@ def private_sites_profile(stage, tag, caps, catalog):
             'catalog_sha256':catalog['catalog_sha256'],'require_catalog_identity':True,
             'sites_full_catalog':'intake_process' in caps}
 
-def factory(stage,root,config_dir,legacy_token):
+def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected_artifact=None,paired=False):
     from compile_functional_release import compile_release
     from policy import digest
     from vm_relay import make_app
     from prototypes.assertion_memory.operation_registry import create_operations
-    release,revision,archive=active(root)
+    select=paired_active if paired else active
+    release,revision,archive=select(root)
     if Path(__file__).resolve().parent!=release/'tools/assertion-memory-hosted-mcp':
         raise ValueError('Launcher is not the current release source')
     files=manifest_files(release)
     tag=files['BASE_RELEASE_TAG'].decode('ascii').strip()
-    if not TAG.fullmatch(tag) or files['REVISION'].decode('ascii').strip()!=revision:
+    if (not TAG.fullmatch(tag) or files['REVISION'].decode('ascii').strip()!=revision
+            or portable_database is not None and expected_artifact!=(tag,archive)):
         raise ValueError('Tag/source pointer mismatch')
     source=json.loads(files['mcp-tool-schema.json'])
     pins=catalog_pins(revision,files,source)
@@ -216,13 +254,13 @@ def factory(stage,root,config_dir,legacy_token):
     generation=release_generation(revision,archive,tag,stage)
 
     def live_identity():
-        if active(root)!=(release,revision,archive):
+        if select(root)!=(release,revision,archive):
             raise ValueError('Private process is no longer the active release')
         return tag,generation
 
     from prototypes.assertion_memory import native_pause
     try:
-        native_pause_config=native_pause.configured(stage,root,config_dir,read_regular=read_regular,
+        native_pause_config=None if portable_database is not None else native_pause.configured(stage,root,config_dir,read_regular=read_regular,
             reserved=set(machine)|{sha256(v.encode('ascii')).hexdigest() for v in (legacy_token,read,effect) if v is not None})
     except (OSError,ValueError,UnicodeError):
         native_pause_config=None
@@ -239,7 +277,15 @@ def factory(stage,root,config_dir,legacy_token):
         paths.add(f'/memory-mcp-{stage}-effects')
 
     def mount(config,store,service,background):
-        require_scoped_database(stage,root,config.db)
+        if portable_database is None:
+            require_scoped_database(stage,root,config.db)
+        else:
+            # Browser and private operations are both bound by the same local
+            # startup object, which received its DB from trusted configuration.
+            from prototypes.assertion_memory.queue_rest import exact_database
+            if Path(config.db) != portable_database:
+                raise ValueError('Private database is not the selected Base database')
+            exact_database(portable_database)
         if config.auto_process_fresh_mac and (stage != 'prod' or personal_mac is None):
             raise ValueError('fresh Mac processing requires the configured production Mac credential')
         from prototypes.assertion_memory import genai_traces, query_timing as timing
@@ -309,10 +355,12 @@ def factory(stage,root,config_dir,legacy_token):
                     config,lambda selected:WorkerLauncher(selected).start() if control.can_change_pause() else {})
         handler.query_jobs = jobs
         from prototypes.assertion_memory.dashboard_projection import publish
-        handler.queue_dashboard_projection = lambda: publish(
-            stage=stage,config=config,release=tag,generation=generation,
-            interactive_enabled=jobs is not None)
+        if portable_database is None:
+            handler.queue_dashboard_projection = lambda: publish(
+                stage=stage,config=config,release=tag,generation=generation,
+                interactive_enabled=jobs is not None)
         return frozenset(paths),handler
+    mount.release_identity=live_identity
     if managed_devices is not None:
         mount.machine_device_registry=managed_devices
     return mount
