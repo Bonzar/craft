@@ -399,6 +399,8 @@ class ThoughtWorker:
         if saved is None:
             raise RuntimeError('Pending source draft repair has no durable checkpoint')
         checkpoint = json.loads(saved[0])
+        if checkpoint.get('kind')=='capture-review-v1':
+            raise RuntimeError('Capture review checkpoint cannot resume as a standalone source')
         if [ref['thought_id'] for ref in checkpoint['accepted']] != claim.job.extracted_ids:
             raise RuntimeError('Pending source draft repair lost its accepted thought references')
         context = [self.queue.get_event(event_id) for event_id in checkpoint['context_ids']]
