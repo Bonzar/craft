@@ -25,6 +25,26 @@ class Gate(unittest.TestCase):
         with self.assertRaises(ValueError):
             receive(source(),lambda _: {'status':'rejected'},lambda *_:self.fail('entered PROD writer'))
         self.assertEqual(receive(source(),lambda _:permit(self.p),writer),permit(self.p))
+    def test_root_binding_is_applied_only_after_confirm_for_exact_archive(self):
+        frame = {'op': 'confirm', 'intent': intent_document(self.p), 'nonce': 'f'*64, 'token': 'fake'}
+        source = lambda: io.BytesIO(json.dumps(frame).encode() + b'\narchive')
+        incoming = f'{self.p.release.revision}-{self.p.content.sha256}'
+        binding = dict(old='old', abandoned='abandoned', active='old', incoming=incoming)
+        calls = []
+        def activate(rev, digest, stream, *, forward):
+            calls.append((forward, stream.read()))
+            return permit(self.p)
+        dispatch = lambda rev, digest, stream: activate_bound(rev, digest, stream, activate, lambda: binding)
+        with self.assertRaises(ValueError):
+            receive(source(), lambda _: {'status': 'rejected'}, dispatch)
+        with self.assertRaisesRegex(ValueError, 'Wrong PROD forward artifact'):
+            binding['incoming'] = 'wrong'
+            receive(source(), lambda _: permit(self.p), dispatch)
+        self.assertEqual(calls, [])
+        binding['incoming'] = incoming
+        self.assertEqual(receive(source(), lambda _: permit(self.p), dispatch), permit(self.p))
+        self.assertEqual(calls, [(('old', 'abandoned', 'old', incoming), b'archive')])
+
     def test_signed_claim_exact_and_no_old_caller(self):
         p=self.p;q=self.policy;n='f'*64
         claims={'iss':ISSUER,'aud':audience(q,p,n),'sub':q.subject,'repository':REPOSITORY,'repository_id':q.repository_id,
