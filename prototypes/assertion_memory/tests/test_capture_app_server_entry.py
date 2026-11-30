@@ -194,17 +194,18 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
 
         config = replace(self.config, processing_session_ids=None, capture_app_server_roles=True)
         error = RepairProviderUncertain('private provider text')
-        marker = ('reviewer', 'verify', 'native_turn', 'RepairProviderUncertain',
-                  'provider_turn_failed', 'httpConnectionFailed:503')
-
         @contextmanager
         def failed_cycle(stats):
-            stats['failures'] = [marker]
-            stats['turn_error_counts'] = [{'event': 'turn/completed', 'category': 'httpConnectionFailed',
-                                           'httpStatusCode': 503, 'willRetry': None, 'count': 1}]
+            stats['first_native_failure'] = {
+                'role':'reviewer','operation':'verify','stage':'native_turn',
+                'reason':'provider_turn_failed',
+                'observation':{'terminal_status':'failed','terminal_category':'httpConnectionFailed:503',
+                               'raw':'private provider text'},
+                'counters':{('error','responseStreamDisconnected',None,True,'request_timeout'):2},
+            }
             stats['tool_results'] = ['private tool result']
             if previous_fallback:
-                stats['ws_to_https_observed'] = True
+                stats['ws_to_https_observed'] = True  # from an earlier turn
             raise error
             yield
 
@@ -218,7 +219,7 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
         with patch.dict('os.environ', env), patch(
                 'prototypes.assertion_memory.frozen_craft_runner.serve_cycle', side_effect=serve):
             factory = configured_capture_cycle(config)
-            for previous_fallback, observation in ((False, 'unknown'), (True, 'observed')):
+            for previous_fallback in (False, True):
                 with self.subTest(previous_fallback=previous_fallback):
                     with self.assertLogs('prototypes.assertion_memory.capture_app_server_entry') as logs:
                         with self.assertRaises(RepairProviderUncertain) as stopped:
@@ -226,11 +227,13 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
                                 self.fail('fixture must fail before yielding')
                     self.assertIs(stopped.exception, error)
                     record = logs.output[0]
-                    self.assertIn("'reviewer', 'verify'", record)
-                    self.assertIn('provider_turn_failed', record)
-                    self.assertIn('cycle_provider_errors=', record)
-                    self.assertIn('httpConnectionFailed:503', record)
-                    self.assertIn('cycle_ws_to_https=' + observation, record)
+                    payload = json.loads(record.split('Frozen capture failure: ',1)[1])
+                    self.assertEqual((payload['role'],payload['operation']),('reviewer','verify'))
+                    self.assertEqual(payload['reason'],'provider_turn_failed')
+                    self.assertEqual(payload['terminal'],
+                                     {'status':'failed','category':'httpConnectionFailed','http_status':503})
+                    self.assertEqual(payload['thread_window_ws_to_https'],'unknown')
+                    self.assertRegex(payload['attempt_id'],r'^[0-9a-f]{32}$')
                     self.assertNotIn('private', record)
 
     def test_unavailable_factory_refuses_both_entrypoints_before_db_open(self):

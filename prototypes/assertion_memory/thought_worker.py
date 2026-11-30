@@ -374,6 +374,8 @@ class ThoughtWorker:
             if pending is not None:
                 progress = {'context_ids': [row.id for row in context], 'feedback': pending.feedback,
                             'accepted': [self.engine._basis(row) for row in [*carried, *changed]]}
+                from .frozen_retry import preserve_frozen_partial
+                progress = preserve_frozen_partial(c, claim.job.id, progress)
                 c.execute('INSERT INTO memory_source_draft_checkpoints(job_id,progress) VALUES (?,?) '
                           'ON CONFLICT(job_id) DO UPDATE SET progress=excluded.progress',
                           (claim.job.id, json.dumps(progress)))
@@ -383,11 +385,13 @@ class ThoughtWorker:
                     retry_without_limit=self.claim_bound_source_extractor_factory is not None)
             else:
                 replay.confirm()
+                from .frozen_retry import close_frozen_dispatch
+                preserve_dispatch = close_frozen_dispatch(c, claim.job.id)
                 c.execute("UPDATE memory_capture_jobs SET status='completed',phase='done',error=NULL,"
                     'lease_token=NULL,lease_until=NULL,extracted_ids=?,updated_at=?,available_at=? WHERE id=?',
                     (json.dumps(ids), self.queue._time(), self.queue._time(), claim.job.id))
                 replay.clear(c,'memory_refresh_generations')
-                if resumed:
+                if resumed and not preserve_dispatch:
                     c.execute('DELETE FROM memory_source_draft_checkpoints WHERE job_id=?', (claim.job.id,))
         for row in extra:
             self.engine._emit('publication', thought=self.engine._basis(row), bases=row.bases)

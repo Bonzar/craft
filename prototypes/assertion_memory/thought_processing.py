@@ -338,16 +338,13 @@ class TracedThoughtWorker(ThoughtWorker):
             return
         from .frozen_single_source import FrozenSingleSource
 
+        from .frozen_retry import arm_frozen_dispatch
+
         def arm_dispatch(digest):
             with self.queue.store.transaction(write=True) as db:
                 self.queue._assert_owned(db, claim)
                 self.queue._scheduler_schema(db)
-                progress = dict(frozen_dispatch=digest, accepted=[], feedback=[], context_ids=[])
-                inserted = db.execute(
-                    'INSERT OR IGNORE INTO memory_source_draft_checkpoints(job_id,progress) VALUES(?,?)',
-                    (claim.job.id, json.dumps(progress)))
-                if inserted.rowcount != 1:
-                    raise ModelError('Frozen source already dispatched; explicit recovery required')
+                arm_frozen_dispatch(db, claim.job.id, claim.job.phase, digest)
 
         class ClaimedSource(FrozenSingleSource):
             def extract(self, event, context):

@@ -1,8 +1,11 @@
 """Operator-only assembly for the optional deferred App Server capture lane."""
+import json
 import logging
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 
 def configured_capture_cycle(config):
@@ -39,19 +42,33 @@ def configured_capture_cycle(config):
         def opened():
             with TemporaryDirectory(prefix='base-frozen-capture-') as work:
                 stats = {'operations': [], 'turn_ids': {}, 'tool_results': []}
+                attempt_id = uuid4().hex
+                from .app_server_transcript import start as start_transcript
+                transcript = start_transcript(config.db, _context_id)
+                if transcript is not None:
+                    stats['visible_transcript'] = transcript
+                    transcript.append('cycle_started','cycle','lifecycle')
                 try:
                     with assemble(Path(work), stats) as cycle:
                         yield cycle
                 except Exception:
-                    failures = stats.get('failures', ())
-                    if failures:
-                        # The runner classifies provider input before adding it to these counters.
-                        # Never emit the exception text, turn IDs, or tool results.
+                    failure = stats.get('first_native_failure')
+                    if failure is not None:
+                        from .native_failure_diagnostics import native_failure_log_record
+                        record = native_failure_log_record(failure)
+                        record.update(attempt_id=attempt_id,
+                                      time_utc=datetime.now(timezone.utc).isoformat(timespec='milliseconds'))
                         logging.getLogger(__name__).warning(
-                            'Frozen capture failure: cause=%s cycle_provider_errors=%s cycle_ws_to_https=%s',
-                            failures[0], stats.get('turn_error_counts', [])[:16],
-                            'observed' if stats.get('ws_to_https_observed') is True else 'unknown')
+                            'Frozen capture failure: %s', json.dumps(record, separators=(',', ':')))
+                    if transcript is not None:
+                        transcript.append('cycle_failed','cycle','lifecycle')
                     raise
+                else:
+                    if transcript is not None:
+                        transcript.append('cycle_completed','cycle','lifecycle')
+                finally:
+                    if transcript is not None:
+                        transcript.save()
         return opened()
 
     from .model import ModelError
