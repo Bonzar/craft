@@ -501,7 +501,8 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
                     current = config.service(store)
                     worker = TracedThoughtWorker(current.queue, current.engine, lock_owned=True,
                                                  processing_session_ids=config.processing_session_ids,
-                                                 is_pausing=is_pausing)
+                                                 is_pausing=is_pausing,
+                                                 context_limit=config.conversation_context_limit)
                     worker.process_source_group(config.source_event_ids, limit)
             return
         if selector != ():
@@ -525,7 +526,8 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
                                           is_pausing=is_pausing, source_batch=source_batch,
                                           capture_cycle=capture_cycle if lane == 'source' else None,
                                           followup_cycle=capture_cycle if lane == 'maintenance' else None,
-                                          followup_config=config)
+                                          followup_config=config,
+                                          context_limit=config.conversation_context_limit)
 
         def heartbeat():
             if claims.snapshot():

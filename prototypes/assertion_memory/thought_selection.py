@@ -15,7 +15,7 @@ class ThoughtSelection:
     """
     def __init__(self, thoughts, *, scope=None, scopes=None, valid_as_of=None,
                  recorded_as_of=None, max_snapshot_versions=10000, thought_ids=None, lexical_retrieval=None,
-                 session_id=None, current_only=False, capture_bound=False):
+                 session_id=None, current_only=False, capture_bound=False, agent_bound=False):
         if scope is not None and scopes is not None:
             raise ValueError('use scope or scopes, not both')
         values = scopes if scopes is not None else (scope,) if scope is not None else None
@@ -30,6 +30,7 @@ class ThoughtSelection:
             raise ValueError('Capture selection requires session, scope and cutoff')
         self._session_id = session_id
         self.capture_bound = capture_bound
+        self.agent_bound = agent_bound or capture_bound
         self.capture_reads_closed = False
         self._capture_versions = set()
         self.thoughts, self.store = thoughts, thoughts.store
@@ -47,11 +48,20 @@ class ThoughtSelection:
         self._max_snapshot_versions = max_snapshot_versions
         self._question_proofs = {}
         with self.store.transaction() as c:
-            if capture_bound:
+            if self.agent_bound:
+                clauses, args = ["j.phase!='excluded'"], []
+                if capture_bound:
+                    clauses.append('e.session_id=?')
+                    args.append(session_id)
+                if values is not None:
+                    clauses.append('e.scope IN (SELECT value FROM json_each(?))')
+                    args.append(json.dumps(self.context['scopes']))
+                if self.context['recorded_as_of'] is not None:
+                    clauses.append('e.recorded_at<=?')
+                    args.append(self.context['recorded_as_of'])
                 self._capture_events = frozenset(row[0] for row in c.execute(
-                    "SELECT e.id FROM memory_raw_events e JOIN memory_capture_jobs j ON j.event_id=e.id "
-                    "WHERE e.session_id=? AND e.scope=? AND e.recorded_at<=? AND j.phase!='excluded'",
-                    (session_id, scope, self.context['recorded_as_of'])))
+                    'SELECT e.id FROM memory_raw_events e JOIN memory_capture_jobs j ON j.event_id=e.id '
+                    'WHERE ' + ' AND '.join(clauses), args))
             from .thought_store import Thought
             if thought_ids is not None and (not isinstance(thought_ids,(list,tuple))
                     or any(not isinstance(key,str) or not key for key in thought_ids)):
@@ -84,7 +94,7 @@ class ThoughtSelection:
                         self._question_proofs[(candidate.id,candidate.version)]=proof_rows(c,candidate.id,candidate.version)
                         break
 
-            if capture_bound:
+            if self.agent_bound:
                 self._capture_links = tuple(self._selected_links(self.thoughts.links()))
 
     def _node(self, key):
@@ -198,7 +208,7 @@ class ThoughtSelection:
     def get(self, thought_id, version=None):
         if version is None:
             return self._selected.get(thought_id)
-        if self.capture_bound:
+        if self.agent_bound:
             key = (thought_id, version)
             return self._nodes.get(key) if key in self._capture_versions else None
         return self.thoughts.get(thought_id, version)
@@ -212,7 +222,7 @@ class ThoughtSelection:
         pinned = []
         for raw in bases:
             basis = dict(raw)
-            if self.capture_bound:
+            if self.agent_bound:
                 if 'event_id' in basis and not self.permits_capture_event(basis['event_id']):
                     raise PermissionError('Raw evidence is outside the capture snapshot')
                 if 'thought_id' in basis and self.get(basis['thought_id'], basis.get('version')) is None:
@@ -225,12 +235,13 @@ class ThoughtSelection:
                 if 'version' not in basis:
                     basis['version'] = self._selected[key].version
             pinned.append(basis)
-        if self.capture_bound:
+        if self.agent_bound:
             if not self.capture_reads_closed:
                 raise PermissionError('Capture answer must pass the draft handoff before publication')
             if thought_id is not None and thought_id not in self._selected:
                 raise PermissionError('Publication target is outside the capture snapshot')
-        else:
+        if not self.capture_bound and (not self.agent_bound or
+                any(self.context[k] is not None for k in ('scopes','recorded_as_of','valid_as_of'))):
             metadata = {**(metadata or {}), 'selection_context': self.context}
             original = self._selected.get(thought_id)
             if original is not None and original.metadata.get('selection_context') != self.context:
@@ -265,7 +276,7 @@ class ThoughtSelection:
                 for row in self.list_thoughts()]
 
     def versions(self, thought_id):
-        if self.capture_bound:
+        if self.agent_bound:
             return [row for key,row in self._nodes.items() if key[0]==thought_id and key in self._capture_versions]
         return self.thoughts.versions(thought_id)
 
@@ -275,7 +286,7 @@ class ThoughtSelection:
         return [self._selected[row.id] for row in ranked]
 
     def links(self, thought_id=None):
-        if self.capture_bound:
+        if self.agent_bound:
             if self.capture_reads_closed:
                 raise PermissionError('Capture reads are closed after draft submission')
             from copy import deepcopy

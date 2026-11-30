@@ -1,0 +1,112 @@
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+
+from ..mcp_server import ServiceConfig
+from ..queue import CaptureQueue
+from ..storage import MemoryStore
+from ..thought_service import ThoughtService
+from ..thought_worker import ThoughtWorker
+
+
+class SharedQuestionAgent(TestCase):
+    def setUp(self):
+        self.tmp = self.enterContext(TemporaryDirectory())
+        self.path = str(Path(self.tmp) / 'base.sqlite3')
+        self.db = self.enterContext(MemoryStore(self.path))
+        self.queue = CaptureQueue(self.db)
+        self.old = self.event('chat-a', 'older harmless voice', 0)
+        self.context = self.event('chat-a', 'The gate is beside the clock.', 1)
+        self.source = self.event('chat-a', 'The gate opens at seven.', 2)
+        self.after = self.event('chat-a', 'The gate changed at eight.', 3)
+        self.other = self.event('chat-b', 'The other gate opens at ten.', 0)
+        self.private = self.event('chat-c', 'Private gate opens after noon.', 0, scope='private')
+        self.excluded = self.event('chat-a', 'Excluded words are not evidence.', 4)
+        with self.db.transaction(write=True) as c:
+            c.execute("UPDATE memory_capture_jobs SET phase='excluded' WHERE event_id=?",
+                      (self.excluded.id,))
+        self.calls = []
+
+    def event(self, sid, text, pos, scope='public'):
+        return self.queue.capture_event(sid, f'm{pos}', text, source='fixture://shared-agent',
+                                        scope=scope, position=pos)
+
+    def paths(self):
+        calls, source = self.calls, self.source
+        @contextmanager
+        def open_cycle(identity):
+            class TestAgent:
+                def research(self, search):
+                    calls.append((identity, search.initial_context, search.selection.context))
+                    if not search.initial_context:
+                        candidates = search.read({'action': 'search', 'query': 'gate opens at seven'})
+                        if source.id in candidates['sources']:
+                            search.read({'action': 'source', 'id': source.id})
+                    basis = search.catalog().fragments
+                    selected = next(f.option for f in basis if 'at seven' in f.text)
+                    search.seal()
+                    return {'thoughts': [{'text': 'The gate opens at seven.', 'question': None,
+                                          'support_fragments': [selected]}], 'needs_detail': None}, search.envelope()
+
+                def verify(self, envelope, offered):
+                    self_outer.assertIn('at seven', str(envelope.payload))
+                    self_outer.assertEqual(len(offered), 1)
+                    return ()
+
+            yield TestAgent()
+        self_outer = self
+        return open_cycle
+
+    @staticmethod
+    def texts(context):
+        return [''.join(f['text'] for f in record['fragments']) for record in context]
+
+    def test_manual_without_chat_has_same_native_agent_and_scope(self):
+        service = ThoughtService(self.db, capture_query_cycle=self.paths(), conversation_context_limit=1)
+        r = service.query('At what time does the gate open?')
+        self.assertTrue(r['answer_accepted'])
+        self.assertEqual(self.calls[0][1], [])
+        self.assertIsNone(self.calls[0][2]['scopes'])
+
+    def test_manual_chat_and_automatic_source_have_one_context_setting(self):
+        self_cfg = ServiceConfig(db=self.path, provider='none', conversation_context_limit=1)
+        service = self_cfg.service(self.db)
+        service.capture_query_cycle = self.paths()
+        raw_worker = ThoughtWorker(service.queue, service.engine, context_limit=self_cfg.conversation_context_limit)
+        self.assertEqual([x.id for x in raw_worker._context(self.source)], [self.context.id])
+        first = service.query('At what time does the gate open?', scope='public',
+                              recorded_as_of=self.source.recorded_at, request_session_id='chat-a')
+        self.assertTrue(first['answer_accepted'])
+        self.assertEqual(self.texts(self.calls[0][1]), [self.source.prompt])
+        self.assertNotIn('capture_session_id', self.calls[0][2])
+        second = service.query('When is the gate open?', scope='public',
+                               recorded_as_of=self.after.recorded_at, request_session_id='chat-a',
+                               capture_bound=True, source_event_id=self.source.id)
+        self.assertTrue(second['answer_accepted'])
+        self.assertEqual(self.texts(self.calls[1][1]), [self.source.prompt, self.context.prompt])
+        self.assertEqual([x['dialogue_context'] for x in self.calls[1][1]], ['trigger', 'preceding'])
+        self.assertEqual(self.calls[1][2]['capture_session_id'], 'chat-a')
+
+    def test_foreign_source_never_becomes_an_automatic_question_anchor(self):
+        service = ThoughtService(self.db, capture_query_cycle=self.paths())
+        with self.assertRaises(PermissionError):
+            service.query('When does it open?', scope='public', request_session_id='chat-a',
+                          recorded_as_of=self.after.recorded_at, capture_bound=True,
+                          source_event_id=self.other.id)
+        self.assertEqual(self.calls, [])
+
+    def test_no_material_returns_notice_without_writing_a_thought(self):
+        @contextmanager
+        def checked(identity):
+            class Cycle:
+                def research(self, search):
+                    search.seal()
+                    return {'thoughts': [], 'needs_detail': None}, search.envelope()
+            yield Cycle()
+
+        service = ThoughtService(self.db, capture_query_cycle=checked)
+        result = service.query('What is the wood species of the unreachable bench?')
+        self.assertFalse(result['answer_accepted'])
+        self.assertEqual(result['answer_metadata']['notice']['purpose'], 'knowledge_limit_notice')
+        self.assertEqual(service.thoughts.list_thoughts(), [])
