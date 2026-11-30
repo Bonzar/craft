@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import asyncio
 import json
 import signal
 import threading
@@ -59,8 +60,11 @@ class _VerifiedCaptureExtractor:
 
 
 class TracedThoughtWorker(ThoughtWorker):
-    def __init__(self, *args, source_batch=None, capture_cycle=None, **kwargs):
+    def __init__(self, *args, source_batch=None, capture_cycle=None, followup_cycle=None,
+                 followup_config=None, **kwargs):
         self.capture_cycle = capture_cycle
+        self.followup_cycle = followup_cycle
+        self.followup_config = followup_config
         super().__init__(*args, **kwargs)
         self.source_batch = source_batch
         self.batch_contexts = {}
@@ -364,6 +368,35 @@ class TracedThoughtWorker(ThoughtWorker):
             trace.finish('completed' if result.status == 'completed' else 'retry_required')
             return result
 
+    def _generalize(self, current, task):
+        if self.followup_cycle is None or current.origin.get('kind') != 'source_interpretation':
+            return super()._generalize(current, task)
+        from .query_jobs import drain_published_thought_questions
+        from .thought_store import ThoughtConflict
+
+        event_id = current.origin.get('event_id')
+        event = self.queue.get_event(event_id) if event_id is not None else None
+        if (event is None or not any(basis.get('event_id') == event.id for basis in current.bases)
+                or current.origin.get('session_id') != event.session_id):
+            raise ModelError('Reviewed follow-up requires its admitted source event')
+
+        def before_enqueue(db):
+            check_processing_cancelled()
+            self.work.owned(db, task)
+            head = db.execute('SELECT current_version FROM memory_thoughts WHERE id=?',
+                              (current.id,)).fetchone()
+            if head is None or head[0] != current.version:
+                raise ThoughtConflict('Published thought changed while questions were reviewed')
+
+        with self.queue.store.transaction() as db:
+            before_enqueue(db)
+        result = asyncio.run(drain_published_thought_questions(
+            self.followup_config, current, event, self.followup_cycle, before_enqueue))
+        with self.queue.store.transaction(write=True) as db:
+            self.work.owned(db, task)
+            self.enqueue_dependents([current])
+        return result
+
     def _consolidate(self, task):
         with self._attempt(task.get('action','consolidate'), {'thought_id': task['thought_id'],
                            'version': task['version'], 'generation': task.get('generation'),
@@ -490,7 +523,9 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
                                           lock_owned=True, claim_observer=observer,
                                           processing_session_ids=selector,
                                           is_pausing=is_pausing, source_batch=source_batch,
-                                          capture_cycle=capture_cycle if lane == 'source' else None)
+                                          capture_cycle=capture_cycle if lane == 'source' else None,
+                                          followup_cycle=capture_cycle if lane == 'maintenance' else None,
+                                          followup_config=config)
 
         def heartbeat():
             if claims.snapshot():

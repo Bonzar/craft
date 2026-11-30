@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import asynccontextmanager, closing
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from uuid import uuid4
 from . import genai_traces, query_timing as timing
 
 CAPTURE_REQUEST_PREFIX = 'capture-'
+PUBLISHED_THOUGHT_PREFIX = CAPTURE_REQUEST_PREFIX + 'thought-'
 ID = re.compile(r'[a-zA-Z0-9_-]{1,100}\Z')
 
 
@@ -97,9 +99,11 @@ def formulate_capture_questions(model, prompt):
 
 
 class QueryJobs:
-    def __init__(self, db, run, ready, *, wait_seconds=5.0, capture_session_id=None, capture_question=None, capture_multiple=False):
+    def __init__(self, db, run, ready, *, wait_seconds=5.0, capture_session_id=None,
+                 capture_question=None, capture_multiple=False, published_thought_lane=False):
         self.db, self.run, self.ready = db, run, ready
         self.capture_session_id = capture_session_id
+        self.published_thought_lane = published_thought_lane
         self.capture_question = capture_question
         self.submit_capture = self.submit_capture_questions if capture_multiple else self.submit_capture_question
         self.wait_seconds = float(wait_seconds)
@@ -134,8 +138,10 @@ class QueryJobs:
                 # whether the final write happened. Never repeat it silently.
                 failure = json.dumps({'answer_accepted': False, 'answer_error': {
                     'code': 'worker_interrupted', 'message': 'Interactive worker restarted before result was recorded.'}})
-                c.execute("UPDATE memory_interactive_queries SET state='failed',result=? WHERE state='running'",
-                          (failure,))
+                clause = " AND request_key GLOB ?" if self.published_thought_lane else ""
+                args = (failure, PUBLISHED_THOUGHT_PREFIX + '*') if self.published_thought_lane else (failure,)
+                c.execute("UPDATE memory_interactive_queries SET state='failed',result=? WHERE state='running'"
+                          + clause, args)
             self.stop.clear()
             # Keep this lease with the worker itself during an in-flight shutdown.
             worker_fd = os.dup(fd)
@@ -223,7 +229,11 @@ class QueryJobs:
     def _claim(self):
         with closing(self._connect()) as c:
             c.execute('BEGIN IMMEDIATE')
-            row = c.execute("SELECT id,arguments,created FROM memory_interactive_queries WHERE state='queued' ORDER BY created,id LIMIT 1").fetchone()
+            clause = " AND request_key GLOB ?" if self.published_thought_lane else ""
+            args = (PUBLISHED_THOUGHT_PREFIX + '*',) if self.published_thought_lane else ()
+            row = c.execute(
+                "SELECT id,arguments,created FROM memory_interactive_queries WHERE state='queued'"
+                + clause + " ORDER BY created,id LIMIT 1", args).fetchone()
             if row:
                 c.execute("UPDATE memory_interactive_queries SET state='running' WHERE id=?", (row[0],))
             c.commit()
@@ -273,7 +283,7 @@ class QueryJobs:
                 (event_id, self.capture_session_id),
             ).fetchone()
 
-    def _capture_jobs(self, key, arguments=None):
+    def _capture_jobs(self, key, arguments=None, before_insert=None):
         with closing(self._connect()) as db:
             db.execute('BEGIN IMMEDIATE' if arguments is not None else 'BEGIN')
             prefix = key + '-'
@@ -285,6 +295,8 @@ class QueryJobs:
                 (prefix + '[0-9]*', suffix_start, suffix_start)).fetchall()
             if rows or arguments is None:
                 return [row[0] for row in rows]
+            if before_insert is not None:
+                before_insert(db)
             ids = [uuid4().hex for _ in arguments]
             db.executemany(
                 "INSERT INTO memory_interactive_queries VALUES(?,?,?,'queued',NULL,?)",
@@ -420,6 +432,51 @@ class QueryJobs:
             await asyncio.sleep(min(0.15,remaining))
 
 
+def _distinct_followup_questions(groups):
+    unique = {}
+    for group in groups:
+        for item in group['questions']:
+            question = item['question']
+            key = ' '.join(question.casefold().split()).rstrip('?!.')
+            if key:
+                unique.setdefault(key, question)
+    return list(unique.values())
+
+
+async def drain_published_thought_questions(config, thought, event, cycle_factory, before_enqueue):
+    """Run the real maintenance lane through the existing durable question worker."""
+    from functools import partial
+    from .mcp_server import _query_with_connection
+
+    key = PUBLISHED_THOUGHT_PREFIX + sha256(
+        f'{thought.id}:{thought.version}'.encode()).hexdigest()
+    jobs = QueryJobs(config.db, partial(_query_with_connection, config, capture_bound=True,
+                                       capture_query_cycle=cycle_factory), lambda **_: None,
+                     published_thought_lane=True)
+    async with jobs.lifespan():
+        pending = await asyncio.to_thread(jobs._capture_jobs, key)
+        if not pending:
+            def formulate():
+                with cycle_factory(event.id) as cycle:
+                    return _distinct_followup_questions(cycle.followup_questions((thought.text,)))
+
+            questions = await asyncio.to_thread(formulate)
+            args = [dict(query=q, scope=event.scope, request_session_id=event.session_id,
+                         recorded_as_of=event.recorded_at) for q in questions]
+            pending = await asyncio.to_thread(jobs._capture_jobs, key, args, before_enqueue)
+            jobs.signal.set()
+        for receipt in pending:
+            result = await jobs(query_job_id=receipt)
+            while result['query_state'] in ('queued', 'running'):
+                await asyncio.sleep(.15)
+                result = await jobs(query_job_id=receipt)
+            unsettled = not result.get('answer_accepted') and (
+                not result.get('knowledge_limit') or result.get('answer_error'))
+            if result['query_state'] != 'completed' or unsettled:
+                raise RuntimeError('Reviewed follow-up question did not reach a verified or knowledge-limit outcome')
+        return tuple(pending)
+
+
 def extract_deferred_capture(config, session, event_id, capture_query_cycle, *, reviewed_questions=False):
     """Run the #452 source adapter against the admitted raw event before planning."""
     from .frozen_single_source import FrozenSingleSource
@@ -454,14 +511,7 @@ def extract_deferred_capture(config, session, event_id, capture_query_cycle, *, 
         if reviewed_questions:
             with capture_query_cycle(event_id) as cycle:
                 groups = cycle.followup_questions([draft['text'] for draft, _ in accepted])
-            unique = {}
-            for group in groups:
-                for item in group['questions']:
-                    question = item['question']
-                    key = ' '.join(question.casefold().split()).rstrip('?!.')
-                    if key:
-                        unique.setdefault(key, question)
-            return list(unique.values())
+            return _distinct_followup_questions(groups)
         return json.dumps({'source': event.prompt, 'verified_meanings': [draft for draft, _ in accepted]},
                           ensure_ascii=False)
 

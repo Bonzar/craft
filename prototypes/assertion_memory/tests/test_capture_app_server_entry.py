@@ -131,6 +131,72 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
                 maintenance.run_once()
                 handler.assert_called_once()
 
+    async def test_source_roles_maintenance_questions_follow_the_final_stored_thought(self):
+        from ..storage import MemoryStore
+        from ..thought_processing import TracedThoughtWorker
+
+        config = replace(self.config, processing_session_ids=None, capture_app_server_roles=True)
+        text = 'The gate opens at nine.'
+        questions = ['Which gate opens at nine?', 'When does the gate open?']
+        events, answers = [], []
+
+        @contextmanager
+        def open_cycle(identity):
+            class Cycle:
+                def construct(self, envelope):
+                    return {'thoughts': [{'text': text, 'question': None,
+                                          'support_fragments': [0]}], 'needs_detail': None}
+
+                def verify(self, envelope, offered):
+                    return ()
+
+                def followup_questions(self, thoughts):
+                    self_outer.assertEqual(tuple(thoughts), (text,))
+                    events.append(identity)
+                    return [{'slot': 0, 'questions': [
+                        {'question': q, 'basis': 'gate'} for q in questions]}]
+
+            yield Cycle()
+
+        self_outer = self
+
+        def answer(cfg, *, capture_bound, capture_query_cycle, **arguments):
+            self.assertEqual(cfg, config)
+            self.assertTrue(capture_bound)
+            self.assertIs(capture_query_cycle, open_cycle)
+            answers.append(arguments)
+            return {'answer_accepted': True}
+
+        with patch('prototypes.assertion_memory.mcp_server.WorkerLauncher.start'), patch(
+                'prototypes.assertion_memory.capture_app_server_entry.configured_capture_cycle',
+                return_value=open_cycle):
+            await self.submit(config)
+
+        def drain():
+            with MemoryStore(self.db) as store:
+                service = config.service(store)
+                source = TracedThoughtWorker(service.queue, service.engine, lane='source',
+                                             capture_cycle=open_cycle)
+                completed = source.run_once()
+                self.assertEqual(completed.status, 'completed', completed.error)
+                event = service.queue.get_event(completed.event_id)
+                worker = TracedThoughtWorker(service.queue, service.engine, lane='maintenance',
+                                             followup_cycle=open_cycle, followup_config=config)
+                result = worker.run_once()
+                self.assertEqual(result['status'], 'completed', result.get('error'))
+                return event
+
+        with patch('prototypes.assertion_memory.mcp_server._query_with_connection', side_effect=answer):
+            event = await asyncio.to_thread(drain)
+        self.assertEqual(events, [event.id])
+        self.assertEqual(answers, [dict(query=q, scope=event.scope,
+                                       request_session_id=event.session_id,
+                                       recorded_as_of=event.recorded_at) for q in questions])
+        with sqlite3.connect(self.db) as db:
+            rows = db.execute('SELECT request_key,state FROM memory_interactive_queries').fetchall()
+        self.assertEqual(len(rows), len(questions))
+        self.assertTrue(all(key.startswith('capture-thought-') and state == 'completed' for key, state in rows))
+
     def test_start_binds_the_reviewed_hook_in_each_release_without_manual_hashes(self):
         import hashlib
         import json
