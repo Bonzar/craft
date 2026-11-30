@@ -281,18 +281,24 @@ def handoff_existing_test(root, config, command, previous, *, lock_fd):
         raise ValueError('simple TEST portable supervisor is not installed')
     units = (TEST_GRAPH, TEST_MCP)
     split = [state(unit) for unit in units]
-    if all(x.get('ActiveState') == 'inactive' and x.get('MainPID') == '0' for x in split):
+    split_inactive = all(x.get('ActiveState') == 'inactive' and x.get('MainPID') == '0' for x in split)
+    if split_inactive and portable.get('ActiveState') == 'active':
         return  # Already unified; the ordinary supervisor restarts it.
-    if (split[0].get('MainPID') == split[1].get('MainPID')
+    if not split_inactive and (split[0].get('MainPID') == split[1].get('MainPID')
             or portable.get('ActiveState') != 'inactive' or portable.get('MainPID') != '0'
             or any(x.get('LoadState') != 'loaded' or x.get('ActiveState') != 'active'
                    or not x.get('MainPID','').isdigit() or int(x['MainPID']) <= 1
                    or Path('/proc',x['MainPID'],'cwd').resolve(strict=True) != Path(previous)
                    for x in split)):
         raise ValueError('unexpected split TEST service state')
-    subprocess.run([*USER_CONTROL, 'stop', *units], check=True, timeout=30)
+    if not split_inactive:
+        subprocess.run([*USER_CONTROL, 'stop', *units], check=True, timeout=30)
     if any(state(u).get('MainPID') != '0' for u in units):
         raise ValueError('split TEST listener did not stop')
+    occupied = subprocess.check_output(['/usr/bin/ss', '-H', '-ltn',
+        '( sport = :8891 or sport = :8893 )'], text=True, timeout=5)
+    if occupied.strip():
+        raise ValueError('existing TEST listener port is still occupied')
 
 
 def replace_release(stream, revision, digest, *, root, config, command, prepare_hook):
