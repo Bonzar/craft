@@ -31,6 +31,7 @@ class Settings:
     identity: tuple[str, str]
     private_binding: tuple[Path, Path] | None
     owner_state: Path
+    private_token_file: Path | None
 
     @classmethod
     def load(cls, environ):
@@ -46,7 +47,7 @@ class Settings:
             raise ValueError('oversized Base runtime config')
         value = json.loads(raw, object_pairs_hook=_distinct)
         required = {'stage', 'state_directory', 'public_origin', 'browser_port', 'private_port', 'service'}
-        if type(value) is not dict or not required <= set(value) <= required | {'private_operations'}:
+        if type(value) is not dict or not required <= set(value) <= required | {'private_operations', 'private_token_file'}:
             raise ValueError('invalid Base runtime config')
         if value['stage'] not in ('test', 'prod'):
             raise ValueError('invalid Base instance protocol label')
@@ -79,8 +80,18 @@ class Settings:
                 if not destination.is_absolute() or destination.resolve(strict=True) != destination:
                     raise ValueError('wrong private Base destination')
             private_binding = release_root, authority
+        token_file = None
+        if 'private_token_file' in value:
+            expected = state / 'mcp-token'
+            if ('ASSERTION_RUNTIME_PRIVATE_TOKEN' in environ
+                    or type(value['private_token_file']) is not str
+                    or value['private_token_file'] != str(expected)
+                    or config_stat.st_uid not in (0, os.geteuid())
+                    or config_stat.st_nlink != 1):
+                raise ValueError('expected one protected Base token source')
+            token_file = expected
         return cls(value['stage'], state, origin, *ports,
-                   ServiceConfig(db=str(database), **service), (release, digest), private_binding, owner_state)
+                   ServiceConfig(db=str(database), **service), (release, digest), private_binding, owner_state, token_file)
 
 
 @contextmanager
@@ -114,8 +125,10 @@ def main():
     from .processing_control import Conflict
 
     settings = Settings.load(os.environ)
-    token = load_token(env_var='ASSERTION_RUNTIME_PRIVATE_TOKEN')
-    os.environ.pop('ASSERTION_RUNTIME_PRIVATE_TOKEN')
+    token = None
+    if settings.private_token_file is None:
+        token = load_token(env_var='ASSERTION_RUNTIME_PRIVATE_TOKEN')
+        os.environ.pop('ASSERTION_RUNTIME_PRIVATE_TOKEN')
     # Do not pass the owner bootstrap secret to Base's model subprocess.
     password = os.environ.pop('ASSERTION_RUNTIME_OWNER_PASSWORD', None)
     if password is not None and not 12 <= len(password) <= 4096:
@@ -123,6 +136,8 @@ def main():
     database = Path(settings.service.db)
     state = settings.owner_state
     with exclusive_instance(settings.state):
+        if settings.private_token_file is not None:
+            token = load_token(settings.private_token_file)
         if database.exists() or database.is_symlink():
             exact_database(database)
         owner_db = state / 'viewer.sqlite3'

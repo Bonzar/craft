@@ -220,6 +220,55 @@ def simple_launcher(config):
     return commands[lane]
 
 
+TEST_RELEASE_ROOT = Path('/srv/assertion-release/test')
+TEST_GRAPH = 'assertion-test-deploy-graph.service'
+TEST_MCP = 'assertion-test-deploy-mcp.service'
+TEST_PORTABLE = 'assertion-memory-portable-base.service'
+USER_CONTROL = ('/usr/bin/systemctl', '--user')
+
+
+def handoff_existing_test(root, config, command, previous, *, lock_fd):
+    """Release only the fixed split TEST units, under the receiver's lock."""
+    if Path(config) != BASE_CONTROL/'test':
+        return
+    if (root != TEST_RELEASE_ROOT or previous is None
+            or command != [*USER_CONTROL, 'restart', TEST_PORTABLE]
+            or not os.path.samestat(os.fstat(lock_fd), (root/'deploy.lock').lstat())):
+        raise ValueError('simple TEST handoff not bound to the admitted release lane')
+
+    def state(unit):
+        result = subprocess.check_output([*USER_CONTROL, 'show', '--no-pager',
+            '-p', 'LoadState', '-p', 'ActiveState', '-p', 'MainPID', unit],
+            text=True, timeout=10)
+        return dict(line.split('=', 1) for line in result.splitlines())
+
+    portable = state(TEST_PORTABLE)
+    marker = (Path(config)/'portable-base-commissioned-v1.json').lstat()
+    if (not stat.S_ISREG(marker.st_mode) or marker.st_uid != 0 or marker.st_mode & 0o022
+            or marker.st_nlink != 1 or portable.get('LoadState') != 'loaded'):
+        raise ValueError('simple TEST portable supervisor is not installed')
+    units = (TEST_GRAPH, TEST_MCP)
+    split = [state(unit) for unit in units]
+    split_inactive = all(x.get('ActiveState') == 'inactive' and x.get('MainPID') == '0' for x in split)
+    if split_inactive and portable.get('ActiveState') == 'active':
+        return  # Already unified; the ordinary supervisor restarts it.
+    if not split_inactive and (split[0].get('MainPID') == split[1].get('MainPID')
+            or portable.get('ActiveState') != 'inactive' or portable.get('MainPID') != '0'
+            or any(x.get('LoadState') != 'loaded' or x.get('ActiveState') != 'active'
+                   or not x.get('MainPID','').isdigit() or int(x['MainPID']) <= 1
+                   or Path('/proc',x['MainPID'],'cwd').resolve(strict=True) != Path(previous)
+                   for x in split)):
+        raise ValueError('unexpected split TEST service state')
+    if not split_inactive:
+        subprocess.run([*USER_CONTROL, 'stop', *units], check=True, timeout=30)
+    if any(state(u).get('MainPID') != '0' for u in units):
+        raise ValueError('split TEST listener did not stop')
+    occupied = subprocess.check_output(['/usr/bin/ss', '-H', '-ltn',
+        '( sport = :8891 or sport = :8893 )'], text=True, timeout=5)
+    if occupied.strip():
+        raise ValueError('existing TEST listener port is still occupied')
+
+
 def protect_removal(path):
     # Scope guard only, not a product readiness test. Do not traverse a
     # bind mount or an unknown payload sitting in a digest-shaped directory.
@@ -287,6 +336,7 @@ def replace_release(stream, revision, digest, *, root, config, command, prepare_
                     validate_retained)
             if not (target/'venv/bin/python').is_file():
                 raise ValueError('existing Base target has no prepared Python')
+            handoff_existing_test(root,config,command,previous,lock_fd=lock.fileno())
             if previous is None or Path(previous) != target:
                 swap(root,target)
             # Wait for the existing supervisor command to acknowledge handoff,
