@@ -260,7 +260,12 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
         from prototypes.assertion_memory.query_jobs import QueryJobs
         from prototypes.assertion_memory.storage import MemoryStore
 
-        def query_locked(**args):
+        followup_query_cycle = None
+        if config.capture_app_server_roles and profile['durable_query_jobs']:
+            from prototypes.assertion_memory.capture_app_server_entry import configured_capture_cycle
+            followup_query_cycle = configured_capture_cycle(config)
+
+        def query_locked(*, capture_followup=False, **args):
             # The HTTP connection no longer owns this lock while generation runs.
             live_identity()
             fd = os.open(root/'deploy.lock', os.O_RDONLY | os.O_NOFOLLOW)
@@ -272,7 +277,9 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
                     fcntl.flock(fd,fcntl.LOCK_SH | fcntl.LOCK_NB)
                     live_identity()
                 try:
-                    return _query_with_connection(config,**args)
+                    return _query_with_connection(
+                        config, capture_bound=capture_followup,
+                        capture_query_cycle=followup_query_cycle if capture_followup else None, **args)
                 finally:
                     if background:
                         WorkerLauncher(config).start()
@@ -284,7 +291,12 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
             with MemoryStore(config.db) as own:
                 return config.service(own).ready_query(**args)
 
-        jobs = QueryJobs(config.db,query_locked,ready_query) if profile['durable_query_jobs'] else None
+        def capture_query_locked(**args):
+            return query_locked(capture_followup=True, **args)
+
+        jobs = QueryJobs(config.db, query_locked, ready_query,
+                         capture_run=capture_query_locked if followup_query_cycle else None
+                         ) if profile['durable_query_jobs'] else None
         operations=create_operations(config,store,background=background,service=service,query_jobs=jobs)
         app=make_app(profile,catalog,read,live_identity,effect_token=effect,operations=operations,machine_digests=machine,
             fresh_mac_digest=personal_mac if config.auto_process_fresh_mac else None,machine_resolver=machine_resolver)

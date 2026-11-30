@@ -371,7 +371,7 @@ class TracedThoughtWorker(ThoughtWorker):
     def _generalize(self, current, task):
         if self.followup_cycle is None or current.origin.get('kind') != 'source_interpretation':
             return super()._generalize(current, task)
-        from .query_jobs import drain_published_thought_questions
+        from .query_jobs import submit_published_thought_questions
         from .thought_store import ThoughtConflict
 
         event_id = current.origin.get('event_id')
@@ -390,7 +390,7 @@ class TracedThoughtWorker(ThoughtWorker):
 
         with self.queue.store.transaction() as db:
             before_enqueue(db)
-        result = asyncio.run(drain_published_thought_questions(
+        result = asyncio.run(submit_published_thought_questions(
             self.followup_config, current, event, self.followup_cycle, before_enqueue))
         with self.queue.store.transaction(write=True) as db:
             self.work.owned(db, task)
