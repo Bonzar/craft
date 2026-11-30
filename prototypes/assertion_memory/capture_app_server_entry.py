@@ -1,4 +1,5 @@
 """Operator-only assembly for the optional deferred App Server capture lane."""
+import logging
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -30,10 +31,8 @@ def configured_capture_cycle(config):
     trust = (required('ASSERTION_CAPTURE_APP_SERVER_HOOK_KEY'),
              required('ASSERTION_CAPTURE_APP_SERVER_HOOK_HASH'))
 
-    def assemble(work):
-        return serve_cycle(binary, home, work, {
-            'operations': [], 'turn_ids': {}, 'tool_results': [],
-        }, stock_catalog=catalog, hook_trust=trust)
+    def assemble(work, stats):
+        return serve_cycle(binary, home, work, stats, stock_catalog=catalog, hook_trust=trust)
 
     def factory(_context_id):
         from contextlib import contextmanager
@@ -41,14 +40,26 @@ def configured_capture_cycle(config):
         @contextmanager
         def opened():
             with TemporaryDirectory(prefix='base-frozen-capture-') as work:
-                with assemble(Path(work)) as cycle:
-                    yield cycle
+                stats = {'operations': [], 'turn_ids': {}, 'tool_results': []}
+                try:
+                    with assemble(Path(work), stats) as cycle:
+                        yield cycle
+                except Exception:
+                    failures = stats.get('failures', ())
+                    if failures:
+                        # The runner classifies provider input before adding it to these counters.
+                        # Never emit the exception text, turn IDs, or tool results.
+                        logging.getLogger(__name__).warning(
+                            'Frozen capture failure: cause=%s provider_errors=%s ws_to_https=%s',
+                            failures[0], stats.get('turn_error_counts', [])[:16],
+                            bool(stats.get('ws_to_https_observed')))
+                    raise
         return opened()
 
     from .model import ModelError
     try:
         with TemporaryDirectory(prefix='base-frozen-preflight-') as work:
-            cycle = assemble(Path(work))
+            cycle = assemble(Path(work), {'operations': [], 'turn_ids': {}, 'tool_results': []})
             if not config.capture_app_server_roles:
                 with cycle._open_generator():
                     pass
