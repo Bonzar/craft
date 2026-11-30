@@ -147,6 +147,8 @@ class ModelReviewRoutingTest(unittest.TestCase):
         self.assertEqual(_provider_identity(settings),expected)
         explicit_unbounded = {'db':self.db, 'worker_service':dict(options,codex_job_timeout=None)}
         self.assertEqual(_provider_identity(explicit_unbounded),expected)
+        hosted_window = {'db':self.db, 'worker_service':dict(options,conversation_context_limit=3)}
+        self.assertEqual(_provider_identity(hosted_window),expected)
         scoped = dict(provider='codex', model='gpt-6.2-sol', processing_session_ids=['capture'])
         self.assertEqual(
             _provider_identity({'db': self.db, 'worker_service': scoped}),
