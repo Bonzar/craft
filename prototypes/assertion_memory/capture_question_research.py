@@ -21,6 +21,7 @@ class QuestionResearch:
         self.remaining = 32
         self.initial_context = []
         self.reuse_candidates = []
+        self.successor_candidates = []
 
     def seed_context(self, session_id, source_event_id, limit):
         # A manual session claim is only a hint for choosing recent context;
@@ -55,15 +56,21 @@ class QuestionResearch:
         self.event_ids.update(basis['event_id'] for _, basis in picked)
         self.initial_context = self.offer(picked) if picked else []
 
-    def seed_reuse_candidates(self):
+    def seed_candidates(self, source_event_id):
         if not self.initial_context:
             return
-        # Fold prior verified answers from this dialogue into the frozen input
-        # before the agent runs. Merely asking the agent to search can miss them.
+        # Recent dialogue helps resolve a reference; it is not the history
+        # boundary for a source-proven update in the same admitted session.
         context_ids = set(self.event_ids)
-        for row in self.selection.search_text(self.question, limit=10):
-            if (not self.engine.question_texts(row)
-                    or not any(b.get('event_id') in context_ids for b in row.bases)):
+        for row in self.selection.search_text(self.question, limit=24 if source_event_id else 10):
+            if not self.engine.question_texts(row):
+                continue
+            raw_ids = {b['event_id'] for b in row.bases if 'event_id' in b
+                       and self.selection.permits_capture_event(b['event_id'])}
+            for_reuse = bool(raw_ids & context_ids) and len(self.reuse_candidates) < 2
+            for_update = (source_event_id is not None and bool(raw_ids) and source_event_id not in raw_ids
+                          and row.origin.get('kind') == 'inference' and len(self.successor_candidates) < 4)
+            if not (for_reuse or for_update):
                 continue
             self.opened[row.id] = row
             try:
@@ -73,8 +80,12 @@ class QuestionResearch:
                 continue
             self.thought_ids.add(row.id)
             material = self.read({'action': 'thought', 'id': row.id})
-            self.reuse_candidates.append({**material, 'questions': self.engine.question_texts(row)})
-            if len(self.reuse_candidates) == 2:
+            candidate = {**material, 'questions': self.engine.question_texts(row)}
+            if for_reuse:
+                self.reuse_candidates.append(candidate)
+            if for_update:
+                self.successor_candidates.append(candidate)
+            if len(self.reuse_candidates) == 2 and (source_event_id is None or len(self.successor_candidates) == 4):
                 break
 
     def seal(self):
@@ -180,7 +191,7 @@ def answer_with_research(engine, question, cycle_factory, *, session_id=None, so
     question = semantic_text(question, 'question')
     research = QuestionResearch(engine, question)
     research.seed_context(session_id, source_event_id, context_limit)
-    research.seed_reuse_candidates()
+    research.seed_candidates(source_event_id)
     adapter = FrozenSingleSource(engine, cycle_factory)
     with cycle_factory() as cycle:
         try:
@@ -246,6 +257,20 @@ def answer_with_research(engine, question, cycle_factory, *, session_id=None, so
                 raise ModelError('answer update subject is ambiguous')
             if verdict == 'different':
                 target = None
+        if target is None and source_event_id is not None and len(verified) == 1 and research.successor_candidates:
+            current_draft, bases = verified[0]
+            trigger = next((basis for basis in bases if basis.get('event_id') == source_event_id), None)
+            if trigger is not None:
+                candidates = {item['thought_id']: item for item in research.successor_candidates}
+                successor = cycle.verify_successor(envelope, question, current_draft, list(candidates.values()),
+                                                  source_event_id, trigger['meaning'])
+                if successor is not None:
+                    if successor not in candidates:
+                        raise ModelError('answer successor selected an unadmitted target')
+                    target = research.existing_answer(successor)
+                    if not any(b.get('thought_id') == target.id and b.get('version') == target.version for b in bases):
+                        bases = [*bases, engine._basis(target)]
+                    verified = [(dict(current_draft, question=target.question or question), bases)]
         if target is not None and (len(verified) != 1 or not all(
                 any(basis.get('thought_id') == target.id and basis.get('version') == target.version
                     for basis in bases) and any('event_id' in basis for basis in bases)
