@@ -126,7 +126,7 @@ class ThoughtWorker:
             raise ValueError('thought worker and raw queue must share a MemoryStore')
         if lane not in ('all', 'source', 'maintenance') or type(lock_owned) is not bool:
             raise ValueError('valid thought worker lane and lock ownership required')
-        if any(type(value) is not int or value < 1 for value in (context_limit, context_characters)):
+        if type(context_limit) is not int or context_limit < 0 or type(context_characters) is not int or context_characters < 1:
             raise ValueError('positive bounded context limits required')
         self.queue, self.engine, self.model = queue, engine, engine.model
         self.lane, self.lock_owned, self.claim_observer = lane, lock_owned, claim_observer

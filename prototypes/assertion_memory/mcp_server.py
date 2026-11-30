@@ -55,6 +55,7 @@ class ServiceConfig:
     auto_process_fresh_mac: bool = False
     capture_app_server_session: str | None = None
     capture_app_server_roles: bool = False
+    conversation_context_limit: int = 8
 
     def __post_init__(self):
         from .thought_processing_selection import normalize_session_ids
@@ -72,6 +73,8 @@ class ServiceConfig:
             raise ValueError('fresh Mac processing requires an empty legacy automatic selection')
         if not Path(self.db).is_absolute() or self.db == ':memory:':
             raise ValueError('db must be an absolute persistent SQLite path')
+        if type(self.conversation_context_limit) is not int or not 0 <= self.conversation_context_limit <= 32:
+            raise ValueError('conversation_context_limit must be an integer between 0 and 32')
         if type(self.capture_app_server_roles) is not bool:
             raise ValueError('capture_app_server_roles must be a boolean')
         if self.capture_app_server_roles and (self.capture_app_server_session is not None
@@ -184,7 +187,8 @@ class ServiceConfig:
         if initialize_empty(store):
             from .thought_service import ThoughtService
             model, candidates, _ = self.components(store)
-            return ThoughtService(store, model, candidates, processing_session_ids=self.processing_session_ids)
+            return ThoughtService(store, model, candidates, processing_session_ids=self.processing_session_ids,
+                                  conversation_context_limit=self.conversation_context_limit)
         if self.processing_session_ids is not None:
             raise ValueError('session processing selection requires the canonical thought runtime')
         return MemoryService(store, self.engine(store))
@@ -620,8 +624,9 @@ def _register_read_tools(mcp, service, config, launcher=None, query_jobs=None):
         With answer_error=semantic_review_rejected (in its code field),
         drafting ended without an accepted answer. No draft was published and
         this says nothing about whether the underlying facts exist.
-        The same query/scope retains summary history. Optional request_session_id is an explicit
-        caller-session claim for execution history, never source authentication, factual proof or user approval.
+        The same query/scope retains summary history. Pass the actual request_session_id when known so
+        the agent receives preceding admitted dialogue from the same chat. This claim never grants
+        access to another scope, authenticates a source, establishes a fact or records approval.
         Omit it when the actual current caller session is unknown.
         For a hosted interactive query, supply an optional unique query_request_id to retry
         a lost submission safely. If query_state is queued or running, call this tool again
@@ -777,7 +782,7 @@ def _register_source_tools(mcp,service):
 
 
 def _query_with_connection(config, query, scope, valid_as_of=None, recorded_as_of=None, request_session_id=None, *,
-                           capture_bound=False, capture_query_cycle=None):
+                           capture_bound=False, capture_query_cycle=None, source_event_id=None):
     """A slow model call never borrows the stdio event loop's SQLite connection."""
     from . import query_timing as timing
     from contextlib import ExitStack
@@ -786,12 +791,13 @@ def _query_with_connection(config, query, scope, valid_as_of=None, recorded_as_o
             store = stack.enter_context(MemoryStore(config.db))
             service = config.service(store)
         if capture_query_cycle is not None:
-            if not capture_bound or not hasattr(service, 'capture_query_cycle'):
-                raise ValueError('Frozen capture query cycle requires the canonical capture route')
+            if not hasattr(service, 'capture_query_cycle'):
+                raise ValueError('Frozen question cycle requires the canonical thought route')
             service.capture_query_cycle = capture_query_cycle
         if capture_bound:
+            arguments = {'source_event_id': source_event_id} if source_event_id is not None else {}
             return service.query(query, scope, valid_as_of, recorded_as_of, request_session_id=request_session_id,
-                                 capture_bound=True)
+                                 capture_bound=True, **arguments)
         return service.query(query, scope, valid_as_of, recorded_as_of,request_session_id=request_session_id)
 
 

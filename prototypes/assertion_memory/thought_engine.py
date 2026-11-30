@@ -722,7 +722,7 @@ class ThoughtEngine:
         return {key: pending[key] for key in keep}
 
     def _raw_allowed(self, raw):
-        if getattr(self.thoughts, 'capture_bound', False) and not self.thoughts.permits_capture_event(raw['id']):
+        if getattr(self.thoughts, 'agent_bound', False) and not self.thoughts.permits_capture_event(raw['id']):
             return False
         if not event_eligibility(raw)['allowed']:
             return False
@@ -788,7 +788,7 @@ class ThoughtEngine:
                                      'queue_unchanged': True})
         return records, bases
 
-    def _raw_packet(self, event_id):
+    def _raw_packet(self, event_id, *, context_limit=2):
         if getattr(self.thoughts, 'capture_reads_closed', False):
             raise PermissionError('Capture reads are closed after draft submission')
         with self.store.transaction() as connection:
@@ -801,17 +801,17 @@ class ThoughtEngine:
             cutoff = target['position'] if target['position'] is not None else target['intake']
             prior = connection.execute('SELECT e.id,e.actor,e.source,e.metadata,e.scope,e.recorded_at FROM memory_raw_events e '
                 'LEFT JOIN memory_event_positions p ON p.event_id=e.id '
-                f'WHERE e.session_id=? AND {order}<? ORDER BY {order} DESC,e.rowid DESC LIMIT 16',
-                (target['session_id'], cutoff)).fetchall()
+                f'WHERE e.session_id=? AND {order}<? ORDER BY {order} DESC,e.rowid DESC LIMIT ?',
+                (target['session_id'], cutoff, max(16,context_limit * 4))).fetchall()
         selected = [dict(target_body)]
         context = []
-        for row in prior:
+        for row in prior if context_limit else ():
             raw = dict(row, metadata=json.loads(row['metadata']))
             if self._raw_allowed(raw):
                 with self.store.transaction() as connection:
                     body = connection.execute('SELECT * FROM memory_raw_events WHERE id=?', (raw['id'],)).fetchone()
                 context.append(dict(body))
-                if len(context) == 2:
+                if len(context) == context_limit:
                     break
         selected.extend(reversed(context))
         result = []
@@ -901,9 +901,10 @@ class ThoughtEngine:
 
     def answer(self, question, explicit_ids=(), *, _detail_state=None):
         cycle = getattr(self, 'capture_query_cycle', None)
-        if cycle is not None and getattr(self.thoughts, 'capture_bound', False):
+        if cycle is not None and getattr(self.thoughts, 'agent_bound', False):
             from .capture_question_research import answer_with_research
-            return answer_with_research(self, question, cycle)
+            return answer_with_research(self, question, cycle,
+                                        **getattr(self, 'query_context', {}))
         from .thought_query import answer
         return answer(self, question, explicit_ids)
 

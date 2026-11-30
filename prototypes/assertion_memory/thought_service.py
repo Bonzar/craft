@@ -41,11 +41,12 @@ INSTRUCTIONS = ('Shared thought memory. Source interpretations and composite exp
 
 class ThoughtService(MemoryService):
     def __init__(self, store, model=None, candidates=None, *, processing_session_ids=None, retrieval=None,
-                 capture_query_cycle=None):
+                 capture_query_cycle=None, conversation_context_limit=8):
         thoughts = ThoughtStore(store)
         super().__init__(store, ThoughtEngine(thoughts, model, candidates, retrieval=retrieval))
         self.thoughts = thoughts
         self.capture_query_cycle = capture_query_cycle
+        self.conversation_context_limit = conversation_context_limit
         from .thought_worker_queue import ThoughtWorkQueue
         self.processing_session_ids = normalize_session_ids(processing_session_ids)
         self.work = ThoughtWorkQueue(self.queue, processing_session_ids=self.processing_session_ids)
@@ -117,21 +118,26 @@ class ThoughtService(MemoryService):
                 'query_snapshot': {'scope': scope, 'valid_as_of': valid_as_of,
                                    'recorded_as_of': recorded_as_of}}
 
-    def query(self, query, scope=None, valid_as_of=None, recorded_as_of=None, *, request_session_id=None, capture_bound=False):
+    def query(self, query, scope=None, valid_as_of=None, recorded_as_of=None, *, request_session_id=None, capture_bound=False, source_event_id=None):
         sessions = () if request_session_id is None else normalize_session_ids((request_session_id,))
         with timing.bind(trace_id=None if timing.active() else uuid4().hex), processing_cohort(sessions):
             with timing.span('query_total', start=True):
                 return self._query(query, scope, valid_as_of, recorded_as_of, request_session_id=request_session_id,
-                                   capture_bound=capture_bound)
+                                   capture_bound=capture_bound, source_event_id=source_event_id)
 
-    def _query(self, query, scope=None, valid_as_of=None, recorded_as_of=None, *, request_session_id=None, capture_bound=False):
+    def _query(self, query, scope=None, valid_as_of=None, recorded_as_of=None, *, request_session_id=None, capture_bound=False, source_event_id=None):
         if not isinstance(query, str) or not query.strip() or len(query) > 8000:
             raise ValueError('query must contain between 1 and 8000 characters')
         from .thought_selection import ThoughtSelection
+        agent_bound = self.capture_query_cycle is not None
+        if source_event_id is not None and not (capture_bound and agent_bound):
+            raise ValueError('An automatic question requires a server-admitted agent source')
         with timing.span('snapshot'):
             selection = (ThoughtSelection(self.thoughts, scope=scope, valid_as_of=valid_as_of,
                          recorded_as_of=recorded_as_of, session_id=request_session_id if capture_bound else None,
-                         capture_bound=capture_bound) if capture_bound or any(value is not None for value in
+                         capture_bound=capture_bound, agent_bound=agent_bound,
+                         lexical_retrieval=self.engine.retrieval if agent_bound else None)
+                         if capture_bound or agent_bound or any(value is not None for value in
                          (scope, valid_as_of, recorded_as_of)) else self.thoughts)
         started = time.monotonic()
         with background_write_retry(), query_usage_trace() as usage_id:
@@ -141,12 +147,13 @@ class ThoughtService(MemoryService):
             with timing.bind(run_id=trace.id):
                 engine = traced_engine(selection, self.engine.model, self.engine.candidates, trace,
                                        retrieval=self.engine.retrieval)
-                if capture_bound:
-                    if self.capture_query_cycle is not None:
-                        context_id = timing.current_trace_id()
-                        if context_id is None:
-                            raise ValueError('Frozen cycle requires a server-issued query job context')
-                        engine.capture_query_cycle = lambda: self.capture_query_cycle(context_id)
+                if agent_bound:
+                    context_id = timing.current_trace_id()
+                    if context_id is None:
+                        raise ValueError('Frozen cycle requires a server-issued query job context')
+                    engine.capture_query_cycle = lambda: self.capture_query_cycle(context_id)
+                    engine.query_context = dict(session_id=request_session_id, source_event_id=source_event_id,
+                                                context_limit=self.conversation_context_limit)
                 try:
                     from .thought_query_replay import query_replay
                     with timing.span('answer'), query_replay(engine, trace, {'question': query, 'scope': scope,

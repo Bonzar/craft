@@ -105,6 +105,8 @@ def _provider_identity(settings):
   # Rebuild uses the CLI engine directly; the HTTP capture lane is not a provider setting.
   configured.pop('capture_app_server_session')
   configured.pop('capture_app_server_roles')
+  # The rebuild does not run the hosted extraction/question dialogue window.
+  configured.pop('conversation_context_limit')
   # The normalized timeout already carries any effective Codex limit.
   configured.pop('codex_job_timeout')
   if configured['review_reasoning_effort'] in (None,configured['reasoning_effort']):

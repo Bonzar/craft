@@ -87,11 +87,12 @@ RESEARCH_SCHEMA = {
     'type': 'object',
     'properties': {
         'reuse_id': {'type': ['string', 'null']},
+        'resolved_question': {'type': ['string', 'null']},
         'target_id': {'type': ['string', 'null']},
         'thoughts': {**CONSTRUCT_SCHEMA['properties']['thoughts'], 'type': ['array', 'null']},
         'needs_detail': CONSTRUCT_SCHEMA['properties']['needs_detail'],
     },
-    'required': ['reuse_id', 'target_id', 'thoughts', 'needs_detail'],
+    'required': ['reuse_id', 'target_id', 'thoughts', 'needs_detail', 'resolved_question'],
     'additionalProperties': False,
 }
 OUTPUT_SCHEMAS = {
@@ -111,10 +112,15 @@ def research_decision(response):
             or response['needs_detail'] is not None):
         raise ModelError('invalid structured research response')
     reuse, target, thoughts = response['reuse_id'], response['target_id'], response['thoughts']
-    if isinstance(reuse, str) and target is None and thoughts is None:
-        return {'reuse_id': reuse}
+    resolved = response['resolved_question']
+    context = {} if resolved is None else {'resolved_question': resolved}
+    if isinstance(reuse, str) and target is None:
+        if thoughts is None:
+            return {'reuse_id': reuse, **context}
+        if type(thoughts) is list:
+            return {'reuse_id': reuse, 'thoughts': thoughts, 'needs_detail': None, **context}
     if reuse is None and type(thoughts) is list and (target is None or isinstance(target, str)):
-        draft = {'thoughts': thoughts, 'needs_detail': None}
+        draft = {'thoughts': thoughts, 'needs_detail': None, **context}
         if target is not None:
             draft['target_id'] = target
         return draft

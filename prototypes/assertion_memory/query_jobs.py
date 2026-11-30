@@ -100,10 +100,9 @@ def formulate_capture_questions(model, prompt):
 
 class QueryJobs:
     def __init__(self, db, run, ready, *, wait_seconds=5.0, capture_session_id=None,
-                 capture_question=None, capture_multiple=False, capture_run=None):
+                 capture_question=None, capture_multiple=False):
         self.db, self.run, self.ready = db, run, ready
         self.capture_session_id = capture_session_id
-        self.capture_run = capture_run
         self.capture_question = capture_question
         self.submit_capture = self.submit_capture_questions if capture_multiple else self.submit_capture_question
         self.wait_seconds = float(wait_seconds)
@@ -172,17 +171,17 @@ class QueryJobs:
                 with database_lease(self.db):
                     claim = self._claim()
                     if claim is not None:
-                        key, arguments, created, request_key = claim
+                        key, arguments, created = claim
                         with timing.bind(trace_id=key):
                             queue_wait_ms = max(0, round((time.time() - created)*1000))
-                            self._execute(key, arguments, queue_wait_ms=queue_wait_ms, request_key=request_key)
+                            self._execute(key, arguments, queue_wait_ms=queue_wait_ms)
                 if claim is None:
                     self.signal.wait(0.25)
                     self.signal.clear()
             except (sqlite3.OperationalError,BlockingIOError):
                 self.stop.wait(0.15)
 
-    def _execute(self, key, arguments, *, queue_wait_ms, request_key=None):
+    def _execute(self, key, arguments, *, queue_wait_ms):
         otel = timing.begin_otel('job_total', queue_wait_ms=queue_wait_ms)
         started = time.monotonic()
         state = 'failed'
@@ -190,12 +189,7 @@ class QueryJobs:
         timing.emit('queue_wait', 'ok', queue_wait_ms)
         try:
             try:
-                run = self.run
-                if request_key is not None and request_key.startswith(PUBLISHED_THOUGHT_PREFIX):
-                    if self.capture_run is None:
-                        raise RuntimeError('Reviewed follow-up requires the admitted query owner')
-                    run = self.capture_run
-                result = run(**json.loads(arguments))
+                result = self.run(**json.loads(arguments))
                 if not isinstance(result, dict):
                     raise ValueError('unexpected query response')
                 serialized = self._wire(result)
@@ -233,7 +227,7 @@ class QueryJobs:
         with closing(self._connect()) as c:
             c.execute('BEGIN IMMEDIATE')
             row = c.execute(
-                "SELECT id,arguments,created,request_key FROM memory_interactive_queries "
+                "SELECT id,arguments,created FROM memory_interactive_queries "
                 "WHERE state='queued' ORDER BY created,id LIMIT 1").fetchone()
             if row:
                 c.execute("UPDATE memory_interactive_queries SET state='running' WHERE id=?", (row[0],))
@@ -363,9 +357,9 @@ class QueryJobs:
                                   recorded_as_of=cutoff)
 
     async def __call__(self, *, query_job_id=None, query_request_id=None, **arguments):
-        if (self.capture_session_id is not None and isinstance(query_request_id, str)
+        if ('source_event_id' in arguments or isinstance(query_request_id, str)
                 and query_request_id.startswith(CAPTURE_REQUEST_PREFIX)):
-            raise ValueError('Request ID is reserved for internal capture handoffs')
+            raise ValueError('Request ID or source is reserved for internal capture handoffs')
         return await self._submit(query_job_id=query_job_id, query_request_id=query_request_id, **arguments)
 
     async def _submit(self, *, query_job_id=None, query_request_id=None, **arguments):
@@ -457,7 +451,7 @@ async def submit_published_thought_questions(config, thought, event, cycle_facto
 
         questions = await asyncio.to_thread(formulate)
         args = [dict(query=q, scope=event.scope, request_session_id=event.session_id,
-                     recorded_as_of=event.recorded_at) for q in questions]
+                     recorded_as_of=event.recorded_at, source_event_id=event.id) for q in questions]
         pending = await asyncio.to_thread(jobs._capture_jobs, key, args, before_enqueue)
     # A restart or lease loss preserves the submitted receipts. The hosted
     # worker polls the same table independently; do not acquire its flock.

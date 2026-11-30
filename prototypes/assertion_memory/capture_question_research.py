@@ -5,7 +5,7 @@ from threading import Lock
 from .frozen_application_cycle import frozen_capture_tool
 from .frozen_single_source import FrozenSingleSource
 from .frozen_source_envelope import FrozenSourceEnvelope
-from .model import ModelError
+from .model import ModelError, SemanticUnavailable
 from .thought_engine_contract import semantic_text
 from .thought_support import prepare_support
 
@@ -19,6 +19,40 @@ class QuestionResearch:
         self.thought_ids, self.event_ids, self.opened = set(), set(), {}
         self.lock = Lock()
         self.remaining = 32
+        self.initial_context = []
+
+    def seed_context(self, session_id, source_event_id, limit):
+        # A manual session claim is only a hint for choosing recent context;
+        # it cannot admit rows outside the already frozen question snapshot.
+        if source_event_id is not None:
+            if not self.selection.capture_bound or not self.selection.permits_capture_event(source_event_id):
+                raise PermissionError('Question source is outside the frozen capture session')
+            packet = self.engine._raw_packet(source_event_id, context_limit=limit)
+            if not packet:
+                raise PermissionError('Question source is not admitted evidence')
+        elif session_id is not None and limit:
+            from .thought_processing_selection import source_predicate
+
+            sql, args = source_predicate((session_id,), alias='e')
+            with self.engine.store.transaction() as db:
+                recent = db.execute(
+                    'SELECT e.id,e.actor,e.source,e.metadata,e.scope,e.recorded_at FROM memory_raw_events e '
+                    'WHERE (' + sql + ') ORDER BY e.rowid DESC LIMIT ?', [*args, max(16, limit * 4)]).fetchall()
+            anchor = next((row['id'] for row in recent
+                           if self.engine._raw_allowed(dict(row, metadata=json.loads(row['metadata'])))), None)
+            packet = self.engine._raw_packet(anchor, context_limit=limit - 1) if anchor is not None else []
+        else:
+            packet = []
+        picked, used = [], 0
+        for i, (record, basis) in enumerate(packet):
+            length = len(record['text'])
+            if used + length > 12000 and (i or source_event_id is None):
+                continue
+            picked.append((dict(record, dialogue_context=('trigger' if i == 0 and source_event_id
+                                                           else 'preceding')), basis))
+            used += length
+        self.event_ids.update(basis['event_id'] for _, basis in picked)
+        self.initial_context = self.offer(picked) if picked else []
 
     def seal(self):
         with self.lock:
@@ -28,8 +62,10 @@ class QuestionResearch:
         return prepare_support(self.records, self.bases)
 
     def envelope(self):
+        scopes = self.selection.context['scopes']
         return FrozenSourceEnvelope.bind(
-            self.selection.context['scopes'][0], [('capture-question', self.catalog().wire)])
+            scopes[0] if scopes else 'all-admitted-question-scopes',
+            [('capture-question', self.catalog().wire)])
 
     def dispatch(self, message):
         result = {'jsonrpc': '2.0', 'id': message.get('id')}
@@ -84,7 +120,7 @@ class QuestionResearch:
         self.thought_ids.update(thought.id for thought in thoughts)
         with self.engine.store.transaction() as db:
             rows = db.execute(
-                'SELECT id,prompt,actor,scope,recorded_at,metadata FROM memory_raw_events '
+                'SELECT id,prompt,actor,scope,source,recorded_at,metadata FROM memory_raw_events '
                 'WHERE id IN (SELECT value FROM json_each(?))',
                 (json.dumps(self.selection.capture_event_ids()),)).fetchall()
         raw = {row['id']: row['prompt'] for row in rows
@@ -108,18 +144,19 @@ class QuestionResearch:
         catalog = self.catalog()
         return [catalog.wire[index] for index in indexes]
 
-    def existing_answer(self, key, *, exact_question=True):
+    def existing_answer(self, key):
         row = self.opened.get(key) if isinstance(key, str) else None
-        if (row is None or (exact_question and self.question not in self.engine.question_texts(row))
+        if (row is None
                 or row.metadata.get('verification') != 'accepted'
                 or self.engine._is_parallel_alternative(row) or not self.engine._fresh(row)):
             raise ModelError('selected answer is outside the admitted verified question')
         return row
 
 
-def answer_with_research(engine, question, cycle_factory):
+def answer_with_research(engine, question, cycle_factory, *, session_id=None, source_event_id=None, context_limit=8):
     question = semantic_text(question, 'question')
     research = QuestionResearch(engine, question)
+    research.seed_context(session_id, source_event_id, context_limit)
     adapter = FrozenSingleSource(engine, cycle_factory)
     with cycle_factory() as cycle:
         try:
@@ -128,11 +165,35 @@ def answer_with_research(engine, question, cycle_factory):
             research.seal()
         if type(body) is not dict:
             raise ModelError('invalid capture question decision')
-        if set(body) == {'reuse_id'}:
-            answer = research.existing_answer(body['reuse_id'])
-            engine._emit('reuse', thought=engine._basis(answer), reason='agent selected admitted answer')
-            return answer
-        target = research.existing_answer(body['target_id'], exact_question=False) if 'target_id' in body else None
+        body = dict(body)
+        resolved = body.pop('resolved_question', None)
+        if resolved is not None:
+            question = semantic_text(resolved, 'resolved question')
+        if 'reuse_id' in body:
+            key = body.pop('reuse_id')
+            try:
+                candidate = research.existing_answer(key)
+            except ModelError:
+                if 'thoughts' not in body:
+                    raise
+            else:
+                if question in engine.question_texts(candidate):
+                    engine._emit('reuse', thought=engine._basis(candidate), reason='agent selected admitted answer')
+                    return candidate
+                if 'thoughts' not in body:
+                    raise ModelError('selected answer is outside the admitted verified question')
+                verdict = cycle.verify_target(envelope, question, {
+                    'id': candidate.id, 'version': candidate.version,
+                    'question': candidate.question, 'text': candidate.text,
+                }, body['thoughts'][0] if body['thoughts'] else {}, reuse=True)
+                if verdict == 'same':
+                    engine._emit('reuse', thought=engine._basis(candidate), reason='verified paraphrase')
+                    return candidate
+        if body == {'thoughts': [], 'needs_detail': None}:
+            gap = SemanticUnavailable('No relevant evidence was found in admitted materials.')
+            gap.empty_ground = True
+            raise gap
+        target = research.existing_answer(body['target_id']) if 'target_id' in body else None
         draft = {key: value for key, value in body.items() if key != 'target_id'}
         engine._emit('capture_query_frozen', snapshot_sha256=envelope.digest)
         verified = adapter.review(cycle, envelope, research.catalog(), draft, question=question)
