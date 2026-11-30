@@ -36,6 +36,40 @@ def grade(case, results):
     return missing, forbidden
 
 
+RETAIL_PAIR = ('retail-open', 'retail-resolved')
+
+
+def retail_pair_matches(cases, output):
+    """Require the A4 delivery question in both turns to bind to the same order."""
+    for key in RETAIL_PAIR:
+        groups = cases[key]['expect']
+        candidates = (item for item in output[key] if any(
+            all(re.search(p, item['question'], re.IGNORECASE) for p in group) for group in groups))
+        if not any(re.search(r'лист', row['question'] + ' ' + row['basis'], re.IGNORECASE)
+                   and re.search(r'компус', row['question'] + ' ' + row['basis'], re.IGNORECASE)
+                   for row in candidates):
+            return False
+    return True
+
+
+def validate_regressions(cases):
+    if not all(key in cases for key in RETAIL_PAIR):
+        return
+    q = {'question': 'Когда ожидается поставка бумаги А4 от «Листа» для «Компуса»?',
+         'basis': 'заказать ещё 30 пачек бумаги А4 у «Листа»'}
+    reason = {'question': 'Почему в резерв оставили именно семь пачек?', 'basis': 'семь пачек'}
+    unrelated = {'question': 'Когда ожидается поставка бумаги А4 от «Клёна» для «Компуса»?',
+                 'basis': 'бумаги А4 от «Клёна»'}
+    if grade(cases['retail-open'], [q]) != ([], []):
+        raise ValueError('Grounded delivery question must pass')
+    if not grade(cases['retail-open'], [q, reason])[1]:
+        raise ValueError('Unsupported reserve rationale must fail')
+    if not retail_pair_matches(cases, dict.fromkeys(RETAIL_PAIR, [q])):
+        raise ValueError('Same-order pair must pass')
+    if retail_pair_matches(cases, {'retail-open': [q], 'retail-resolved': [unrelated]}):
+        raise ValueError('Unrelated supplier must fail the pair check')
+
+
 def configured_local_cycle(binary, work, stats):
     """Use the existing local authorization unchanged; no database or agent tools."""
     options = {**OPTS, 'mcp_servers': '{}', 'model': '"gpt-6.2-sol"',
@@ -95,7 +129,9 @@ def main():
         cases = [c for c in cases if c['id'] in args.case]
         if len(cases) != len(set(args.case)):
             p.error('unknown case ID')
+    cases_by_id = {c['id']: c for c in cases}
     if args.validate_fixtures:
+        validate_regressions(cases_by_id)
         for c in cases:
             missing, forbidden = grade(c, [])
             if not missing or forbidden:
@@ -112,6 +148,7 @@ def main():
     binary = args.codex.resolve(strict=True)
     failures = 0
     for iteration in range(1, args.repeat + 1):
+        output = {}
         for c in cases:
             started = monotonic()
             stats = {'operations': [], 'turn_ids': {}, 'tool_results': []}
@@ -127,6 +164,7 @@ def main():
                     if stats['tool_results']:
                         raise RuntimeError('Follow-up eval must not request tools')
                 result = groups[0]['questions']
+                output[c['id']] = result
                 missing, forbidden = grade(c, result)
                 verdict = {'ok': not (missing or forbidden), 'missing': missing,
                            'unexpected': forbidden, 'questions': result}
@@ -135,6 +173,11 @@ def main():
             failures += not verdict['ok']
             print(json.dumps({'case': c['id'], 'iteration': iteration,
                               'seconds': round(monotonic() - started, 2), **verdict}, ensure_ascii=False), flush=True)
+        if all(key in cases_by_id for key in RETAIL_PAIR):
+            same_order = all(key in output for key in RETAIL_PAIR) and retail_pair_matches(cases_by_id, output)
+            print(json.dumps({'case': 'retail-same-order-pair', 'iteration': iteration,
+                              'ok': same_order}), flush=True)
+            failures += not same_order
     return bool(failures)
 
 
