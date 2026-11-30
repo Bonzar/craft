@@ -131,6 +131,62 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
                 maintenance.run_once()
                 handler.assert_called_once()
 
+    def test_start_binds_the_reviewed_hook_in_each_release_without_manual_hashes(self):
+        import hashlib
+        import json
+        import shlex
+        import sys
+        from contextlib import nullcontext
+        from .. import frozen_craft_runner as runner
+        from ..capture_app_server_entry import configured_capture_cycle
+        from ..model import ModelError
+
+        body = Path(runner.__file__).with_name('frozen_hook.py').read_bytes()
+        work = Path(self.db).parent
+        cfg = replace(self.config, processing_session_ids=None, capture_app_server_roles=True)
+        env = dict(CODEX_HOME=str(work),
+                   ASSERTION_CAPTURE_APP_SERVER_BIN=str(Path(sys.executable).resolve()),
+                   ASSERTION_CAPTURE_APP_SERVER_CATALOG=str(Path(__file__).resolve()),
+                   ASSERTION_CAPTURE_APP_SERVER_HOOK_KEY='stale-ignored',
+                   ASSERTION_CAPTURE_APP_SERVER_HOOK_HASH='stale-ignored')
+        hashes = []
+        for version in ('release-one', 'release two'):
+            package = work / version
+            package.mkdir()
+            module = package / 'frozen_craft_runner.py'
+            module.touch()
+            hook = package / 'frozen_hook.py'
+            hook.write_bytes(body)
+            with patch.dict('os.environ', env, clear=True), patch.object(
+                    runner, '__file__', str(module)), patch.object(
+                    runner, 'serve_cycle', return_value=nullcontext()) as start:
+                factory = configured_capture_cycle(cfg)
+                with factory('event'):
+                    pass
+                self.assertEqual(start.call_count, 2)
+                trust = [call.kwargs['hook_trust'] for call in start.call_args_list]
+                self.assertEqual(trust[0], trust[1])
+                key, digest = trust[0]
+                command, _ = runner.frozen_hook_options(trust[0])
+                self.assertEqual(command, 'python3 ' + shlex.quote(str(hook)))
+                self.assertEqual(key, '/<session-flags>/config.toml:pre_tool_use:0:0')
+                normalized = ('{"event_name":"pre_tool_use","hooks":[{"async":false,"command":'
+                              + json.dumps(command, ensure_ascii=False)
+                              + ',"timeout":1,"type":"command"}],"matcher":"frozen_capture"}')
+                self.assertEqual(digest, 'sha256:' + hashlib.sha256(normalized.encode()).hexdigest())
+                hashes.append(digest)
+                hook.write_bytes(body + b'\n# tampered\n')
+                with self.assertRaisesRegex(ModelError, 'unexpected frozen hook program'):
+                    with factory('event'):
+                        self.fail('modified payload must not enter the provider')
+                self.assertEqual(start.call_count, 2)
+                hook.unlink()
+                hook.symlink_to(Path(__file__).resolve())
+                with self.assertRaisesRegex(ValueError, 'App Server capture preflight failed'):
+                    configured_capture_cycle(cfg)
+                self.assertEqual(start.call_count, 2)
+        self.assertNotEqual(hashes[0], hashes[1])
+
     def test_native_failure_keeps_sanitized_first_cause(self):
         from ..capture_app_server_entry import configured_capture_cycle
         from ..turn_source.capture_repair import RepairProviderUncertain
