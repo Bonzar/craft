@@ -1,5 +1,6 @@
 """Read-only research for an admitted capture question, owned by its generator."""
 import json
+from dataclasses import dataclass
 from threading import Lock
 
 from .frozen_application_cycle import frozen_capture_tool
@@ -11,10 +12,11 @@ from .thought_support import prepare_support
 
 
 class QuestionResearch:
-    def __init__(self, engine, question):
+    def __init__(self, engine, question, *, assertion=None):
         self.engine, self.question = engine, question
+        self.assertion = assertion
         self.selection = engine.thoughts
-        self.records = [{'role': 'question', 'text': question}]
+        self.records = [{'role': 'verified_assertion' if assertion else 'question', 'text': question}]
         self.bases = [{}]
         self.thought_ids, self.event_ids, self.opened = set(), set(), {}
         self.lock = Lock()
@@ -108,6 +110,19 @@ class QuestionResearch:
             if trigger:
                 add(self.selection.search_text(trigger, limit=16, eligible_ids=for_update),
                     self.successor_candidates, 12)
+
+    def seed_assertion_candidates(self):
+        for row in self.selection.search_text(self.question, limit=12):
+            if row.id in self.opened:
+                continue
+            self.thought_ids.add(row.id)
+            material = self.read({'action': 'thought', 'id': row.id})
+            try:
+                self.existing_answer(row.id)
+            except ModelError:
+                continue
+            self.reuse_candidates.append({**material, 'text': row.text,
+                                          'questions': self.engine.question_texts(row)})
 
     def seal(self):
         with self.lock:
@@ -208,11 +223,99 @@ class QuestionResearch:
         return row
 
 
-def answer_with_research(engine, question, cycle_factory, *, session_id=None, source_event_id=None, context_limit=8):
+@dataclass(frozen=True)
+class PreparedProcessing:
+    research: QuestionResearch
+    origin: dict
+    verified: tuple = ()
+    target: object = None
+    reused: object = None
+    repeated_sources: tuple = ()
+    question_origin: tuple | None = None
+    whole_refresh: tuple | None = None
+
+    def commit(self):
+        from .processing_provenance import attach_repeat_source, publish_grounded_links
+        from .thought_store import ThoughtConflict
+
+        engine = self.research.engine
+        canonical = self.research.selection.thoughts
+        with engine.store.transaction(write=True):
+            previous = self.reused or self.target
+            if previous is not None and canonical.get(previous.id) != previous:
+                raise ThoughtConflict('semantic decision target changed after research')
+            if self.reused is not None:
+                thought = self.reused
+                for basis in self.repeated_sources:
+                    attach_repeat_source(canonical, thought, basis)
+            else:
+                thought = engine._publish(self.verified, origin=self.origin,
+                                          target=self.target, rebuild=False,
+                                          whole_refresh=self.whole_refresh)[0]
+            if self.reused is None or self.question_origin is not None:
+                publish_grounded_links(canonical, thought, question_origin=self.question_origin, previous=self.target)
+            if (self.target is not None and thought.id == self.target.id
+                    and self.research.assertion is None and self.whole_refresh is None):
+                from .processing_dependencies import enqueue_semantic_dependents
+                enqueue_semantic_dependents(canonical, self.target, thought)
+            return thought
+
+
+def answer_with_research(engine, question, cycle_factory, *, session_id=None,
+                         source_event_id=None, context_limit=8, source_thought=None):
+    return _prepare_processing(engine, question, cycle_factory, session_id=session_id,
+        source_event_id=source_event_id, context_limit=context_limit,
+        source_thought=source_thought).commit()
+
+
+def prepare_assertion(engine, event, verified_pair, cycle_factory, *, context_limit=8):
+    from .thought_engine import ThoughtEngine
+    from .thought_selection import ThoughtSelection
+
+    draft, bases = verified_pair
+    required = tuple(b for b in bases if b.get('event_id') == event.id and b.get('span')
+                     and b.get('meaning'))
+    if not required:
+        raise ModelError('verified assertion requires exact evidence from its original utterance')
+    selection = ThoughtSelection(engine.thoughts, scope=event.scope,
+        recorded_as_of=event.recorded_at, session_id=event.session_id, capture_bound=True,
+        agent_bound=True, lexical_retrieval=engine.retrieval, source_time=True)
+    selected = ThoughtEngine(selection, engine.model, engine.candidates, retrieval=engine.retrieval)
+    selected._emit = engine._emit
+    origin = engine._source_packet(event)[2]
+    return _prepare_processing(selected, draft['text'], cycle_factory, session_id=event.session_id,
+        source_event_id=event.id, context_limit=context_limit,
+        assertion=(draft, tuple(bases), required), origin=origin)
+
+
+def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
+                        source_event_id=None, context_limit=8, source_thought=None,
+                        assertion=None, origin=None):
     question = semantic_text(question, 'question')
-    research = QuestionResearch(engine, question)
+    research = QuestionResearch(engine, question, assertion=assertion)
+    origin = origin or {'kind': 'inference'}
+    if source_thought is not None:
+        if (not source_event_id or not isinstance(source_thought, (tuple, list))
+                or len(source_thought) != 2 or not isinstance(source_thought[0], str)
+                or type(source_thought[1]) is not int or source_thought[1] < 1):
+            raise ValueError('question origin requires an admitted raw source and exact thought version')
+        linked = research.selection.thoughts.get(*source_thought)
+        if (not research.selection.permits_capture_event(source_event_id)
+                or linked is None or linked.origin.get('event_id') != source_event_id
+                or linked.origin.get('kind') != 'source_interpretation'
+                or not any(b.get('event_id') == source_event_id for b in linked.bases)):
+            raise PermissionError('question origin is outside the admitted source thought')
+    def reused(row):
+        return PreparedProcessing(research, origin, reused=row,
+            repeated_sources=assertion[2] if assertion else (), question_origin=source_thought)
     research.seed_context(session_id, source_event_id, context_limit)
     research.seed_candidates(source_event_id)
+    if assertion:
+        exact = research.offer([({'role': 'source', 'text': b['meaning'],
+                                  'dialogue_context': 'verified_assertion_basis'}, b)
+                                for b in assertion[2]])
+        research.initial_context = [*exact, *research.initial_context]
+        research.seed_assertion_candidates()
     adapter = FrozenSingleSource(engine, cycle_factory)
     with cycle_factory() as cycle:
         if source_event_id is not None:
@@ -233,30 +336,55 @@ def answer_with_research(engine, question, cycle_factory, *, session_id=None, so
             try:
                 candidate = research.existing_answer(key)
             except ModelError:
-                if 'thoughts' not in body:
-                    raise
-            else:
-                if question in engine.question_texts(candidate):
+                candidate = None
+            if candidate is not None:
+                if not assertion and question in engine.question_texts(candidate):
                     engine._emit('reuse', thought=engine._basis(candidate), reason='agent selected admitted answer')
-                    return candidate
-                if 'thoughts' not in body:
+                    return reused(candidate)
+                if 'thoughts' not in body and not assertion and not hasattr(cycle, 'verify_target'):
                     raise ModelError('selected answer is outside the admitted verified question')
                 verdict = cycle.verify_target(envelope, question, {
                     'id': candidate.id, 'version': candidate.version,
                     'question': candidate.question, 'text': candidate.text,
-                }, body['thoughts'][0] if body['thoughts'] else {}, reuse=True)
+                }, (body.get('thoughts') or [assertion[0] if assertion else {}])[0], reuse=True,
+                    **({'assertion': True} if assertion else {}))
                 if verdict == 'same':
                     engine._emit('reuse', thought=engine._basis(candidate), reason='verified paraphrase')
-                    return candidate
-        if body == {'thoughts': [], 'needs_detail': None}:
+                    return reused(candidate)
+        if key is not None and 'thoughts' not in body:
+            if assertion:
+                body = {}
+            elif hasattr(cycle, 'complete_from_frozen'):
+                body = cycle.complete_from_frozen(envelope, question)
+                if not isinstance(body, dict) or set(body) != {'thoughts', 'needs_detail'}:
+                    raise ModelError('sealed completion must produce a draft or explicit lack of evidence')
+            else:
+                raise ModelError('selected answer is outside the admitted verified question')
+        if assertion and not body.get('thoughts'):
+            # The extracted draft has already been independently verified.
+            verified = [(dict(assertion[0]), list(assertion[1]))]
+        elif body == {'thoughts': [], 'needs_detail': None}:
             gap = SemanticUnavailable('No relevant evidence was found in admitted materials.')
             gap.empty_ground = True
             raise gap
         target = research.existing_answer(body['target_id']) if 'target_id' in body else None
         draft = {key: value for key, value in body.items() if key != 'target_id'}
         engine._emit('capture_query_frozen', snapshot_sha256=envelope.digest)
-        verified = adapter.review(cycle, envelope, research.catalog(), draft, question=question)
-        if target is None and len(verified) == 1:
+        if not assertion or body.get('thoughts'):
+            if assertion and len(body['thoughts']) != 1:
+                raise ModelError('assertion processing requires one draft')
+            verified = adapter.review(cycle, envelope, research.catalog(), draft,
+                                      question=None if assertion else question)
+        if assertion:
+            if len(verified) != 1:
+                raise ModelError('assertion review did not retain exactly one grounded draft')
+            draft, bases = verified[0]
+            verified = [(draft, list(bases))]
+            # Do not let general dialogue evidence replace the actual assertion.
+            for basis in assertion[2]:
+                if basis not in verified[0][1]:
+                    verified[0][1].append(basis)
+        if not assertion and target is None and len(verified) == 1:
             basis_ids = {basis.get('event_id') for basis in verified[0][1] if 'event_id' in basis}
             for offered in research.reuse_candidates:
                 if offered['thought_id'] == key:
@@ -271,23 +399,33 @@ def answer_with_research(engine, question, cycle_factory, *, session_id=None, so
                         }, verified[0][0], reuse=True) == 'same'):
                     engine._emit('reuse', thought=engine._basis(candidate),
                                  reason='same accepted answer in frozen dialogue evidence')
-                    return candidate
+                    return reused(candidate)
         if target is not None:
             verdict = cycle.verify_target(envelope, question, {
                 'id': target.id, 'version': target.version,
                 'question': target.question, 'text': target.text,
-            }, verified[0][0] if len(verified) == 1 else {})
+            }, verified[0][0] if len(verified) == 1 else {},
+                **({'assertion': True} if assertion else {}))
             if verdict == 'ambiguous':
                 raise ModelError('answer update subject is ambiguous')
             if verdict == 'different':
                 target = None
+            elif assertion:
+                if target.text == verified[0][0]['text']:
+                    return reused(target)
+                if not any(b.get('thought_id') == target.id and b.get('version') == target.version
+                           for b in verified[0][1]):
+                    verified[0][1].append(engine._basis(target))
+                if target.question:
+                    verified[0][0]['question'] = target.question
         if target is None and source_event_id is not None and len(verified) == 1 and research.successor_candidates:
             current_draft, bases = verified[0]
             trigger = next((basis for basis in bases if basis.get('event_id') == source_event_id), None)
             if trigger is not None:
                 candidates = {item['thought_id']: item for item in research.successor_candidates}
                 successor = cycle.verify_successor(envelope, question, current_draft, list(candidates.values()),
-                                                  source_event_id, trigger['meaning'])
+                                                  source_event_id, trigger['meaning'],
+                                                  **({'assertion': True} if assertion else {}))
                 engine._emit('capture_query_successor_review', source_event_id=source_event_id,
                              selected_id=successor)
                 if successor is not None:
@@ -296,17 +434,15 @@ def answer_with_research(engine, question, cycle_factory, *, session_id=None, so
                     target = research.existing_answer(successor)
                     if not any(b.get('thought_id') == target.id and b.get('version') == target.version for b in bases):
                         bases = [*bases, engine._basis(target)]
-                    verified = [(dict(current_draft, question=target.question or question), bases)]
+                    verified = [(dict(current_draft, question=target.question or (current_draft.get('question') if assertion else question)), bases)]
         if target is not None and (len(verified) != 1 or not all(
                 any(basis.get('thought_id') == target.id and basis.get('version') == target.version
                     for basis in bases) and any('event_id' in basis for basis in bases)
                 for _, bases in verified)):
             raise ModelError('answer update must cite its existing version and source evidence')
-    if target is not None:
-        # The live head check and publication share the write transaction.
-        # The selection itself intentionally exposes only the pre-handoff snapshot.
-        with engine.store.transaction(write=True):
-            if research.selection.thoughts.get(target.id) != target:
-                raise ModelError('answer update target changed after research')
-            return engine._publish(verified, origin={'kind': 'inference'}, target=target, rebuild=False)[0]
-    return engine._publish(verified, origin={'kind': 'inference'}, rebuild=False)[0]
+    if assertion and target is not None:
+        # The original ownership remains discoverable after a version update;
+        # the new utterance is carried as exact, versioned evidence.
+        origin = dict(target.origin)
+    return PreparedProcessing(research, origin, verified=tuple(verified), target=target,
+                              question_origin=source_thought)

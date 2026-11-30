@@ -118,14 +118,14 @@ class ThoughtService(MemoryService):
                 'query_snapshot': {'scope': scope, 'valid_as_of': valid_as_of,
                                    'recorded_as_of': recorded_as_of}}
 
-    def query(self, query, scope=None, valid_as_of=None, recorded_as_of=None, *, request_session_id=None, capture_bound=False, source_event_id=None):
+    def query(self, query, scope=None, valid_as_of=None, recorded_as_of=None, *, request_session_id=None, capture_bound=False, source_event_id=None, source_thought=None):
         sessions = () if request_session_id is None else normalize_session_ids((request_session_id,))
         with timing.bind(trace_id=None if timing.active() else uuid4().hex), processing_cohort(sessions):
             with timing.span('query_total', start=True):
                 return self._query(query, scope, valid_as_of, recorded_as_of, request_session_id=request_session_id,
-                                   capture_bound=capture_bound, source_event_id=source_event_id)
+                                   capture_bound=capture_bound, source_event_id=source_event_id, source_thought=source_thought)
 
-    def _query(self, query, scope=None, valid_as_of=None, recorded_as_of=None, *, request_session_id=None, capture_bound=False, source_event_id=None):
+    def _query(self, query, scope=None, valid_as_of=None, recorded_as_of=None, *, request_session_id=None, capture_bound=False, source_event_id=None, source_thought=None):
         if not isinstance(query, str) or not query.strip() or len(query) > 8000:
             raise ValueError('query must contain between 1 and 8000 characters')
         from .thought_selection import ThoughtSelection
@@ -135,7 +135,7 @@ class ThoughtService(MemoryService):
         with timing.span('snapshot'):
             selection = (ThoughtSelection(self.thoughts, scope=scope, valid_as_of=valid_as_of,
                          recorded_as_of=recorded_as_of, session_id=request_session_id if capture_bound else None,
-                         capture_bound=capture_bound, agent_bound=agent_bound,
+                         capture_bound=capture_bound, agent_bound=agent_bound, source_time=source_event_id is not None,
                          lexical_retrieval=self.engine.retrieval if agent_bound else None)
                          if capture_bound or agent_bound or any(value is not None for value in
                          (scope, valid_as_of, recorded_as_of)) else self.thoughts)
@@ -153,7 +153,7 @@ class ThoughtService(MemoryService):
                         raise ValueError('Frozen cycle requires a server-issued query job context')
                     engine.capture_query_cycle = lambda: self.capture_query_cycle(context_id)
                     engine.query_context = dict(session_id=request_session_id, source_event_id=source_event_id,
-                                                context_limit=self.conversation_context_limit)
+                                                context_limit=self.conversation_context_limit, source_thought=source_thought)
                 try:
                     from .thought_query_replay import query_replay
                     with timing.span('answer'), query_replay(engine, trace, {'question': query, 'scope': scope,

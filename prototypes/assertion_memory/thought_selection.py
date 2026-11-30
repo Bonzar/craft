@@ -15,7 +15,8 @@ class ThoughtSelection:
     """
     def __init__(self, thoughts, *, scope=None, scopes=None, valid_as_of=None,
                  recorded_as_of=None, max_snapshot_versions=10000, thought_ids=None, lexical_retrieval=None,
-                 session_id=None, current_only=False, capture_bound=False, agent_bound=False):
+                 session_id=None, current_only=False, capture_bound=False, agent_bound=False,
+                 source_time=False):
         if scope is not None and scopes is not None:
             raise ValueError('use scope or scopes, not both')
         values = scopes if scopes is not None else (scope,) if scope is not None else None
@@ -29,6 +30,9 @@ class ThoughtSelection:
         if capture_bound and (session_id is None or scope is None or recorded_as_of is None):
             raise ValueError('Capture selection requires session, scope and cutoff')
         self._session_id = session_id
+        if source_time and not capture_bound:
+            raise ValueError('Source-time selection requires a capture-bound session')
+        self._source_time = source_time
         self.capture_bound = capture_bound
         self.agent_bound = agent_bound or capture_bound
         self.capture_reads_closed = False
@@ -189,7 +193,12 @@ class ThoughtSelection:
             return False
         cutoff = self.context['recorded_as_of']
         if saved is None and cutoff is not None:
-            clocks = [thought.created_at, thought.origin.get('recorded_at')]
+            # Queue replay may derive a thought long after the conversation.
+            # Source-time processing only admits exact raw events at or before
+            # the cutoff; _derived_attributes applies that bound transitively.
+            clocks = [thought.origin.get('recorded_at')]
+            if not self._source_time:
+                clocks.append(thought.created_at)
             if any(value and _timestamp(value) > cutoff for value in clocks):
                 return False
         scopes, valid, sessions = self._derived_attributes(thought, c)

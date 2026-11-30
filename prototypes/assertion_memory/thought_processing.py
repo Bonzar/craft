@@ -70,6 +70,7 @@ class TracedThoughtWorker(ThoughtWorker):
         self.batch_contexts = {}
         self.capture_batch_id = None
         self._verified_capture_trace = {}
+        self._capture_assertion_plans = None
 
     def _context(self, event):
         if event.id in self.batch_contexts:
@@ -265,6 +266,15 @@ class TracedThoughtWorker(ThoughtWorker):
         check_processing_cancelled()
         if renewal.done():
             renewal.result()
+        if self.capture_cycle is not None:
+            plans = {}
+            for event, _, verified in prepared.values():
+                check_processing_cancelled()
+                if renewal.done():
+                    renewal.result()
+                with processing_cohort((canonical_session_id(event),)):
+                    plans[event.id] = self._prepare_source_assertions(event, verified)
+            self._capture_assertion_plans = plans
         previous = self.source_extractor_factory
         self.source_extractor_factory = lambda _engine: _VerifiedCaptureExtractor(prepared)
         self._verified_capture_trace = origins
@@ -282,6 +292,7 @@ class TracedThoughtWorker(ThoughtWorker):
         finally:
             self.source_extractor_factory = previous
             self._verified_capture_trace = {}
+            self._capture_assertion_plans = None
 
     def _verify_local_capture_source(self, event, context, expected, expected_bindings, draft):
         from .source_model_batch import SourceDraft
@@ -334,9 +345,26 @@ class TracedThoughtWorker(ThoughtWorker):
                 break
             self._consolidate(task)
 
+    def _prepare_source_assertions(self, event, drafts):
+        if self._capture_assertion_plans is not None:
+            return self._capture_assertion_plans[event.id]
+        if self.capture_cycle is None:
+            return None
+        if self.queue.store._writing:
+            raise RuntimeError('Assertion preparation must not run inside a write transaction')
+        from .capture_question_research import prepare_assertion
+        plans = []
+        for pair in drafts:
+            check_processing_cancelled()
+            plans.append(prepare_assertion(self.engine, event, pair, lambda: self.capture_cycle(event.id),
+                                           context_limit=self.context_limit))
+        return plans
+
     @contextmanager
     def _source_extractor(self, event, claim):
-        if self.capture_cycle is None:
+        from .source_model_batch import PreparedSourceGroup
+        if (self.capture_cycle is None or event.id in self._verified_capture_trace
+                or isinstance(self.source_batch, PreparedSourceGroup)):
             with super()._source_extractor(event, claim) as extractor:
                 yield extractor
             return
@@ -367,6 +395,13 @@ class TracedThoughtWorker(ThoughtWorker):
             result = super()._source(claim)
             trace.finish('completed' if result.status == 'completed' else 'retry_required')
             return result
+
+    def _refresh_derived(self, current, additional):
+        if self.followup_cycle is None:
+            return super()._refresh_derived(current, additional)
+        from .processing_refresh import refresh_in_common_processing
+        return refresh_in_common_processing(self.engine, current,
+            lambda: self.followup_cycle(current.id), additional=additional)
 
     def _generalize(self, current, task):
         if self.followup_cycle is None or current.origin.get('kind') != 'source_interpretation':
@@ -501,7 +536,7 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
                     current = config.service(store)
                     worker = TracedThoughtWorker(current.queue, current.engine, lock_owned=True,
                                                  processing_session_ids=config.processing_session_ids,
-                                                 is_pausing=is_pausing,
+                                                 is_pausing=is_pausing, capture_cycle=capture_cycle,
                                                  context_limit=config.conversation_context_limit)
                     worker.process_source_group(config.source_event_ids, limit)
             return
@@ -541,7 +576,7 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
             if not limit:
                 from .capture_batch import run_next
                 with processing_cancellation(is_cancelling):
-                    if run_next(config,store,is_pausing):
+                    if run_next(config,store,is_pausing,capture_cycle=capture_cycle):
                         continue
             if selector == ():
                 if idle_handoff(lock, lambda: _deadline(store,config)):

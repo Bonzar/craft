@@ -56,6 +56,12 @@ jobs:
             prototypes.assertion_memory.tests.test_query_coverage \
             prototypes.assertion_memory.query_jobs_test \
             prototypes.assertion_memory.tests.test_shared_question_agent \
+            prototypes.assertion_memory.tests.test_unified_processing \
+            prototypes.assertion_memory.tests.test_unified_source_wiring \
+            prototypes.assertion_memory.tests.test_followup_origin_queue \
+            prototypes.assertion_memory.tests.test_processing_dependencies \
+            prototypes.assertion_memory.tests.test_processing_provenance \
+            prototypes.assertion_memory.tests.test_processing_provenance_graph \
             prototypes.assertion_memory.capture_followup_contract_test \
             prototypes.assertion_memory.tests.test_query_timing \
             prototypes.assertion_memory.tests.test_genai_traces \

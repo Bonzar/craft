@@ -357,7 +357,7 @@ class QueryJobs:
                                   recorded_as_of=cutoff)
 
     async def __call__(self, *, query_job_id=None, query_request_id=None, **arguments):
-        if ('source_event_id' in arguments or isinstance(query_request_id, str)
+        if ('source_event_id' in arguments or 'source_thought' in arguments or isinstance(query_request_id, str)
                 and query_request_id.startswith(CAPTURE_REQUEST_PREFIX)):
             raise ValueError('Request ID or source is reserved for internal capture handoffs')
         return await self._submit(query_job_id=query_job_id, query_request_id=query_request_id, **arguments)
@@ -451,7 +451,8 @@ async def submit_published_thought_questions(config, thought, event, cycle_facto
 
         questions = await asyncio.to_thread(formulate)
         args = [dict(query=q, scope=event.scope, request_session_id=event.session_id,
-                     recorded_as_of=event.recorded_at, source_event_id=event.id) for q in questions]
+                     recorded_as_of=event.recorded_at, source_event_id=event.id,
+                     source_thought=(thought.id, thought.version)) for q in questions]
         pending = await asyncio.to_thread(jobs._capture_jobs, key, args, before_enqueue)
     # A restart or lease loss preserves the submitted receipts. The hosted
     # worker polls the same table independently; do not acquire its flock.

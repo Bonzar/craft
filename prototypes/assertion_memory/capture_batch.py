@@ -168,7 +168,7 @@ def fence_interrupted(db):
                    "WHERE state='dispatching'")
 
 
-def run_next(config, store, is_pausing):
+def run_next(config, store, is_pausing, *, capture_cycle=None):
     """Use the existing exclusive worker. Unknown interrupted provider outcome is never retried."""
     if is_pausing():
         return False
@@ -194,11 +194,16 @@ def run_next(config, store, is_pausing):
         # worker can replay this uncertain call; the raw receipt remains durable.
         db.execute("UPDATE memory_capture_batches SET state='dispatching' WHERE batch_id=?",(batch_id,))
         event_ids=[r[0] for r in rows]
-    current=config.service(store)
-    worker=TracedThoughtWorker(current.queue,current.engine,lock_owned=True,
-                                processing_session_ids=(session,),is_pausing=is_pausing)
     state,code='blocked','provider_outcome_or_review_unconfirmed'
     try:
+        if capture_cycle is None and config.capture_app_server_roles:
+            from .capture_app_server_entry import configured_capture_cycle
+            capture_cycle = configured_capture_cycle(config)
+        current=config.service(store)
+        worker=TracedThoughtWorker(current.queue,current.engine,lock_owned=True,
+                                    processing_session_ids=(session,),is_pausing=is_pausing,
+                                    capture_cycle=capture_cycle,
+                                    context_limit=config.conversation_context_limit)
         worker.process_source_group(event_ids,len(event_ids),capture_batch_id=batch_id)
         if event_ids and all(current.queue.get(e).status=='completed' for e in event_ids):
             state,code='completed',None

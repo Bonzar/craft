@@ -92,11 +92,23 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
             ('other', 'workshop', 'fixture://entry', 'The gate opens at nine.', 'extract'),
         ])
 
+    def assert_verified_assertion(self, research, identity, text):
+        self.assertIsNotNone(research.assertion)
+        candidate, _, raw_proofs = research.assertion
+        self.assertEqual(candidate['text'], text)
+        self.assertEqual(research.question, text, 'preserve the assertion, do not turn it into a question')
+        self.assertEqual(research.records[0]['role'], 'verified_assertion')
+        self.assertTrue(raw_proofs)
+        self.assertTrue(all(basis['event_id'] == identity and basis.get('span') for basis in raw_proofs))
+        self.assertFalse(research.selection.capture_reads_closed)
+        self.assertFalse(research.engine.store._writing)
+
     async def test_source_roles_follow_ordinary_capture_across_sessions(self):
         from ..storage import MemoryStore
         from ..thought_processing import TracedThoughtWorker
         config = replace(self.config, processing_session_ids=None, capture_app_server_roles=True)
         calls = []
+        self_outer = self
 
         @contextmanager
         def open_cycle(event_id):
@@ -109,6 +121,11 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
                 def verify(self, envelope, offered):
                     calls.append(('verify', event_id))
                     return ()
+
+                def research(self, snapshot):
+                    self_outer.assert_verified_assertion(snapshot, event_id, 'The gate opens at nine.')
+                    calls.append(('research', event_id))
+                    return {'thoughts': [], 'needs_detail': None}, snapshot.envelope()
 
             yield Cycle()
 
@@ -124,7 +141,7 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
             for event_id in ids:
                 result = worker.run_once()
                 self.assertEqual(result.status, 'completed', result.error)
-            self.assertEqual(calls, [(role, event) for event in ids for role in ('construct', 'verify')])
+            self.assertEqual(calls, [(role, event) for event in ids for role in ('construct', 'verify', 'research')])
             self.assertIsNone(worker.run_once())
             maintenance = TracedThoughtWorker(service.queue, service.engine, lane='maintenance')
             with patch.object(maintenance, '_consolidate', return_value={'status': 'completed'}) as handler:
@@ -139,7 +156,7 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
         config = replace(self.config, processing_session_ids=None, capture_app_server_roles=True)
         text = 'The gate opens at nine.'
         questions = ['Which gate opens at nine?', 'When does the gate open?']
-        events, answers = [], []
+        events, answers, assertions = [], [], []
 
         @contextmanager
         def open_cycle(identity):
@@ -150,6 +167,11 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
 
                 def verify(self, envelope, offered):
                     return ()
+
+                def research(self, snapshot):
+                    self_outer.assert_verified_assertion(snapshot, identity, text)
+                    assertions.append(identity)
+                    return {'thoughts': [], 'needs_detail': None}, snapshot.envelope()
 
                 def followup_questions(self, thoughts):
                     self_outer.assertEqual(tuple(thoughts), (text,))
@@ -185,7 +207,8 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
                                              followup_cycle=open_cycle, followup_config=config)
                 result = worker.run_once()
                 self.assertEqual(result['status'], 'completed', result.get('error'))
-                return event
+                self.assertEqual(len(completed.extracted_ids), 1)
+                return event, service.thoughts.get(completed.extracted_ids[0])
 
         regular_answers = []
         def dispatch(**kwargs):
@@ -197,7 +220,7 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
         async with owner.lifespan():
             # The live HTTP service already holds the only interactive flock.
             # Source maintenance must still finish and add jobs to that same table.
-            event = await asyncio.to_thread(drain)
+            event, origin = await asyncio.to_thread(drain)
             await owner(query='A direct user question')
             with self.assertRaises(ValueError):
                 await owner(query='Forged origin?', source_event_id=event.id)
@@ -212,9 +235,11 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
         self.assertEqual(settled, len(questions))
         self.assertEqual(regular_answers, [{'query': 'A direct user question'}])
         self.assertEqual(events, [event.id])
+        self.assertEqual(assertions, [event.id])
         self.assertEqual(answers, [dict(query=q, scope=event.scope,
                                        request_session_id=event.session_id,
-                                       recorded_as_of=event.recorded_at, source_event_id=event.id) for q in questions])
+                                       recorded_as_of=event.recorded_at, source_event_id=event.id,
+                                       source_thought=[origin.id, origin.version]) for q in questions])
         with sqlite3.connect(self.db) as db:
             rows = db.execute("SELECT request_key,state FROM memory_interactive_queries "
                               "WHERE request_key GLOB 'capture-thought-*'").fetchall()

@@ -1,0 +1,206 @@
+from contextlib import contextmanager
+from unittest import TestCase
+
+from ..capture_question_research import prepare_assertion
+from ..model import ModelError
+from ..processing_provenance import repeat_sources
+from ..queue import CaptureQueue
+from ..storage import MemoryStore
+from ..thought_service import ThoughtService
+
+
+class UnifiedProcessingTest(TestCase):
+    def setUp(self):
+        self.db = self.enterContext(MemoryStore(':memory:'))
+        self.service = ThoughtService(self.db)
+        self.queue = CaptureQueue(self.db)
+        self.pos = 0
+
+    def event(self, text, session='chat'):
+        self.pos += 1
+        return self.queue.capture_event(session, str(self.pos), text,
+                                        source='fixture://unified-processing',
+                                        scope='public', position=self.pos)
+
+    def basis(self, event):
+        return dict(event_id=event.id, span={'start': 0, 'end': len(event.prompt)},
+                    meaning=event.prompt)
+
+    def publish_seed(self, text, event, *, inference=False):
+        return self.service.thoughts.publish(text, origin=(
+            {'kind': 'inference'} if inference else self.service.engine._source_packet(event)[2]),
+            bases=[self.basis(event)], question='When does the first order arrive?',
+            metadata={'verification': 'accepted'})
+
+    def assertion(self, event, decision, *, verdict='same'):
+        @contextmanager
+        def cycle():
+            test = self
+            class Session:
+                def research(self, research):
+                    test.assertIsNotNone(research.assertion)
+                    test.assertEqual(research.question, event.prompt)
+                    result = research.search('order arrive')
+                    for row in result['thoughts']:
+                        research.read({'action': 'thought', 'id': row['id']})
+                    research.seal()
+                    return decision, research.envelope()
+
+                def verify_target(self, envelope, text, target, draft, **kwargs):
+                    test.assertTrue(kwargs['assertion'])
+                    return verdict
+
+                def verify_successor(self, envelope, text, draft, candidates, event_id, excerpt, **kwargs):
+                    return None
+            yield Session()
+
+        return prepare_assertion(self.service.engine, event,
+            ({'text': event.prompt, 'question': None}, [self.basis(event)]), cycle)
+
+    def test_update_keeps_same_id_and_other_order_untouched(self):
+        first = self.event('First paper order exists; its delivery date is unknown.')
+        old = self.publish_seed(first.prompt, first)
+        second = self.event('Second paper order exists; its delivery date is unknown.')
+        other = self.publish_seed(second.prompt, second)
+        update = self.event('The first paper order arrives on 3 December.')
+        plan = self.assertion(update, {'target_id': old.id, 'thoughts': [], 'needs_detail': None})
+        self.assertEqual(self.service.thoughts.get(old.id).version, 1)
+        actual = plan.commit()
+        self.assertEqual((actual.id, actual.version), (old.id, 2))
+        self.assertEqual(self.service.thoughts.get(old.id, 1).text, old.text)
+        self.assertEqual(self.service.thoughts.get(other.id), other)
+        self.assertEqual(len(self.service.thoughts.list_thoughts()), 2)
+
+    def test_repeated_assertion_records_its_source_without_new_version(self):
+        source = self.event('The first paper order arrives on 3 December.')
+        old = self.publish_seed(source.prompt, source)
+        repeat = self.event(source.prompt)
+        plan = self.assertion(repeat, {'reuse_id': old.id})
+        self.assertEqual(plan.commit(), old)
+        self.assertEqual(plan.commit(), old)
+        self.assertEqual([r['event_id'] for r in repeat_sources(self.service.thoughts, old.id)], [repeat.id])
+
+    def test_wrong_candidate_does_not_overwrite_anything(self):
+        source = self.event('The first paper order arrives on 3 December.')
+        old = self.publish_seed(source.prompt, source)
+        new = self.event('The second paper order arrives on 3 December.')
+        result = self.assertion(new, {'reuse_id': old.id}, verdict='different').commit()
+        self.assertNotEqual(result.id, old.id)
+        self.assertEqual(self.service.thoughts.get(old.id), old)
+
+    def test_old_answer_rejected_without_draft_can_complete_from_frozen(self):
+        source = self.event('Paper for the first order arrives on 3 December.')
+        wrong = self.publish_seed(source.prompt, source, inference=True)
+        calls = []
+
+        @contextmanager
+        def cycle(_identity):
+            class Session:
+                def research(self, research):
+                    self.research_state = research
+                    research.thought_ids.add(wrong.id)
+                    research.read({'action': 'thought', 'id': wrong.id})
+                    research.seal()
+                    return {'reuse_id': wrong.id}, research.envelope()
+
+                def verify_target(self, *args, **kwargs):
+                    calls.append('reject reuse')
+                    return 'different'
+
+                def complete_from_frozen(self, envelope, question):
+                    calls.append('complete frozen')
+                    self_test.assertTrue(self.research_state.selection.capture_reads_closed)
+                    option = next(x.option for x in self.research_state.catalog().fragments
+                                  if '3 December' in x.text)
+                    return {'thoughts': [{'text': 'Paper arrives on 3 December.', 'question': None,
+                                          'support_fragments': [option]}], 'needs_detail': None}
+
+                def verify(self, envelope, offered):
+                    calls.append('review')
+                    return ()
+            yield Session()
+
+        self_test = self
+        self.service.capture_query_cycle = cycle
+        answer = self.service.query('On which date is the paper for order one delivered?',
+                                    request_session_id='chat')
+        self.assertTrue(answer['answer_accepted'])
+        self.assertEqual(calls, ['reject reuse', 'complete frozen', 'review'])
+
+    def test_automatic_question_reuse_links_the_exact_origin_not_dependency(self):
+        first = self.event('The order is confirmed, but its delivery date is unknown.')
+        saved = self.publish_seed(first.prompt, first, inference=True)
+        referring = self.event('The first order is pending delivery.')
+        origin = self.publish_seed(referring.prompt, referring)
+        question = saved.question
+
+        @contextmanager
+        def cycle(_identity):
+            class Session:
+                def research(self, research):
+                    research.thought_ids.add(saved.id)
+                    research.read({'action': 'thought', 'id': saved.id})
+                    research.seal()
+                    return {'reuse_id': saved.id}, research.envelope()
+            yield Session()
+
+        self.service.capture_query_cycle = cycle
+        for _ in range(2):
+            response = self.service.query(question, scope='public', capture_bound=True,
+                source_event_id=referring.id, source_thought=(origin.id, origin.version),
+                request_session_id='chat', recorded_as_of=referring.recorded_at)
+            self.assertTrue(response['answer_accepted'])
+        links = self.service.thoughts.links(saved.id)
+        self.assertEqual([(edge['target_id'], edge['target_version'], edge['metadata']['kind'])
+                           for edge in links], [(origin.id, 1, 'generated_question_origin')])
+        self.assertEqual(self.service.thoughts.direct_dependents(origin.id), [])
+
+    def test_refresh_uses_frozen_material_and_keeps_target_identity(self):
+        from ..processing_refresh import refresh_in_common_processing
+        raw = self.event('The shipment initially had no arrival date.')
+        dependency = self.publish_seed(raw.prompt, raw)
+        before = self.service.thoughts.publish('The shipping notice lacks a delivery date.',
+            origin={'kind': 'inference'}, question='What date should be in the shipping notice?',
+            bases=[{'thought_id': dependency.id, 'version': 1}], metadata={'verification': 'accepted'})
+        new_raw = self.event('The shipment arrives on 3 December.')
+        changed = self.assertion(new_raw, {'target_id': dependency.id,
+                                          'thoughts': [], 'needs_detail': None}).commit()
+        test = self
+
+        @contextmanager
+        def cycle():
+            class Session:
+                def research(self, research):
+                    test.assertIsNone(research.read({'action': 'search', 'query': 'unrelated material'}))
+                    option = next(x.option for x in research.catalog().fragments if '3 December' in x.text)
+                    body = {'thoughts': [{'text': 'The shipping notice should say 3 December.',
+                             'question': None, 'support_fragments': [option]}], 'needs_detail': None}
+                    research.seal()
+                    return body, research.envelope()
+
+                def verify(self, envelope, offered):
+                    return ()
+
+                def verify_target(self, envelope, question, target, draft, *, reuse=False):
+                    return 'different' if reuse else 'same'
+            yield Session()
+
+        after = refresh_in_common_processing(self.service.engine, before, cycle)
+        self.assertEqual((after.id, after.version), (before.id, 2))
+        self.assertTrue(any(b.get('thought_id') == changed.id and b['version'] == 2 for b in after.bases))
+
+    def test_backlog_uses_source_time_and_does_not_read_future_event(self):
+        from ..thought_selection import ThoughtSelection
+        old_event = self.event('The first paper order is confirmed.')
+        trigger = self.event('The first paper order will arrive on 3 December.')
+        future_event = self.event('The second order will arrive on 25 January.')
+        # Publish both only after receiving the three source events.
+        candidate = self.publish_seed(old_event.prompt, old_event, inference=True)
+        future = self.publish_seed(future_event.prompt, future_event, inference=True)
+        screen = dict(scope='public', session_id='chat', capture_bound=True,
+                      recorded_as_of=trigger.recorded_at)
+        source_view = ThoughtSelection(self.service.thoughts, **screen, source_time=True)
+        self.assertEqual(source_view.get(candidate.id), candidate)
+        self.assertIsNone(source_view.get(future.id))
+        historical_view = ThoughtSelection(self.service.thoughts, **screen)
+        self.assertIsNone(historical_view.get(candidate.id))
