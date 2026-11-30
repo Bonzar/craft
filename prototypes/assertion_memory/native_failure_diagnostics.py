@@ -61,7 +61,8 @@ def native_failure_log_record(failure):
                            'detail':_enum(detail,('request_timeout',))
                            if category=='responseStreamDisconnected' and will_retry is True else 'unknown'})
     return {'role':_enum(get('role'),('generator','reviewer')),
-            'operation':_enum(get('operation'),('construct','research','verify','repair')),
+            'operation':_enum(get('operation'),('construct','research','verify','repair',
+                  'followup_draft','followup_verify')),
             'stage':_enum(get('stage'),('native_turn','json_decode')),
             'reason':_enum(get('reason'),_REASONS),
             'terminal':_terminal(observation),

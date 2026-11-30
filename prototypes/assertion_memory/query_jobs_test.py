@@ -543,6 +543,74 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, 'already dispatched'):
             await asyncio.to_thread(extraction, event.id)
 
+    async def test_reviewed_finalized_thought_questions_use_the_normal_queue_once(self):
+        from contextlib import contextmanager
+        from functools import partial
+        from .frozen_application_cycle import FrozenApplicationCycle
+        from .mcp_server import ServiceConfig
+        from .queue import CaptureQueue
+        from .query_jobs import extract_deferred_capture
+
+        cfg = ServiceConfig(db=self.db, provider='none')
+        raw = 'Reminder: members arrive at seven near the harbor. Registration closes tonight.'
+        accepted = 'Members arrive at seven near the harbor.'
+        query = 'Where do members arrive?'
+        with MemoryStore(self.db) as store:
+            cfg.service(store)
+            event = CaptureQueue(store).capture_event(
+                'approved', 'reviewed-followup', raw, source='fixture://reviewed',
+                scope='fixture', defer_to_query=True)
+        calls, operations = [], []
+
+        class Agent:
+            def __init__(self, role):
+                self.role = role
+
+            def turn(self, request, *, tools, dispatch):
+                op = request['operation']
+                operations.append((op, self.role))
+                if op == 'construct':
+                    return {'thoughts': [{'text': accepted, 'question': None,
+                                          'support_fragments': [0]}], 'needs_detail': None}
+                if op == 'verify':
+                    return {'accepted': [0], 'objections': []}
+                case.assertNotIn(raw, str(request))
+                case.assertEqual(tools, ())
+                if op == 'followup_draft':
+                    case.assertEqual(request['thoughts'], [{'slot': 0, 'text': accepted}])
+                    return {'groups': [{'slot': 0, 'questions': []}]}
+                case.assertEqual(op, 'followup_verify')
+                return {'edits': [{'slot': 0, 'index': None, 'action': 'add', 'question': query,
+                                  'basis': 'harbor', 'reason': 'missing_meaning'}]}
+
+        case = self
+
+        @contextmanager
+        def opened(role):
+            yield Agent(role)
+
+        def cycle(context_id):
+            self.assertEqual(context_id, event.id)
+            return FrozenApplicationCycle(lambda: opened('generator'), lambda: opened('reviewer'))
+
+        def answer(**args):
+            calls.append(args)
+            return {'answer_accepted': True}
+
+        plan = partial(extract_deferred_capture, cfg, 'approved', capture_query_cycle=cycle,
+                       reviewed_questions=True)
+        jobs = QueryJobs(self.db, answer, lambda **_: None, capture_session_id='approved')
+        async with jobs.lifespan():
+            first, = await jobs.submit_capture_questions(event.id, plan=plan)
+            self.assertEqual(await jobs.submit_capture_questions(event.id, plan=plan), [first])
+            while (result := await jobs(query_job_id=first))['query_state'] in ('queued', 'running'):
+                await asyncio.sleep(.01)
+            self.assertTrue(result['answer_accepted'])
+        self.assertEqual(calls, [dict(query=query, scope='fixture', request_session_id='approved',
+                                      recorded_as_of=event.recorded_at)])
+        self.assertEqual(operations, [('construct', 'generator'), ('verify', 'reviewer'),
+                                      ('followup_draft', 'generator'), ('followup_verify', 'reviewer')])
+
     async def test_one_capture_plans_two_independent_jobs_once(self):
         from .queue import CaptureQueue
 
@@ -577,6 +645,28 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
         self.assertEqual([call['query'] for call in calls], expected)
         self.assertEqual({(call['scope'], call['request_session_id'], call['recorded_as_of'])
                           for call in calls}, {('fixture', 'approved', raw.recorded_at)})
+
+    async def test_capture_replay_keeps_double_digit_jobs_in_submission_order(self):
+        from .queue import CaptureQueue
+
+        with MemoryStore(self.db) as store:
+            raw = CaptureQueue(store).capture_event(
+                'approved', 'fixture-many', 'Fixture source.', source='fixture://many', scope='fixture')
+        questions = [f'What about detail {i}?' for i in range(12)]
+        plans = []
+
+        def formulate(prompt):
+            plans.append(prompt)
+            return questions
+
+        jobs = QueryJobs(self.db, lambda **_: {'answer_accepted': True}, lambda **_: None,
+                         capture_session_id='approved', capture_question=formulate)
+        async with jobs.lifespan():
+            initial = await jobs.submit_capture_questions(raw.id)
+            replay = await jobs.submit_capture_questions(raw.id)
+            self.assertEqual(len(set(initial)), 12)
+            self.assertEqual(replay, initial)
+            self.assertEqual(plans, [raw.prompt])
 
     async def test_explicit_unknown_survives_alongside_established_fact(self):
         source = 'The reservoir passed inspection. The next inspection date has not been set.'

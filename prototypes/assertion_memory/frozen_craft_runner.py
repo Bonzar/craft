@@ -21,6 +21,7 @@ import time
 from . import query_timing as timing
 from .app_server_transcript import record_native_turn
 from .frozen_application_cycle import FrozenApplicationCycle, frozen_capture_tool
+from .capture_followup_contract import QUESTION_SCHEMA, REVIEW_SCHEMA
 from .frozen_single_source import FrozenSingleSource
 from .model import ModelError
 from .queue import CaptureQueue
@@ -95,6 +96,7 @@ RESEARCH_SCHEMA = {
 }
 OUTPUT_SCHEMAS = {
     'construct': CONSTRUCT_SCHEMA, 'verify': VERIFY_SCHEMA, 'research': RESEARCH_SCHEMA,
+    'followup_draft': QUESTION_SCHEMA, 'followup_verify': REVIEW_SCHEMA,
     'verify_target': {
         'type': 'object', 'properties': {'verdict': {
             'type': 'string', 'enum': ['same', 'different', 'ambiguous'],
