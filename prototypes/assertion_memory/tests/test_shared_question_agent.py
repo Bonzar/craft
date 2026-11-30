@@ -211,3 +211,63 @@ class SharedQuestionAgent(TestCase):
         self.assertNotEqual(first['answer'], other['answer'])
         self.assertEqual((first['view_id'], first['version_id']), (second['view_id'], second['version_id']))
         self.assertNotEqual(first['view_id'], other['view_id'])
+
+    def test_automatic_successor_keeps_prior_id_outside_recent_dialogue(self):
+        from ..frozen_craft_runner import OUTPUT_SCHEMAS
+
+        case = self
+        scope, chat = 'public', 'chat-delivery'
+        planned = self.event(chat, 'North ordered A4 from Elm. Reserve stock until arrival.', 0)
+        old_question = 'When will North’s A4 order from Elm arrive?'
+        later_question = 'Which day is Elm’s A4 shipment due at North?'
+        verdict_calls = []
+
+        @contextmanager
+        def checked(identity):
+            class Cycle:
+                def research(self, search):
+                    if search.question == old_question:
+                        fragment = 'Reserve stock'
+                        answer = 'Arrival for North’s A4 order from Elm is not specified.'
+                    else:
+                        fragment = 'December 3'
+                        answer = 'The A4 shipment from Elm will arrive at North on December 3.'
+                        case.assertNotIn('Reserve stock', ' '.join(case.texts(search.initial_context)))
+                        case.assertEqual([candidate['questions'] for candidate in search.successor_candidates],
+                                         [[old_question]])
+                    option = next(f.option for f in search.catalog().fragments if fragment in f.text)
+                    search.seal()
+                    # Generator does not propose a target ID.
+                    return {'thoughts': [{'text': answer, 'question': None, 'support_fragments': [option]}],
+                            'needs_detail': None}, search.envelope()
+
+                def verify(self, envelope, offered):
+                    return ()
+
+                def verify_successor(self, envelope, question, draft, candidates, source, excerpt):
+                    case.assertIn('verify_successor', OUTPUT_SCHEMAS)
+                    case.assertEqual(question, later_question)
+                    case.assertIn('December 3', excerpt)
+                    case.assertEqual(source, confirmed.id)
+                    case.assertEqual(len(candidates), 1)
+                    verdict_calls.append(candidates[0]['thought_id'])
+                    return candidates[0]['thought_id']
+
+            yield Cycle()
+
+        service = ThoughtService(self.db, capture_query_cycle=checked, conversation_context_limit=1)
+
+        def ask(question, event):
+            return service.query(question, scope=scope, recorded_as_of=event.recorded_at,
+                                 request_session_id=chat, capture_bound=True, source_event_id=event.id)
+
+        first = ask(old_question, planned)
+        self.event(chat, 'The east shelf has peel-off labels.', 1)
+        self.event(chat, 'The door handle is loose.', 2)
+        confirmed = self.event(chat, 'Elm confirmed that North’s A4 shipment arrives December 3.', 3)
+        second = ask(later_question, confirmed)
+        self.assertEqual(verdict_calls, [first['view_id']])
+        self.assertEqual(first['view_id'], second['view_id'])
+        self.assertEqual((first['version_id'], second['version_id']), (1, 2))
+        self.assertEqual(second['thought']['questions'], [old_question])
+        self.assertIn(confirmed.id, {b.get('event_id') for b in second['thought']['bases']})

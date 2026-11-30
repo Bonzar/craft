@@ -99,6 +99,10 @@ RESEARCH_SCHEMA = {
 OUTPUT_SCHEMAS = {
     'construct': CONSTRUCT_SCHEMA, 'verify': VERIFY_SCHEMA, 'research': RESEARCH_SCHEMA,
     'followup_draft': QUESTION_SCHEMA, 'followup_verify': REVIEW_SCHEMA,
+    'verify_successor': {
+        'type': 'object', 'properties': {'candidate_id': {'type': ['string', 'null']}},
+        'required': ['candidate_id'], 'additionalProperties': False,
+    },
     'verify_target': {
         'type': 'object', 'properties': {'verdict': {
             'type': 'string', 'enum': ['same', 'different', 'ambiguous'],
