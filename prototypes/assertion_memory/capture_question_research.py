@@ -20,6 +20,7 @@ class QuestionResearch:
         self.lock = Lock()
         self.remaining = 32
         self.initial_context = []
+        self.reuse_candidates = []
 
     def seed_context(self, session_id, source_event_id, limit):
         # A manual session claim is only a hint for choosing recent context;
@@ -53,6 +54,28 @@ class QuestionResearch:
             used += length
         self.event_ids.update(basis['event_id'] for _, basis in picked)
         self.initial_context = self.offer(picked) if picked else []
+
+    def seed_reuse_candidates(self):
+        if not self.initial_context:
+            return
+        # Fold prior verified answers from this dialogue into the frozen input
+        # before the agent runs. Merely asking the agent to search can miss them.
+        context_ids = set(self.event_ids)
+        for row in self.selection.search_text(self.question, limit=10):
+            if (not self.engine.question_texts(row)
+                    or not any(b.get('event_id') in context_ids for b in row.bases)):
+                continue
+            self.opened[row.id] = row
+            try:
+                self.existing_answer(row.id)
+            except ModelError:
+                self.opened.pop(row.id)
+                continue
+            self.thought_ids.add(row.id)
+            material = self.read({'action': 'thought', 'id': row.id})
+            self.reuse_candidates.append({**material, 'questions': self.engine.question_texts(row)})
+            if len(self.reuse_candidates) == 2:
+                break
 
     def seal(self):
         with self.lock:
@@ -157,6 +180,7 @@ def answer_with_research(engine, question, cycle_factory, *, session_id=None, so
     question = semantic_text(question, 'question')
     research = QuestionResearch(engine, question)
     research.seed_context(session_id, source_event_id, context_limit)
+    research.seed_reuse_candidates()
     adapter = FrozenSingleSource(engine, cycle_factory)
     with cycle_factory() as cycle:
         try:
@@ -169,8 +193,8 @@ def answer_with_research(engine, question, cycle_factory, *, session_id=None, so
         resolved = body.pop('resolved_question', None)
         if resolved is not None:
             question = semantic_text(resolved, 'resolved question')
-        if 'reuse_id' in body:
-            key = body.pop('reuse_id')
+        key = body.pop('reuse_id', None)
+        if key is not None:
             try:
                 candidate = research.existing_answer(key)
             except ModelError:
@@ -197,6 +221,22 @@ def answer_with_research(engine, question, cycle_factory, *, session_id=None, so
         draft = {key: value for key, value in body.items() if key != 'target_id'}
         engine._emit('capture_query_frozen', snapshot_sha256=envelope.digest)
         verified = adapter.review(cycle, envelope, research.catalog(), draft, question=question)
+        if target is None and len(verified) == 1:
+            basis_ids = {basis.get('event_id') for basis in verified[0][1] if 'event_id' in basis}
+            for offered in research.reuse_candidates:
+                if offered['thought_id'] == key:
+                    continue
+                candidate = research.existing_answer(offered['thought_id'])
+                if not any(b.get('event_id') in basis_ids for b in candidate.bases):
+                    continue
+                if (question in engine.question_texts(candidate) and candidate.text == verified[0][0]['text']
+                        or cycle.verify_target(envelope, question, {
+                            'id': candidate.id, 'version': candidate.version,
+                            'question': candidate.question, 'text': candidate.text,
+                        }, verified[0][0], reuse=True) == 'same'):
+                    engine._emit('reuse', thought=engine._basis(candidate),
+                                 reason='same accepted answer in frozen dialogue evidence')
+                    return candidate
         if target is not None:
             verdict = cycle.verify_target(envelope, question, {
                 'id': target.id, 'version': target.version,

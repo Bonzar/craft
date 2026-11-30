@@ -56,6 +56,7 @@ jobs:
             prototypes.assertion_memory.tests.test_query_coverage \
             prototypes.assertion_memory.query_jobs_test \
             prototypes.assertion_memory.tests.test_shared_question_agent \
+            prototypes.assertion_memory.capture_followup_contract_test \
             prototypes.assertion_memory.tests.test_query_timing \
             prototypes.assertion_memory.tests.test_genai_traces \
             prototypes.assertion_memory.tests.test_thought_query_graph \
@@ -73,6 +74,7 @@ jobs:
             prototypes.assertion_memory.tests.test_thought_worker \
             tests.test_model_profile_replay \
             tests.test_model_review_routing
+          PYTHONPATH=. python evals/assertion-memory/followup/run.py --validate-fixtures
       - name: Test fictional database, graph and authenticated MCP
         shell: bash
         run: |

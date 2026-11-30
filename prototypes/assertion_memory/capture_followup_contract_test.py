@@ -66,11 +66,16 @@ class CaptureFollowupContractTest(TestCase):
                 op = request['operation']
                 moments.append((op, self.name))
                 if op == 'followup_draft':
-                    return {'groups': [group(0, 'Who is Beta?', 'Beta'), group(1)]}
+                    return {'groups': [group(0, 'Who is Beta?', 'Beta'), group(1), group(2)]}
                 self_outer.assertEqual(op, 'followup_verify')
+                self_outer.assertEqual(request['draft'][1], group(1))
+                self_outer.assertIn('separate open part on which it depends', request['instruction'])
                 return {'edits': [{'slot': 1, 'index': None, 'action': 'add',
-                                  'question': 'What changed for A5?', 'basis': 'A5',
-                                  'reason': 'missing_meaning'}]}
+                                  'question': 'When does the replacement arrive?', 'basis': 'until the replacement arrives',
+                                  'reason': 'missing_meaning'},
+                                 {'slot': 2, 'index': None, 'action': 'add',
+                                  'question': 'What makes a review independent?',
+                                  'basis': 'depends on an independent review', 'reason': 'missing_meaning'}]}
 
         self_outer = self
         @contextmanager
@@ -78,8 +83,12 @@ class CaptureFollowupContractTest(TestCase):
             yield Session(name)
 
         with FrozenApplicationCycle(lambda: opened('generator'), lambda: opened('reviewer')) as cycle:
-            answer = cycle.followup_questions(['Beta delivered paper.', 'A5 moved.'])
+            answer = cycle.followup_questions([
+                'Beta delivered paper.', 'The loan stays open until the replacement arrives.',
+                'Whether the decision is contestable depends on an independent review.'])
         self.assertEqual(answer, [group(0, 'Who is Beta?', 'Beta'),
-                                  group(1, 'What changed for A5?', 'A5')])
+                                  group(1, 'When does the replacement arrive?', 'until the replacement arrives'),
+                                  group(2, 'What makes a review independent?',
+                                        'depends on an independent review')])
         self.assertEqual(moments, [('sealed', 'generator'), ('followup_draft', 'generator'),
                                    ('followup_verify', 'reviewer')])
