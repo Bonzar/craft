@@ -121,10 +121,21 @@ def research_decision(response):
 
 
 def repair_schema(objections):
-    # The existing repair response maps each rejected slot to a construct envelope.
+    # A repair revises one thought in each rejected slot; unlike construction,
+    # it does not generate a list of thoughts.
     slots = [str(item['slot']) for item in objections]
-    return {'type': 'object', 'properties': dict.fromkeys(slots, CONSTRUCT_SCHEMA),
+    draft = CONSTRUCT_SCHEMA['properties']['thoughts']['items']
+    return {'type': 'object', 'properties': dict.fromkeys(slots, draft),
             'required': slots, 'additionalProperties': False}
+
+
+def repair_envelopes(response, objections):
+    slots = {str(item['slot']) for item in objections}
+    if (type(response) is not dict or set(response) != slots
+            or any(type(draft) is not dict for draft in response.values())):
+        raise ModelError('invalid structured repair response')
+    return {slot: {'thoughts': [draft], 'needs_detail': None}
+            for slot, draft in response.items()}
 
 STOCK_CATALOG_SHA256 = 'd50b6749506d97e5f334dbabcb666eb1689f423cf3e88cfabdcf3c536b873068'
 QUALIFIED_BINARY_SHA256 = 'b8c20a7af7f4608bd02dea61981fa42de10e49101ae19bfa9bff1ed6bc400ec0'
@@ -217,7 +228,11 @@ class NativeSession:
                     with timing.span('capture_verify_json'):
                         return json.loads(raw)
                 response = json.loads(raw)
-                return research_decision(response) if operation == 'research' else response
+                if operation == 'research':
+                    return research_decision(response)
+                if operation == 'repair':
+                    return repair_envelopes(response, request['objections'])
+                return response
             except ValueError as error:
                 self.stats.setdefault('failures', []).append(
                     (self.role, request['operation'], 'json_decode', type(error).__name__, 'invalid_json'))
