@@ -173,7 +173,11 @@ class SharedQuestionAgent(TestCase):
                     resolved, expected, reuse = next(stages)
                     option = next(f.option for f in search.catalog().fragments if expected in f.text)
                     old_id = None
-                    if reuse:
+                    if resolved == paraphrase:
+                        # The generator proposes only the current draft. Even
+                        # so, the independent reviewer gets the existing answer.
+                        outer.assertEqual([x['questions'] for x in search.reuse_candidates], [[a]])
+                    elif reuse:
                         old = next(row for row in search.selection.search_text('gate opens at seven', limit=10)
                                    if a in search.engine.question_texts(row))
                         old_id = old.id
@@ -200,7 +204,7 @@ class SharedQuestionAgent(TestCase):
         service = ThoughtService(self.db, capture_query_cycle=checked, conversation_context_limit=2)
         args = dict(scope='public', recorded_as_of=self.excluded.recorded_at)
         first = service.query('When does it open?', request_session_id='chat-a', **args)
-        second = service.query('What time?', request_session_id='chat-a', **args)
+        second = service.query(paraphrase, request_session_id='chat-a', **args)
         other = service.query('What time?', request_session_id='chat-b', **args)
         self.assertEqual(decisions, [paraphrase, b])
         self.assertEqual(first['answer'], second['answer'])
