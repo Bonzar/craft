@@ -156,3 +156,54 @@ class SharedQuestionAgent(TestCase):
                 saved.append(service.query('When does it open?', **args))
         self.assertEqual(calls, ['When does it open?'] * 3)
         self.assertTrue(all(row['answer_accepted'] for row in saved))
+
+    def test_reviewer_reuses_paraphrase_but_falls_back_to_current_context(self):
+        from ..frozen_craft_runner import research_decision
+
+        a, b = 'When does the gate in chat A open?', 'What is opening time for the gate in chat B?'
+        paraphrase = 'At what time can the gate in chat A be opened?'
+        stages = iter(((a, 'at seven', False), (paraphrase, 'at seven', True), (b, 'at ten', True)))
+        decisions = []
+        outer = self
+
+        @contextmanager
+        def checked(identity):
+            class Cycle:
+                def research(self, search):
+                    resolved, expected, reuse = next(stages)
+                    option = next(f.option for f in search.catalog().fragments if expected in f.text)
+                    old_id = None
+                    if reuse:
+                        old = next(row for row in search.selection.search_text('gate opens at seven', limit=10)
+                                   if a in search.engine.question_texts(row))
+                        old_id = old.id
+                        search.thought_ids.add(old.id)
+                        search.read({'action': 'thought', 'id': old.id})
+                    body = research_decision({'reuse_id': old_id, 'target_id': None,
+                                              'resolved_question': resolved, 'needs_detail': None,
+                                              'thoughts': [{'text': f'The gate opens {expected}.',
+                                                            'question': None, 'support_fragments': [option]}]})
+                    search.seal()
+                    return body, search.envelope()
+
+                def verify_target(self, envelope, question, target, draft, *, reuse):
+                    outer.assertTrue(reuse)
+                    outer.assertEqual(target['question'], a)
+                    decisions.append(question)
+                    return 'same' if question == paraphrase else 'different'
+
+                def verify(self, envelope, offered):
+                    return ()
+
+            yield Cycle()
+
+        service = ThoughtService(self.db, capture_query_cycle=checked, conversation_context_limit=2)
+        args = dict(scope='public', recorded_as_of=self.excluded.recorded_at)
+        first = service.query('When does it open?', request_session_id='chat-a', **args)
+        second = service.query('What time?', request_session_id='chat-a', **args)
+        other = service.query('What time?', request_session_id='chat-b', **args)
+        self.assertEqual(decisions, [paraphrase, b])
+        self.assertEqual(first['answer'], second['answer'])
+        self.assertNotEqual(first['answer'], other['answer'])
+        self.assertEqual((first['view_id'], first['version_id']), (second['view_id'], second['version_id']))
+        self.assertNotEqual(first['view_id'], other['view_id'])

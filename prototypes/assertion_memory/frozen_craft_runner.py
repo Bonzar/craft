@@ -114,8 +114,11 @@ def research_decision(response):
     reuse, target, thoughts = response['reuse_id'], response['target_id'], response['thoughts']
     resolved = response['resolved_question']
     context = {} if resolved is None else {'resolved_question': resolved}
-    if isinstance(reuse, str) and target is None and thoughts is None:
-        return {'reuse_id': reuse, **context}
+    if isinstance(reuse, str) and target is None:
+        if thoughts is None:
+            return {'reuse_id': reuse, **context}
+        if type(thoughts) is list:
+            return {'reuse_id': reuse, 'thoughts': thoughts, 'needs_detail': None, **context}
     if reuse is None and type(thoughts) is list and (target is None or isinstance(target, str)):
         draft = {'thoughts': thoughts, 'needs_detail': None, **context}
         if target is not None:

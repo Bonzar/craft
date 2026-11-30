@@ -156,7 +156,10 @@ class FrozenApplicationCycle:
                     'messages. Open an issued thought with action=thought and id, follow its graph with '
                     'action=links and id, or open an issued message with action=source and id. '
                     'Return {"reuse_id": ID} if an opened verified thought already answers this exact '
-                    'self-contained question. Otherwise return {"thoughts":[{"text":ANSWER,"question":null,'
+                    'self-contained question. If the wording differs but the meaning may be the same, '
+                    'include both reuse_id and a grounded fallback draft in thoughts. If the prior answer '
+                    'is rejected, the fallback will be used; it must answer the current question independently. '
+                    'Otherwise return {"thoughts":[{"text":ANSWER,"question":null,'
                     '"support_fragments":[OPTION]}],"needs_detail":null}, using disclosed options only. '
                     'To update an opened answer to the same question, also include "target_id": ID, even if its question is paraphrased. '
                     'Cite the prior answer and new source when updating. Do not reuse an answer that '
@@ -224,7 +227,7 @@ class FrozenApplicationCycle:
                 raise ModelError('frozen reviewer must dispose each offered slot exactly once')
             return objections
 
-    def verify_target(self, envelope, question, target, draft):
+    def verify_target(self, envelope, question, target, draft, *, reuse=False):
         if envelope is not self._envelope:
             raise ModelError('review source changed after freeze')
         gate = ReadBroker(envelope.payload)
@@ -239,7 +242,10 @@ class FrozenApplicationCycle:
                 'instruction': 'Compare the specific entity, event, parameter and scope of the proposed '
                                'question and prior answer. Return same only if this is an update to '
                                'the same subject, including a paraphrase. Use different for a distinct '
-                               'subject, and ambiguous if the evidence cannot distinguish them.',
+                               'subject, and ambiguous if the evidence cannot distinguish them.'
+                               + (' Here the candidate is for reuse without modification. Return same '
+                                  'only if it also answers this question fully as posed and is not '
+                                  'superseded by the available evidence.' if reuse else ''),
             })
         if (type(result) is not dict or set(result) != {'verdict'}
                 or result['verdict'] not in ('same', 'different', 'ambiguous')):

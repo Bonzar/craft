@@ -144,9 +144,9 @@ class QuestionResearch:
         catalog = self.catalog()
         return [catalog.wire[index] for index in indexes]
 
-    def existing_answer(self, key, *, exact_question=None):
+    def existing_answer(self, key):
         row = self.opened.get(key) if isinstance(key, str) else None
-        if (row is None or (exact_question is not None and exact_question not in self.engine.question_texts(row))
+        if (row is None
                 or row.metadata.get('verification') != 'accepted'
                 or self.engine._is_parallel_alternative(row) or not self.engine._fresh(row)):
             raise ModelError('selected answer is outside the admitted verified question')
@@ -169,10 +169,26 @@ def answer_with_research(engine, question, cycle_factory, *, session_id=None, so
         resolved = body.pop('resolved_question', None)
         if resolved is not None:
             question = semantic_text(resolved, 'resolved question')
-        if set(body) == {'reuse_id'}:
-            answer = research.existing_answer(body['reuse_id'], exact_question=question)
-            engine._emit('reuse', thought=engine._basis(answer), reason='agent selected admitted answer')
-            return answer
+        if 'reuse_id' in body:
+            key = body.pop('reuse_id')
+            try:
+                candidate = research.existing_answer(key)
+            except ModelError:
+                if 'thoughts' not in body:
+                    raise
+            else:
+                if question in engine.question_texts(candidate):
+                    engine._emit('reuse', thought=engine._basis(candidate), reason='agent selected admitted answer')
+                    return candidate
+                if 'thoughts' not in body:
+                    raise ModelError('selected answer is outside the admitted verified question')
+                verdict = cycle.verify_target(envelope, question, {
+                    'id': candidate.id, 'version': candidate.version,
+                    'question': candidate.question, 'text': candidate.text,
+                }, body['thoughts'][0] if body['thoughts'] else {}, reuse=True)
+                if verdict == 'same':
+                    engine._emit('reuse', thought=engine._basis(candidate), reason='verified paraphrase')
+                    return candidate
         if body == {'thoughts': [], 'needs_detail': None}:
             gap = SemanticUnavailable('No relevant evidence was found in admitted materials.')
             gap.empty_ground = True
