@@ -27,18 +27,20 @@ def release_generation(revision,archive,tag,stage):
     e={'revision':revision,'archive':archive,'tag':tag,'lane':stage}
     return sha256(compact(e)).hexdigest()
 
-def plan(evidence, *, revision, archive, tag, expected_evidence_sha256, expected_manifest_sha256, database_scope=None):
+def plan(evidence, *, revision, archive, tag, expected_evidence_sha256, expected_manifest_sha256, database_scope=None, expected_previous_marker_sha256=None):
     pin(expected_evidence_sha256,HEX64)
     pin(expected_manifest_sha256,HEX64)
     pin(revision,HEX40); pin(archive,HEX64); pin(tag,TAG)
     if type(evidence) is not dict or sha256(compact(evidence)).hexdigest()!=expected_evidence_sha256:
         raise ValueError('Live TEST manifest/readiness evidence drift')
+    if expected_previous_marker_sha256 is not None:
+        pin(expected_previous_marker_sha256, HEX64)
     generation=release_generation(revision,archive,tag,'test')
     expected={
       'unit':TEST_UNIT,'account':'assertion-test-deploy','stage':'test','database':TEST_DB,'origin':TEST_ORIGIN,
       'current':TEST_BASE+'/'+revision+'-'+archive,'loaded_cwd':TEST_BASE+'/'+revision+'-'+archive,
       'release_generation':generation,'release_version':tag,'activated_same_origin':True,
-      'signed_members_verified':True,'marker_absent':True,'journal_absent':True,'old_alias_denied':True,
+      'signed_members_verified':True,'marker_absent':expected_previous_marker_sha256 is None,'journal_absent':True,'old_alias_denied':True,
       'graph_usable':True,'base_mcp_healthy':True,'profile_code_present':True,
       'manifest_sha256':expected_manifest_sha256,
     }
@@ -61,4 +63,5 @@ def plan(evidence, *, revision, archive, tag, expected_evidence_sha256, expected
             'revision':revision,'archive':archive,'release_generation':generation,'manifest_sha256':expected_manifest_sha256,
             'pretest_database_scope':evidence['database_scope'],
             'reusable':database_scope is None,
+            'previous_marker_sha256':expected_previous_marker_sha256,
             'writes_performed':False,'deletion_performed':False}
