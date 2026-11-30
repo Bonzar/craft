@@ -59,7 +59,8 @@ class _VerifiedCaptureExtractor:
 
 
 class TracedThoughtWorker(ThoughtWorker):
-    def __init__(self, *args, source_batch=None, **kwargs):
+    def __init__(self, *args, source_batch=None, capture_cycle=None, **kwargs):
+        self.capture_cycle = capture_cycle
         super().__init__(*args, **kwargs)
         self.source_batch = source_batch
         self.batch_contexts = {}
@@ -329,6 +330,31 @@ class TracedThoughtWorker(ThoughtWorker):
                 break
             self._consolidate(task)
 
+    @contextmanager
+    def _source_extractor(self, event, claim):
+        if self.capture_cycle is None:
+            with super()._source_extractor(event, claim) as extractor:
+                yield extractor
+            return
+        from .frozen_single_source import FrozenSingleSource
+
+        def arm_dispatch(digest):
+            with self.queue.store.transaction(write=True) as db:
+                self.queue._assert_owned(db, claim)
+                self.queue._scheduler_schema(db)
+                progress = dict(frozen_dispatch=digest, accepted=[], feedback=[], context_ids=[])
+                inserted = db.execute(
+                    'INSERT OR IGNORE INTO memory_source_draft_checkpoints(job_id,progress) VALUES(?,?)',
+                    (claim.job.id, json.dumps(progress)))
+                if inserted.rowcount != 1:
+                    raise ModelError('Frozen source already dispatched; explicit recovery required')
+
+        class ClaimedSource(FrozenSingleSource):
+            def extract(self, event, context):
+                return super().extract(event, context, arm_dispatch=arm_dispatch)
+
+        yield ClaimedSource(self.engine, lambda: self.capture_cycle(event.id))
+
     def _source(self, claim):
         with self._attempt('source', {'event_id': claim.job.event_id, 'job_id': claim.job.id,
                            'attempt':claim.job.attempts,'previous_error':(
@@ -425,6 +451,10 @@ def run_pool(config, lock, idle_handoff, *, limit=0):
 
 def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
     from .mcp_server import _processing_selector
+    capture_cycle = None
+    if config.capture_app_server_roles:
+        from .capture_app_server_entry import configured_capture_cycle
+        capture_cycle = configured_capture_cycle(config)
     claims = ActiveClaims()
     from .source_model_batch import SourceModelBatch
     source_batch = (SourceModelBatch(config.source_workers)
@@ -462,7 +492,8 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
                 yield TracedThoughtWorker(current.queue, current.engine, lane=lane,
                                           lock_owned=True, claim_observer=observer,
                                           processing_session_ids=selector,
-                                          is_pausing=is_pausing, source_batch=source_batch)
+                                          is_pausing=is_pausing, source_batch=source_batch,
+                                          capture_cycle=capture_cycle if lane == 'source' else None)
 
         def heartbeat():
             if claims.snapshot():

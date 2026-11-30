@@ -158,7 +158,7 @@ def create_http_app(config: ServiceConfig, token: str, public_host: str, *, port
         raise ValueError('Capture query opt-in requires an admitted frozen cycle factory')
     process_session = os.environ.get('ASSERTION_MEMORY_LOCAL_CAPTURE_QUERY_SESSION')
     configured_session = config.capture_app_server_session
-    if configured_session is not None:
+    if configured_session is not None or config.capture_app_server_roles:
         if (process_session is not None or capture_query_session is not None
                 or capture_query_jobs is not None or not background):
             raise ValueError('Configured App Server capture requires the deferred HTTP worker')

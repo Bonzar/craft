@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 def configured_capture_cycle(config):
     """Preflight the pinned factory before accepting or claiming deferred captures."""
-    if config.capture_app_server_session is None:
+    if config.capture_app_server_session is None and not config.capture_app_server_roles:
         return None
     from .frozen_craft_runner import serve_cycle
 
@@ -48,8 +48,10 @@ def configured_capture_cycle(config):
     from .model import ModelError
     try:
         with TemporaryDirectory(prefix='base-frozen-preflight-') as work:
-            with assemble(Path(work))._open_generator():
-                pass
+            cycle = assemble(Path(work))
+            if not config.capture_app_server_roles:
+                with cycle._open_generator():
+                    pass
     except ModelError as error:
         raise ValueError('App Server capture preflight failed') from error
     return factory
