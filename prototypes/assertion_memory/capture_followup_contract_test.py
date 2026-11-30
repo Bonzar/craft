@@ -92,3 +92,46 @@ class CaptureFollowupContractTest(TestCase):
                                         'depends on an independent review')])
         self.assertEqual(moments, [('sealed', 'generator'), ('followup_draft', 'generator'),
                                    ('followup_verify', 'reviewer')])
+
+    def test_capture_repair_gets_specific_feedback_and_only_bound_excerpt(self):
+        from contextlib import nullcontext
+        from .frozen_application_cycle import FrozenApplicationCycle
+        from .frozen_source_envelope import FrozenSourceEnvelope
+
+        source = 'After the first week, compare both displays with the prior layout.'
+        envelope = FrozenSourceEnvelope.bind('test', [('event', [
+            {'role': 'user', 'fragments': [{'option': 0, 'text': 'Move both displays.'},
+                                          {'option': 1, 'text': source}]}])])
+        calls = []
+        case = self
+
+        class Generator:
+            def turn(self, request, *, tools, dispatch):
+                calls.append(request['operation'])
+                if request['operation'] == 'construct':
+                    return {'thoughts': [], 'needs_detail': None}
+                case.assertEqual(request['operation'], 'repair')
+                case.assertEqual(tools, ())
+                case.assertEqual(request['snapshot_sha256'], envelope.digest)
+                case.assertEqual(request['objections'], [
+                    {'slot': 0, 'option': 1, 'reason': 'missing_meaning',
+                     'repair_hint': 'Preserve the planned comparison and its baseline.',
+                     'frozen_excerpt': source}])
+                return {'0': {'thoughts': [{'text': source, 'question': None,
+                                            'support_fragments': [1]}], 'needs_detail': None}}
+
+        class Reviewer:
+            def turn(self, request, *, tools, dispatch):
+                calls.append(request['operation'])
+                case.assertEqual(tools, ())
+                return {'accepted': [], 'objections': [
+                    {'slot': 0, 'option': 1, 'reason': 'missing_meaning',
+                     'repair_hint': 'Preserve the planned comparison and its baseline.'}]}
+
+        with FrozenApplicationCycle(lambda: nullcontext(Generator()),
+                                    lambda: nullcontext(Reviewer())) as cycle:
+            cycle.construct(envelope)
+            objections = cycle.verify(envelope, ((0, {'text': 'Move both displays.'}),))
+            repaired = cycle.repair(envelope.digest, objections)
+        self.assertEqual(repaired[0]['thoughts'][0]['text'], source)
+        self.assertEqual(calls, ['construct', 'verify', 'repair'])
