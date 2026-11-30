@@ -128,7 +128,7 @@ def verify_graph(uid,current):
         raise ValueError('Unexpected TEST Graph authority arguments')
     return prefix
 
-def atomic_absent(path,body):
+def atomic_absent(path,body,*,expected_previous_marker_sha256=None):
     parent=path.parent
     for p in (parent,parent.parent):
         st=p.lstat()
@@ -146,7 +146,22 @@ def atomic_absent(path,body):
             staged.flush()
             os.fchmod(staged.fileno(),0o644)
             os.fsync(staged.fileno())
-        os.link(name,path.name,src_dir_fd=fd,dst_dir_fd=fd,follow_symlinks=False)
+        if expected_previous_marker_sha256 is None:
+            os.link(name,path.name,src_dir_fd=fd,dst_dir_fd=fd,follow_symlinks=False)
+        else:
+            previous = regular_bytes(path, maximum=512, uid=0, mode=0o644)
+            if sha256(previous).hexdigest() != expected_previous_marker_sha256:
+                raise ValueError('TEST clear profile changed since review')
+            old, new = parse(previous), parse(body)
+            if (type(old) is not dict or set(old) != set(new)
+                    or old['stage'] != 'test' or type(old['version']) is not int or old['version'] != 1
+                    or not isinstance(old['release_generation'], str)
+                    or not re.fullmatch('[a-f0-9]{64}', old['release_generation'])
+                    or old['database_scope'] != new['database_scope']):
+                raise ValueError('Replacement must preserve the existing TEST clear scope')
+            os.replace(name, path.name, src_dir_fd=fd, dst_dir_fd=fd)
+            created = False
+            os.fsync(fd)
     finally:
         try:
             if created:
@@ -157,12 +172,12 @@ def atomic_absent(path,body):
     if regular_bytes(path,maximum=512,uid=0,mode=0o644)!=body:
         raise ValueError('Installed TEST marker failed readback')
 
-def install(evidence, *, revision, archive, tag, expected_evidence_sha256, expected_manifest_sha256, expected_marker_sha256, database_scope=None):
+def install(evidence, *, revision, archive, tag, expected_evidence_sha256, expected_manifest_sha256, expected_marker_sha256, database_scope=None, expected_previous_marker_sha256=None):
     if os.getuid()!=0 or os.geteuid()!=0:
         raise ValueError('Existing protected TEST host authority is required')
     output=plan(evidence,revision=revision,archive=archive,tag=tag,
                 expected_evidence_sha256=expected_evidence_sha256,expected_manifest_sha256=expected_manifest_sha256,
-                database_scope=database_scope)
+                database_scope=database_scope, expected_previous_marker_sha256=expected_previous_marker_sha256)
     if output['marker_sha256']!=expected_marker_sha256:
         raise ValueError('Candidate bytes differ from independently reviewed digest')
     uid=pwd.getpwnam('assertion-test-deploy').pw_uid
@@ -182,7 +197,11 @@ def install(evidence, *, revision, archive, tag, expected_evidence_sha256, expec
         if code['REVISION'].strip().decode()!=revision or code['BASE_RELEASE_TAG'].strip().decode()!=tag:
             raise ValueError('TEST release source and tags differ')
         verify_graph(uid,current)
-        atomic_absent(Path(TEST_MARKER),output['profile'])
+        if expected_previous_marker_sha256 is None:
+            atomic_absent(Path(TEST_MARKER),output['profile'])
+        else:
+            atomic_absent(Path(TEST_MARKER),output['profile'],
+                          expected_previous_marker_sha256=expected_previous_marker_sha256)
     # Existing protected Graph restart/health is a distinct serialized stage.
     return {k:v for k,v in output.items() if k!='profile'}|{'writes_performed':True,'runtime_activation_pending':True}
 
@@ -197,6 +216,7 @@ def main():
     parser.add_argument('--tag',required=True)
     parser.add_argument('--database-scope')
     parser.add_argument('--marker-sha256')
+    parser.add_argument('--previous-marker-sha256')
     parser.add_argument('--apply',action='store_true')
     opts=parser.parse_args()
     try:
@@ -204,7 +224,7 @@ def main():
         evidence=parse(data)
         args=dict(revision=opts.revision,archive=opts.archive,tag=opts.tag,
                   expected_evidence_sha256=opts.evidence_sha256,expected_manifest_sha256=opts.manifest_sha256,
-                  database_scope=opts.database_scope)
+                  database_scope=opts.database_scope, expected_previous_marker_sha256=opts.previous_marker_sha256)
         if opts.apply:
             report=install(evidence,expected_marker_sha256=opts.marker_sha256,**args)
         else:

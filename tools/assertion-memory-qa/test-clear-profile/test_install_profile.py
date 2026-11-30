@@ -62,6 +62,43 @@ class InstallTest(unittest.TestCase):
             self.assertTrue(result['runtime_activation_pending'])
             self.assertFalse(result['deletion_performed'])
 
+    def test_replacement_requires_exact_previous_test_profile_and_preserves_scope(self):
+        with TemporaryDirectory() as tmp:
+            path=Path(tmp).resolve()/'profile.json'
+            original=dict(version=1,stage='test',release_generation='a'*64,database_scope=None)
+            candidate=compact(dict(original,release_generation='b'*64))
+            db=path.with_name('fixture.sqlite3')
+            with sqlite3.connect(db) as connection:
+                connection.execute('CREATE TABLE fixture(id INTEGER)')
+                connection.execute('INSERT INTO fixture VALUES (1)')
+            before=db.read_bytes()
+            reread=m.regular_bytes
+
+            def read_fixture(path, **kwargs):
+                return reread(path, maximum=kwargs['maximum'])
+
+            with patch.object(m,'regular_bytes',side_effect=read_fixture), patch.object(m.Path,'lstat',autospec=True) as lstat, patch.object(m.subprocess,'run') as run:
+                original_lstat=Path.stat
+                def trusted_parent(path):
+                    meta=original_lstat(path,follow_symlinks=False)
+                    return SimpleNamespace(st_mode=meta.st_mode,st_uid=0)
+                lstat.side_effect=trusted_parent
+                for wrong in (dict(original,stage='prod'), dict(original,database_scope='c'*64)):
+                    old=compact(wrong)
+                    path.write_bytes(old)
+                    with self.assertRaisesRegex(ValueError,'existing TEST clear scope'):
+                        m.atomic_absent(path,candidate,expected_previous_marker_sha256=sha256(old).hexdigest())
+                    self.assertEqual(path.read_bytes(),old)
+                old=compact(original)
+                path.write_bytes(old)
+                with self.assertRaisesRegex(ValueError,'changed since review'):
+                    m.atomic_absent(path,candidate,expected_previous_marker_sha256='f'*64)
+                self.assertEqual(path.read_bytes(),old)
+                m.atomic_absent(path,candidate,expected_previous_marker_sha256=sha256(old).hexdigest())
+                self.assertEqual(path.read_bytes(),candidate)
+                self.assertEqual(db.read_bytes(),before)
+                run.assert_not_called()
+
     def test_non_root_never_reaches_lock(self):
         with patch.object(m.os,'getuid',return_value=1), patch.object(m,'activation_lock') as lock:
             with self.assertRaises(ValueError):
