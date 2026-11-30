@@ -54,8 +54,12 @@ def configured_capture_cycle(config):
                 except Exception:
                     failure = stats.get('first_native_failure')
                     if failure is not None:
-                        from .native_failure_diagnostics import native_failure_log_record
+                        from .native_failure_diagnostics import (
+                            native_failure_log_record, stock_transport_log_record)
                         record = native_failure_log_record(failure)
+                        if 'stock_transport' in failure:
+                            record['stock_transport'] = stock_transport_log_record(
+                                failure['stock_transport'])
                         record.update(attempt_id=attempt_id,
                                       time_utc=datetime.now(timezone.utc).isoformat(timespec='milliseconds'))
                         logging.getLogger(__name__).warning(
