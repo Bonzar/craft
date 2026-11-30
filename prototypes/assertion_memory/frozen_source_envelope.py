@@ -27,3 +27,4 @@ class FrozenObjection:
     slot: int
     option: int
     reason: str
+    repair_hint: str | None = None

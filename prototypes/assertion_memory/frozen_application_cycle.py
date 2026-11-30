@@ -74,8 +74,10 @@ class FrozenApplicationCycle:
             return self._turn(self._generator, self._broker, {
                 'operation': 'construct', 'snapshot': json.loads(envelope.payload),
                 'snapshot_sha256': envelope.digest,
-                'instruction': 'Construct source-supported durable thoughts. Return thoughts with text, '
-                               'question and support_fragments, and needs_detail=null.'})
+                'instruction': 'Construct source-supported durable thoughts. Distinguish independent '
+                               'claims and preserve qualifications that change their meaning. Choose '
+                               'literal support options for each. Return thoughts with text, question '
+                               'and support_fragments, and needs_detail=null.'})
         finally:
             # Also revoke old dispatch references on failure. No reviewer call
             # or next generator turn can precede this transition.
@@ -210,9 +212,14 @@ class FrozenApplicationCycle:
                 'snapshot_sha256': envelope.digest, 'offered': offered,
                 'instruction': 'Use only the supplied frozen source. Independently dispose each offered slot. '
                                'Every objection must cite a frozen support option and use unsupported_claim, '
-                               'missing_meaning or scope_mismatch. Do not add external information.',
+                               'missing_meaning or scope_mismatch, plus a short repair_hint naming the '
+                               'specific claim to remove, qualify or restore. For missing_meaning, cite '
+                               'the omitted fragment itself and say what it establishes; do not demand '
+                               'an inference the source does not make. Preserving a grounded slot is '
+                               'not contingent on unrelated material in another slot. Do not add external '
+                               'information.',
                 'response': {'accepted': 'slot identifiers',
-                             'objections': 'slot, option, reason for every nonaccepted slot'}})
+                             'objections': 'slot, option, reason, repair_hint for every nonaccepted slot'}})
         with timing.span('capture_verify_contract'):
             if type(feedback) is not dict or set(feedback) != {'accepted', 'objections'}:
                 raise ModelError('missing explicit frozen reviewer disposition')
@@ -221,8 +228,13 @@ class FrozenApplicationCycle:
                 raise ModelError('invalid frozen reviewer disposition')
             objections = []
             for item in rejected:
-                if type(item) is not dict or set(item) != {'slot', 'option', 'reason'} or type(item['slot']) is not int:
+                required = {'slot', 'option', 'reason'}
+                if (type(item) is not dict or not required <= set(item) <= required | {'repair_hint'}
+                        or type(item['slot']) is not int):
                     raise ModelError('invalid frozen reviewer objection')
+                hint = item.get('repair_hint')
+                if 'repair_hint' in item and (not isinstance(hint, str) or not hint.strip() or len(hint) > 1200):
+                    raise ModelError('invalid frozen reviewer repair hint')
                 objections.append(FrozenObjection(**item))
             observed = approved + [row.slot for row in objections]
             if sorted(observed) != sorted(slot for slot, _ in offered):
@@ -257,9 +269,18 @@ class FrozenApplicationCycle:
     def repair(self, digest, objections):
         if digest != self._envelope.digest:
             raise ModelError('repair source changed after freeze')
+        frozen = json.loads(self._envelope.payload)
+        support = {part['option']: part['text'] for records in frozen['slots'].values()
+                   for record in records for part in record.get('fragments', ())}
         body = self._turn(self._generator, self._broker, {
             'operation': 'repair', 'snapshot_sha256': digest,
-            'objections': [{'slot': item.slot, 'option': item.option, 'reason': item.reason}
+            'instruction': 'Revise only the rejected slots. The labeled excerpts are already in the '
+                           'sealed source, and the reviewer hint identifies what to fix, not new evidence. '
+                           'For missing_meaning preserve the supported current meaning and incorporate '
+                           'the missing supported clause or qualification. Cite the precise options. '
+                           'Do not fetch, infer or add outside information.',
+            'objections': [{'slot': item.slot, 'option': item.option, 'reason': item.reason,
+                            'repair_hint': item.repair_hint, 'frozen_excerpt': support.get(item.option)}
                            for item in objections]})
         if type(body) is not dict or set(body) != {str(item.slot) for item in objections}:
             raise ModelError('invalid repaired slot identifiers')

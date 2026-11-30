@@ -73,8 +73,9 @@ VERIFY_SCHEMA = {
                 'reason': {'type': 'string', 'enum': [
                     'unsupported_claim', 'missing_meaning', 'scope_mismatch',
                 ]},
+                'repair_hint': {'type': 'string'},
             },
-            'required': ['slot', 'option', 'reason'],
+            'required': ['slot', 'option', 'reason', 'repair_hint'],
             'additionalProperties': False,
         }},
     },
