@@ -140,6 +140,18 @@ def verify_profile(home):
 class NativeSession:
     def __init__(self, wire, thread, stats, role):
         self.wire, self.thread, self.stats, self.role = wire, thread, stats, role
+        self.native_failure = None
+
+    def remember_failure(self, **fields):
+        record = dict(role=self.role, **fields)
+        if self.stats.setdefault('first_native_failure', record) is record:
+            self.native_failure = record
+
+    def finish_transport_trace(self, counters):
+        # One child can record several turns (and startup). Bind only to the
+        # child that first failed; never infer that each frame is that turn's.
+        if self.native_failure is not None:
+            self.native_failure['stock_transport'] = counters
 
     @record_native_turn
     def turn(self, request, *, tools, dispatch):
@@ -197,9 +209,8 @@ class NativeSession:
                 self.stats.setdefault('failures', []).append(
                     (self.role, request['operation'], 'native_turn', type(error).__name__, reason,
                      getattr(error, 'provider_category', None)))
-                self.stats.setdefault('first_native_failure', dict(
-                    role=self.role, operation=request['operation'], stage='native_turn',
-                    reason=reason, observation=observation, counters=error_counts))
+                self.remember_failure(operation=request['operation'], stage='native_turn',
+                                      reason=reason, observation=observation, counters=error_counts)
                 raise
             try:
                 if request['operation'] == 'verify':
@@ -210,9 +221,8 @@ class NativeSession:
             except ValueError as error:
                 self.stats.setdefault('failures', []).append(
                     (self.role, request['operation'], 'json_decode', type(error).__name__, 'invalid_json'))
-                self.stats.setdefault('first_native_failure', dict(
-                    role=self.role, operation=request['operation'], stage='json_decode',
-                    reason='invalid_json', observation=observation, counters=error_counts))
+                self.remember_failure(operation=request['operation'], stage='json_decode',
+                                      reason='invalid_json', observation=observation, counters=error_counts)
                 raise
         finally:
             self.wire._notification = original
@@ -308,9 +318,15 @@ TRACE_LINE_LIMIT = 16384
 TRACE_COUNT_LIMIT = 65535
 
 
-def collect_transport_trace(stream, counts):
-    with stream:
-        _collect_transport_trace(stream, counts)
+def collect_transport_trace(stream, counts, state=None):
+    try:
+        with stream:
+            _collect_transport_trace(stream, counts)
+    except (OSError, ValueError):
+        # An unreadable pipe is not an empty, successfully drained pipe.
+        return
+    if state is not None:
+        state['drained'] = True
 
 
 def _collect_transport_trace(stream, counts):
@@ -407,10 +423,12 @@ def serve_cycle(binary, home, cwd, stats, *, stock_catalog=None, hook_trust=None
             stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE if transport_trace else subprocess.DEVNULL,
             start_new_session=True,bufsize=0)
         trace_thread = None
+        session = None
         trace_counts = {}
+        trace_state = {}
         if transport_trace:
             trace_thread = Thread(target=collect_transport_trace,
-                                  args=(BufferedReader(wire.process.stderr), trace_counts), daemon=True)
+                                  args=(BufferedReader(wire.process.stderr), trace_counts, trace_state), daemon=True)
             trace_thread.start()
         try:
             os.set_blocking(wire.process.stdout.fileno(),False)
@@ -457,14 +475,16 @@ def serve_cycle(binary, home, cwd, stats, *, stock_catalog=None, hook_trust=None
             finally:
                 if trace_thread is not None:
                     trace_thread.join(1)
-                    if not trace_thread.is_alive():
-                        stats.setdefault('stock_transport', {})[role] = [
+                    counters = None
+                    if not trace_thread.is_alive() and trace_state.get('drained') is True:
+                        counters = [
                             {'stage': stage, 'transport': transport, 'statusType': kind,
                              'status': value, 'count': count}
                             for (stage, transport, kind, value), count in trace_counts.items()
                         ]
-                    else:
-                        stats.setdefault('stock_transport', {})[role] = None
+                    stats.setdefault('stock_transport', {})[role] = counters
+                    if session is not None:
+                        session.finish_transport_trace(counters)
     return FrozenApplicationCycle(lambda:open_session('generator'),lambda:open_session('reviewer'))
 
 
