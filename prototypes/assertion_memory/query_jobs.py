@@ -100,10 +100,10 @@ def formulate_capture_questions(model, prompt):
 
 class QueryJobs:
     def __init__(self, db, run, ready, *, wait_seconds=5.0, capture_session_id=None,
-                 capture_question=None, capture_multiple=False, published_thought_lane=False):
+                 capture_question=None, capture_multiple=False, capture_run=None):
         self.db, self.run, self.ready = db, run, ready
         self.capture_session_id = capture_session_id
-        self.published_thought_lane = published_thought_lane
+        self.capture_run = capture_run
         self.capture_question = capture_question
         self.submit_capture = self.submit_capture_questions if capture_multiple else self.submit_capture_question
         self.wait_seconds = float(wait_seconds)
@@ -138,10 +138,8 @@ class QueryJobs:
                 # whether the final write happened. Never repeat it silently.
                 failure = json.dumps({'answer_accepted': False, 'answer_error': {
                     'code': 'worker_interrupted', 'message': 'Interactive worker restarted before result was recorded.'}})
-                clause = " AND request_key GLOB ?" if self.published_thought_lane else ""
-                args = (failure, PUBLISHED_THOUGHT_PREFIX + '*') if self.published_thought_lane else (failure,)
-                c.execute("UPDATE memory_interactive_queries SET state='failed',result=? WHERE state='running'"
-                          + clause, args)
+                c.execute("UPDATE memory_interactive_queries SET state='failed',result=? WHERE state='running'",
+                          (failure,))
             self.stop.clear()
             # Keep this lease with the worker itself during an in-flight shutdown.
             worker_fd = os.dup(fd)
@@ -174,17 +172,17 @@ class QueryJobs:
                 with database_lease(self.db):
                     claim = self._claim()
                     if claim is not None:
-                        key, arguments, created = claim
+                        key, arguments, created, request_key = claim
                         with timing.bind(trace_id=key):
                             queue_wait_ms = max(0, round((time.time() - created)*1000))
-                            self._execute(key, arguments, queue_wait_ms=queue_wait_ms)
+                            self._execute(key, arguments, queue_wait_ms=queue_wait_ms, request_key=request_key)
                 if claim is None:
                     self.signal.wait(0.25)
                     self.signal.clear()
             except (sqlite3.OperationalError,BlockingIOError):
                 self.stop.wait(0.15)
 
-    def _execute(self, key, arguments, *, queue_wait_ms):
+    def _execute(self, key, arguments, *, queue_wait_ms, request_key=None):
         otel = timing.begin_otel('job_total', queue_wait_ms=queue_wait_ms)
         started = time.monotonic()
         state = 'failed'
@@ -192,7 +190,12 @@ class QueryJobs:
         timing.emit('queue_wait', 'ok', queue_wait_ms)
         try:
             try:
-                result = self.run(**json.loads(arguments))
+                run = self.run
+                if request_key is not None and request_key.startswith(PUBLISHED_THOUGHT_PREFIX):
+                    if self.capture_run is None:
+                        raise RuntimeError('Reviewed follow-up requires the admitted query owner')
+                    run = self.capture_run
+                result = run(**json.loads(arguments))
                 if not isinstance(result, dict):
                     raise ValueError('unexpected query response')
                 serialized = self._wire(result)
@@ -229,11 +232,9 @@ class QueryJobs:
     def _claim(self):
         with closing(self._connect()) as c:
             c.execute('BEGIN IMMEDIATE')
-            clause = " AND request_key GLOB ?" if self.published_thought_lane else ""
-            args = (PUBLISHED_THOUGHT_PREFIX + '*',) if self.published_thought_lane else ()
             row = c.execute(
-                "SELECT id,arguments,created FROM memory_interactive_queries WHERE state='queued'"
-                + clause + " ORDER BY created,id LIMIT 1", args).fetchone()
+                "SELECT id,arguments,created,request_key FROM memory_interactive_queries "
+                "WHERE state='queued' ORDER BY created,id LIMIT 1").fetchone()
             if row:
                 c.execute("UPDATE memory_interactive_queries SET state='running' WHERE id=?", (row[0],))
             c.commit()
@@ -443,38 +444,24 @@ def _distinct_followup_questions(groups):
     return list(unique.values())
 
 
-async def drain_published_thought_questions(config, thought, event, cycle_factory, before_enqueue):
-    """Run the real maintenance lane through the existing durable question worker."""
-    from functools import partial
-    from .mcp_server import _query_with_connection
+async def submit_published_thought_questions(config, thought, event, cycle_factory, before_enqueue):
+    """Enqueue only; the existing hosted query owner must process these receipts."""
+    key = PUBLISHED_THOUGHT_PREFIX + sha256(f'{thought.id}:{thought.version}'.encode()).hexdigest()
+    jobs = QueryJobs(config.db, None, None)
+    await asyncio.to_thread(jobs._init)
+    pending = await asyncio.to_thread(jobs._capture_jobs, key)
+    if not pending:
+        def formulate():
+            with cycle_factory(event.id) as cycle:
+                return _distinct_followup_questions(cycle.followup_questions((thought.text,)))
 
-    key = PUBLISHED_THOUGHT_PREFIX + sha256(
-        f'{thought.id}:{thought.version}'.encode()).hexdigest()
-    jobs = QueryJobs(config.db, partial(_query_with_connection, config, capture_bound=True,
-                                       capture_query_cycle=cycle_factory), lambda **_: None,
-                     published_thought_lane=True)
-    async with jobs.lifespan():
-        pending = await asyncio.to_thread(jobs._capture_jobs, key)
-        if not pending:
-            def formulate():
-                with cycle_factory(event.id) as cycle:
-                    return _distinct_followup_questions(cycle.followup_questions((thought.text,)))
-
-            questions = await asyncio.to_thread(formulate)
-            args = [dict(query=q, scope=event.scope, request_session_id=event.session_id,
-                         recorded_as_of=event.recorded_at) for q in questions]
-            pending = await asyncio.to_thread(jobs._capture_jobs, key, args, before_enqueue)
-            jobs.signal.set()
-        for receipt in pending:
-            result = await jobs(query_job_id=receipt)
-            while result['query_state'] in ('queued', 'running'):
-                await asyncio.sleep(.15)
-                result = await jobs(query_job_id=receipt)
-            unsettled = not result.get('answer_accepted') and (
-                not result.get('knowledge_limit') or result.get('answer_error'))
-            if result['query_state'] != 'completed' or unsettled:
-                raise RuntimeError('Reviewed follow-up question did not reach a verified or knowledge-limit outcome')
-        return tuple(pending)
+        questions = await asyncio.to_thread(formulate)
+        args = [dict(query=q, scope=event.scope, request_session_id=event.session_id,
+                     recorded_as_of=event.recorded_at) for q in questions]
+        pending = await asyncio.to_thread(jobs._capture_jobs, key, args, before_enqueue)
+    # A restart or lease loss preserves the submitted receipts. The hosted
+    # worker polls the same table independently; do not acquire its flock.
+    return tuple(pending)
 
 
 def extract_deferred_capture(config, session, event_id, capture_query_cycle, *, reviewed_questions=False):

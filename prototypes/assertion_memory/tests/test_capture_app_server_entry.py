@@ -132,6 +132,8 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
                 handler.assert_called_once()
 
     async def test_source_roles_maintenance_questions_follow_the_final_stored_thought(self):
+        from functools import partial
+        from ..query_jobs import QueryJobs
         from ..storage import MemoryStore
         from ..thought_processing import TracedThoughtWorker
 
@@ -186,14 +188,35 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
                 self.assertEqual(result['status'], 'completed', result.get('error'))
                 return event
 
-        with patch('prototypes.assertion_memory.mcp_server._query_with_connection', side_effect=answer):
+        regular_answers = []
+        def regular(**kwargs):
+            regular_answers.append(kwargs)
+            return {'answer_accepted': True}
+        owner = QueryJobs(self.db, regular, lambda **_: None,
+                          capture_run=partial(answer, config, capture_bound=True,
+                                              capture_query_cycle=open_cycle))
+        async with owner.lifespan():
+            # The live HTTP service already holds the only interactive flock.
+            # Source maintenance must still finish and add jobs to that same table.
             event = await asyncio.to_thread(drain)
+            await owner(query='A direct user question')
+            for _ in range(100):
+                with sqlite3.connect(self.db) as db:
+                    settled = db.execute(
+                        "SELECT count(*) FROM memory_interactive_queries "
+                        "WHERE request_key GLOB 'capture-thought-*' AND state='completed'").fetchone()[0]
+                if settled == len(questions):
+                    break
+                await asyncio.sleep(.03)
+        self.assertEqual(settled, len(questions))
+        self.assertEqual(regular_answers, [{'query': 'A direct user question'}])
         self.assertEqual(events, [event.id])
         self.assertEqual(answers, [dict(query=q, scope=event.scope,
                                        request_session_id=event.session_id,
                                        recorded_as_of=event.recorded_at) for q in questions])
         with sqlite3.connect(self.db) as db:
-            rows = db.execute('SELECT request_key,state FROM memory_interactive_queries').fetchall()
+            rows = db.execute("SELECT request_key,state FROM memory_interactive_queries "
+                              "WHERE request_key GLOB 'capture-thought-*'").fetchall()
         self.assertEqual(len(rows), len(questions))
         self.assertTrue(all(key.startswith('capture-thought-') and state == 'completed' for key, state in rows))
 
