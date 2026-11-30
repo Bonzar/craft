@@ -50,9 +50,9 @@ def configured_capture_cycle(config):
                         # The runner classifies provider input before adding it to these counters.
                         # Never emit the exception text, turn IDs, or tool results.
                         logging.getLogger(__name__).warning(
-                            'Frozen capture failure: cause=%s provider_errors=%s ws_to_https=%s',
+                            'Frozen capture failure: cause=%s cycle_provider_errors=%s cycle_ws_to_https=%s',
                             failures[0], stats.get('turn_error_counts', [])[:16],
-                            bool(stats.get('ws_to_https_observed')))
+                            'observed' if stats.get('ws_to_https_observed') is True else 'unknown')
                     raise
         return opened()
 
