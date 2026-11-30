@@ -42,6 +42,70 @@ def fixture_prepare(action, release):
 
 
 class ReplaceBase(unittest.TestCase):
+    def test_existing_test_handoff_prepared_before_stop_and_single_launch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            config=root/'control'/'test'
+            config.mkdir(parents=True)
+            (root/'releases').mkdir()
+            (root/'deploy.lock').touch()
+            (root/'state').mkdir()
+            sentinels=[root/'state'/n for n in ('fictional.sqlite3','mcp-token','prod.sqlite3')]
+            for f in sentinels: f.write_text(f.name)
+            before=[(f.stat().st_ino,f.read_bytes()) for f in sentinels]
+            order=[]
+            def receive(letter,hook):
+                revision=letter*40
+                payload=artifact(letter,revision)
+                return receiver.deploy(BytesIO(payload),revision,sha256(payload).hexdigest(),
+                    root=root,config=config,hook=hook)
+            with patch.object(receiver,'simple_launcher',return_value=None), \
+                 patch.object(receiver,'handoff_existing_test') as handoff:
+                receive('a',lambda action,target: fixture_prepare(action,target)
+                    if action=='prepare' else None)
+                handoff.assert_not_called()
+            previous=(root/'current').resolve(strict=True)
+            command=[*receiver.USER_CONTROL,'restart',receiver.TEST_PORTABLE]
+            split={receiver.TEST_GRAPH:'101',receiver.TEST_MCP:'102'}
+            def state(argv,**kw):
+                pid=split.get(argv[-1],'0')
+                return 'LoadState=loaded\nActiveState='+('active' if int(pid) else 'inactive')+'\nMainPID='+pid
+            def effect(argv,**kw):
+                if argv[2]=='stop':
+                    self.assertEqual(argv,[*receiver.USER_CONTROL,'stop',receiver.TEST_GRAPH,receiver.TEST_MCP])
+                    self.assertEqual((root/'current').resolve(),previous)
+                    self.assertTrue(any((p/'version').read_text()=='b' and (p/'venv/bin/python').is_file()
+                        for p in (root/'releases').iterdir() if (p/'version').is_file()))
+                    split.update({name:'0' for name in split})
+                    order.append('stop')
+                else:
+                    self.assertEqual(argv,command)
+                    self.assertEqual((root/'current').resolve(),kw['cwd'])
+                    self.assertEqual((kw['cwd']/'version').read_text(),'b')
+                    order.append('start')
+            lstat=Path.lstat
+            resolve=Path.resolve
+            marker=config/'portable-base-commissioned-v1.json'
+            marker.touch()
+            def observed_stat(path):
+                if path==marker:
+                    raw=list(lstat(path))
+                    raw[4]=0  # only the trusted commissioning marker owner is synthetic
+                    return os.stat_result(raw)
+                return lstat(path)
+            def observed_cwd(path,*args,**kw):
+                if str(path) in ('/proc/101/cwd','/proc/102/cwd'): return previous
+                return resolve(path,*args,**kw)
+            with patch.object(receiver,'BASE_CONTROL',config.parent), \
+                 patch.object(receiver,'TEST_RELEASE_ROOT',root), \
+                 patch.object(receiver,'simple_launcher',return_value=command), \
+                 patch.object(receiver.subprocess,'check_output',side_effect=state), \
+                 patch.object(receiver.subprocess,'run',side_effect=effect), \
+                 patch.object(Path,'lstat',observed_stat),patch.object(Path,'resolve',observed_cwd):
+                receive('b',fixture_prepare)
+            self.assertEqual(order,['stop','start'])
+            self.assertEqual([(f.stat().st_ino,f.read_bytes()) for f in sentinels],before)
+
     def test_receiver_replaces_only_app_while_running_a_b_a(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder).resolve()
