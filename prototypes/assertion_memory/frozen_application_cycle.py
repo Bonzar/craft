@@ -81,6 +81,60 @@ class FrozenApplicationCycle:
             # or next generator turn can precede this transition.
             self._seal_generator()
 
+    def followup_questions(self, thoughts):
+        """One independent review that returns only corrections, applied once."""
+        from .capture_followup_contract import apply_edits, validate_questions
+
+        if hasattr(self, '_broker'):
+            raise ModelError('Follow-up questions require their own frozen cycle')
+        thoughts = tuple(thoughts)
+        if not thoughts or any(type(text) is not str or not text.strip() for text in thoughts):
+            raise ModelError('Follow-up questions require finalized thoughts')
+        self._broker = ReadBroker(b'')
+        self._seal_generator()
+        records = [{'slot': i, 'text': text} for i, text in enumerate(thoughts)]
+        initial = validate_questions(self._turn(self._generator, self._broker, {
+            'operation': 'followup_draft', 'thoughts': records, 'instruction': (
+                'Use only the finalized thoughts. Return one separate group for each slot. '
+                'Write independent questions and exact contiguous basis from that slot only. '
+                'Cover distinct named subjects and specific relationships; leave known details '
+                'in the question if needed to identify the subject rather than asking for them. '
+                'Avoid dictionary entries, vague duplicates, guesses about other incidents, '
+                'and reasons or timings with no basis. It is better to keep one supported '
+                'question than omit a distinct connection. If the thought distinguishes '
+                'subjects, include a neutral question about a less-known side only when '
+                'the thought links it with the same distinction. Do not presume a change. '
+                'If an expected event anchors the stated rule and its date is unstated, '
+                'ask its date. If the thought explicitly confirms a date or condition for a named '
+                'event, include the independent question that this update resolves, phrased without '
+                'the answer so it can match earlier records about that event. '
+                'If the event itself is uncertain, preserve that uncertainty. '
+                'Use the same language as the thought. Do not answer or use evidence from another slot.'),
+        }), thoughts)
+        with self._open_reviewer() as reviewer:
+            if reviewer is self._generator:
+                raise ModelError('Follow-up reviewer must use an independent session')
+            patch = self._turn(reviewer, self._broker, {
+                'operation': 'followup_verify', 'thoughts': records, 'draft': initial,
+                'instruction': (
+                    'Return only surgical edits. Address original questions by zero-based slot and index. '
+                    'Keep supported questions by default, especially distinct named subjects and specific '
+                    'relationships. Drop an obvious semantic duplicate, generic dictionary question, or '
+                    'unsupported premise only. A group-wide question and a narrower one are redundant '
+                    'when they ask about the same attribute and the broader wording adds no distinct link; '
+                    'keep the more precise grounded wording. A useful question is not just about whether '
+                    'the text says something; ask about the underlying topic, or omit the meta-question. Do not ask why '
+                    'a choice was made or how it was decided unless the thought raises the reason or process. '
+                    'When one named side is contrasted with another, preserve a neutral question about '
+                    'the less-known side, without presuming a future date or plan. Retain the direct question '
+                    'resolved by a newly confirmed date for a specific event. Do not add the answer to it. '
+                    'Use replace to neutralize a question that has a textual anchor but assumes too much. '
+                    'Use add when a distinct supported connection is missing. Use null question and basis '
+                    'for drop, and null index for add. Any new basis must be an exact quote from the same '
+                    'thought. Do not rewrite any thought or use tools. If no edit is needed, return empty edits.'),
+            })
+        return apply_edits(initial, patch, thoughts)
+
     def research(self, search):
         if hasattr(self, '_broker'):
             raise ModelError('frozen cycle can construct only once')
@@ -99,6 +153,11 @@ class FrozenApplicationCycle:
                     'Cite the prior answer and new source when updating. If a rule depends on an event '
                     'or condition and the admitted evidence does not establish the parameter asked '
                     'for, state the narrow gap and cite the evidence for the dependency. '
+                    'The question itself is not evidence of any event, plan or assumption it implies. '
+                    'Independently check both the premise and any requested detail. If the premise '
+                    'is not established, state that the available records do not establish it, not '
+                    'that only the requested detail is missing. Do not state the premise is false '
+                    'merely because you could not confirm it. Never invent support. '
                     'Open relevant prior thoughts when they establish a premise or qualification. '
                     'Cite their support options together with source options when both are used. '
                     'Do not cite thoughts for thematic similarity alone. Search is closed at submission.'),

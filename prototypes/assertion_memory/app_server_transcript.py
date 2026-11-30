@@ -181,7 +181,8 @@ class Attempt:
 
     def append(self,event,role,operation,**fields):
         if (role,operation)!=('cycle','lifecycle') and (
-                role not in ('generator','reviewer') or operation not in ('construct','research','verify','repair')):
+                role not in ('generator','reviewer') or operation not in ('construct','research','verify','repair',
+                  'followup_draft','followup_verify')):
             return
         value=dict(kind=event,role=role,operation=operation,
                    at_ms=min(600000,round((time.monotonic()-self.started)*1000)),**fields)

@@ -276,9 +276,13 @@ class QueryJobs:
     def _capture_jobs(self, key, arguments=None):
         with closing(self._connect()) as db:
             db.execute('BEGIN IMMEDIATE' if arguments is not None else 'BEGIN')
+            prefix = key + '-'
+            suffix_start = len(prefix) + 1
             rows = db.execute(
-                "SELECT id FROM memory_interactive_queries WHERE request_key GLOB ? ORDER BY request_key",
-                (key + '-[0-9]',)).fetchall()
+                """SELECT id FROM memory_interactive_queries
+                   WHERE request_key GLOB ? AND substr(request_key, ?) NOT GLOB '*[^0-9]*'
+                   ORDER BY CAST(substr(request_key, ?) AS INTEGER), request_key""",
+                (prefix + '[0-9]*', suffix_start, suffix_start)).fetchall()
             if rows or arguments is None:
                 return [row[0] for row in rows]
             ids = [uuid4().hex for _ in arguments]
@@ -289,8 +293,10 @@ class QueryJobs:
             db.commit()
             return ids
 
-    async def submit_capture_questions(self, event_id, *, extract=None):
-        if (self.capture_session_id is None or self.capture_question is None
+    async def submit_capture_questions(self, event_id, *, extract=None, plan=None):
+        if extract is not None and plan is not None:
+            raise ValueError('Capture handoff can only select one planner')
+        if (self.capture_session_id is None or (self.capture_question is None and plan is None)
                 or not isinstance(event_id, str) or not ID.fullmatch(CAPTURE_REQUEST_PREFIX + event_id + '-0')):
             raise PermissionError('Capture question is not admitted')
         row = await asyncio.to_thread(self._capture_context, event_id)
@@ -301,9 +307,12 @@ class QueryJobs:
         if existing:
             return existing
         prompt, scope, session, cutoff = row
-        if extract is not None:
-            prompt = await asyncio.to_thread(extract, event_id)
-        questions = await asyncio.to_thread(self.capture_question, prompt)
+        if plan is not None:
+            questions = await asyncio.to_thread(plan, event_id)
+        else:
+            if extract is not None:
+                prompt = await asyncio.to_thread(extract, event_id)
+            questions = await asyncio.to_thread(self.capture_question, prompt)
         if not questions:
             return []
         args = [dict(query=q, scope=scope, request_session_id=session, recorded_as_of=cutoff)
@@ -411,7 +420,7 @@ class QueryJobs:
             await asyncio.sleep(min(0.15,remaining))
 
 
-def extract_deferred_capture(config, session, event_id, capture_query_cycle):
+def extract_deferred_capture(config, session, event_id, capture_query_cycle, *, reviewed_questions=False):
     """Run the #452 source adapter against the admitted raw event before planning."""
     from .frozen_single_source import FrozenSingleSource
     from .queue import CaptureQueue
@@ -442,6 +451,17 @@ def extract_deferred_capture(config, session, event_id, capture_query_cycle):
         accepted = extractor.extract(event, (), arm_dispatch=arm_dispatch)
         if not accepted:
             raise RuntimeError('Deferred extraction returned no source-supported meanings')
+        if reviewed_questions:
+            with capture_query_cycle(event_id) as cycle:
+                groups = cycle.followup_questions([draft['text'] for draft, _ in accepted])
+            unique = {}
+            for group in groups:
+                for item in group['questions']:
+                    question = item['question']
+                    key = ' '.join(question.casefold().split()).rstrip('?!.')
+                    if key:
+                        unique.setdefault(key, question)
+            return list(unique.values())
         return json.dumps({'source': event.prompt, 'verified_meanings': [draft for draft, _ in accepted]},
                           ensure_ascii=False)
 
@@ -473,9 +493,12 @@ async def drain_capture_queries(config, session, limit, *, capture_query_cycle):
     async with jobs.lifespan():
         for (event_id,) in rows:
             with timing.bind(trace_id=uuid.uuid4().hex):
-                for job_id in await jobs.submit_capture_questions(
-                        event_id, extract=partial(extract_deferred_capture, config, session,
-                                                  capture_query_cycle=capture_query_cycle)):
+                reviewed = config.capture_app_server_session is not None
+                planner = partial(extract_deferred_capture, config, session,
+                                  capture_query_cycle=capture_query_cycle,
+                                  reviewed_questions=reviewed)
+                handoff = {'plan' if reviewed else 'extract': planner}
+                for job_id in await jobs.submit_capture_questions(event_id, **handoff):
                     result = await jobs(query_job_id=job_id)
                     while result['query_state'] in ('queued', 'running'):
                         await asyncio.sleep(.1)
