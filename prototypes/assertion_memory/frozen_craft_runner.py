@@ -19,6 +19,7 @@ import tomllib
 import time
 
 from . import query_timing as timing
+from .app_server_transcript import record_native_turn
 from .frozen_application_cycle import FrozenApplicationCycle, frozen_capture_tool
 from .frozen_single_source import FrozenSingleSource
 from .model import ModelError
@@ -140,6 +141,7 @@ class NativeSession:
     def __init__(self, wire, thread, stats, role):
         self.wire, self.thread, self.stats, self.role = wire, thread, stats, role
 
+    @record_native_turn
     def turn(self, request, *, tools, dispatch):
         original = self.wire._notification
         def notification(message):
@@ -155,12 +157,18 @@ class NativeSession:
                                'params':{'name':params.get('tool'),'arguments':params.get('arguments')}})
             success = self.role == 'generator' and 'result' in result
             self.stats['tool_results'].append(success)
+            transcript = self.stats.get('visible_transcript')
+            if transcript is not None:
+                transcript.append('tool_call',self.role,request.get('operation'),
+                                  name='frozen_capture' if params.get('tool')=='frozen_capture' else 'unrecognized',
+                                  status='accepted' if success else 'denied')
             self.wire._send({'jsonrpc':'2.0','id':message['id'],'result':{
                 'success':success,'contentItems':[{'type':'inputText','text':
                     result['result']['content'][0]['text'] if success else 'Tool not available'}]}})
             return None
         self.wire._notification = notification
         error_counts = {}
+        observation = {}
         try:
             session = Session(self.wire, None, ())
             session.process = self.wire.process
@@ -172,7 +180,7 @@ class NativeSession:
                 schema = (repair_schema(request['objections']) if operation == 'repair'
                           else OUTPUT_SCHEMAS.get(operation, SCHEMA))
                 raw = session.turn(request, schema, error_counts=error_counts,
-                                   transport_observation=self.stats)
+                                   transport_observation=observation)
             except Exception as error:
                 known = {'provider outcome uncertain': 'provider_outcome_uncertain',
                          'provider completion turn identity mismatch': 'completion_turn_mismatch',
@@ -189,6 +197,9 @@ class NativeSession:
                 self.stats.setdefault('failures', []).append(
                     (self.role, request['operation'], 'native_turn', type(error).__name__, reason,
                      getattr(error, 'provider_category', None)))
+                self.stats.setdefault('first_native_failure', dict(
+                    role=self.role, operation=request['operation'], stage='native_turn',
+                    reason=reason, observation=observation, counters=error_counts))
                 raise
             try:
                 if request['operation'] == 'verify':
@@ -199,9 +210,14 @@ class NativeSession:
             except ValueError as error:
                 self.stats.setdefault('failures', []).append(
                     (self.role, request['operation'], 'json_decode', type(error).__name__, 'invalid_json'))
+                self.stats.setdefault('first_native_failure', dict(
+                    role=self.role, operation=request['operation'], stage='json_decode',
+                    reason='invalid_json', observation=observation, counters=error_counts))
                 raise
         finally:
             self.wire._notification = original
+            if observation.get('ws_to_https_observed') is True:
+                self.stats['ws_to_https_observed'] = True
             if error_counts:
                 self.stats.setdefault('turn_error_counts', []).extend(
                     {'event': event, 'category': category, 'httpStatusCode': code,
