@@ -54,6 +54,7 @@ class ReplaceBase(unittest.TestCase):
             for f in sentinels: f.write_text(f.name)
             before=[(f.stat().st_ino,f.read_bytes()) for f in sentinels]
             order=[]
+            occupied = 'fixture listener'
             def receive(letter,hook):
                 revision=letter*40
                 payload=artifact(letter,revision)
@@ -68,6 +69,9 @@ class ReplaceBase(unittest.TestCase):
             command=[*receiver.USER_CONTROL,'restart',receiver.TEST_PORTABLE]
             split={receiver.TEST_GRAPH:'101',receiver.TEST_MCP:'102'}
             def state(argv,**kw):
+                if argv[0]=='/usr/bin/ss':
+                    self.assertEqual(argv[-1], '( sport = :8891 or sport = :8893 )')
+                    return occupied
                 pid=split.get(argv[-1],'0')
                 return 'LoadState=loaded\nActiveState='+('active' if int(pid) else 'inactive')+'\nMainPID='+pid
             def effect(argv,**kw):
@@ -102,6 +106,13 @@ class ReplaceBase(unittest.TestCase):
                  patch.object(receiver.subprocess,'check_output',side_effect=state), \
                  patch.object(receiver.subprocess,'run',side_effect=effect), \
                  patch.object(Path,'lstat',observed_stat),patch.object(Path,'resolve',observed_cwd):
+                with self.assertRaisesRegex(ValueError,'port is still occupied'):
+                    receive('b',fixture_prepare)
+                self.assertEqual(order,['stop'])
+                self.assertEqual((root/'current').resolve(),previous)
+                split.update({receiver.TEST_GRAPH:'101',receiver.TEST_MCP:'102'})
+                occupied=''
+                order.clear()
                 receive('b',fixture_prepare)
             self.assertEqual(order,['stop','start'])
             self.assertEqual([(f.stat().st_ino,f.read_bytes()) for f in sentinels],before)
