@@ -67,3 +67,34 @@ def native_failure_log_record(failure):
             'terminal':_terminal(observation),
             'thread_window_ws_to_https':'observed' if observation.get('ws_to_https_observed') is True else 'unknown',
             'matched_turn_errors':errors}
+
+def stock_transport_log_record(counters):
+    """Per failing App Server process only; never assert per-turn attribution."""
+    if type(counters) is not list:
+        return {'scope':'failed_session', 'state':'unknown', 'counts':[]}
+    # At most all valid fields: WS connect and HTTP request each allow 500
+    # statuses + unknown, WS send and prewarm 3 each. Bound the warning output.
+    counts=[]
+    for row in counters:
+        if type(row) is not dict:
+            continue
+        stage, transport, kind, status, count = (row.get(k) for k in
+            ('stage','transport','statusType','status','count'))
+        if not (type(count) is int and 1 <= count <= 65535):
+            continue
+        pair=(stage,transport)
+        if pair in (('connect','ws'),('request','http')):
+            valid=(kind=='http_status' and type(status) is int and 100 <= status <= 599
+                   or kind=='unknown' and status is None)
+        elif pair==('request','ws'):
+            valid=kind=='ws_send' and status in ('sent','failed','unknown')
+        else:
+            valid=(pair==('prewarm','unknown') and kind=='startup'
+                   and status in ('ready','failed','unknown'))
+        if not valid:
+            continue
+        counts.append({'stage':stage, 'transport':transport, 'statusType':kind,
+                       'status':status, 'count':count})
+        if len(counts)>32:
+            return {'scope':'failed_session','state':'truncated','counts':counts[:32]}
+    return {'scope':'failed_session','state':'observed' if counts else 'no_counter','counts':counts}

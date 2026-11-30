@@ -1,10 +1,11 @@
 """Process stock Session notifications without inspecting provider text."""
+from io import BytesIO
 from types import SimpleNamespace
 import json
 import unittest
 
-from ..frozen_craft_runner import NativeSession
-from ..native_failure_diagnostics import native_failure_log_record
+from ..frozen_craft_runner import NativeSession, collect_transport_trace
+from ..native_failure_diagnostics import native_failure_log_record, stock_transport_log_record
 from ..turn_source.capture_repair import RepairProviderUncertain, Session
 
 
@@ -83,13 +84,53 @@ class NativeFailureDiagnosticsTest(unittest.TestCase):
                     'id':'turn','status':'failed','error':{'codexErrorInfo':self.category,
                                                           'message':'private request body'}}}
         stats={'turn_ids':{'first':[],'second':[]},'operations':[],'tool_results':[]}
+        sessions=[]
         for thread,role,operation,category in [('first','generator','construct','unauthorized'),
-                                               ('second','reviewer','verify','sandboxError')]:
+                                               ('second','generator','construct','sandboxError')]:
             wire=Wire(thread,category)
+            session=NativeSession(wire,thread,stats,role)
+            sessions.append(session)
             with self.assertRaises(RepairProviderUncertain):
-                NativeSession(wire,thread,stats,role).turn(
+                session.turn(
                     {'operation':operation},tools=(),dispatch=lambda _:self.fail('unexpected tool'))
         record=native_failure_log_record(stats['first_native_failure'])
         self.assertEqual((record['role'],record['operation'],record['terminal']['category']),
                          ('generator','construct','unauthorized'))
         self.assertNotIn('private',json.dumps(record))
+        self.assertNotIn('stock_transport',stats['first_native_failure'])
+        sessions[1].finish_transport_trace([])
+        self.assertNotIn('stock_transport',stats['first_native_failure'])
+        sessions[0].finish_transport_trace(None)
+        self.assertEqual(stock_transport_log_record(stats['first_native_failure']['stock_transport'])['state'],
+                         'unknown')
+
+    def test_stock_stderr_projection_no_raw_text_and_distinguishes_empty(self):
+        def frame(event,**data):
+            return {'target':'codex_otel.trace_safe','level':'INFO',
+                    'fields':{'event.name':event,'private':'sensitive body',**data}}
+        frames=[
+            frame('codex.websocket_connect', **{'http.response.status_code':101}),
+            frame('codex.websocket_request',success='true'),
+            frame('codex.api_request',endpoint='/responses',**{'http.response.status_code':503}),
+            frame('codex.startup_phase',**{'startup.phase':'startup_prewarm_total','startup.status':'failed'}),
+            frame('codex.api_request',endpoint='private_url',**{'http.response.status_code':200}),
+            frame('codex.api_request',endpoint='/responses',**{'http.response.status_code':'private'}),
+        ]
+        counts,state={},{}
+        collect_transport_trace(BytesIO(''.join(json.dumps(x)+'\n' for x in frames).encode()),counts,state)
+        self.assertEqual(state,{'drained':True})
+        rows=[dict(stage=s,transport=t,statusType=k,status=v,count=n) for (s,t,k,v),n in counts.items()]
+        rows.append({'stage':'request','transport':'http','statusType':'http_status','status':'private','count':1})
+        result=stock_transport_log_record(rows)
+        self.assertEqual(result['scope'],'failed_session')
+        self.assertEqual(result['state'],'observed')
+        self.assertEqual([v['status'] for v in result['counts']],[101,'sent',503,'failed',None])
+        self.assertNotIn('private',json.dumps(result))
+        self.assertEqual(stock_transport_log_record([])['state'],'no_counter')
+        self.assertEqual(stock_transport_log_record(None)['state'],'unknown')
+        self.assertEqual(stock_transport_log_record(rows*40)['state'],'truncated')
+        broken=BytesIO()
+        broken.close()
+        state={}
+        collect_transport_trace(broken,{},state)
+        self.assertEqual(state,{})
