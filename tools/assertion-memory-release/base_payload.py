@@ -11,7 +11,7 @@ import subprocess
 import stat
 import tempfile
 
-from release_core import ArchiveSpec, RELEASE_NAME, current_target, deploy as common_deploy, is_prepared, prepare, swap, unpack
+from release_core import ArchiveSpec, PENDING, RELEASE_NAME, current_target, deploy as common_deploy, is_prepared, prepare, swap, unpack
 from release_retention import BASE_NAME, Store, bindings
 import release_retention
 
@@ -252,7 +252,7 @@ def recheck_mode(root, config, selected):
         raise ValueError('base_release_mode_changed')
 
 
-def replace_release(stream, revision, digest, *, root, config, command, prepare_hook):
+def replace_release(stream, revision, digest, *, root, config, command, prepare_hook, require_pending_binding=False):
     root=Path(root)
     if not root.is_absolute() or root.resolve(strict=True)!=root:
         raise ValueError('untrusted Base release root')
@@ -261,6 +261,8 @@ def replace_release(stream, revision, digest, *, root, config, command, prepare_
         raise ValueError('untrusted managed Base release directory')
     with os.fdopen(os.open(root/'deploy.lock',os.O_RDWR|os.O_NOFOLLOW),'rb+') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
+        if require_pending_binding and os.path.lexists(root / PENDING):
+            raise ValueError('forward_binding_required')
         recheck_mode(root,config,command)
         with tempfile.TemporaryDirectory(prefix='.incoming-',dir=root) as temp:
             staged=unpack(stream,Path(temp),digest,SPEC)
@@ -296,7 +298,7 @@ def replace_release(stream, revision, digest, *, root, config, command, prepare_
     return release
 
 
-def deploy(stream, revision, digest, *, root, config, hook=None):
+def deploy(stream, revision, digest, *, root, config, hook=None, forward=None, require_pending_binding=False):
     if not re.fullmatch(r'[0-9a-f]{40}',revision):
         raise ValueError('invalid_release_revision')
     command=simple_launcher(config)
@@ -306,11 +308,14 @@ def deploy(stream, revision, digest, *, root, config, hook=None):
         if not stat.S_ISREG(data.st_mode) or data.st_uid!=0 or data.st_mode&0o022:
             raise ValueError('untrusted_hook')
     if command is not None:
+        if forward is not None:
+            raise ValueError('forward_requires_transactional_launcher')
         def prepare_hook(fd, target):
             if hook is not None:
                 return hook('prepare',target)
             return run_hook(checked_hook,'prepare',target,lock_fd=fd)
-        return replace_release(stream,revision,digest,root=root,config=config,command=command,prepare_hook=prepare_hook)
+        return replace_release(stream,revision,digest,root=root,config=config,command=command,prepare_hook=prepare_hook,
+                               require_pending_binding=require_pending_binding)
     def checked_dispatch(fd):
         recheck_mode(root,config,None)
         if hook is not None:
@@ -321,4 +326,5 @@ def deploy(stream, revision, digest, *, root, config, hook=None):
         return factory(fd) if factory is not None else None
     return common_deploy(stream,digest,root=root,spec=SPEC,
         validate=lambda staged:validate(staged,revision,digest),hook=None,retained=validate_retained,
-        hook_factory=checked_dispatch,retention_factory=checked_retention)
+        hook_factory=checked_dispatch,retention_factory=checked_retention,forward=forward,
+        require_pending_binding=require_pending_binding)

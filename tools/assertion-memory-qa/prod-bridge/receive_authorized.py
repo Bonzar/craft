@@ -13,9 +13,10 @@ CONFIG=Path('/etc/assertion-release/production')
 USER='assertion-production-deploy'
 
 
-def activate_exact(revision,sha256,stream,*,root=ROOT,config=CONFIG,hook=None):
+def activate_exact(revision,sha256,stream,*,root=ROOT,config=CONFIG,hook=None,forward=None,require_pending_binding=False):
     adapt=None if hook is None else lambda action,location: hook(config/'service-hook.sh',action,location)
-    base_payload.deploy(stream,revision,sha256,root=root,config=config,hook=adapt)
+    base_payload.deploy(stream,revision,sha256,root=root,config=config,hook=adapt,forward=forward,
+                        require_pending_binding=require_pending_binding)
     return {'status':'ok','environment':'production','revision':revision,'sha256':sha256}
 
 

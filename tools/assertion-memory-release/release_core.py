@@ -66,11 +66,13 @@ def checked_release(root,name):
         raise ValueError('unverified_activation_release')
     return path
 
-def record_activation(root,old,release):
+def record_activation(root,old,release,*,forward=False):
     if old is not None and Path(old)!=checked_release(root,Path(old).name):
         raise ValueError('invalid_current')
     checked_release(root,release.name)
     txn={'old':Path(old).name if old is not None else None,'new':release.name}
+    if forward:
+        txn['forward_only']=True
     with tempfile.TemporaryDirectory(prefix='.activation-',dir=root) as tmp:
         pending=Path(tmp)/'pending'
         with pending.open('x',encoding='utf-8') as out:
@@ -139,6 +141,26 @@ def _recover_absent_activation(root,witness):
         raise ActivationWitnessPublicationPending('activation_witness_recovery_pending') from exc
 
 
+def verify_forward(root, expected, witness):
+    if (not isinstance(expected, tuple) or len(expected) != 4
+            or not all(isinstance(name, str) and RELEASE_NAME.fullmatch(name) for name in expected)):
+        raise ValueError('forward_candidate_invalid')
+    old, abandoned, active, incoming = expected
+    journal = root / PENDING
+    if witness is not None or journal.is_symlink() or not journal.is_file() or journal.stat().st_size > 1024:
+        raise ValueError('forward_journal_unavailable')
+    if len({old, abandoned, incoming}) != 3:
+        raise ValueError('forward_release_must_be_distinct')
+    checked_release(root, old)
+    checked_release(root, abandoned)
+    if current_target(root) != str(checked_release(root, active)):
+        raise ValueError('forward_current_mismatch')
+    pair = {'old': old, 'new': abandoned}
+    observed = json.loads(journal.read_bytes())
+    if observed not in (pair, {**pair, 'forward_only': True}) or active not in (old, abandoned):
+        raise ValueError('forward_journal_mismatch')
+
+
 def recover_activation(root,script,hook,*,witness=None):
     journal=root/PENDING
     if journal.is_symlink():
@@ -151,6 +173,8 @@ def recover_activation(root,script,hook,*,witness=None):
         raise ValueError('invalid_activation_journal')
     try:
         txn=json.loads(journal.read_bytes())
+        if isinstance(txn,dict) and txn.get('forward_only') is True:
+            raise ValueError('forward_only_pending')
         if not isinstance(txn,dict) or txn.keys()!={'old','new'}:
             raise ValueError('invalid_activation_journal')
     except (UnicodeError,json.JSONDecodeError) as exc:
@@ -173,19 +197,25 @@ def recover_activation(root,script,hook,*,witness=None):
         witness.before_unlink(root,'restore',old,candidate)
     _finish_activation_journal(root,journal,'restore',old,candidate,witness)
 
-def activate(root,release,script,hook,*,witness=None):
+def activate(root,release,script,hook,*,witness=None,forward=False):
     old=current_target(root)
     if witness is not None and old is None:
         raise ValueError('activation_witness_requires_verified_predecessor')
-    record_activation(root,old,release)
+    record_activation(root,old,release,forward=forward)
+    phase = 'switch'
     try:
         swap(root,release)
         sync_dir(root)
+        phase = 'restart'
         hook(script,'restart',release)
+        phase = 'smoke'
         hook(script,'smoke',release)
         if witness is not None:
             witness.before_unlink(root,'restart',Path(old) if old is not None else None,release)
     except BaseException:
+        if forward:
+            logging.getLogger(__name__).error('forward_activation_failed phase=%s', phase)
+            raise
         recover_activation(root,script,hook,witness=witness)
         raise
     _finish_activation_journal(root,root/PENDING,'restart',Path(old) if old is not None else None,release,witness)
@@ -280,7 +310,7 @@ def prepare(payload, release, root, hook, retained, *, reclaim=None):
 
 
 def deploy(stream, expected_sha, *, root, spec, validate, hook, retained=None, hook_factory=None,
-           after_committed=None, retention_factory=None, witness_factory=None):
+           after_committed=None, retention_factory=None, witness_factory=None, forward=None, require_pending_binding=False):
     """Deploy a validated artifact after lane-specific authentication.
 
     An optional after_committed(root, release) runs under the existing lock
@@ -297,6 +327,8 @@ def deploy(stream, expected_sha, *, root, spec, validate, hook, retained=None, h
     fd=os.open(lockpath,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
     with os.fdopen(fd,'rb+') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
+        if require_pending_binding and forward is None and os.path.lexists(root / PENDING):
+            raise ValueError('forward_binding_required')
         dispatch=hook if hook_factory is None else hook_factory(lock.fileno())
         if dispatch is None:
             raise ValueError('missing_release_hook')
@@ -304,7 +336,10 @@ def deploy(stream, expected_sha, *, root, spec, validate, hook, retained=None, h
         witness=witness_factory(lock.fileno()) if witness_factory is not None else None
         if witness_factory is not None and type(witness) is not ActivationWitness:
             raise ValueError('invalid_activation_witness')
-        recover_activation(root,None,runner,witness=witness)
+        if forward is None:
+            recover_activation(root,None,runner,witness=witness)
+        else:
+            verify_forward(root,forward,witness)
         retention=retention_factory(lock.fileno()) if retention_factory else None
         if retention:
             retention.preflight()
@@ -313,12 +348,16 @@ def deploy(stream, expected_sha, *, root, spec, validate, hook, retained=None, h
             release_id=validate(staged)
             if not isinstance(release_id,str) or not RELEASE_NAME.fullmatch(release_id):
                 raise ValueError('invalid_release_name')
+            if forward is not None and release_id != forward[3]:
+                raise ValueError('forward_candidate_mismatch')
             target=root/'releases'/release_id
             store=retention.stores[0] if retention else None
             try:
                 prepare(staged,target,root,dispatch,retained,
                         reclaim=(lambda path:retention.remove(store,path)) if retention else None)
-                activate(root,target,None,runner,witness=witness)
+                if forward is not None:
+                    verify_forward(root,forward,witness)
+                activate(root,target,None,runner,witness=witness,forward=forward is not None)
             except ActivationWitnessPublicationPending:
                 raise
             except BaseException:

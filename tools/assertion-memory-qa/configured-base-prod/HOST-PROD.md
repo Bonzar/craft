@@ -44,3 +44,19 @@ lane intact while diagnosing. Do not touch settled marker or rollback witness.
   attributable to successful same-run TEST and protected PROD approval.
   Compare old writer ID/UID, root inode, DB inode, services, pointer and lock
   first/after without outputting records, tokens or key material.
+
+### Forward activation with an unfinished transaction
+
+Stage the reviewed receiver and its matching shared modules through the
+existing root-owned host installation procedure above while the deployment
+job is paused. Verify imports as the receiver UID before approving the job.
+For one forward deployment, stage root-owned `forward-binding.json` beside
+`receiver-entry.py`. Its exact keys are `old`, `abandoned`, `active`, and
+`incoming`. Use full release directory names from the pending transaction,
+the current symlink, and the confirmed TEST revision and payload SHA-256.
+Keep the file readable by the writer and writable only by root. The receiver
+compares the incoming identifier to the existing authorized permit. Under
+the deploy lock, it refuses a pending transaction without an exact binding.
+Recheck the pinned host bytes and binding before PROD approval. After a
+successful smoke and journal clearance, retire this single-use binding
+through the same protected operator procedure.

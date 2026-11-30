@@ -132,6 +132,18 @@ def request(frame):
                 and len(frame['token'])<=16384,'Invalid proof')
     return p,challenge
 
+def activate_bound(revision, digest, stream, activate, read_binding):
+    try:
+        binding = read_binding()
+    except FileNotFoundError:
+        return activate(revision, digest, stream)
+    require(set(binding) == {'old', 'abandoned', 'active', 'incoming'},
+            'Invalid PROD forward binding')
+    require(binding['incoming'] == f'{revision}-{digest}', 'Wrong PROD forward artifact')
+    return activate(revision, digest, stream, forward=tuple(
+        binding[name] for name in ('old', 'abandoned', 'active', 'incoming')))
+
+
 def receive(stream,authorize,activate_exact):
     frame=read_frame(stream)
     p,challenge=request(frame)
