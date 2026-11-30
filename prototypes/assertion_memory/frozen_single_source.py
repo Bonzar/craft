@@ -1,0 +1,94 @@
+"""Optional ordinary-capture adapter; no provider, flags, or live wiring here."""
+from copy import deepcopy
+from . import query_timing as timing
+from .frozen_source_envelope import FrozenObjection, FrozenSourceEnvelope
+from .model import ModelError
+from .thought_engine import SourceDraftRepairPending
+from .thought_engine_contract import thought_drafts
+from .thought_support import prepare_support
+
+# Adapter consumes only objections already classified by a trusted verifier.
+REASONS=frozenset({'unsupported_claim','missing_meaning','scope_mismatch'})
+
+
+class FrozenSingleSource:
+    def __init__(self, engine, admitted_cycle):
+        self.engine=engine
+        self.admitted_cycle=admitted_cycle
+
+    def extract(self,event,context,*,arm_dispatch):
+        _, identity, _, records, bases=self.engine._source_packet(event,context)
+        catalog=prepare_support(records,bases)
+        return self.prepare(event.scope, identity, catalog, catalog.wire, arm_dispatch=arm_dispatch)
+
+    def prepare(self, scope, identity, catalog, wire, *, arm_dispatch, question=None, on_handoff=None):
+        envelope=FrozenSourceEnvelope.bind(scope,[(identity,wire)])
+        arm_dispatch(envelope.digest)
+        with self.admitted_cycle() as cycle:
+            try:
+                body = cycle.construct(envelope)
+            finally:
+                if on_handoff is not None:
+                    on_handoff()
+            return self.review(cycle, envelope, catalog, body, question=question)
+
+    def review(self, cycle, envelope, catalog, body, *, question=None):
+        count=len(catalog.fragments)
+        def parse(body):
+            if type(body) is not dict or set(body)!={'thoughts','needs_detail'} or body['needs_detail'] is not None:
+                raise ModelError('invalid frozen source draft envelope')
+            rows=thought_drafts(body,support_count=count)
+            if not rows:
+                raise ModelError('empty frozen source draft requires coverage review')
+            return rows
+        try:
+            initial = parse(body)
+        except ModelError:
+            self.engine._emit('frozen_construct_rejected', reason='draft_contract')
+            raise
+        if question is not None and len(initial) != 1:
+            self.engine._emit('frozen_construct_rejected', reason='draft_cardinality')
+            raise ModelError('Frozen question requires exactly one draft')
+        current=dict(enumerate(initial))
+        attempts=dict.fromkeys(current,0)
+        accepted={}
+        while current:
+            offered=tuple((slot, deepcopy(draft)) for slot,draft in current.items())
+            objections=tuple(cycle.verify(envelope,offered))
+            with timing.span('capture_bind_verdict'):
+                rejected={}
+                for ref in objections:
+                    if (type(ref) is not FrozenObjection or type(ref.slot) is not int or ref.slot not in current
+                            or type(ref.option) is not int or not 0<=ref.option<count or ref.reason not in REASONS
+                            or ref.slot in rejected):
+                        raise ModelError('unbound frozen source objection')
+                    rejected[ref.slot]=ref
+                accepted.update((slot,draft) for slot,draft in current.items() if slot not in rejected)
+            def verified():
+                with timing.span('capture_bind_drafts'):
+                    return self.engine._bind_constructed_drafts(
+                        [accepted[slot] for slot in sorted(accepted)], catalog, question=question)[0]
+            if not rejected:
+                return verified()
+            if any(attempts[slot]>=3 for slot in rejected):
+                raise SourceDraftRepairPending('frozen source repair exhausted',verified(),
+                    [{'role':'frozen_residual','slot':ref.slot,'option':ref.option,'reason':ref.reason,
+                      'snapshot_sha256':envelope.digest} for ref in rejected.values()])
+            for slot in rejected:
+                attempts[slot]+=1
+            with timing.span('capture_repair'):
+                supplied=cycle.repair(envelope.digest,tuple(rejected.values()))
+                if type(supplied) is not dict or set(supplied)!=set(rejected):
+                    raise ModelError('frozen repair must revise exactly the rejected slots')
+                current={}
+                for slot, body in supplied.items():
+                    repaired=parse(body)
+                    if len(repaired)!=1:
+                        raise ModelError('frozen repair must return one draft per slot')
+                    current[slot]=repaired[0]
+        return []
+
+    def resume(self,event,context,accepted,feedback):
+        # Never silently create a replacement cycle after a sealed, exhausted
+        # invocation or adopt an unrelated existing/legacy checkpoint.
+        raise ModelError('frozen source checkpoint requires explicit recovery')

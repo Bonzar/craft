@@ -203,8 +203,11 @@ def answer_selected(engine, question, selected, *, neighborhood, additional=(), 
         if any((basis['thought_id'], basis['version']) not in opened for basis in bindings if 'thought_id' in basis):
             raise _missing(question, reason, fingerprint)
         raise empty_material(reason)
+    target = None
+    if getattr(engine.thoughts, 'capture_bound', False) and question in engine.question_texts(selected):
+        target = selected
     try:
-        return engine._construct(records, bindings, question=question, origin={'kind': 'inference'}, target=None)[0]
+        return engine._construct(records, bindings, question=question, origin={'kind': 'inference'}, target=target)[0]
     except ThoughtDetailNeeded as need:
         need.packet_fingerprint = fingerprint
         raise

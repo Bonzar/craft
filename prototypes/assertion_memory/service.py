@@ -48,7 +48,7 @@ class MemoryService:
         source: str, scope: str = 'default',
         *, source_message_at: str | None = None, source_message_clock_basis: dict | None = None,
         timezone: str | None = None, delivery: dict | None = None, artifact_ids: list[str] | None = None,
-        _capture_batch_id: str | None = None,
+        _capture_batch_id: str | None = None, _defer_to_query: bool = False,
     ) -> dict:
         fields = (session_id, message_id, actor_id, text, source, scope)
         if not all(isinstance(value, str) and value.strip() for value in fields):
@@ -133,7 +133,7 @@ class MemoryService:
                     raise ValueError('session transcript position already belongs to a different message')
                 event = self.queue.capture_event(
                     session_id, message_id, text, source=source, scope=scope, actor=actor_id,
-                    message_id=message_id, position=position,
+                    message_id=message_id, position=position, defer_to_query=_defer_to_query,
                     metadata={'role': role, 'message_id': message_id, **metadata},
                 )
                 connection.execute('INSERT INTO memory_message_receipts VALUES (?, ?, ?, ?)',
@@ -141,7 +141,7 @@ class MemoryService:
             from .ingest_streams import record_delivery
             delivered = record_delivery(connection, delivery, event.id, session_id)
             from .fresh_processing import admit_event
-            if _capture_batch_id is None:
+            if _capture_batch_id is None and not _defer_to_query:
                 admit_event(connection, event.id, session_id, delivered, created=previous is None)
         return {'event': _event_descriptor(event), 'job': _job_descriptor(self.queue.get(event.id)),
                 'pending_count': self._pending_count(), **({'delivery': delivered} if delivery is not None else {})}

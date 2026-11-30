@@ -247,6 +247,10 @@ class ThoughtEngine:
         from .thought_review_support import ReviewSupport
         from .thought_engine_contract import (REVIEW_ORIGINALS, REVIEW_OPEN_SUPPORT, REVIEW_MEANING_CHANGE,
                                               REVIEW_OVERVIEW_NOVELTY)
+        if getattr(self.thoughts, 'capture_bound', False):
+            self.thoughts.capture_reads_closed = True
+            return self._call('Verify thought', [*packet, *drafts], bases, instructions,
+                              compare_meaning=compare_meaning, source_draft_count=source_draft_count)
         support = ReviewSupport(self, catalog, selections)
         while True:
             evidence = support.records()
@@ -316,6 +320,10 @@ class ThoughtEngine:
         is_overview = any(record.get('role') == 'overview_comparison' for record in records)
         if question is not None:
             instructions += '\nProduce exactly one useful answer to the supplied question.'
+            if getattr(self.thoughts, 'capture_bound', False):
+                instructions += ('\nWhen the answer actually relies on an admitted prior thought, cite its '
+                                 'offered supporting fragment along with any new source evidence needed '
+                                 'for the answer. A nearby topic or shared wording alone is not support.')
             request_records = [{'role': 'question', 'text': question}, *catalog.wire]
         if is_overview:
             instructions += '\nUse overview_comparison only to detect duplication. Select grounds from linked material.'
@@ -347,7 +355,7 @@ class ThoughtEngine:
         return verified
 
     def _construct_drafts(self, catalog, request_records, instructions, *, question=None, whole=False, correction=''):
-        records, bases = catalog.records, catalog.bases
+        bases = catalog.bases
         single_thought = question is not None or whole
         response = self._call('Construct thought', request_records, bases, instructions,
             support_count=len(catalog.fragments), single_thought=single_thought, repair_instructions=correction)
@@ -359,6 +367,10 @@ class ThoughtEngine:
             raise ThoughtDetailNeeded(semantic_text(detail.get('question'), 'missing question'),
                                       semantic_text(detail.get('text')))
         drafts = thought_drafts(response, support_count=len(catalog.fragments),single_thought=single_thought)
+        return self._bind_constructed_drafts(drafts, catalog, question=question, whole=whole)
+
+    def _bind_constructed_drafts(self, drafts, catalog, *, question=None, whole=False):
+        records, bases = catalog.records, catalog.bases
         verified, selections = [], []
         primary_ids = {basis.get('event_id') for record, basis in zip(records, bases)
                        if record.get('role') == 'source'}
@@ -710,6 +722,8 @@ class ThoughtEngine:
         return {key: pending[key] for key in keep}
 
     def _raw_allowed(self, raw):
+        if getattr(self.thoughts, 'capture_bound', False) and not self.thoughts.permits_capture_event(raw['id']):
+            return False
         if not event_eligibility(raw)['allowed']:
             return False
         context = getattr(self.thoughts, 'context', {})
@@ -725,6 +739,8 @@ class ThoughtEngine:
 
     @timing.timed('raw_search')
     def _pending_raw_material(self, question, existing=()):
+        if getattr(self.thoughts, 'capture_reads_closed', False):
+            raise PermissionError('Capture reads are closed after draft submission')
         excluded = {basis.get('event_id') for basis in existing if 'event_id' in basis}
         with self.store.transaction() as connection:
             exists = connection.execute("SELECT 1 FROM sqlite_master WHERE name='memory_capture_jobs'").fetchone()
@@ -773,6 +789,8 @@ class ThoughtEngine:
         return records, bases
 
     def _raw_packet(self, event_id):
+        if getattr(self.thoughts, 'capture_reads_closed', False):
+            raise PermissionError('Capture reads are closed after draft submission')
         with self.store.transaction() as connection:
             target = connection.execute('SELECT e.id,e.session_id,e.actor,e.source,e.metadata,e.scope,e.recorded_at,e.rowid AS intake,p.position FROM memory_raw_events e '
                 'LEFT JOIN memory_event_positions p ON p.event_id=e.id WHERE e.id=?', (event_id,)).fetchone()
@@ -882,6 +900,10 @@ class ThoughtEngine:
         return packet, pinned
 
     def answer(self, question, explicit_ids=(), *, _detail_state=None):
+        cycle = getattr(self, 'capture_query_cycle', None)
+        if cycle is not None and getattr(self.thoughts, 'capture_bound', False):
+            from .capture_question_research import answer_with_research
+            return answer_with_research(self, question, cycle)
         from .thought_query import answer
         return answer(self, question, explicit_ids)
 
