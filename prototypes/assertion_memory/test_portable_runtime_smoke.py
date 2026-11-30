@@ -11,11 +11,35 @@ def run(root, lane):
     origin = 'https://'+lane+'.example'
     state = root/lane
     cfg = root/(lane+'.json')
-    cfg.write_text(json.dumps(dict(stage=lane,state_directory=str(state),public_origin=origin,
-                     browser_port=browser,private_port=private,service={'provider':'none'})))
+    config = dict(stage=lane,state_directory=str(state),public_origin=origin,
+                  browser_port=browser,private_port=private,service={'provider':'none'})
     token=str(uuid.uuid4())
     env=os.environ | dict(ASSERTION_RUNTIME_CONFIG=str(cfg),ASSERTION_RUNTIME_RELEASE='assertion-memory-v9.0.0',
        ASSERTION_RUNTIME_GENERATION='a'*64,ASSERTION_RUNTIME_PRIVATE_TOKEN=token)
+    if lane == 'test':
+        from .portable_runtime import Settings
+        state.mkdir(mode=0o700)
+        path = state/'mcp-token'
+        token = 'fictional-file-backed-bearer-not-a-uuid'
+        path.write_text(token+'\n')
+        path.chmod(0o600)
+        config['private_token_file'] = str(path)
+        cfg.write_text(json.dumps(config))
+        try:
+            Settings.load(env)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('dual credential sources accepted')
+        env.pop('ASSERTION_RUNTIME_PRIVATE_TOKEN')
+        cfg.write_text(json.dumps(config | {'private_token_file':str(root/'foreign-token')}))
+        try:
+            Settings.load(env)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('foreign token reference accepted')
+    cfg.write_text(json.dumps(config))
     password='fictional-pass-'+lane
     browser_url=f'http://127.0.0.1:{browser}'
     private_url=f'http://127.0.0.1:{private}'
