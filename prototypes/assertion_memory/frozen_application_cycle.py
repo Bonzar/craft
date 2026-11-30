@@ -283,9 +283,14 @@ class FrozenApplicationCycle:
                 'new_source': {'event_id': source_event, 'exact_excerpt': exact_evidence},
                 'instruction': 'Select a prior candidate only when it and the new question ask about '
                                'the same specific subject, relationship and requested detail, even if '
-                               'phrased differently, and the exact new excerpt materially changes or '
+                               'phrased differently or one identifies the subject by a consequence '
+                               'mentioned in its earlier support. Resolve that reference using the '
+                               'candidate support and the new excerpt, not the wording alone. '
+                               'Require that the exact new excerpt materially changes or '
                                'resolves that prior answer. Shared themes, different requested details, '
                                'rewording, or a possible but unproven reference are not enough. '
+                               'Do not infer that a later event occurred or a consequence followed '
+                               'if the new source only confirms a plan or expectation. '
                                'Return null if no unique grounded update can be identified.',
             })
         if (type(result) is not dict or set(result) != {'candidate_id'}

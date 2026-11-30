@@ -62,31 +62,52 @@ class QuestionResearch:
         # Recent dialogue helps resolve a reference; it is not the history
         # boundary for a source-proven update in the same admitted session.
         context_ids = set(self.event_ids)
-        for row in self.selection.search_text(self.question, limit=24 if source_event_id else 10):
-            if not self.engine.question_texts(row):
+        for_reuse, for_update = set(), set()
+        for row in self.selection.list_thoughts():
+            if (not self.engine.question_texts(row)
+                    or row.metadata.get('verification') != 'accepted'
+                    or self.engine._is_parallel_alternative(row)):
                 continue
             raw_ids = {b['event_id'] for b in row.bases if 'event_id' in b
                        and self.selection.permits_capture_event(b['event_id'])}
-            for_reuse = bool(raw_ids & context_ids) and len(self.reuse_candidates) < 2
-            for_update = (source_event_id is not None and bool(raw_ids) and source_event_id not in raw_ids
-                          and row.origin.get('kind') == 'inference' and len(self.successor_candidates) < 4)
-            if not (for_reuse or for_update):
-                continue
-            self.opened[row.id] = row
-            try:
-                self.existing_answer(row.id)
-            except ModelError:
-                self.opened.pop(row.id)
-                continue
-            self.thought_ids.add(row.id)
-            material = self.read({'action': 'thought', 'id': row.id})
-            candidate = {**material, 'questions': self.engine.question_texts(row)}
-            if for_reuse:
-                self.reuse_candidates.append(candidate)
-            if for_update:
-                self.successor_candidates.append(candidate)
-            if len(self.reuse_candidates) == 2 and (source_event_id is None or len(self.successor_candidates) == 4):
-                break
+            if raw_ids & context_ids:
+                for_reuse.add(row.id)
+            if (source_event_id is not None and raw_ids and source_event_id not in raw_ids
+                    and row.origin.get('kind') == 'inference'):
+                for_update.add(row.id)
+
+        def add(rows, shortlisted, limit):
+            seen = {candidate['thought_id'] for candidate in shortlisted}
+            for row in rows:
+                if len(shortlisted) >= limit:
+                    break
+                if row.id in seen:
+                    continue
+                self.opened[row.id] = row
+                try:
+                    self.existing_answer(row.id)
+                except ModelError:
+                    self.opened.pop(row.id)
+                    continue
+                self.thought_ids.add(row.id)
+                material = self.read({'action': 'thought', 'id': row.id})
+                shortlisted.append({**material, 'questions': self.engine.question_texts(row)})
+                seen.add(row.id)
+
+        if for_reuse:
+            add(self.selection.search_text(self.question, limit=10, eligible_ids=for_reuse),
+                self.reuse_candidates, 2)
+        if for_update:
+            # A fresh question can share only a paraphrase with the earlier question.
+            # Reserve a second retrieval lane for the trigger's exact source text.
+            # Only already admitted prior answers compete, not source interpretations.
+            add(self.selection.search_text(self.question, limit=12, eligible_ids=for_update),
+                self.successor_candidates, 6)
+            trigger = next((record['text'] for record, basis in zip(self.records, self.bases)
+                            if basis.get('event_id') == source_event_id), None)
+            if trigger:
+                add(self.selection.search_text(trigger, limit=16, eligible_ids=for_update),
+                    self.successor_candidates, 12)
 
     def seal(self):
         with self.lock:
@@ -194,6 +215,9 @@ def answer_with_research(engine, question, cycle_factory, *, session_id=None, so
     research.seed_candidates(source_event_id)
     adapter = FrozenSingleSource(engine, cycle_factory)
     with cycle_factory() as cycle:
+        if source_event_id is not None:
+            engine._emit('capture_query_successor_shortlist', source_event_id=source_event_id,
+                         candidate_ids=[item['thought_id'] for item in research.successor_candidates])
         try:
             body, envelope = cycle.research(research)
         finally:
@@ -264,6 +288,8 @@ def answer_with_research(engine, question, cycle_factory, *, session_id=None, so
                 candidates = {item['thought_id']: item for item in research.successor_candidates}
                 successor = cycle.verify_successor(envelope, question, current_draft, list(candidates.values()),
                                                   source_event_id, trigger['meaning'])
+                engine._emit('capture_query_successor_review', source_event_id=source_event_id,
+                             selected_id=successor)
                 if successor is not None:
                     if successor not in candidates:
                         raise ModelError('answer successor selected an unadmitted target')

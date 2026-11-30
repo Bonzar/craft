@@ -263,7 +263,13 @@ class SharedQuestionAgent(TestCase):
 
         first = ask(old_question, planned)
         self.event(chat, 'The east shelf has peel-off labels.', 1)
-        self.event(chat, 'The door handle is loose.', 2)
+        noise = self.event(chat, 'The door handle is loose.', 2)
+        # More than the ordinary question search's first page can share the
+        # new wording without being eligible versions of the earlier answer.
+        for i in range(28):
+            service.engine.thoughts.publish(f'Index note {i}: {later_question}',
+                question=later_question, origin={'kind': 'source_interpretation'},
+                bases=[{'event_id': noise.id}])
         confirmed = self.event(chat, 'Elm confirmed that North’s A4 shipment arrives December 3.', 3)
         second = ask(later_question, confirmed)
         self.assertEqual(verdict_calls, [first['view_id']])
