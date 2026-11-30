@@ -233,16 +233,42 @@ def stock_sol_options(catalog):
 FROZEN_HOOK_SHA256 = '87495867c87f49cfebf2ff4c7b486383fba4e5f3ed024f8d34f2598dafcbb5f8'
 
 
+# Linux SessionFlags source identity in the qualified Codex executable.
+FROZEN_HOOK_KEY = '/<session-flags>/config.toml:pre_tool_use:0:0'
+
+
+def _release_frozen_hook_command():
+    program = Path(__file__).resolve(strict=True).with_name('frozen_hook.py')
+    try:
+        if program.is_symlink() or not program.is_file():
+            raise ModelError('unexpected frozen hook program')
+        if hashlib.sha256(program.read_bytes()).hexdigest() != FROZEN_HOOK_SHA256:
+            raise ModelError('unexpected frozen hook program')
+    except OSError as error:
+        raise ModelError('unexpected frozen hook program') from error
+    return f'python3 {shlex.quote(str(program))}'
+
+
+def release_frozen_hook_trust():
+    """Approve only the reviewed payload shipped beside the running release."""
+    command = _release_frozen_hook_command()
+    # rust-v0.172.0-alpha.2: hooks::hook_hash normalizes this command
+    # declaration; config::version_for_toml hashes sorted, compact UTF-8 JSON.
+    identity = {'event_name': 'pre_tool_use', 'matcher': 'frozen_capture',
+                'hooks': [{'type': 'command', 'command': command,
+                           'timeout': 1, 'async': False}]}
+    encoded = json.dumps(identity, sort_keys=True, ensure_ascii=False,
+                         separators=(',', ':')).encode('utf-8')
+    return FROZEN_HOOK_KEY, 'sha256:' + hashlib.sha256(encoded).hexdigest()
+
+
 def frozen_hook_options(trust):
     """SessionFlags trust is exact and never persisted to CODEX_HOME."""
-    program = Path(__file__).with_name('frozen_hook.py').resolve(strict=True)
-    if hashlib.sha256(program.read_bytes()).hexdigest() != FROZEN_HOOK_SHA256:
-        raise ModelError('unexpected frozen hook program')
+    command = _release_frozen_hook_command()
     key, digest = trust
     if not isinstance(key, str) or not key or not isinstance(digest, str) or not re.fullmatch(
             r'sha256:[0-9a-f]{64}', digest):
         raise ModelError('expected an independently admitted hook key and hash')
-    command = f'python3 {shlex.quote(str(program))}'
     table = ('{ PreToolUse = [{ matcher = "frozen_capture", hooks = [{ type = "command", command = '
              + json.dumps(command) + ', timeout = 1 }] }], state = { ' + json.dumps(key)
              + ' = { trusted_hash = ' + json.dumps(digest) + ' } } }')

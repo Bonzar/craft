@@ -9,7 +9,7 @@ def configured_capture_cycle(config):
     """Preflight the pinned factory before accepting or claiming deferred captures."""
     if config.capture_app_server_session is None and not config.capture_app_server_roles:
         return None
-    from .frozen_craft_runner import serve_cycle
+    from .frozen_craft_runner import release_frozen_hook_trust, serve_cycle
 
     def required(name):
         value = os.environ.get(name)
@@ -28,11 +28,9 @@ def configured_capture_cycle(config):
     home = path('CODEX_HOME')
     if not home.is_dir() or not os.access(binary, os.X_OK):
         raise ValueError('App Server capture requires an executable binary and existing profile')
-    trust = (required('ASSERTION_CAPTURE_APP_SERVER_HOOK_KEY'),
-             required('ASSERTION_CAPTURE_APP_SERVER_HOOK_HASH'))
-
     def assemble(work, stats):
-        return serve_cycle(binary, home, work, stats, stock_catalog=catalog, hook_trust=trust)
+        return serve_cycle(binary, home, work, stats, stock_catalog=catalog,
+                           hook_trust=release_frozen_hook_trust())
 
     def factory(_context_id):
         from contextlib import contextmanager
