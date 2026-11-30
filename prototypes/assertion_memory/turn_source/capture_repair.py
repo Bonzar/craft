@@ -5,7 +5,6 @@ from dataclasses import dataclass, replace
 from threading import Lock
 
 from .extractor import ContinuingSourceExtractor
-from .offline_test_process import OfflineTestProcess
 from .transport import StdioTransport
 
 REASON_CODES = frozenset(('missing_supported_meaning','meaning_changed','unsupported_claim'))
@@ -323,6 +322,8 @@ def review_fixture(command, offline_launcher, *, records, instructions, schema, 
     Return an accepted immutable draft or raise. Caller may publish only after
     acceptance, in its existing whole-batch transaction.
     """
+    from .offline_test_process import OfflineTestProcess
+
     if type(offline_launcher) is not OfflineTestProcess:
         raise RepairDenied('independently isolated launcher not available')
     snapshot=_json(records)
@@ -387,6 +388,8 @@ class OfflineCapturePipeline:
         self.close_for_checkpoint()
 
     def _wire(self):
+        from .offline_test_process import OfflineTestProcess
+
         return StdioTransport(self._command,timeout=self._transport_timeout,allow_spawn=True,
                               offline_test_process=OfflineTestProcess())
 

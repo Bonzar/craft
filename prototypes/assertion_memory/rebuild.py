@@ -102,6 +102,8 @@ def _provider_identity(settings):
   configured.pop('source_event_ids')
   configured.pop('queue_sessions_revision')
   configured.pop('auto_process_fresh_mac')
+  # Rebuild uses the CLI engine directly; the HTTP capture lane is not a provider setting.
+  configured.pop('capture_app_server_session')
   # The normalized timeout already carries any effective Codex limit.
   configured.pop('codex_job_timeout')
   if configured['review_reasoning_effort'] in (None,configured['reasoning_effort']):

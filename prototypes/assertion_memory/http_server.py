@@ -157,6 +157,14 @@ def create_http_app(config: ServiceConfig, token: str, public_host: str, *, port
     if capture_query_session is not None and capture_query_cycle is None:
         raise ValueError('Capture query opt-in requires an admitted frozen cycle factory')
     process_session = os.environ.get('ASSERTION_MEMORY_LOCAL_CAPTURE_QUERY_SESSION')
+    configured_session = config.capture_app_server_session
+    if configured_session is not None:
+        if (process_session is not None or capture_query_session is not None
+                or capture_query_jobs is not None or not background):
+            raise ValueError('Configured App Server capture requires the deferred HTTP worker')
+        from .capture_app_server_entry import configured_capture_cycle
+        if not callable(configured_capture_cycle(config)):
+            raise ValueError('Configured App Server capture factory unavailable')
     if process_session is not None:
         if (capture_query_session is not None or capture_query_jobs is not None or background
                 or config.processing_session_ids != (process_session,)
@@ -207,7 +215,7 @@ def create_http_app(config: ServiceConfig, token: str, public_host: str, *, port
         service = config.service(store) if neutral_factory is not None else None
         server = create_server(config, background=background, store=store, start_on_session=False,
                                service=service, capture_query_jobs=capture_query_jobs,
-                               deferred_capture_query_session=process_session)
+                               deferred_capture_query_session=configured_session or process_session)
         neutral = (neutral_factory(config, store, service, background)
                    if neutral_factory is not None else None)
         if config.auto_process_fresh_mac and (neutral is None or '/memory-api-prod' not in neutral[0]):

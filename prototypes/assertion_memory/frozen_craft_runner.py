@@ -386,7 +386,7 @@ def serve_cycle(binary, home, cwd, stats, *, stock_catalog=None, hook_trust=None
             if (started['thread'].get('ephemeral') is not True or sandbox.get('type')!='readOnly'
                 or sandbox.get('networkAccess') is not False or thread in stats['turn_ids']):
                 raise ModelError('native app-server did not confirm the expected scope')
-            if transport_trace and hook is not None and (
+            if hook is not None and (
                     started.get('model') != 'gpt-6.2-sol'
                     or started.get('modelProvider') != 'openai'
                     or started.get('approvalPolicy') != 'never'

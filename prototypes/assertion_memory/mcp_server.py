@@ -53,6 +53,7 @@ class ServiceConfig:
     source_event_ids: tuple[str, ...] | None = None
     codex_job_timeout: float | None = None
     auto_process_fresh_mac: bool = False
+    capture_app_server_session: str | None = None
 
     def __post_init__(self):
         from .thought_processing_selection import normalize_session_ids
@@ -70,6 +71,13 @@ class ServiceConfig:
             raise ValueError('fresh Mac processing requires an empty legacy automatic selection')
         if not Path(self.db).is_absolute() or self.db == ':memory:':
             raise ValueError('db must be an absolute persistent SQLite path')
+        if self.capture_app_server_session is not None:
+            session = self.capture_app_server_session
+            if (type(session) is not str or normalize_session_ids((session,)) != (session,)
+                    or self.processing_session_ids != (session,) or self.provider != 'codex'
+                    or self.model != 'gpt-6.2-sol' or self.auto_process_fresh_mac
+                    or self.source_event_ids is not None or self.queue_sessions_revision is not None):
+                raise ValueError('App Server capture requires one fixed Codex 6.2 capture cohort')
         if self.provider not in ('none', 'subprocess', 'local', 'codex'):
             raise ValueError('provider must be explicit: none, subprocess, local or codex')
         if self.reasoning_effort is not None:
@@ -201,6 +209,14 @@ def _eligible_processing_work(config, *, include_batches=True, batches_only=Fals
         connection.execute('BEGIN')
         now=datetime.now(timezone.utc).isoformat(timespec='microseconds')
         selector = () if batches_only else _processing_selector(config,connection)
+        if config.capture_app_server_session is not None:
+            if batches_only or selector != (config.capture_app_server_session,):
+                return False
+            return connection.execute(
+                "SELECT 1 FROM memory_capture_jobs j JOIN memory_raw_events e ON e.id=j.event_id "
+                "WHERE e.session_id=? AND j.phase='capture_query' AND j.status='pending' LIMIT 1",
+                (config.capture_app_server_session,),
+            ).fetchone() is not None
         if selector is None and not batches_only:
             return True
         return processing_deadline(connection,selector,now=now,with_model=True,include_batches=include_batches) is not None
@@ -270,6 +286,12 @@ def run_worker(config: ServiceConfig, limit: int = 0, *, capture_query_cycle=Non
     if type(limit) is not int or limit < 0:
         raise ValueError('worker limit must be a nonnegative shared attempt budget')
     query_session = os.environ.get('ASSERTION_MEMORY_LOCAL_CAPTURE_QUERY_SESSION')
+    if config.capture_app_server_session is not None:
+        if query_session is not None or capture_query_cycle is not None:
+            raise ValueError('Configured App Server capture cannot be combined with fixture injection')
+        from .capture_app_server_entry import configured_capture_cycle
+        query_session = config.capture_app_server_session
+        capture_query_cycle = configured_capture_cycle(config)
     if query_session is not None:
         if config.processing_session_ids != (query_session,) or config.provider == 'none':
             raise ValueError('Local capture query worker requires one admitted model-backed cohort')
@@ -289,9 +311,12 @@ def run_worker(config: ServiceConfig, limit: int = 0, *, capture_query_cycle=Non
             return
         if query_session is not None:
             from .query_jobs import drain_capture_queries
-            asyncio.run(drain_capture_queries(config, query_session, limit,
-                                              capture_query_cycle=capture_query_cycle))
-            return
+            while True:
+                asyncio.run(drain_capture_queries(config, query_session, limit,
+                                                  capture_query_cycle=capture_query_cycle))
+                if (limit or config.capture_app_server_session is None
+                        or _idle_handoff(lock, lambda: True if _eligible_processing_work(config) else None)):
+                    return
         with MemoryStore(config.db) as store:
             from .thought_runtime import initialize_empty
             if initialize_empty(store):
