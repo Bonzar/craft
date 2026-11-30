@@ -411,6 +411,9 @@ class CaptureQueue:
             if row["status"] == "running" and row["lease_until"] > now:
                 raise ValueError("capture job is already running")
             phase = row["phase"]
+            from .frozen_retry import frozen_checkpoint
+            if frozen_checkpoint(connection, job_id) is not None:
+                raise ValueError('Frozen source outcomes are not manually redispatched')
             if phase == "done":
                 phase = "extract" if row["event_id"] else "link"
             connection.execute("""
@@ -733,14 +736,21 @@ class CaptureQueue:
         with self.store.transaction(write=True) as connection:
             self._assert_owned(connection, claim)
             from .model import ModelProviderUnavailable
+            from .frozen_retry import classify_frozen_failure
             exhausted = isinstance(error, ModelProviderUnavailable) or (not retry_without_limit and claim.job.attempts >= self._max_attempts)
+            reason = f"{type(error).__name__}: {error}"[:1000]
+            frozen = classify_frozen_failure(connection, claim.job.id, error)
+            if frozen is not None:
+                allowed, first_cause = frozen
+                exhausted = exhausted or not allowed
+                reason = first_cause or reason
             connection.execute("""
                 UPDATE memory_capture_jobs
                 SET status = ?, error = ?, lease_token = NULL, lease_until = NULL,
                     updated_at = ?, available_at = ?
                 WHERE id = ?
             """, (
-                "failed" if exhausted else "pending", f"{type(error).__name__}: {error}"[:1000],
+                "failed" if exhausted else "pending", reason,
                 self._time(), self._time(2 ** min(claim.job.attempts, 8)),
                 claim.job.id,
             ))
