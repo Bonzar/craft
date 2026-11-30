@@ -131,6 +131,52 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
                 maintenance.run_once()
                 handler.assert_called_once()
 
+    def test_native_failure_keeps_sanitized_first_cause(self):
+        from ..capture_app_server_entry import configured_capture_cycle
+        from ..turn_source.capture_repair import RepairProviderUncertain
+        import sys
+
+        config = replace(self.config, processing_session_ids=None, capture_app_server_roles=True)
+        error = RepairProviderUncertain('private provider text')
+        marker = ('reviewer', 'verify', 'native_turn', 'RepairProviderUncertain',
+                  'provider_turn_failed', 'httpConnectionFailed:503')
+
+        @contextmanager
+        def failed_cycle(stats):
+            stats['failures'] = [marker]
+            stats['turn_error_counts'] = [{'event': 'turn/completed', 'category': 'httpConnectionFailed',
+                                           'httpStatusCode': 503, 'willRetry': None, 'count': 1}]
+            stats['tool_results'] = ['private tool result']
+            if previous_fallback:
+                stats['ws_to_https_observed'] = True
+            raise error
+            yield
+
+        def serve(_bin, _home, _cwd, stats, **_kwargs):
+            return failed_cycle(stats)
+
+        env = dict(CODEX_HOME=str(Path(self.db).parent),
+                   ASSERTION_CAPTURE_APP_SERVER_BIN=str(Path(sys.executable).resolve()),
+                   ASSERTION_CAPTURE_APP_SERVER_CATALOG=str(Path(__file__).resolve()),
+                   ASSERTION_CAPTURE_APP_SERVER_HOOK_KEY='test', ASSERTION_CAPTURE_APP_SERVER_HOOK_HASH='test')
+        with patch.dict('os.environ', env), patch(
+                'prototypes.assertion_memory.frozen_craft_runner.serve_cycle', side_effect=serve):
+            factory = configured_capture_cycle(config)
+            for previous_fallback, observation in ((False, 'unknown'), (True, 'observed')):
+                with self.subTest(previous_fallback=previous_fallback):
+                    with self.assertLogs('prototypes.assertion_memory.capture_app_server_entry') as logs:
+                        with self.assertRaises(RepairProviderUncertain) as stopped:
+                            with factory('private event ID'):
+                                self.fail('fixture must fail before yielding')
+                    self.assertIs(stopped.exception, error)
+                    record = logs.output[0]
+                    self.assertIn("'reviewer', 'verify'", record)
+                    self.assertIn('provider_turn_failed', record)
+                    self.assertIn('cycle_provider_errors=', record)
+                    self.assertIn('httpConnectionFailed:503', record)
+                    self.assertIn('cycle_ws_to_https=' + observation, record)
+                    self.assertNotIn('private', record)
+
     def test_unavailable_factory_refuses_both_entrypoints_before_db_open(self):
         with patch.dict('os.environ', {}, clear=True):
             with self.assertRaisesRegex(ValueError, 'requires ASSERTION_CAPTURE_APP_SERVER_BIN'):
