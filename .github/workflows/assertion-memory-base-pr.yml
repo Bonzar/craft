@@ -74,6 +74,7 @@ jobs:
             prototypes.assertion_memory.tests.test_thought_worker \
             tests.test_model_profile_replay \
             tests.test_model_review_routing
+          PYTHONPATH=. python evals/assertion-memory/followup/run.py --validate-fixtures
       - name: Test fictional database, graph and authenticated MCP
         shell: bash
         run: |

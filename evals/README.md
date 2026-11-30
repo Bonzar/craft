@@ -312,3 +312,25 @@ Future case-sets (not yet implemented):
   type/estimate tag, header links as children, срок vs дедлайн correct from the start.
 - **reaction-to-correction** — after Влад corrects the agent, the incident skill runs
   and the lesson lands in the system zone (not the regenerable memory).
+
+### Вопросы по извлечённым мыслям (Base)
+
+`evals/assertion-memory/followup/cases.jsonl` проверяет реальный промпт
+`FrozenApplicationCycle.followup_questions`, включая независимую проверку и исправления.
+Вымышленные кейсы из разных сфер: зависимость с неизвестной частью, появление ответа,
+неустановленная предпосылка и отсутствие основания для вопроса. Слова используются
+только в проверке результатов, а не как инструкция модели. Все шаблоны группы
+должны совпасть в одном вопросе. JSONL содержит вопросы и дословные основания для
+ручного просмотра смысловых ошибок, которые не умеют измерять регулярные выражения.
+
+```bash
+PYTHONPATH=. python evals/assertion-memory/followup/run.py --validate-fixtures
+PYTHONPATH=. python evals/assertion-memory/followup/run.py \
+  --codex "$(command -v codex)" --configured-local --repeat 2
+```
+
+Второй запуск требует уже авторизованный локальный Codex App Server и именно
+GPT‑6.2‑Sol. Для среды со штатным серверным каталогом вместо `--configured-local`
+передайте `--approved-clean-codex-home` и `--stock-catalog`. Можно выбрать несколько
+`--case <id>`. В обоих режимах база и очередь не открываются, а офлайн-проверка
+схемы не считается прогоном модели. Этот набор дополняет, но не заменяет TEST 10+1.
