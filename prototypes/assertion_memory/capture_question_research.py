@@ -144,9 +144,9 @@ class QuestionResearch:
         catalog = self.catalog()
         return [catalog.wire[index] for index in indexes]
 
-    def existing_answer(self, key, *, exact_question=True):
+    def existing_answer(self, key, *, exact_question=None):
         row = self.opened.get(key) if isinstance(key, str) else None
-        if (row is None or (exact_question and self.question not in self.engine.question_texts(row))
+        if (row is None or (exact_question is not None and exact_question not in self.engine.question_texts(row))
                 or row.metadata.get('verification') != 'accepted'
                 or self.engine._is_parallel_alternative(row) or not self.engine._fresh(row)):
             raise ModelError('selected answer is outside the admitted verified question')
@@ -165,15 +165,19 @@ def answer_with_research(engine, question, cycle_factory, *, session_id=None, so
             research.seal()
         if type(body) is not dict:
             raise ModelError('invalid capture question decision')
+        body = dict(body)
+        resolved = body.pop('resolved_question', None)
+        if resolved is not None:
+            question = semantic_text(resolved, 'resolved question')
         if set(body) == {'reuse_id'}:
-            answer = research.existing_answer(body['reuse_id'])
+            answer = research.existing_answer(body['reuse_id'], exact_question=question)
             engine._emit('reuse', thought=engine._basis(answer), reason='agent selected admitted answer')
             return answer
         if body == {'thoughts': [], 'needs_detail': None}:
             gap = SemanticUnavailable('No relevant evidence was found in admitted materials.')
             gap.empty_ground = True
             raise gap
-        target = research.existing_answer(body['target_id'], exact_question=False) if 'target_id' in body else None
+        target = research.existing_answer(body['target_id']) if 'target_id' in body else None
         draft = {key: value for key, value in body.items() if key != 'target_id'}
         engine._emit('capture_query_frozen', snapshot_sha256=envelope.digest)
         verified = adapter.review(cycle, envelope, research.catalog(), draft, question=question)

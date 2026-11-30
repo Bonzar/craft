@@ -110,3 +110,49 @@ class SharedQuestionAgent(TestCase):
         self.assertFalse(result['answer_accepted'])
         self.assertEqual(result['answer_metadata']['notice']['purpose'], 'knowledge_limit_notice')
         self.assertEqual(service.thoughts.list_thoughts(), [])
+
+    def test_identical_followups_resolve_to_distinct_questions_in_one_agent_turn(self):
+        from ..model import ModelError
+
+        first = 'At what time does the gate in chat A open?'
+        second = 'At what time does the other gate in chat B open?'
+        stages = iter(((first, 'at seven', False), (second, 'at ten', True),
+                       (second, 'at ten', False)))
+        calls = []
+        saved = []
+
+        @contextmanager
+        def checked(identity):
+            class Cycle:
+                def research(self, search):
+                    resolved, expected, wrong_reuse = next(stages)
+                    calls.append(search.question)
+                    option = next(f.option for f in search.catalog().fragments if expected in f.text)
+                    if wrong_reuse:
+                        answer = search.selection.search_text('gate opens at seven', limit=10)
+                        old = next(row for row in answer if first in search.engine.question_texts(row))
+                        search.thought_ids.add(old.id)
+                        search.read({'action': 'thought', 'id': old.id})
+                        body = {'reuse_id': old.id, 'resolved_question': resolved}
+                    else:
+                        body = {'thoughts': [{'text': f'The gate opens {expected}.', 'question': None,
+                                              'support_fragments': [option]}], 'needs_detail': None,
+                                'resolved_question': resolved}
+                    search.seal()
+                    return body, search.envelope()
+
+                def verify(self, envelope, offered):
+                    return ()
+
+            yield Cycle()
+
+        service = ThoughtService(self.db, capture_query_cycle=checked, conversation_context_limit=2)
+        for chat in ('chat-a', 'chat-b', 'chat-b'):
+            args = dict(scope='public', recorded_as_of=self.excluded.recorded_at, request_session_id=chat)
+            if len(calls) == 1:
+                with self.assertRaisesRegex(ModelError, 'outside the admitted verified question'):
+                    service.query('When does it open?', **args)
+            else:
+                saved.append(service.query('When does it open?', **args))
+        self.assertEqual(calls, ['When does it open?'] * 3)
+        self.assertTrue(all(row['answer_accepted'] for row in saved))
