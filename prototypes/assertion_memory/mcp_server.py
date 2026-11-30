@@ -54,6 +54,7 @@ class ServiceConfig:
     codex_job_timeout: float | None = None
     auto_process_fresh_mac: bool = False
     capture_app_server_session: str | None = None
+    capture_app_server_roles: bool = False
 
     def __post_init__(self):
         from .thought_processing_selection import normalize_session_ids
@@ -71,6 +72,11 @@ class ServiceConfig:
             raise ValueError('fresh Mac processing requires an empty legacy automatic selection')
         if not Path(self.db).is_absolute() or self.db == ':memory:':
             raise ValueError('db must be an absolute persistent SQLite path')
+        if type(self.capture_app_server_roles) is not bool:
+            raise ValueError('capture_app_server_roles must be a boolean')
+        if self.capture_app_server_roles and (self.capture_app_server_session is not None
+                or self.provider != 'codex' or self.model != 'gpt-6.2-sol'):
+            raise ValueError('Source roles require the stock Codex 6.2 capture cycle')
         if self.capture_app_server_session is not None:
             session = self.capture_app_server_session
             if (type(session) is not str or normalize_session_ids((session,)) != (session,)

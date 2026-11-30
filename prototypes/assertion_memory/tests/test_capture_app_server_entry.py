@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import asyncio
 import json
 import socket
@@ -90,6 +91,45 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
             ('allowed', 'workshop', 'fixture://entry', 'The gate opens at nine.', 'capture_query'),
             ('other', 'workshop', 'fixture://entry', 'The gate opens at nine.', 'extract'),
         ])
+
+    async def test_source_roles_follow_ordinary_capture_across_sessions(self):
+        from ..storage import MemoryStore
+        from ..thought_processing import TracedThoughtWorker
+        config = replace(self.config, processing_session_ids=None, capture_app_server_roles=True)
+        calls = []
+
+        @contextmanager
+        def open_cycle(event_id):
+            class Cycle:
+                def construct(self, envelope):
+                    calls.append(('construct', event_id))
+                    return {'thoughts': [{'text': 'The gate opens at nine.', 'question': None,
+                                          'support_fragments': [0]}], 'needs_detail': None}
+
+                def verify(self, envelope, offered):
+                    calls.append(('verify', event_id))
+                    return ()
+
+            yield Cycle()
+
+        with patch('prototypes.assertion_memory.mcp_server.WorkerLauncher.start'), patch(
+                'prototypes.assertion_memory.capture_app_server_entry.configured_capture_cycle',
+                return_value=open_cycle):
+            await self.submit(config)
+        with MemoryStore(self.db) as store:
+            service = config.service(store)
+            worker = TracedThoughtWorker(service.queue, service.engine, lane='source', capture_cycle=open_cycle)
+            with store.transaction() as db:
+                ids = [row[0] for row in db.execute('SELECT id FROM memory_raw_events ORDER BY rowid')]
+            for event_id in ids:
+                result = worker.run_once()
+                self.assertEqual(result.status, 'completed', result.error)
+            self.assertEqual(calls, [(role, event) for event in ids for role in ('construct', 'verify')])
+            self.assertIsNone(worker.run_once())
+            maintenance = TracedThoughtWorker(service.queue, service.engine, lane='maintenance')
+            with patch.object(maintenance, '_consolidate', return_value={'status': 'completed'}) as handler:
+                maintenance.run_once()
+                handler.assert_called_once()
 
     def test_unavailable_factory_refuses_both_entrypoints_before_db_open(self):
         with patch.dict('os.environ', {}, clear=True):
