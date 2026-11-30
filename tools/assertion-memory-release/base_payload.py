@@ -220,38 +220,6 @@ def simple_launcher(config):
     return commands[lane]
 
 
-def protect_removal(path):
-    # Scope guard only, not a product readiness test. Do not traverse a
-    # bind mount or an unknown payload sitting in a digest-shaped directory.
-    for line in Path('/proc/self/mountinfo').read_bytes().splitlines():
-        mount=re.sub(rb'\\([0-7]{3})',lambda m:bytes((int(m[1],8),)),line.split()[4])
-        if Path(os.fsdecode(mount)).is_relative_to(path):
-            raise ValueError('mounted content is not a managed Base application file')
-    if any(not permitted(None, member) for member in read_manifest(path)):
-        raise ValueError('non-application Base release file')
-    retention_candidate(path)
-
-
-def base_current_only_present(root):
-    for scope in ('base-test','base-prod'):
-        if release_retention.SCOPES[scope][0]==Path(root):
-            try:
-                (release_retention.CONFIG/(scope+'.enabled')).lstat()
-            except FileNotFoundError:
-                return False
-            return True
-    return False
-
-
-def recheck_mode(root, config, selected):
-    # Caller holds this lane's ordinary deploy.lock, before any app mutation.
-    observed=simple_launcher(config)
-    if observed is not None and base_current_only_present(root):
-        raise ValueError('base_release_mode_conflict')
-    if observed!=selected:
-        raise ValueError('base_release_mode_changed')
-
-
 TEST_RELEASE_ROOT = Path('/srv/assertion-release/test')
 TEST_GRAPH = 'assertion-test-deploy-graph.service'
 TEST_MCP = 'assertion-test-deploy-mcp.service'
@@ -299,6 +267,38 @@ def handoff_existing_test(root, config, command, previous, *, lock_fd):
         '( sport = :8891 or sport = :8893 )'], text=True, timeout=5)
     if occupied.strip():
         raise ValueError('existing TEST listener port is still occupied')
+
+
+def protect_removal(path):
+    # Scope guard only, not a product readiness test. Do not traverse a
+    # bind mount or an unknown payload sitting in a digest-shaped directory.
+    for line in Path('/proc/self/mountinfo').read_bytes().splitlines():
+        mount=re.sub(rb'\\([0-7]{3})',lambda m:bytes((int(m[1],8),)),line.split()[4])
+        if Path(os.fsdecode(mount)).is_relative_to(path):
+            raise ValueError('mounted content is not a managed Base application file')
+    if any(not permitted(None, member) for member in read_manifest(path)):
+        raise ValueError('non-application Base release file')
+    retention_candidate(path)
+
+
+def base_current_only_present(root):
+    for scope in ('base-test','base-prod'):
+        if release_retention.SCOPES[scope][0]==Path(root):
+            try:
+                (release_retention.CONFIG/(scope+'.enabled')).lstat()
+            except FileNotFoundError:
+                return False
+            return True
+    return False
+
+
+def recheck_mode(root, config, selected):
+    # Caller holds this lane's ordinary deploy.lock, before any app mutation.
+    observed=simple_launcher(config)
+    if observed is not None and base_current_only_present(root):
+        raise ValueError('base_release_mode_conflict')
+    if observed!=selected:
+        raise ValueError('base_release_mode_changed')
 
 
 def replace_release(stream, revision, digest, *, root, config, command, prepare_hook):
