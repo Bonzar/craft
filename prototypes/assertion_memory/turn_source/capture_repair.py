@@ -37,6 +37,10 @@ class RepairProviderUncertain(RepairDenied):
     pass
 
 
+class MatchedProviderTurnFailed(RepairProviderUncertain):
+    """Initial construct failed on its accepted turn before any visible draft."""
+
+
 def _provider_error_category(error):
     value = error.get('codexErrorInfo') if isinstance(error, dict) else None
     if isinstance(value, str):
@@ -238,8 +242,12 @@ class Session:
             raise RepairDenied('unexpected persistent turn identity')
         self.turn_ids.append(turn)
         final={}
+        draft_observed=False
+        def is_final(item):
+            return item.get('type')=='agentMessage' and item.get('phase')=='final_answer'
+
         def observe(item):
-            if item.get('type')!='agentMessage' or item.get('phase')!='final_answer':
+            if not is_final(item):
                 return
             if seal_on_draft:
                 self.broker.seal()
@@ -270,6 +278,12 @@ class Session:
             if (error_counts is not None and method == 'error'
                     and params.get('threadId') == self.thread_id and params.get('turnId') == turn):
                 count_error('error', params.get('error'), params.get('willRetry'))
+            # Delta notifications do not identify the message phase. Treat even
+            # unclassified matching text as possible draft output, not no-output.
+            if (params.get('threadId')==self.thread_id and params.get('turnId')==turn
+                    and (method=='item/agentMessage/delta' or
+                         method=='item/started' and is_final(params.get('item',{})))):
+                draft_observed=True
             if method not in ('item/completed','turn/completed'):
                 continue
             if params.get('threadId')!=self.thread_id:
@@ -285,10 +299,19 @@ class Session:
             if error_counts is not None and completed.get('error') is not None:
                 count_error('turn/completed', completed['error'], None)
             status = completed.get('status')
+            if transport_observation is not None:
+                transport_observation['terminal_status'] = (
+                    status if status in ('completed','failed','interrupted') else 'unknown')
+                transport_observation['terminal_category'] = _provider_error_category(completed.get('error'))
             if status != 'completed':
-                reason = {'failed': 'provider turn failed', 'interrupted': 'provider turn interrupted'}
-                error = RepairProviderUncertain(reason.get(status, 'provider completion status unexpected')
-                                                if isinstance(status, str) else 'provider completion status unexpected')
+                reason = {'failed':'provider turn failed', 'interrupted':'provider turn interrupted'}
+                retryable_construct = (
+                    status=='failed' and isinstance(value,dict) and value.get('operation')=='construct'
+                    and not draft_observed and not final
+                    and not any(is_final(item) for item in completed.get('items', [])))
+                error_type = MatchedProviderTurnFailed if retryable_construct else RepairProviderUncertain
+                error = error_type(reason.get(status, 'provider completion status unexpected')
+                                   if isinstance(status,str) else 'provider completion status unexpected')
                 error.provider_category = _provider_error_category(completed.get('error'))
                 raise error
             for item in completed.get('items',[]):
