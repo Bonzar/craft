@@ -280,8 +280,9 @@ class ThoughtSelection:
             return [row for key,row in self._nodes.items() if key[0]==thought_id and key in self._capture_versions]
         return self.thoughts.versions(thought_id)
 
-    def search_text(self, query, limit=10):
-        entries={row['id']:row for row in self.index_entries()}
+    def search_text(self, query, limit=10, *, eligible_ids=None):
+        entries={row['id']:row for row in self.index_entries()
+                 if eligible_ids is None or row['id'] in eligible_ids}
         ranked,_=self._lexical_retrieval.rank_entries(query,entries,limit)
         return [self._selected[row.id] for row in ranked]
 
