@@ -1,8 +1,10 @@
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 from prototypes.assertion_memory.capture_question_research import QuestionResearch
 from prototypes.assertion_memory.model import ModelError
+from prototypes.assertion_memory.frozen_application_cycle import FrozenApplicationCycle
 
 
 class GroundCandidateTests(unittest.TestCase):
@@ -110,6 +112,35 @@ class IdentityCandidateTests(unittest.TestCase):
         self.assertEqual(self.r.raw_anchors(answer.bases), {'trigger'})
         self.assertEqual(self.r.raw_anchors(foreign.bases), set())
         self.assertEqual(self.r.raw_anchors([{'thought_id':'parent','version':9}]), set())
+
+
+
+class FollowupDependencyCoverageTests(unittest.TestCase):
+    def test_both_agents_distinguish_event_identity_from_timing(self):
+        thought = 'Reserve A4 paper until the delivery.'
+        calls = []
+
+        class Agent:
+            def turn(self, request, **_):
+                calls.append(request['operation'])
+                self_test.assertIn('ask separately when that specific event is expected',
+                                   request['instruction'])
+                self_test.assertEqual(request['thoughts'], [{'slot': 0, 'text': thought}])
+                if request['operation'] == 'followup_draft':
+                    return {'groups': [{'slot': 0, 'questions': [
+                        {'question': 'What ends the reserve?', 'basis': 'until the delivery'},
+                    ]}]}
+                self_test.assertIn('add a missing question', request['instruction'])
+                return {'edits': [{'slot': 0, 'index': None, 'action': 'add',
+                                   'question': 'When is the A4 paper delivery expected?',
+                                   'basis': 'until the delivery', 'reason': 'missing_meaning'}]}
+
+        self_test = self
+        with FrozenApplicationCycle(lambda: nullcontext(Agent()), lambda: nullcontext(Agent())) as cycle:
+            group, = cycle.followup_questions([thought])
+        self.assertEqual(calls, ['followup_draft', 'followup_verify'])
+        self.assertEqual([x['question'] for x in group['questions']],
+                         ['What ends the reserve?', 'When is the A4 paper delivery expected?'])
 
 
 if __name__ == '__main__':
