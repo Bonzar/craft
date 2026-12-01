@@ -296,7 +296,7 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
             with MemoryStore(config.db) as own:
                 return config.service(own).ready_query(**args)
 
-        jobs = QueryJobs(config.db, query_locked, ready_query) if profile['durable_query_jobs'] else None
+        jobs = QueryJobs(config.db, query_locked, ready_query, workers=4) if profile['durable_query_jobs'] else None
         operations=create_operations(config,store,background=background,service=service,query_jobs=jobs)
         app=make_app(profile,catalog,read,live_identity,effect_token=effect,operations=operations,machine_digests=machine,
             fresh_mac_digest=personal_mac if config.auto_process_fresh_mac else None,machine_resolver=machine_resolver)
