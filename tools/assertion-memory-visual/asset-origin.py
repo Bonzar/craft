@@ -264,6 +264,8 @@ REVISION = re.compile(r'[0-9a-f]{32}\Z')
 BROWSER_SESSIONS = '/api/v1/processing/sessions'
 BASE_SESSIONS = '/api/v1/queue-sessions'
 BASE_POLICY = '/api/v1/queue-processing-policy'
+BASE_PARALLELISM = '/api/v1/queue-parallelism'
+LIMIT_MAXIMUMS = {'questions': 8, 'utterances': 4, 'links': 4}
 BROWSER_REMOVE = '/api/v1/processing/items/remove'
 BASE_REMOVE = '/api/v1/queue-items/remove'
 BROWSER_CLEAR = '/api/v1/processing/database/clear-v2'
@@ -358,6 +360,22 @@ def canonical_policy(value):
     return (value['mode'],frozenset(value['included_session_ids']),frozenset(value['excluded_session_ids']),low,high)
 
 
+def valid_limits(value):
+    if (type(value) is not dict or set(value)!=set(LIMIT_MAXIMUMS)
+            or any(type(n) is not int or not 1<=n<=LIMIT_MAXIMUMS[k] for k,n in value.items())):
+        raise ValueError('invalid queue limits')
+    return value
+
+
+def parallelism_state(value,stage):
+    if (type(value) is not dict or set(value)!={'stage','revision','limits','maximums'}
+            or value['stage']!=stage or type(value['revision']) is not str
+            or not REVISION.fullmatch(value['revision']) or value['maximums']!=LIMIT_MAXIMUMS):
+        raise ValueError('invalid Base queue limits')
+    valid_limits(value['limits'])
+    return value
+
+
 def policy_state(value,stage):
     if type(value) is not dict or set(value)!={'stage','revision','policy','sessions'}:
         raise ValueError('invalid Base processing policy response')
@@ -405,7 +423,7 @@ def pause_client(origin, read_key, write_key, signer, *, stage, route=BASE_PAUSE
         try:
             conn.request(method, route, body=body, headers=headers)
             rsp = conn.getresponse()
-            if route==BASE_POLICY and (rsp.status==404 or method=='GET' and rsp.status==401):
+            if route in (BASE_POLICY,BASE_PARALLELISM) and (rsp.status==404 or method=='GET' and rsp.status==401):
                 raise PolicyUnavailable()
             if method == 'PUT' and rsp.status == 409:
                 return None
@@ -516,6 +534,9 @@ def make_server(root, token, port=8829, *, environment='test', queue_origin=None
         policy_call = pause_client(origin,read_key,write_key,
             pause_signer(environment,owner,proof_key,clock=clock,route=BASE_POLICY),
             stage=environment,route=BASE_POLICY,validate=policy_state,max_bytes=524288)
+        limits_call = pause_client(origin,read_key,write_key,
+            pause_signer(environment,owner,proof_key,clock=clock,route=BASE_PARALLELISM),
+            stage=environment,route=BASE_PARALLELISM,validate=parallelism_state,max_bytes=1024)
         remove_call = pause_client(origin,read_key,write_key,
             pause_signer(environment,owner,proof_key,clock=clock,route=BASE_REMOVE),
             stage=environment,route=BASE_REMOVE,validate=removal_receipt,max_bytes=4096)
@@ -700,22 +721,31 @@ def make_server(root, token, port=8829, *, environment='test', queue_origin=None
                                     'application/json',headers=safe)
             processing_policy=sessions and type(request) is dict and (
                 request=={'format':'policy-v1'} if prepare else 'policy' in request)
-            if processing_policy:
+            editing_limits=sessions and type(request) is dict and (
+                request=={'format':'parallelism-v1'} if prepare else 'limits' in request)
+            if editing_limits:
+                call,kind=limits_call,'queue-parallelism'
+            elif processing_policy:
                 call,kind=policy_call,'processing-policy'
             if prepare:
-                if type(request) is not dict or (request and not processing_policy):
+                if type(request) is not dict or (request and not (processing_policy or editing_limits)):
                     return self.respond(400)
                 try:
                     state = call('GET')
                 except PolicyUnavailable:
                     return self.respond(404)
                 return reply(200,{**state,'csrf_token':csrf_token(state['revision'],int(clock())+30,kind)})
-            operation='policy' if processing_policy else ('selected_session_ids' if sessions else 'paused')
+            operation='limits' if editing_limits else 'policy' if processing_policy else ('selected_session_ids' if sessions else 'paused')
             fields={'stage','expected_revision',operation}
             if (type(request) is not dict or set(request)!=fields
                     or type(request['expected_revision']) is not str or not REVISION.fullmatch(request['expected_revision'])):
                 return self.respond(400)
-            if processing_policy:
+            if editing_limits:
+                try:
+                    valid_limits(request['limits'])
+                except ValueError:
+                    return self.respond(400)
+            elif processing_policy:
                 try:
                     wanted_policy=canonical_policy(request['policy'])
                 except ValueError:
@@ -738,10 +768,11 @@ def make_server(root, token, port=8829, *, environment='test', queue_origin=None
                 return self.respond(404)
             if result is None:
                 return reply(409,{'error':'queue_control_changed'})
-            matches=(canonical_policy(result['policy'])==wanted_policy if processing_policy else
+            matches=(result['limits']==request['limits'] if editing_limits else
+                     canonical_policy(result['policy'])==wanted_policy if processing_policy else
                      set(result[operation])==set(request[operation]) if sessions else
                      result[operation] is request[operation])
-            if not matches or result['revision']==revision:
+            if not matches or not editing_limits and result['revision']==revision:
                 return self.respond(503)
             return reply(200,result)
 
