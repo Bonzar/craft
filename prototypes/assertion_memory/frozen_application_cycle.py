@@ -190,6 +190,7 @@ class FrozenApplicationCycle:
                 **({'prior_thought': refresh} if refresh else {}),
                 'dialogue_context': getattr(search, 'initial_context', []),
                 'existing_candidates': getattr(search, 'reuse_candidates', []),
+                'supporting_thought_candidates': getattr(search, 'support_candidates', []),
                 'prior_answers_for_update': getattr(search, 'successor_candidates', []),
                 'instruction': (
                     'This is a recalculation of the supplied prior thought from its current causal grounds. '
@@ -205,8 +206,14 @@ class FrozenApplicationCycle:
                     'If a reference cannot be resolved, do not select reuse_id or target_id. '
                     'Check the supplied existing candidates and prior answers for update for the same question '
                     'even when the words differ. '
-                    'Use context as exact admitted support, and search only for missing '
-                    'evidence or to check whether the same question already has an answer. '
+                    'Use context as exact admitted support. Before drafting, identify the factual '
+                    'premises the answer needs and inspect the supplied supporting_thought_candidates. '
+                    'When a separate admitted thought establishes a necessary premise, cite its exact '
+                    'thought support option, even if a raw excerpt repeats the same premise. Use '
+                    'raw excerpts for evidence not covered by the chosen thought and to preserve '
+                    'source-grounded details. Search for the relevant saved thought when referring '
+                    'to a premise not covered by the supplied candidates; raw dialogue alone is '
+                    'not a reason to skip that check. '
                     'Use frozen_capture with action=search and query to find candidate thoughts and saved '
                     'messages. Open an issued thought with action=thought and id, follow its graph with '
                     'action=links and id, or open an issued message with action=source and id. '
@@ -321,7 +328,12 @@ class FrozenApplicationCycle:
                            'the omitted fragment itself and say what it establishes; do not demand '
                            'an inference the source does not make. Preserving a grounded slot is '
                            'not contingent on unrelated material in another slot. Do not add external '
-                           'information.',
+                           'information. When the frozen source contains question_ground_candidate '
+                           'records, check that a distinct saved thought used for a necessary premise '
+                           'is cited by its own option, not only by an equivalent raw excerpt. '
+                           'If that exact dependency is missing, cite its option in a missing_meaning '
+                           'objection and ask to preserve the answer and add the dependency. '
+                           'Do not require support for related material the answer does not rely on.',
             'response': {'accepted': 'slot identifiers',
                          'objections': 'slot, option, reason, repair_hint for every nonaccepted slot'}}
         feedback = self._turn(reviewer, gate, request)
