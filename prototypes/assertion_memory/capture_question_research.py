@@ -28,6 +28,7 @@ class QuestionResearch:
         self.successor_candidates = []
         self.support_candidates = []
         self.support_candidate_ids = set()
+        self.question_parent_id = None
 
     def seed_context(self, session_id, source_event_id, limit):
         # A manual session claim is only a hint for choosing recent context;
@@ -95,6 +96,7 @@ class QuestionResearch:
                 self.support_candidates.append(material)
 
     def seed_candidates(self, source_event_id, source_thought=None):
+        self.question_parent_id = source_thought[0] if source_thought else None
         if not self.initial_context:
             return
         # Recent dialogue helps resolve a reference; it is not the history
@@ -303,6 +305,12 @@ class QuestionResearch:
 
     def existing_answer(self, key):
         row = self.opened.get(key) if isinstance(key, str) else None
+        if row is not None and row.id == self.question_parent_id:
+            # A source-time snapshot can expose a historical parent as evidence,
+            # but it is not a mutable target or a current reusable answer.
+            head = self.selection.thoughts.get(row.id)
+            if head is None or head.id != row.id or head.version != row.version:
+                raise ModelError('historical question origin is evidence only')
         if (row is None
                 or row.metadata.get('verification') != 'accepted'
                 or self.engine._is_parallel_alternative(row) or not self.engine._fresh(row)):
@@ -473,8 +481,12 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
             gap = SemanticUnavailable('No relevant evidence was found in admitted materials.')
             gap.empty_ground = True
             raise gap
-        target = research.existing_answer(body['target_id']) if 'target_id' in body else None
-        draft = {key: value for key, value in body.items() if key != 'target_id'}
+        target_id = body.pop('target_id', None)
+        if (target_id is not None and target_id == research.question_parent_id
+                and research.historical_origin(research.opened.get(target_id))):
+            target_id = None
+        target = research.existing_answer(target_id) if target_id is not None else None
+        draft = body
         engine._emit('capture_query_frozen', snapshot_sha256=envelope.digest)
         if not assertion or body.get('thoughts'):
             if assertion and len(body['thoughts']) != 1:
