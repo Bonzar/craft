@@ -105,7 +105,11 @@ class FrozenApplicationCycle:
                 'snapshot_sha256': envelope.digest,
                 'instruction': 'Construct source-supported durable thoughts. Distinguish independent '
                                'claims and preserve qualifications that change their meaning. Choose '
-                               'literal support options for each. Return thoughts with text, question '
+                               'literal support options for each. In utterance extraction, emit only claims '
+                               'introduced, repeated, confirmed or clarified in a record marked source. '
+                               'Each thought needs a literal fragment from that record; context may '
+                               'supply needed referents or qualifications, never a standalone old claim. '
+                               'Return thoughts with text, question '
                                'and support_fragments, and needs_detail=null.'})
         finally:
             # Also revoke old dispatch references on failure. No reviewer call
@@ -321,13 +325,23 @@ class FrozenApplicationCycle:
     def repair_structure(self, envelope, rejected_body, problem, *, slot=None):
         if envelope is not self._envelope:
             raise ModelError('repair source changed after freeze')
+        repairing_source_scope = 'current source fragment' in problem
+        instruction = (
+            'Correct current utterance grounding using only this frozen evidence. Drop earlier-only '
+            'claims and recover claims genuinely introduced, repeated, confirmed or clarified by a '
+            'record marked source. Choose an exact source fragment for each; old context may only '
+            'resolve or qualify it. Do not search or invent a claim. When repairing one slot, stay '
+            'within that slot and its review feedback. '
+            if repairing_source_scope else
+            'Correct only the response structure using the same frozen evidence. '
+            'Do not search, add claims or select different support. '
+        )
         return self._turn(self._generator, self._broker, {
             'operation': 'repair_structure',
             'snapshot_sha256': envelope.digest,
             'slot': slot, 'rejected_body': rejected_body, 'problem': problem,
-            'instruction': 'Correct only the response structure using the same frozen evidence. '
-                           'Do not search, add claims or select different support. Return one JSON '
-                           'draft envelope containing thoughts and needs_detail=null.',
+            'instruction': instruction + 'Return one JSON draft envelope containing thoughts and needs_detail=null.',
+            **({'snapshot': json.loads(envelope.payload)} if repairing_source_scope else {}),
         })
 
     @staticmethod
@@ -351,7 +365,10 @@ class FrozenApplicationCycle:
                            'specific claim to remove, qualify or restore. For missing_meaning, cite '
                            'the omitted fragment itself and say what it establishes; do not demand '
                            'an inference the source does not make. Preserving a grounded slot is '
-                           'not contingent on unrelated material in another slot. Do not add external '
+                           'not contingent on unrelated material in another slot. For utterance extraction, '
+                           'check that the selected source fragment actually supports the claim or its '
+                           'confirmation, not just an incidental mention alongside older context. '
+                           'Do not add external '
                            'information. When the frozen source contains question_ground_candidate '
                            'records, check that a distinct saved thought used for a necessary premise '
                            'is cited by its own option, not only by an equivalent raw excerpt. '
