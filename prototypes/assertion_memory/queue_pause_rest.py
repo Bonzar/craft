@@ -27,14 +27,16 @@ def make_queue_pause_rest(*, stage, enabled=False, read_sha256=None,
     from .queue_session_control import PATH as SESSIONS, normalize
     from .queue_item_removal import PATH as REMOVE, PREVIEW_PATH, check_request
     from .queue_processing_policy import PATH as POLICY, validate
+    from .queue_parallelism import PATH as PARALLELISM, validate_limits, MAXIMUMS
     from .database_clear import PATH as CLEAR,RESET_HEADER,RESET_FORMAT,REARM_STATES
     from . import graph_node_removal as nodes
     node_mode=path in (nodes.PATH,nodes.PREVIEW_PATH)
     clear_mode=path==CLEAR
     policy_mode=path==POLICY
+    parallel_mode=path==PARALLELISM
     session_mode=path==SESSIONS or policy_mode
     item_mode=path in (REMOVE,PREVIEW_PATH)
-    if path!=PATH and not (clear_mode or session_mode or item_mode or node_mode):
+    if path!=PATH and not (clear_mode or session_mode or item_mode or node_mode or parallel_mode):
         return None
     if stage not in ('test','prod') or enabled is not True:
         return None
@@ -97,7 +99,7 @@ def make_queue_pause_rest(*, stage, enabled=False, read_sha256=None,
                         if not event.get('more_body'):
                             break
                 request = json.loads(body, object_pairs_hook=unique)
-                field='policy' if policy_mode else 'selected_session_ids' if session_mode else 'paused'
+                field='limits' if parallel_mode else 'policy' if policy_mode else 'selected_session_ids' if session_mode else 'paused'
                 fields=({'thought_id','thought_version','expected_revision'} if node_mode else
                         {'expected_revision'} if clear_mode else
                         {'queue_id','item_id','expected_revision'} if item_mode else {field,'expected_revision'})
@@ -111,6 +113,8 @@ def make_queue_pause_rest(*, stage, enabled=False, read_sha256=None,
                         raise ValueError()
                 elif item_mode:
                     check_request(request['queue_id'],request['item_id'])
+                elif parallel_mode:
+                    validate_limits(request[field])
                 elif policy_mode:
                     validate(request[field])
                 elif session_mode:
@@ -138,6 +142,11 @@ def make_queue_pause_rest(*, stage, enabled=False, read_sha256=None,
             required={'stage','revision','selected_session_ids','sessions'} if session_mode else {'stage','revision','paused'}
             if policy_mode:
                 required={'stage','revision','policy','sessions'}
+            if parallel_mode:
+                required={'stage','revision','limits','maximums'}
+                validate_limits(state['limits'])
+                if state['maximums']!=MAXIMUMS:
+                    raise ValueError()
             if item_mode:
                 required=({'stage','queue_id','item_id','removed','effect'} if path==REMOVE
                           else {'stage','queue_id','item_id','source_preview','source_role'})
@@ -154,7 +163,7 @@ def make_queue_pause_rest(*, stage, enabled=False, read_sha256=None,
                 required={'stage','revision',field,'capture_rearm'}|({'scope'} if method=='GET' else set())
             if (type(state) is not dict or set(state) != required or state['stage'] != stage
                     or not item_mode and (type(state['revision']) is not str or not REVISION.fullmatch(state['revision']))
-                    or not (session_mode or item_mode or clear_mode or node_mode) and type(state['paused']) is not bool
+                    or not (session_mode or item_mode or clear_mode or node_mode or parallel_mode) and type(state['paused']) is not bool
                     or clear_mode and (state['capture_rearm'] not in REARM_STATES or type(state[field]) is not bool or method=='PUT' and state[field] is not True
                          or method=='GET' and (type(state['scope']) is not str or not HEX.fullmatch(state['scope'])))):
                 raise ValueError()

@@ -23,7 +23,7 @@ from .stream_clear_transition import (CUTOVER,TRANSITIONS,EXPECTED,capture_rearm
                                       unsupported_active_stream_exists)
 
 PRESERVE={STATE,TOMBSTONES,CUTOVER,TRANSITIONS,EXPECTED,'memory_processing_control','memory_state',
-          'memory_thought_runtime','memory_test_queue_sessions','memory_queue_processing_policy','memory_queue_pause_nonce'}
+          'memory_queue_parallelism','memory_thought_runtime','memory_test_queue_sessions','memory_queue_processing_policy','memory_queue_pause_nonce'}
 PROVENANCE=('memory_run_provenance','memory_run_causes','memory_run_cause_links','memory_run_events')
 IMMUTABLE_DELETE={'memory_artifacts_no_delete','memory_view_names_no_delete',
                   *(name+'_no_delete' for name in PROVENANCE)}

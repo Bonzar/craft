@@ -21,6 +21,7 @@ from starlette.routing import Match, Route
 from prototypes.assertion_memory import database_clear, processing_control
 from prototypes.assertion_memory.queue_item_removal import check_request
 from prototypes.assertion_memory.queue_processing_policy import validate as validate_policy
+from prototypes.assertion_memory.queue_parallelism import validate_limits
 from prototypes.assertion_memory.queue_session_control import normalize
 
 from .common import APIError
@@ -243,12 +244,14 @@ class BrowserOwnerAPI:
         kind=name
         if name=='sessions' and (data=={'format':'policy-v1'} if prepare else 'policy' in data):
             kind='policy'
+        elif name=='sessions' and (data=={'format':'parallelism-v1'} if prepare else 'limits' in data):
+            kind='parallelism'
         fields={'stage','expected_revision'}
         command=None; revision=data.get('expected_revision'); binding=''
         state={}
         try:
-            if kind in ('pause','sessions','policy') and prepare:
-                if data!=({'format':'policy-v1'} if kind=='policy' else {}):
+            if kind in ('pause','sessions','policy','parallelism') and prepare:
+                if data!=({'format':kind+'-v1'} if kind in ('policy','parallelism') else {}):
                     raise ValueError()
                 state=await asyncio.to_thread(self.perform,kind+'_prepare',{})
                 revision=state['revision']
@@ -267,7 +270,7 @@ class BrowserOwnerAPI:
                 binding=json.dumps([data['queue_id'],data['item_id']],separators=(',',':'))
                 command='item_remove' if kind=='items/remove' else 'item_preview'
             else:
-                field={'pause':'paused','sessions':'selected_session_ids','policy':'policy'}[kind]
+                field={'pause':'paused','sessions':'selected_session_ids','policy':'policy','parallelism':'limits'}[kind]
                 if set(data)!=fields|{field}:
                     raise ValueError()
                 if kind=='pause' and type(data[field]) is not bool:
@@ -276,6 +279,8 @@ class BrowserOwnerAPI:
                     normalize(data[field])
                 if kind=='policy':
                     validate_policy(data[field])
+                if kind=='parallelism':
+                    validate_limits(data[field])
                 command=kind+'_set'
             if type(revision) is not str or not processing_control.REVISION.fullmatch(revision):
                 raise ValueError()

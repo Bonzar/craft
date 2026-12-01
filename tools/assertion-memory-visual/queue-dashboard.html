@@ -25,6 +25,17 @@
       <div id="queue-session-options" role="group" aria-label="Политика обработки сессий"></div>
       <button id="queue-session-save" type="button" disabled>Применить выбор</button>
     </details>
+    <section id="queue-parallelism" class="queue-processing" aria-label="Параллельность очередей" hidden>
+      <div>
+        <h2>Параллельность очередей</h2>
+        <p>Снижение лимита не прерывает уже начатые задачи.</p>
+        <label>Вопросы <input id="queue-limit-questions" type="number" min="1" step="1" inputmode="numeric"></label>
+        <label>Реплики <input id="queue-limit-utterances" type="number" min="1" step="1" inputmode="numeric"></label>
+        <label>Связи и пересчёт <input id="queue-limit-links" type="number" min="1" step="1" inputmode="numeric"></label>
+        <p id="queue-parallelism-feedback" role="status"></p>
+      </div>
+      <button id="queue-parallelism-save" type="button" disabled>Сохранить лимиты</button>
+    </section>
     <section id="queue-database-clear" class="queue-processing" aria-labelledby="queue-clear-title" hidden>
       <div>
         <h2 id="queue-clear-title">Очистка базы</h2>

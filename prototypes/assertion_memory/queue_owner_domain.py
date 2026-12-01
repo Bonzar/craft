@@ -20,7 +20,7 @@ def owner_operations(*, database, release_lease, identity, stage='test', fresh_o
         if action=='graph_node_remove' and not callable(authorize):
             from .queue_pause_proof import ProofRejected
             raise ProofRejected()
-        writing=action not in ('sessions_prepare','policy_prepare','clear_prepare','pause_prepare','graph_node_preview')
+        writing=action not in ('sessions_prepare','policy_prepare','clear_prepare','pause_prepare','parallelism_prepare','graph_node_preview')
         from . import database_clear
         with ExitStack() as leases:
             leases.enter_context(release_lease())
@@ -56,6 +56,11 @@ def owner_operations(*, database, release_lease, identity, stage='test', fresh_o
                         from . import queue_processing_policy as policy
                         run=policy.describe if action=='policy_prepare' else policy.update
                         result=run(db,stage=stage,baseline=baseline,fresh_only=fresh_only,**args)
+                    elif action in ('parallelism_prepare','parallelism_set'):
+                        from .queue_parallelism import read_limits, set_limits, MAXIMUMS
+                        state=read_limits(db) if action=='parallelism_prepare' else set_limits(db,**args)
+                        result={'stage':stage,'revision':state.pop('revision'),'limits':state,
+                                'maximums':dict(MAXIMUMS)}
                     elif action=='pause_prepare':
                         from .processing_control import read_control
                         paused,revision=read_control(db)

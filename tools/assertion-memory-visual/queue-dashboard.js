@@ -351,6 +351,71 @@
     }
     return response.json();
   }
+  const limitPanel=panel.querySelector('#queue-parallelism');
+  const limitFeedback=panel.querySelector('#queue-parallelism-feedback');
+  const limitSave=panel.querySelector('#queue-parallelism-save');
+  const limitKeys=['questions','utterances','links'];
+  const limitInputs=Object.fromEntries(limitKeys.map(key=>[key,panel.querySelector('#queue-limit-'+key)]));
+  const limitPrepare={format:'parallelism-v1'};
+  let limitState=null, limitsBusy=false, limitsProbed=false;
+  function parseLimits(value){
+    if(!value||value.stage!==queueStage||!rev(value.revision)||
+       !limitKeys.every(key=>Number.isInteger(value.limits?.[key])&&Number.isInteger(value.maximums?.[key])&&
+         value.limits[key]>=1&&value.limits[key]<=value.maximums[key]))throw Error();
+    return value;
+  }
+  function useLimits(value){
+    limitState=parseLimits(value);
+    for(const key of limitKeys){
+      limitInputs[key].max=String(limitState.maximums[key]);
+      limitInputs[key].value=String(limitState.limits[key]);
+    }
+    limitPanel.hidden=false;
+    drawLimits();
+  }
+  function editLimits(){
+    const values=Object.fromEntries(limitKeys.map(key=>[key,Number(limitInputs[key]?.value)]));
+    return limitState&&limitKeys.every(key=>Number.isInteger(values[key])&&values[key]>=1&&
+      values[key]<=limitState.maximums[key])?values:null;
+  }
+  function drawLimits(){
+    if(!limitSave)return;
+    const proposed=editLimits();
+    for(const input of Object.values(limitInputs))if(input)input.disabled=limitsBusy;
+    limitSave.disabled=limitsBusy||!proposed||limitKeys.every(key=>proposed[key]===limitState.limits[key]);
+  }
+  async function loadLimits(){
+    if(!limitPanel||limitsProbed)return;
+    limitsProbed=true;
+    const current=generation;
+    try{
+      const value=await sessionRequest(sessionUrl+'/prepare','POST',limitPrepare,undefined,true);
+      if(value&&current===generation&&panel.open)useLimits(value);
+    }catch{/* Older Base versions do not advertise an editable limit. */}
+  }
+  for(const input of Object.values(limitInputs))input?.addEventListener('input',drawLimits);
+  limitSave?.addEventListener('click', async()=>{
+    const limits=editLimits(), before=limitState, current=generation;
+    if(limitsBusy||!limits||limitSave.disabled)return;
+    limitsBusy=true;drawLimits();limitFeedback.textContent='';
+    try{
+      const proof=parseLimits(await sessionRequest(sessionUrl+'/prepare','POST',limitPrepare));
+      if(current!==generation||!panel.open)return;
+      if(proof.revision!==before.revision){
+        useLimits(proof);limitFeedback.textContent='Лимиты уже изменились. Проверьте новые значения.';return;
+      }
+      if(typeof proof.csrf_token!=='string')throw Error();
+      const saved=await sessionRequest(sessionUrl,'PUT',
+        {stage:before.stage,expected_revision:before.revision,limits},proof.csrf_token);
+      if(current!==generation||!panel.open)return;
+      if(!saved){
+        limitsProbed=false;await loadLimits();
+        limitFeedback.textContent='Лимиты уже изменились. Проверьте новые значения.';return;
+      }
+      useLimits(saved);limitFeedback.textContent='Лимиты сохранены.';
+    }catch{if(current===generation&&panel.open)limitFeedback.textContent='Не удалось подтвердить сохранение. Откройте панель заново.';}
+    finally{if(current===generation&&panel.open){limitsBusy=false;drawLimits();}}
+  });
   class ClearRejected extends Error {}
   const clearPanel=panel.querySelector('#queue-database-clear');
   const clearOpen=panel.querySelector('#queue-clear-open');
@@ -678,6 +743,7 @@
       if(queueStage!==undefined&&base.stage!==queueStage)throw Error();
       queueStage=base.stage;
       acceptClear(base);
+      if(base.capabilities?.standalone_queue_sessions===true||base.capabilities?.queue_processing_policy===true)void loadLimits();
       if(base.capabilities?.standalone_pause===true)controlsReady=true;
       if((base.capabilities?.standalone_queue_sessions===true||base.capabilities?.queue_processing_policy===true)&&!nativeProbeTried&&!sessionsState){
         nativeProbeTried=true;
@@ -709,6 +775,8 @@
     panel.showModal();
     offsets.clear();rendered.clear();lanes.clear();container.replaceChildren();
     sessionsState=null;policyDraft=null;sessionsDraft=new Set();sessionsBusy=false;sessionsProbe=false;nativeProbeTried=false;controlsReady=false;
+    limitState=null;limitsBusy=false;limitsProbed=false;
+    if(limitPanel){limitPanel.hidden=true;limitFeedback.textContent='';}
     if(itemFeedback)itemFeedback.textContent='';
     if(clearFeedback)clearFeedback.textContent='';
     if(sessionsPanel){sessionsPanel.hidden=true;sessionsPanel.open=false;sessionFeedback.textContent='';}

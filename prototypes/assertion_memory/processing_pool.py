@@ -51,7 +51,7 @@ class ActiveClaims:
 
 
 class ProcessingPool:
-    """Run N source lanes plus one maintenance lane until idle or a shared limit.
+    """Run bounded source and maintenance lanes until idle or a shared limit.
 
     worker_factory(lane, observer) is a context manager entered inside a lane.
     Workers implement run_once() and seconds_until_work(with_model=...). Each
@@ -61,9 +61,12 @@ class ProcessingPool:
     """
     def __init__(self,worker_factory,*,source_workers=2,limit=0,idle_seconds=30,
                  poll_seconds=.1,heartbeat_seconds=30,heartbeat=None,claims=None,
-                 write_retry_seconds=30,write_retry_poll_seconds=.05,is_pausing=None):
+                 write_retry_seconds=30,write_retry_poll_seconds=.05,is_pausing=None,
+                 maintenance_workers=1,lane_limits=None):
         if type(source_workers) is not int or not 1<=source_workers<=4:
             raise ValueError('source_workers must be between 1 and 4')
+        if type(maintenance_workers) is not int or not 1<=maintenance_workers<=4:
+            raise ValueError('maintenance_workers must be between 1 and 4')
         if type(limit) is not int or limit<0:raise ValueError('limit must be nonnegative')
         if min(idle_seconds,poll_seconds,heartbeat_seconds,write_retry_seconds,write_retry_poll_seconds)<=0:raise ValueError('positive pool intervals required')
         self.factory=worker_factory;self.source_workers=source_workers;self.limit=limit
@@ -73,14 +76,36 @@ class ProcessingPool:
         self.write_retry_seconds=write_retry_seconds;self.write_retry_poll_seconds=write_retry_poll_seconds
         self._condition=threading.Condition();self._construction=threading.Lock();self._stop=False
         self._completed=0;self._reserved=0;self._peak=0;self._errors=[]
-        self._idle={index:False for index in range(source_workers+1)}
+        self._capacities={'source':source_workers,'maintenance':maintenance_workers}
+        self._lane_names=(('source',)*source_workers + ('maintenance',)*maintenance_workers)
+        self._lane_reserved=dict.fromkeys(self._capacities,0)
+        self._lane_limits=lane_limits
+        self._idle={index:False for index in range(len(self._lane_names))}
         self._last_work=time.monotonic();self._last_beat=0.0;self.threads=[]
         self._heartbeat_busy=False
 
     def _reserve(self,index):
         with self._condition:
+            lane=self._lane_names[index]
             while not self._stop and not self.is_pausing():
+                ceiling=self._capacities[lane]
+                if self._lane_limits is not None:
+                    try:
+                        ceiling=min(ceiling,self._lane_limits(lane))
+                    except sqlite3.OperationalError as error:
+                        if not is_sqlite_busy(error):
+                            raise
+                        # A transient lock cannot admit work under an unknown limit
+                        # or stop other lanes. Recheck after giving up the condition.
+                        self._idle[index]=False
+                        self._condition.wait(self.poll_seconds)
+                        continue
+                if self._lane_reserved[lane]>=ceiling:
+                    self._idle[index]=True
+                    self._condition.wait(self.poll_seconds)
+                    continue
                 if not self.limit or self._completed+self._reserved<self.limit:
+                    self._lane_reserved[lane]+=1
                     self._reserved+=1;self._peak=max(self._peak,self._reserved)
                     self._idle[index]=False
                     return True
@@ -91,6 +116,7 @@ class ProcessingPool:
     def _finish(self,index,worked,deadline=None):
         with self._condition:
             self._reserved-=1
+            self._lane_reserved[self._lane_names[index]]-=1
             self._idle[index]=not worked and deadline is None
             if worked:self._completed+=1;self._last_work=time.monotonic()
             if self.limit and self._completed>=self.limit:self._stop=True
@@ -174,8 +200,7 @@ class ProcessingPool:
         if self.threads:raise RuntimeError('a processing pool epoch cannot be restarted')
         reason='idle';failure=None
         try:
-            for index in range(self.source_workers+1):
-                lane='source' if index<self.source_workers else 'maintenance'
+            for index,lane in enumerate(self._lane_names):
                 thread=threading.Thread(target=self._lane,args=(index,lane),name=f'memory-{lane}-{index}',daemon=False)
                 self.threads.append(thread);thread.start()
             while True:
@@ -197,4 +222,4 @@ class ProcessingPool:
         if failure is not None:raise failure
         if self._errors:raise self._errors[0]
         return {'reason':reason,'completed':self._completed,'source_workers':self.source_workers,
-                'maintenance_workers':1,'peak_reserved':self._peak}
+                'maintenance_workers':self._capacities['maintenance'],'peak_reserved':self._peak}

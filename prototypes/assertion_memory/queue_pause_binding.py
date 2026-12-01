@@ -215,6 +215,8 @@ def _configure(config_path, port, legacy_token):
                 change=lambda **args:handle(action,path,**args),port=port,path=path)
 
         handler.queue_policy_route=route(POLICY,'policy_set','policy_prepare')
+        from .queue_parallelism import PATH as PARALLELISM
+        handler.queue_parallelism_route=route(PARALLELISM,'parallelism_set','parallelism_prepare')
         from .database_clear import PATH as CLEAR
         handler.queue_clear_route=route(CLEAR,'clear_commit','clear_prepare')
         handler.queue_clear_database=p.db
