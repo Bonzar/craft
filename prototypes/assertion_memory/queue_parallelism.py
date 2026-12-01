@@ -9,6 +9,14 @@ MAXIMUMS = {'questions': 8, 'utterances': 4, 'links': 4}
 INITIAL = '0' * 32
 REVISION = re.compile(r'[0-9a-f]{32}\Z')
 TABLE = 'memory_queue_parallelism'
+PATH = '/api/v1/queue-parallelism'
+
+
+def validate_limits(limits):
+    if (type(limits) is not dict or set(limits) != set(DEFAULTS)
+            or any(type(n) is not int or not 1 <= n <= MAXIMUMS[k] for k, n in limits.items())):
+        raise ValueError('Queue limits must be integers in their admitted ranges')
+    return dict(limits)
 
 
 def read_limits(db):
@@ -30,10 +38,9 @@ def read_limits(db):
 def set_limits(db, *, limits, expected_revision):
     if not db.in_transaction:
         raise ValueError('Queue limits require a serialized write transaction')
-    if (type(limits) is not dict or set(limits) != set(DEFAULTS)
-            or any(type(n) is not int or not 1 <= n <= MAXIMUMS[k] for k, n in limits.items())
-            or type(expected_revision) is not str or not REVISION.fullmatch(expected_revision)):
-        raise ValueError('Queue limits must be integers in their admitted ranges')
+    limits = validate_limits(limits)
+    if type(expected_revision) is not str or not REVISION.fullmatch(expected_revision):
+        raise ValueError('Invalid expected queue limit revision')
     current = read_limits(db)
     if current['revision'] != expected_revision:
         raise Conflict('Queue limits changed')
