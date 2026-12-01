@@ -1,4 +1,4 @@
-"""Durable interactive jobs. A single worker owns this lane, independent of capture."""
+"""Durable interactive jobs. One supervisor owns this queue, independent of capture."""
 import asyncio
 from contextlib import asynccontextmanager, closing
 import fcntl
@@ -101,14 +101,17 @@ def formulate_capture_questions(model, prompt):
 
 class QueryJobs:
     def __init__(self, db, run, ready, *, wait_seconds=5.0, capture_session_id=None,
-                 capture_question=None, capture_multiple=False):
+                 capture_question=None, capture_multiple=False, workers=1):
+        if type(workers) is not int or not 1 <= workers <= 4:
+            raise ValueError('question workers must be between 1 and 4')
+        self.workers = workers
         self.db, self.run, self.ready = db, run, ready
         self.capture_session_id = capture_session_id
         self.capture_question = capture_question
         self.submit_capture = self.submit_capture_questions if capture_multiple else self.submit_capture_question
         self.wait_seconds = float(wait_seconds)
         self.signal, self.stop = threading.Event(), threading.Event()
-        self.thread = None
+        self.threads = []
         self.lock_path = Path(db).with_name(Path(db).name + '.interactive.lock')
 
     def _connect(self):
@@ -146,23 +149,32 @@ class QueryJobs:
                 c.execute("UPDATE memory_interactive_queries SET state='failed',result=? WHERE state='running'",
                           (failure,))
             self.stop.clear()
-            # Keep this lease with the worker itself during an in-flight shutdown.
-            worker_fd = os.dup(fd)
+            # All lanes share the startup lease. A running lane keeps the
+            # lock until its current receipt is saved, even after shutdown.
+            self.threads = []
             try:
-                self.thread = threading.Thread(target=self._own, args=(worker_fd,),
-                                               name='memory-interactive-queries', daemon=True)
-                self.thread.start()
-            except BaseException:
-                os.close(worker_fd)
-                raise
-            try:
+                for index in range(self.workers):
+                    worker_fd = os.dup(fd)
+                    try:
+                        thread = threading.Thread(target=self._own, args=(worker_fd,),
+                                                  name=f'memory-interactive-queries-{index}', daemon=True)
+                        thread.start()
+                    except BaseException:
+                        os.close(worker_fd)
+                        raise
+                    self.threads.append(thread)
                 yield
             finally:
                 self.stop.set()
                 self.signal.set()
-                await asyncio.to_thread(self.thread.join, 1)
+                await asyncio.to_thread(self._join_workers)
         finally:
             os.close(fd)
+
+    def _join_workers(self):
+        deadline = time.monotonic() + 1.0
+        for worker in self.threads:
+            worker.join(max(0.0, deadline - time.monotonic()))
 
     def _own(self, fd):
         try:
@@ -387,7 +399,7 @@ class QueryJobs:
         return await self._submit(query_job_id=query_job_id, query_request_id=query_request_id, **arguments)
 
     async def _submit(self, *, query_job_id=None, query_request_id=None, **arguments):
-        if self.thread is None or not self.thread.is_alive() or self.stop.is_set():
+        if self.stop.is_set() or not any(thread.is_alive() for thread in self.threads):
             return {'query_state':'unavailable','answer_accepted':False}
         for key in (query_job_id,query_request_id):
             if key is not None and (not isinstance(key,str) or not ID.fullmatch(key)):
