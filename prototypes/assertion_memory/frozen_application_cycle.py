@@ -147,8 +147,9 @@ class FrozenApplicationCycle:
                 'whether the text mentions it. Independently scan every thought, even if the draft '
                 'looks complete. Add a missing question when the thought has a distinct subject '
                 'or relationship not covered by the draft. For a distinctly named subject, '
-                'a question about what it did does not cover what it is. Preserve or add separate '
-                'identity questions without rewriting them as incident details. In particular, a question about a '
+                'a question about what it did does not cover what it is. When the thought does not '
+                'already explain that identity or role, preserve or add a separate identity question '
+                'without rewriting it as an incident detail. In particular, a question about a '
                 'statement does not also cover a separate open part on which it depends. '
                 'Do not drop a question just because its answer is absent. If the thought resolves '
                 'such an open question, keep or add that question without including its answer. '
@@ -405,7 +406,8 @@ class FrozenApplicationCycle:
                               'is current and answers the question as posed, return same without a separate paraphrase analysis.' if exact else '')
                            + (' Here the candidate is for reuse without modification. Return same '
                               'only if it also answers this question fully as posed and is not '
-                              'superseded by the available evidence.' if reuse else '')
+                              'superseded by the available evidence. If the fallback draft contains '
+                               'additional grounded information needed to answer as posed, do not reuse.' if reuse else '')
                            + (' The input is a verified assertion, not a request for an answer. '
                               'For reuse require the same supported assertion with no material change. '
                               'For update require the same claim or information slot and a material, '
