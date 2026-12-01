@@ -28,6 +28,7 @@ class QuestionResearch:
         self.successor_candidates = []
         self.support_candidates = []
         self.support_candidate_ids = set()
+        self.question_parent_id = None
 
     def seed_context(self, session_id, source_event_id, limit):
         # A manual session claim is only a hint for choosing recent context;
@@ -73,10 +74,13 @@ class QuestionResearch:
                     or row.metadata.get('verification') != 'accepted'
                     or self.engine._is_parallel_alternative(row)):
                 continue
-            anchor = row.origin.get('event_id')
-            if anchor not in self.event_ids or not any(b.get('event_id') == anchor for b in row.bases):
+            # Refinement keeps the original attribution, not necessarily its direct raw basis.
+            grounding_events = {b['event_id'] for b in row.bases
+                                if b.get('event_id') in self.event_ids
+                                and self.selection.permits_capture_event(b['event_id'])}
+            if not grounding_events:
                 continue
-            if anchor == source_event_id:
+            if source_event_id in grounding_events:
                 same_event.append(row.id)
             else:
                 nearby.add(row.id)
@@ -91,7 +95,8 @@ class QuestionResearch:
             if material is not None:
                 self.support_candidates.append(material)
 
-    def seed_candidates(self, source_event_id):
+    def seed_candidates(self, source_event_id, source_thought=None):
+        self.question_parent_id = source_thought[0] if source_thought else None
         if not self.initial_context:
             return
         # Recent dialogue helps resolve a reference; it is not the history
@@ -129,9 +134,14 @@ class QuestionResearch:
                 shortlisted.append({**material, 'questions': self.engine.question_texts(row)})
                 seen.add(row.id)
 
+        if source_thought is not None:
+            parent = self.selection.get(source_thought[0])
+            if parent is not None and parent.version == source_thought[1]:
+                # An extracted statement can already answer the question despite no question label.
+                add((parent,), self.reuse_candidates, 1)
         if for_reuse:
             add(self.selection.search_text(self.question, limit=10, eligible_ids=for_reuse),
-                self.reuse_candidates, 2)
+                self.reuse_candidates, 2 + len(self.reuse_candidates))
         if for_update:
             # A fresh question can share only a paraphrase with the earlier question.
             # Reserve a second retrieval lane for the trigger's exact source text.
@@ -295,6 +305,12 @@ class QuestionResearch:
 
     def existing_answer(self, key):
         row = self.opened.get(key) if isinstance(key, str) else None
+        if row is not None and row.id == self.question_parent_id:
+            # A source-time snapshot can expose a historical parent as evidence,
+            # but it is not a mutable target or a current reusable answer.
+            head = self.selection.thoughts.get(row.id)
+            if head is None or head.id != row.id or head.version != row.version:
+                raise ModelError('historical question origin is evidence only')
         if (row is None
                 or row.metadata.get('verification') != 'accepted'
                 or self.engine._is_parallel_alternative(row) or not self.engine._fresh(row)):
@@ -398,7 +414,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
     research.seed_context(session_id, source_event_id, context_limit)
     if not assertion:
         research.seed_support_candidates(source_event_id, source_thought)
-    research.seed_candidates(source_event_id)
+    research.seed_candidates(source_event_id, source_thought)
     if assertion:
         exact = research.offer([({'role': 'source', 'text': b['meaning'],
                                   'dialogue_context': 'verified_assertion_basis'}, b)
@@ -465,8 +481,12 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
             gap = SemanticUnavailable('No relevant evidence was found in admitted materials.')
             gap.empty_ground = True
             raise gap
-        target = research.existing_answer(body['target_id']) if 'target_id' in body else None
-        draft = {key: value for key, value in body.items() if key != 'target_id'}
+        target_id = body.pop('target_id', None)
+        if (target_id is not None and target_id == research.question_parent_id
+                and research.historical_origin(research.opened.get(target_id))):
+            target_id = None
+        target = research.existing_answer(target_id) if target_id is not None else None
+        draft = body
         engine._emit('capture_query_frozen', snapshot_sha256=envelope.digest)
         if not assertion or body.get('thoughts'):
             if assertion and len(body['thoughts']) != 1:
@@ -488,9 +508,11 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                 if offered['thought_id'] == key:
                     continue
                 candidate = research.existing_answer(offered['thought_id'])
-                if not any(b.get('event_id') in basis_ids for b in candidate.bases):
+                parent_match = (source_thought is not None and
+                                (candidate.id, candidate.version) == tuple(source_thought))
+                if not parent_match and not any(b.get('event_id') in basis_ids for b in candidate.bases):
                     continue
-                if (question in engine.question_texts(candidate) and candidate.text == verified[0][0]['text']
+                if (not parent_match and question in engine.question_texts(candidate) and candidate.text == verified[0][0]['text']
                         or cycle.verify_target(envelope, question, {
                             'id': candidate.id, 'version': candidate.version,
                             'question': candidate.question, 'text': candidate.text,
