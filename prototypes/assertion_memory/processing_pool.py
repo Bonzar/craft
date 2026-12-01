@@ -90,7 +90,16 @@ class ProcessingPool:
             while not self._stop and not self.is_pausing():
                 ceiling=self._capacities[lane]
                 if self._lane_limits is not None:
-                    ceiling=min(ceiling,self._lane_limits(lane))
+                    try:
+                        ceiling=min(ceiling,self._lane_limits(lane))
+                    except sqlite3.OperationalError as error:
+                        if not is_sqlite_busy(error):
+                            raise
+                        # A transient lock cannot admit work under an unknown limit
+                        # or stop other lanes. Recheck after giving up the condition.
+                        self._idle[index]=False
+                        self._condition.wait(self.poll_seconds)
+                        continue
                 if self._lane_reserved[lane]>=ceiling:
                     self._idle[index]=True
                     self._condition.wait(self.poll_seconds)
