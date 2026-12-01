@@ -14,6 +14,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
+from traceback import walk_tb
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_REPO = HERE.parents[2]
@@ -30,6 +31,17 @@ UNKNOWN = re.compile(
 
 def sha(blob):
     return hashlib.sha256(blob).hexdigest()
+
+
+def question_failure_receipt(error, source_event_id, trace_id):
+    """Report only static code locations; never the exception message or any source text."""
+    frames = []
+    for frame, line in walk_tb(error.__traceback__):
+        module = frame.f_globals.get('__name__', '')
+        if module.startswith('prototypes.assertion_memory.'):
+            frames.append({'module': module, 'function': frame.f_code.co_name, 'line': line})
+    return {'trace_id': trace_id, 'source_event_id': source_event_id,
+            'exception_type': type(error).__name__, 'frames': frames[-8:]}
 
 
 def require(predicate, message):
@@ -199,8 +211,14 @@ async def live(args, manifest, turns, work):
     factory = configured_capture_cycle(config)
 
     def run_question(*, source_event_id=None, **arguments):
-        return _query_with_connection(config, capture_bound=source_event_id is not None,
-                                      capture_query_cycle=factory, source_event_id=source_event_id, **arguments)
+        from prototypes.assertion_memory.query_timing import current_trace_id
+
+        try:
+            return _query_with_connection(config, capture_bound=source_event_id is not None,
+                                          capture_query_cycle=factory, source_event_id=source_event_id, **arguments)
+        except Exception as error:
+            emit('query_failure_detail', **question_failure_receipt(error, source_event_id, current_trace_id()))
+            raise
 
     jobs = QueryJobs(db_path, run_question, lambda **_: None)
     event_ids = []

@@ -241,7 +241,7 @@ class FrozenApplicationCycle:
             if reviewer is self._generator or any(reviewer is prior for prior in self._reviewers):
                 raise ModelError('frozen reviewer must use an independent session')
             self._reviewers.append(reviewer)
-            feedback = self._turn(reviewer, gate, {
+            request = {
                 'operation': 'verify', 'snapshot': json.loads(envelope.payload),
                 'snapshot_sha256': envelope.digest, 'offered': offered,
                 'instruction': 'Use only the supplied frozen source. Independently dispose each offered slot. '
@@ -253,7 +253,26 @@ class FrozenApplicationCycle:
                                'not contingent on unrelated material in another slot. Do not add external '
                                'information.',
                 'response': {'accepted': 'slot identifiers',
-                             'objections': 'slot, option, reason, repair_hint for every nonaccepted slot'}})
+                             'objections': 'slot, option, reason, repair_hint for every nonaccepted slot'}}
+            feedback = self._turn(reviewer, gate, request)
+            try:
+                return self._validate_review(feedback, offered)
+            except ModelError as error:
+                # Repair only the verifier's wire response, never the draft or evidence.
+                with timing.span('capture_verify_contract_retry'):
+                    feedback = self._turn(reviewer, gate, {
+                        **request, 'contract_correction': {
+                            'problem': str(error),
+                            'expected_slots': [slot for slot, _ in offered],
+                            'instruction': 'Return a valid verdict for each listed slot exactly once. '
+                                           'Keep the semantic judgment grounded in the same frozen materials. '
+                                           'Each repair_hint must be nonempty and at most 1200 characters.',
+                        },
+                    })
+                    return self._validate_review(feedback, offered)
+
+    @staticmethod
+    def _validate_review(feedback, offered):
         with timing.span('capture_verify_contract'):
             if type(feedback) is not dict or set(feedback) != {'accepted', 'objections'}:
                 raise ModelError('missing explicit frozen reviewer disposition')
