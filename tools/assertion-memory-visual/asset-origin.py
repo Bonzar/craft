@@ -526,26 +526,18 @@ def make_server(root, token, port=8829, *, environment='test', queue_origin=None
 
         fetch_owner_queue = queue_client(queue_origin,queue_token,stage=environment,
                                         disclose_pause=True,graph_ready=graph_clear_ready)
-        pause_call = pause_client(origin,read_key,write_key,
-                                  pause_signer(environment,owner,proof_key,clock=clock),stage=environment)
-        sessions_call = pause_client(origin,read_key,write_key,
-            pause_signer(environment,owner,proof_key,clock=clock,route=BASE_SESSIONS),
-            stage=environment,route=BASE_SESSIONS,validate=sessions_state,max_bytes=524288)
-        policy_call = pause_client(origin,read_key,write_key,
-            pause_signer(environment,owner,proof_key,clock=clock,route=BASE_POLICY),
-            stage=environment,route=BASE_POLICY,validate=policy_state,max_bytes=524288)
-        limits_call = pause_client(origin,read_key,write_key,
-            pause_signer(environment,owner,proof_key,clock=clock,route=BASE_PARALLELISM),
-            stage=environment,route=BASE_PARALLELISM,validate=parallelism_state,max_bytes=1024)
-        remove_call = pause_client(origin,read_key,write_key,
-            pause_signer(environment,owner,proof_key,clock=clock,route=BASE_REMOVE),
-            stage=environment,route=BASE_REMOVE,validate=removal_receipt,max_bytes=4096)
-        preview_call = pause_client(origin,read_key,write_key,
-            pause_signer(environment,owner,proof_key,clock=clock,route=BASE_PREVIEW),
-            stage=environment,route=BASE_PREVIEW,validate=preview_receipt,max_bytes=4096)
-        clear_call = pause_client(origin,read_key,write_key,
-            pause_signer(environment,owner,proof_key,clock=clock,route=BASE_CLEAR),
-            stage=environment,route=BASE_CLEAR,max_bytes=1024)
+        def owner_call(route=BASE_PAUSE, validator=pause_state, limit=1024):
+            signer=pause_signer(environment,owner,proof_key,clock=clock,route=route)
+            return pause_client(origin,read_key,write_key,signer,stage=environment,
+                                route=route,validate=validator,max_bytes=limit)
+
+        pause_call=owner_call()
+        sessions_call=owner_call(BASE_SESSIONS,sessions_state,524288)
+        policy_call=owner_call(BASE_POLICY,policy_state,524288)
+        limits_call=owner_call(BASE_PARALLELISM,parallelism_state)
+        remove_call=owner_call(BASE_REMOVE,removal_receipt,4096)
+        preview_call=owner_call(BASE_PREVIEW,preview_receipt,4096)
+        clear_call=owner_call(BASE_CLEAR)
         def csrf_token(revision, expiry, kind='pause'):
             msg = f'visual-{kind}-v1\n{environment}\n{public_origin}\n{revision}\n{expiry}'.encode('ascii')
             return f'{expiry}.'+hmac.digest(csrf_key,msg,'sha256').hex()
