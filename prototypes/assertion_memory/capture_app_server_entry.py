@@ -45,6 +45,10 @@ def configured_capture_cycle(config):
                 attempt_id = uuid4().hex
                 from .app_server_transcript import start as start_transcript
                 transcript = start_transcript(config.db, _context_id)
+                from .serial_app_server_audit import start as start_serial_audit
+                audit = start_serial_audit(config.db, _context_id)
+                if audit is not None:
+                    stats['serial_audit'] = audit
                 if transcript is not None:
                     stats['visible_transcript'] = transcript
                     transcript.append('cycle_started','cycle','lifecycle')
@@ -73,6 +77,8 @@ def configured_capture_cycle(config):
                 finally:
                     if transcript is not None:
                         transcript.save()
+                    if audit is not None:
+                        audit.save()
         return opened()
 
     from .model import ModelError
