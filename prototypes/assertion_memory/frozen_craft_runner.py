@@ -16,14 +16,13 @@ import subprocess
 import tempfile
 from threading import Thread
 import tomllib
-import time
 
 from . import query_timing as timing
 from .app_server_transcript import record_native_turn
 from .frozen_application_cycle import FrozenApplicationCycle, frozen_capture_tool, frozen_validate_tool
 from .capture_followup_contract import QUESTION_SCHEMA, REVIEW_SCHEMA
 from .frozen_single_source import FrozenSingleSource
-from .model import ModelError
+from .model import ModelError, check_processing_cancelled
 from .queue import CaptureQueue
 from .storage import MemoryStore
 from .thought_engine import ThoughtEngine
@@ -176,6 +175,15 @@ def verify_profile(home):
     if not path.is_symlink() and (not path.exists() or tomllib.loads(path.read_text()) in ({}, PROFILE)):
         return
     raise ModelError('smoke requires an independently approved clean profile; existing configuration was not modified')
+
+
+def _native_wire(command):
+    # A process may serve several model turns; its age is not a turn failure.
+    # EOF and provider failures still surface, and worker shutdown can cancel
+    # a blocked transport wait so it does not strand a leased job.
+    wire = StdioTransport(command, cancelled=check_processing_cancelled, allow_spawn=True)
+    wire.deadline = None
+    return wire
 
 
 class NativeSession:
@@ -454,8 +462,7 @@ def serve_cycle(binary, home, cwd, stats, *, stock_catalog=None, hook_trust=None
             command+=['-c',f'{key}={value}']
         for flag in disabled:
             command += ['--disable', flag]
-        wire=StdioTransport(command,allow_spawn=True)
-        wire.deadline=time.monotonic()+300
+        wire=_native_wire(command)
         # Keep the managed TLS trust and proxy routing as a set. Do not
         # inherit ambient provider, credential, exec or plugin overrides.
         network_keys = ('SSL_CERT_FILE', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',

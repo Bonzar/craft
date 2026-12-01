@@ -1,8 +1,11 @@
 import json
+import os
+import selectors
 from types import SimpleNamespace
 import unittest
 
-from ..frozen_craft_runner import NativeSession
+from ..frozen_craft_runner import NativeSession, _native_wire
+from ..model import ProcessingCancelled, processing_cancellation
 from ..turn_source.capture_repair import RepairProviderUncertain
 
 SECRET = 'fake-secret-401-https://private.invalid/token'
@@ -21,6 +24,19 @@ def completion(turn=TURN):
 
 
 class NativeTurnDiagnosticsTest(unittest.TestCase):
+    def test_live_transport_has_no_process_age_deadline_and_keeps_cancellation(self):
+        wire = _native_wire(['/usr/bin/false'])
+        self.assertIsNone(wire.deadline)
+        self.assertIsNone(wire.seconds)
+        read_fd, write_fd = os.pipe()
+        try:
+            with processing_cancellation(lambda: True):
+                with self.assertRaises(ProcessingCancelled):
+                    wire._wait(read_fd, selectors.EVENT_READ)
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
     def run_frames(self, events, *, fallback=False):
         wire = SimpleNamespace(
             process=SimpleNamespace(poll=lambda: None), _notification=lambda _: None,
