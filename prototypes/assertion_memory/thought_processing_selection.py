@@ -115,7 +115,7 @@ def pending_cohort(db,task,allowed):
     return values if values else None
 
 
-def processing_deadline(db,session_ids,*,now,with_model=True,lane='all',include_batches=False):
+def processing_deadline(db,session_ids,*,now,with_model=True,lane='all',include_batches=False,include_pairs=False):
     """Read-only scheduler probe; never build engines, migrate schema, or load bodies."""
     if lane not in ('all','source','maintenance'):raise ValueError('unknown processing lane')
     ids=normalize_session_ids(session_ids)
@@ -141,4 +141,7 @@ def processing_deadline(db,session_ids,*,now,with_model=True,lane='all',include_
         where,args=maintenance_predicate(db,ids)
         deadlines.append(db.execute("SELECT min(CASE w.status WHEN 'running' THEN w.lease_until ELSE w.available_at END) "
             "FROM memory_thought_work w WHERE w.status IN ('pending','running') AND "+where,args).fetchone()[0])
+    if include_pairs and lane!='source':
+        from .processing_duplicates import pair_deadline
+        deadlines.append(pair_deadline(db,ids))
     return min(value for value in deadlines if value is not None) if any(value is not None for value in deadlines) else None

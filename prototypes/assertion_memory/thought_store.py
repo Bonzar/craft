@@ -71,6 +71,11 @@ _SCHEMA = (
     '''CREATE TABLE IF NOT EXISTS memory_thought_retirements (
         id INTEGER PRIMARY KEY,thought_id TEXT NOT NULL,version INTEGER NOT NULL,
         reason TEXT NOT NULL,proof TEXT NOT NULL,retired_at TEXT NOT NULL)''',
+    '''CREATE TABLE IF NOT EXISTS memory_thought_aliases (
+        alias_id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL,
+        alias_version INTEGER NOT NULL, merged_version INTEGER NOT NULL,
+        CHECK(alias_id <> canonical_id))''',
+    'CREATE INDEX IF NOT EXISTS memory_thought_alias_target ON memory_thought_aliases(canonical_id)',
     'CREATE INDEX IF NOT EXISTS memory_thought_link_source ON memory_thought_links(source_id)',
     'CREATE INDEX IF NOT EXISTS memory_thought_link_target ON memory_thought_links(target_id)',
 )
@@ -152,6 +157,7 @@ class ThoughtStore:
         _text(thought_id, 'thought_id')
         with self.store.transaction() as c:
             if version is None:
+                thought_id = self._resolve_alias(c, thought_id)
                 row = c.execute('SELECT v.payload FROM memory_thought_versions v '
                     'JOIN memory_thoughts h ON h.id=v.thought_id AND h.current_version=v.version '
                     'WHERE h.id=?', (thought_id,)).fetchone()
@@ -162,6 +168,22 @@ class ThoughtStore:
             if result is not None and version is None and not include_ineligible and not self._policy_allowed(result):
                 return None
             return result
+
+    @staticmethod
+    def _resolve_alias(c, identity):
+        seen = set()
+        while identity not in seen:
+            seen.add(identity)
+            row = c.execute('SELECT canonical_id FROM memory_thought_aliases WHERE alias_id=?',
+                            (identity,)).fetchone()
+            if row is None:
+                return identity
+            identity = row[0]
+        raise ValueError('Thought alias cycle')
+
+    def resolve_alias(self, identity):
+        with self.store.transaction() as c:
+            return self._resolve_alias(c, identity)
 
     def versions(self, thought_id):
         with self.store.transaction() as c:
@@ -261,6 +283,8 @@ class ThoughtStore:
         with self.store.transaction(write=True) as c:
             on_publish = _check_publication(c)
             current = self.get(thought_id)
+            if current is not None and current.id != thought_id:
+                raise ThoughtConflict('cannot publish to a retired alias')
             actual = current.version if current else 0
             if expected_version is not None and expected_version != actual:
                 raise ThoughtConflict(f'{thought_id}: expected {expected_version}, found {actual}')
@@ -315,7 +339,7 @@ class ThoughtStore:
                 raise ValueError('observed_head_version must be positive')
             elif observed != current.version:
                 raise ThoughtConflict('observed basis head changed: ' + current.id)
-            selected = self.get(current.id, version)
+            selected = self.get(basis['thought_id'], version)
             if selected is None:
                 raise ValueError('unknown historical basis version')
             basis['version'] = version
@@ -361,11 +385,15 @@ class ThoughtStore:
 
     def links(self, thought_id=None, *, include_inactive=False):
         with self.store.transaction() as c:
+            if thought_id is not None and not include_inactive:
+                thought_id = self._resolve_alias(c, thought_id)
             rows = c.execute('SELECT payload FROM memory_thought_links WHERE ? IS NULL OR '
                 'source_id=? OR target_id=? ORDER BY id', (thought_id, thought_id, thought_id))
             result = [json.loads(row[0]) for row in rows]
             return result if include_inactive else [link for link in result
-                if self.get(link['source_id']) is not None and self.get(link['target_id']) is not None]
+                if self.get(link['source_id']) is not None and self.get(link['target_id']) is not None
+                and self._resolve_alias(c, link['source_id']) == link['source_id']
+                and self._resolve_alias(c, link['target_id']) == link['target_id']]
 
     def _policy_allowed(self, thought):
         from .thought_source_policy import thought_eligibility
@@ -392,11 +420,13 @@ class ThoughtStore:
         if type(limit) is not int or limit < 1:
             raise ValueError('dependent page limit must be positive')
         with self.store.transaction() as c:
-            rows = c.execute('SELECT DISTINCT v.payload,d.dependent_id FROM memory_thought_dependencies d '
+            rows = c.execute('WITH RECURSIVE identities(id) AS (SELECT ? UNION SELECT a.alias_id '
+                'FROM memory_thought_aliases a JOIN identities i ON a.canonical_id=i.id) '
+                'SELECT DISTINCT v.payload,d.dependent_id FROM memory_thought_dependencies d '
                 'JOIN memory_thoughts h ON h.id=d.dependent_id JOIN memory_thought_versions v '
                 'ON v.thought_id=h.id AND v.version=h.current_version '
-                'WHERE d.dependency_id=? AND d.dependent_id>? ORDER BY d.dependent_id LIMIT ?',
-                (thought_id, after_id, limit))
+                'WHERE d.dependency_id IN (SELECT id FROM identities) AND d.dependent_id>? ORDER BY d.dependent_id LIMIT ?',
+                (self._resolve_alias(c, thought_id), after_id, limit))
             return [Thought(**decode_payload(row[0])) for row in rows]
 
     def retire(self, thought_ids, reason, guardproof, *, expected_version=None):
@@ -415,7 +445,7 @@ class ThoughtStore:
             for key in dict.fromkeys(ids):
                 _text(key, 'retired thought id')
                 thought = self.get(key, include_ineligible=True)
-                if thought is None:
+                if thought is None or thought.id != key:
                     continue
                 if type(expected.get(key)) is not int or expected[key] != thought.version:
                     raise ThoughtConflict('retirement head changed or was not fenced: ' + key)

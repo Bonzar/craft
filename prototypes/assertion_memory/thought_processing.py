@@ -396,6 +396,16 @@ class TracedThoughtWorker(ThoughtWorker):
             trace.finish('completed' if result.status == 'completed' else 'retry_required')
             return result
 
+    def _next_pair_review(self):
+        if self.followup_cycle is None:
+            return None
+        from .processing_duplicates import PairReviewQueue, process_pair
+        queue=PairReviewQueue(self.engine.store)
+        claim=queue.claim(is_pausing=self.is_pausing,session_ids=self.processing_session_ids)
+        if claim is None:
+            return None
+        return process_pair(self.engine,queue,claim,lambda:self.followup_cycle(claim['id']))
+
     def _refresh_derived(self, current, additional):
         if self.followup_cycle is None:
             return super()._refresh_derived(current, additional)
@@ -480,7 +490,8 @@ def _deadline(store, config, *, include_batches=True):
         from .mcp_server import _processing_selector
         return processing_deadline(db,_processing_selector(config,db),
             now=datetime.now(timezone.utc).isoformat(timespec='microseconds'),
-            with_model=config.provider!='none',include_batches=include_batches)
+            with_model=config.provider!='none',include_batches=include_batches,
+            include_pairs=bool(config.capture_app_server_roles))
 
 
 @contextmanager

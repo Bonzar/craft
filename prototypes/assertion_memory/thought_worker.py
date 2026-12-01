@@ -178,6 +178,10 @@ class ThoughtWorker:
                 task = self.work.claim(is_pausing=self.is_pausing)
                 if task is not None:
                     return self._consolidate(task)
+                return self._next_pair_review()
+        return None
+
+    def _next_pair_review(self):
         return None
 
     def _claim_source(self, *, event_id=None, capture_batch_id=None):
@@ -495,9 +499,11 @@ class ThoughtWorker:
             if kind == 'basis':
                 child = self.engine.thoughts.get(identity)
                 for key, pinned_version in versions:
-                    if key == identity and (len(cause) > 3 or
+                    base_alias = (child is not None and key != identity
+                                  and getattr(self.engine.thoughts,'resolve_alias',lambda x:x)(key)==identity)
+                    if base_alias or (key == identity and (len(cause) > 3 or
                             (child is not None and pinned_version < version
-                             and self._basis_changed({'version':pinned_version}, child))):
+                             and self._basis_changed({'version':pinned_version}, child)))):
                         needs_refresh = True
             elif kind == 'relevance' and (identity, version) not in versions:
                 thought = self.engine.thoughts.get(identity)
@@ -572,6 +578,7 @@ class ThoughtWorker:
             return None
         with self.queue.store.transaction() as c:
             deadline = processing_deadline(c,self.processing_session_ids,now=self.queue._time(),
+                include_pairs=getattr(self,'followup_cycle',None) is not None,
                 with_model=with_model or self.engine.gateway is not None,lane=self.lane)
         return max(0.0,(datetime.fromisoformat(deadline)-datetime.fromisoformat(self.queue._time())).total_seconds()) if deadline else None
 

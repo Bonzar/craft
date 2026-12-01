@@ -3,11 +3,11 @@ import json
 from dataclasses import dataclass
 from threading import Lock
 
-from .frozen_application_cycle import frozen_capture_tool
+from .frozen_application_cycle import frozen_capture_tool, frozen_validate_tool
 from .frozen_single_source import FrozenSingleSource
 from .frozen_source_envelope import FrozenSourceEnvelope
 from .model import ModelError, SemanticUnavailable
-from .thought_engine_contract import semantic_text
+from .thought_engine_contract import semantic_text, thought_drafts
 from .thought_support import prepare_support
 
 
@@ -21,7 +21,9 @@ class QuestionResearch:
         self.thought_ids, self.event_ids, self.opened = set(), set(), {}
         self.lock = Lock()
         self.remaining = 32
+        self.validation_remaining = 8
         self.initial_context = []
+        self.bound_heads = set()
         self.reuse_candidates = []
         self.successor_candidates = []
 
@@ -143,8 +145,14 @@ class QuestionResearch:
             closed = self.selection.capture_reads_closed
             if message.get('jsonrpc') == '2.0':
                 if message.get('method') == 'tools/list':
-                    return {**result, 'result': {'tools': [] if closed else [frozen_capture_tool()]}}
+                    return {**result, 'result': {'tools': [frozen_validate_tool()] + ([] if closed else [frozen_capture_tool()])}}
                 params = message.get('params')
+                if (self.validation_remaining and message.get('method')=='tools/call'
+                        and type(params) is dict and params.get('name')=='frozen_validate'
+                        and type(params.get('arguments')) is dict and set(params['arguments'])=={'proposal'}):
+                    self.validation_remaining -= 1
+                    feedback=self.validate_proposal(params['arguments']['proposal'])
+                    return {**result,'result':{'content':[{'type':'text','text':json.dumps(feedback)}]}}
                 if (not closed and self.remaining and message.get('method') == 'tools/call'
                         and isinstance(params, dict) and params.get('name') == 'frozen_capture'
                         and isinstance(params.get('arguments'), dict)):
@@ -154,6 +162,28 @@ class QuestionResearch:
                         return {**result, 'result': {'content': [
                             {'type': 'text', 'text': json.dumps(data, ensure_ascii=False)}]}}
             return {**result, 'error': {'code': -32602, 'message': 'Tool not available'}}
+
+    def validate_proposal(self, body):
+        """No read amplification: only shape, local option count, and already-opened IDs."""
+        fields = {'thoughts','needs_detail','reuse_id','target_id','resolved_question','duplicate_candidates'}
+        if type(body) is not dict or set(body)-fields or body.get('needs_detail') is not None:
+            return {'valid':False,'errors':['unexpected draft structure']}
+        problems=[]
+        for name in ('reuse_id','target_id'):
+            key=body.get(name)
+            if key is not None and (not isinstance(key,str) or key not in self.opened):
+                problems.append(name+' does not reference a disclosed card')
+        if body.get('reuse_id') is not None and body.get('target_id') is not None:
+            problems.append('reuse_id and target_id are mutually exclusive')
+        if body.get('thoughts') is not None:
+            try:
+                thought_drafts({'thoughts':body['thoughts'],'needs_detail':None},
+                               support_count=len(self.catalog().fragments))
+            except ModelError:
+                problems.append('invalid draft shape or support options')
+        elif body.get('reuse_id') is None and not self.assertion:
+            problems.append('return a draft list or a reuse decision')
+        return {'valid':not problems,'errors':problems}
 
     def read(self, args):
         action = args.get('action')
@@ -204,6 +234,12 @@ class QuestionResearch:
     def offer(self, packet):
         indexes = []
         for record, basis in packet:
+            if 'thought_id' in basis:
+                # Compare a live head only if this particular revision was current
+                # when admitted. Explicit historical grounds stay historical.
+                canonical = self.selection.thoughts.get(basis['thought_id'])
+                if canonical is not None and canonical.version == basis['version']:
+                    self.bound_heads.add((canonical.id, canonical.version))
             index = next((index for index, existing in enumerate(self.bases)
                           if existing == basis), None)
             if index is None:
@@ -213,6 +249,16 @@ class QuestionResearch:
             indexes.append(index)
         catalog = self.catalog()
         return [catalog.wire[index] for index in indexes]
+
+    def submit_duplicate_candidates(self, items, *, own_pair=None):
+        from .processing_duplicates import PairReviewQueue, parse_candidates
+
+        pairs = parse_candidates(items, self.opened, own_pair=own_pair)
+        if pairs:
+            from .thought_processing_selection import current_cohort
+            cohort=current_cohort()
+            session=self.selection._session_id or (cohort[0] if isinstance(cohort,tuple) and len(cohort)==1 else None)
+            PairReviewQueue(self.engine.store).enqueue(pairs,session_id=session)
 
     def existing_answer(self, key):
         row = self.opened.get(key) if isinstance(key, str) else None
@@ -244,6 +290,14 @@ class PreparedProcessing:
             previous = self.reused or self.target
             if previous is not None and canonical.get(previous.id) != previous:
                 raise ThoughtConflict('semantic decision target changed after research')
+            used = {(b['thought_id'], b['version']) for _, bases in self.verified
+                    for b in bases if 'thought_id' in b}
+            if self.reused is not None:
+                used.update((b['thought_id'], b['version']) for b in self.reused.bases if 'thought_id' in b)
+            for identity, expected in used & self.research.bound_heads:
+                head = canonical.get(identity)
+                if head is None or head.id != identity or head.version != expected:
+                    raise ThoughtConflict('used semantic basis changed after research')
             if self.reused is not None:
                 thought = self.reused
                 for basis in self.repeated_sources:
@@ -328,6 +382,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
         if type(body) is not dict:
             raise ModelError('invalid capture question decision')
         body = dict(body)
+        research.submit_duplicate_candidates(body.pop('duplicate_candidates', ()))
         resolved = body.pop('resolved_question', None)
         if resolved is not None:
             question = semantic_text(resolved, 'resolved question')
@@ -339,8 +394,14 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                 candidate = None
             if candidate is not None:
                 if not assertion and question in engine.question_texts(candidate):
-                    engine._emit('reuse', thought=engine._basis(candidate), reason='agent selected admitted answer')
-                    return reused(candidate)
+                    fast = getattr(cycle,'verify_exact_reuse',None)
+                    exact = {'id':candidate.id,'version':candidate.version,
+                             'question':candidate.question,'text':candidate.text}
+                    if fast is None or fast(envelope,question,exact):
+                        engine._emit('reuse', thought=engine._basis(candidate), reason='reviewed exact contextual question')
+                        return reused(candidate)
+                    candidate = None
+            if candidate is not None:
                 if 'thoughts' not in body and not assertion and not hasattr(cycle, 'verify_target'):
                     raise ModelError('selected answer is outside the admitted verified question')
                 verdict = cycle.verify_target(envelope, question, {
@@ -356,6 +417,8 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                 body = {}
             elif hasattr(cycle, 'complete_from_frozen'):
                 body = cycle.complete_from_frozen(envelope, question)
+                if isinstance(body,dict):
+                    body = {k:v for k,v in body.items() if k!='duplicate_candidates'}
                 if not isinstance(body, dict) or set(body) != {'thoughts', 'needs_detail'}:
                     raise ModelError('sealed completion must produce a draft or explicit lack of evidence')
             else:

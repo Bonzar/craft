@@ -20,7 +20,7 @@ import time
 
 from . import query_timing as timing
 from .app_server_transcript import record_native_turn
-from .frozen_application_cycle import FrozenApplicationCycle, frozen_capture_tool
+from .frozen_application_cycle import FrozenApplicationCycle, frozen_capture_tool, frozen_validate_tool
 from .capture_followup_contract import QUESTION_SCHEMA, REVIEW_SCHEMA
 from .frozen_single_source import FrozenSingleSource
 from .model import ModelError
@@ -82,6 +82,18 @@ VERIFY_SCHEMA = {
     'required': ['accepted', 'objections'],
     'additionalProperties': False,
 }
+DUPLICATE_CANDIDATES_SCHEMA = {
+    'type': 'array', 'items': {'type': 'array', 'items': {
+        'type': 'object', 'properties': {'id': {'type':'string'}, 'version': {'type':'integer'}},
+        'required': ['id','version'], 'additionalProperties': False,
+    }},
+}
+PAIR_VERDICT_SCHEMA = {
+    'type': 'object', 'properties': {
+        'verdict': {'type':'string','enum':['same','different','ambiguous']},
+        'duplicate_candidates': DUPLICATE_CANDIDATES_SCHEMA,
+    }, 'required': ['verdict', 'duplicate_candidates'], 'additionalProperties': False,
+}
 # A strict root object cannot use anyOf or omit properties. Represent
 # absent existing fields with null on the wire; keep domain shapes intact.
 RESEARCH_SCHEMA = {
@@ -89,16 +101,18 @@ RESEARCH_SCHEMA = {
     'properties': {
         'reuse_id': {'type': ['string', 'null']},
         'resolved_question': {'type': ['string', 'null']},
+        'duplicate_candidates': DUPLICATE_CANDIDATES_SCHEMA,
         'target_id': {'type': ['string', 'null']},
         'thoughts': {**CONSTRUCT_SCHEMA['properties']['thoughts'], 'type': ['array', 'null']},
         'needs_detail': CONSTRUCT_SCHEMA['properties']['needs_detail'],
     },
-    'required': ['reuse_id', 'target_id', 'thoughts', 'needs_detail', 'resolved_question'],
+    'required': ['reuse_id', 'target_id', 'thoughts', 'needs_detail', 'resolved_question', 'duplicate_candidates'],
     'additionalProperties': False,
 }
 OUTPUT_SCHEMAS = {
     'construct': CONSTRUCT_SCHEMA, 'verify': VERIFY_SCHEMA, 'research': RESEARCH_SCHEMA,
     'followup_draft': QUESTION_SCHEMA, 'followup_verify': REVIEW_SCHEMA,
+    'repair_structure': CONSTRUCT_SCHEMA, 'duplicate_research': PAIR_VERDICT_SCHEMA,
     'verify_successor': {
         'type': 'object', 'properties': {'candidate_id': {'type': ['string', 'null']}},
         'required': ['candidate_id'], 'additionalProperties': False,
@@ -113,12 +127,15 @@ OUTPUT_SCHEMAS = {
 
 
 def research_decision(response):
-    if (type(response) is not dict or set(response) != set(RESEARCH_SCHEMA['required'])
+    expected = set(RESEARCH_SCHEMA['required'])
+    if (type(response) is not dict or set(response) not in (expected, expected - {'duplicate_candidates'})
             or response['needs_detail'] is not None):
         raise ModelError('invalid structured research response')
     reuse, target, thoughts = response['reuse_id'], response['target_id'], response['thoughts']
     resolved = response['resolved_question']
     context = {} if resolved is None else {'resolved_question': resolved}
+    if response.get('duplicate_candidates'):
+        context['duplicate_candidates'] = response['duplicate_candidates']
     if isinstance(reuse, str) and target is None:
         if thoughts is None:
             return {'reuse_id': reuse, **context}
@@ -196,7 +213,7 @@ class NativeSession:
             transcript = self.stats.get('visible_transcript')
             if transcript is not None:
                 transcript.append('tool_call',self.role,request.get('operation'),
-                                  name='frozen_capture' if params.get('tool')=='frozen_capture' else 'unrecognized',
+                                  name=params.get('tool') if params.get('tool') in ('frozen_capture','frozen_validate') else 'unrecognized',
                                   status='accepted' if success else 'denied')
             self.wire._send({'jsonrpc':'2.0','id':message['id'],'result':{
                 'success':success,'contentItems':[{'type':'inputText','text':
@@ -467,7 +484,7 @@ def serve_cycle(binary, home, cwd, stats, *, stock_catalog=None, hook_trust=None
             params={'ephemeral':True,'sandbox':'read-only','approvalPolicy':'never',
                     'environments':[],'cwd':str(cwd)}
             if role=='generator':
-                params['dynamicTools']=[{'type': 'function', **frozen_capture_tool()}]
+                params['dynamicTools']=[{'type':'function',**tool} for tool in (frozen_capture_tool(),frozen_validate_tool())]
             started=wire.call('thread/start',params)
             thread=started['thread']['id']
             sandbox=started.get('sandbox',{})
