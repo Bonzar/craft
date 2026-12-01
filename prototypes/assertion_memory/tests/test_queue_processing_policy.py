@@ -1,7 +1,7 @@
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 
 from prototypes.assertion_memory.capture_batch import authorized_machine_batch, capture, needs_wake
 from prototypes.assertion_memory.mcp_server import ServiceConfig, _processing_selector
@@ -204,7 +204,7 @@ class OwnerPolicyTransport(TestCase):
         asyncio.run(verify('prod',8903))
 
 
-class QueueParallelismProofTest(unittest.IsolatedAsyncioTestCase):
+class QueueParallelismProofTest(IsolatedAsyncioTestCase):
     async def test_parallelism_is_registered_and_proofs_remain_route_and_lane_bound(self):
         from hashlib import sha256
         import hmac
