@@ -1,9 +1,11 @@
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager
+import sqlite3
 from pathlib import Path
 import threading
 from tempfile import TemporaryDirectory
 import unittest
+from prototypes.assertion_memory.processing_pool import ProcessingPool
 from prototypes.assertion_memory.query_jobs import QueryJobs
 from prototypes.assertion_memory.queue_parallelism import INITIAL, set_limits
 
@@ -52,3 +54,31 @@ class LiveLimitTest(unittest.IsolatedAsyncioTestCase):
                     for event in releases.values():
                         event.set()
                 await wait_for(lambda x: list(x.values()).count('completed') == 5)
+
+
+class BackgroundLimitTest(unittest.TestCase):
+    def test_temporary_busy_limit_read_retries_before_claim(self):
+        class Worker:
+            model = None
+
+            def run_once(self):
+                return True
+
+        @contextmanager
+        def factory(lane, observer):
+            yield Worker()
+
+        reads = []
+
+        def lane_limit(lane):
+            reads.append(lane)
+            if len(reads) == 1:
+                error = sqlite3.OperationalError('database is locked')
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise error
+            return 1
+
+        result = ProcessingPool(factory, limit=1, poll_seconds=.01,
+                                lane_limits=lane_limit).run()
+        self.assertEqual(result['completed'], 1)
+        self.assertGreaterEqual(len(reads), 2)
