@@ -782,8 +782,15 @@ def _register_source_tools(mcp,service):
 
 
 def _query_with_connection(config, query, scope, valid_as_of=None, recorded_as_of=None, request_session_id=None, *,
-                           capture_bound=False, capture_query_cycle=None, source_event_id=None):
+                           capture_bound=False, capture_query_cycle=None, source_event_id=None,
+                           source_thought=None):
     """A slow model call never borrows the stdio event loop's SQLite connection."""
+    if source_thought is not None and (
+            not capture_bound or source_event_id is None
+            or not isinstance(source_thought, (list, tuple)) or len(source_thought) != 2
+            or not isinstance(source_thought[0], str) or not source_thought[0]
+            or type(source_thought[1]) is not int or source_thought[1] < 1):
+        raise ValueError('Question origin requires a capture source and a positive thought version')
     from . import query_timing as timing
     from contextlib import ExitStack
     with ExitStack() as stack:
@@ -796,6 +803,8 @@ def _query_with_connection(config, query, scope, valid_as_of=None, recorded_as_o
             service.capture_query_cycle = capture_query_cycle
         if capture_bound:
             arguments = {'source_event_id': source_event_id} if source_event_id is not None else {}
+            if source_thought is not None:
+                arguments['source_thought'] = tuple(source_thought)
             return service.query(query, scope, valid_as_of, recorded_as_of, request_session_id=request_session_id,
                                  capture_bound=True, **arguments)
         return service.query(query, scope, valid_as_of, recorded_as_of,request_session_id=request_session_id)

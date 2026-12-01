@@ -135,3 +135,41 @@ class CaptureFollowupContractTest(TestCase):
             repaired = cycle.repair(envelope.digest, objections)
         self.assertEqual(repaired[0]['thoughts'][0]['text'], source)
         self.assertEqual(calls, ['construct', 'verify', 'repair'])
+
+    def test_verifier_retries_only_bad_contract_with_same_frozen_input(self):
+        from contextlib import nullcontext
+        from prototypes.assertion_memory.frozen_application_cycle import FrozenApplicationCycle
+        from prototypes.assertion_memory.frozen_source_envelope import FrozenSourceEnvelope
+        from prototypes.assertion_memory.model import ModelError
+
+        envelope = FrozenSourceEnvelope.bind('example', [('slot', [])])
+        for corrected in ({'accepted': [0], 'objections': []}, {'accepted': [], 'objections': []}):
+            with self.subTest(corrected=corrected):
+                seen = []
+                case = self
+
+                class Generator:
+                    def turn(self, request, **kwargs):
+                        case.assertEqual(request['operation'], 'construct')
+                        return {}
+
+                class Reviewer:
+                    def turn(self, request, *, tools, dispatch):
+                        case.assertEqual(tools, ())
+                        seen.append(request)
+                        return {'accepted': [], 'objections': []} if len(seen) == 1 else corrected
+
+                reviewer = Reviewer()
+                with FrozenApplicationCycle(lambda: nullcontext(Generator()),
+                                            lambda: nullcontext(reviewer)) as cycle:
+                    cycle.construct(envelope)
+                    offered = ((0, {'text': 'A submitted thought.'}),)
+                    if corrected['accepted']:
+                        self.assertEqual(cycle.verify(envelope, offered), [])
+                    else:
+                        with self.assertRaisesRegex(ModelError, 'each offered slot exactly once'):
+                            cycle.verify(envelope, offered)
+                self.assertEqual(len(seen), 2)
+                self.assertEqual(seen[0]['snapshot_sha256'], seen[1]['snapshot_sha256'])
+                self.assertIs(seen[0]['offered'], seen[1]['offered'])
+                self.assertEqual(seen[1]['contract_correction']['expected_slots'], [0])

@@ -21,7 +21,7 @@ STAGES = frozenset(('submission', 'ready_probe', 'queue_wait', 'job_total', 'res
     'gap_search', 'answer_neighborhood', 'model_contract_validation', 'query_outcome',
     'vm_http_submission', 'query_response_wait', 'answer_persist', 'answer_check_write',
     'model_step_replay', 'ready_result_persist', 'sufficiency', 'relation_neighborhood', 'relation_frontier',
-    'capture_verify_json', 'capture_verify_contract', 'capture_bind_verdict', 'capture_bind_drafts', 'capture_repair',
+    'capture_verify_json', 'capture_verify_contract', 'capture_verify_contract_retry', 'capture_bind_verdict', 'capture_bind_drafts', 'capture_repair',
     'capture_formulator_provider', 'capture_formulator_contract', 'capture_formulator_validate', 'capture_enqueue', 'capture_publication'))
 # Journal-only measurements gain one OTLP record here. Ordinary timing.span
 # already exports independently; do not add its stages to this set.

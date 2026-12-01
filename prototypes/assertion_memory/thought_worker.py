@@ -11,7 +11,7 @@ from time import sleep
 from uuid import uuid4
 
 from .processing_control import paused as processing_paused
-from .model import format_prompt
+from .model import check_processing_cancelled, format_prompt
 from .diagnostic_privacy import diagnostic_scope, restricted, ProtectedContextError
 from .queue import _Claim, _event, LeaseLost
 from .thought_store import ThoughtConflict, publication_guard, same_meaning_version
@@ -333,9 +333,14 @@ class ThoughtWorker:
         finally:
             lease.close()
 
+    def _prepare_source_assertions(self, event, drafts):
+        # A provider-free fixture retains the existing source path.
+        return None
+
     def _process_source_claim(self, claim, event, context, replay, *, resumed):
         from .thought_engine import SourceDraftRepairPending
         carried, prepared, changed, pending = [], [], [], None
+        assertions = None
         try:
             if resumed:
                 context, carried, feedback = self._load_source_draft_checkpoint(claim)
@@ -347,7 +352,9 @@ class ThoughtWorker:
                 if not changed:
                     with self._source_extractor(event, claim) as extractor:
                         drafts = extractor.extract(event, context)
-                    if self.claim_bound_source_extractor_factory is not None:
+                    assertions = self._prepare_source_assertions(event, drafts)
+                    # The shared path commits with the source receipt below.
+                    if assertions is None and self.claim_bound_source_extractor_factory is not None:
                         preflight=getattr(extractor,'publication_preflight',None)
                         if preflight is not None:preflight()
                         check=getattr(extractor,'publication_check',None)
@@ -356,24 +363,59 @@ class ThoughtWorker:
                             if check is not None:check(db)
                         with publication_guard(final_check):
                             changed=self.engine._publish(drafts,origin=origin,rebuild=False)
-                    else:
+                    elif assertions is None:
                         changed=self.engine._publish(drafts,origin=origin)
         except SourceDraftRepairPending as failure:
             if restricted():
                 raise ProtectedContextError() from None
             pending = failure
             prepared = failure.accepted
+        if assertions is None and prepared:
+            seen = {(row.text, row.question) for row in carried}
+            distinct = []
+            for draft, bases in prepared:
+                key = (draft['text'], draft['question'])
+                if key not in seen:
+                    seen.add(key)
+                    distinct.append((draft, bases))
+            assertions = self._prepare_source_assertions(event, distinct)
         with self.queue.store.transaction(write=True) as c:
             self.queue._assert_owned(c, claim)
             if any(self.engine.thoughts.get(row.id) != row for row in carried):
                 raise RuntimeError('An accepted source thought changed during its residual review')
-            extra = self.engine.publish_source_drafts(event, prepared, covered=carried) if prepared else []
-            changed.extend(extra)
-            ids = [row.id for row in [*carried, *changed]]
-            self.enqueue_changed(changed)
+            if assertions is None:
+                extra = self.engine.publish_source_drafts(event, prepared, covered=carried) if prepared else []
+                changed.extend(extra)
+                work = changed
+            else:
+                extra, work, affected = [], [], []
+
+                def on_publish(previous, published):
+                    if previous is None:
+                        if (published.origin.get('kind') == 'source_interpretation'
+                                and published.origin.get('event_id') == event.id):
+                            work.append(published)
+                    elif previous.id == published.id and not same_meaning_version(previous, published):
+                        affected.append(published)
+
+                def guard(db):
+                    check_processing_cancelled()
+                    self.queue._assert_owned(db, claim)
+
+                # Record actual inserts/new versions only. A reuse adds provenance
+                # without opening a new divider pass or dependency cascade.
+                with publication_guard(guard, on_publish=on_publish):
+                    for plan in assertions:
+                        guard(c)
+                        changed.append(plan.commit())
+                if affected:
+                    self.enqueue_dependents(affected)
+            accepted = {row.id: row for row in [*carried, *changed]}
+            ids = list(accepted)
+            self.enqueue_changed(work)
             if pending is not None:
                 progress = {'context_ids': [row.id for row in context], 'feedback': pending.feedback,
-                            'accepted': [self.engine._basis(row) for row in [*carried, *changed]]}
+                            'accepted': [self.engine._basis(row) for row in accepted.values()]}
                 from .frozen_retry import preserve_frozen_partial
                 progress = preserve_frozen_partial(c, claim.job.id, progress)
                 c.execute('INSERT INTO memory_source_draft_checkpoints(job_id,progress) VALUES (?,?) '
@@ -463,6 +505,9 @@ class ThoughtWorker:
                     selected[identity] = thought
         return needs_refresh or bool(selected), list(selected.values())
 
+    def _refresh_derived(self, current, additional):
+        return refresh_thought(self.engine, current, additional=additional)
+
     def _generalize(self, current, task):
         def on_affected(parents):
             with self.queue.store.transaction(write=True) as connection:
@@ -502,7 +547,7 @@ class ThoughtWorker:
                 processed_version = current.version
                 if is_refresh:
                     needed, additional = self._refresh_inputs(task, current)
-                    result = refresh_thought(self.engine, current, additional=additional) if needed else current
+                    result = self._refresh_derived(current, additional) if needed else current
                     if result.id == current.id:
                         processed_version = result.version
                 else:
