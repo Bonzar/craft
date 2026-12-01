@@ -37,5 +37,43 @@ class GroundCandidateTests(unittest.TestCase):
         self.assertNotIn(parent.id, research.opened)
 
 
+class IdentityCandidateTests(unittest.TestCase):
+    def setUp(self):
+        def card(key, grounds, version=1, verification="accepted"):
+            return SimpleNamespace(id=key, version=version, text=key,
+                       origin={'kind':'source_interpretation','event_id':'initial'},
+                       bases=grounds, metadata={'verification':verification})
+        self.parent = card("parent", ({"event_id":"trigger"},))
+        self.refined = card("refined", ({"thought_id":"refined","version":1},{"event_id":"trigger"}),2)
+        outside = card("other", ({"event_id":"outside"},))
+        cards = {x.id:x for x in (self.parent, self.refined, outside)}
+        get = lambda key, version=None: cards.get(key)
+        self.engine = SimpleNamespace(thoughts=SimpleNamespace(list_thoughts=lambda: list(cards.values()),
+                      permits_capture_event=lambda x:x=="trigger", get=get,
+                      thoughts=SimpleNamespace(get=get)), _is_parallel_alternative=lambda _:False,
+                      _fresh=lambda _:True, question_texts=lambda _:(),
+                      _content=lambda x:{"text":x.text},
+                      _basis=lambda x:{"thought_id":x.id,"version":x.version})
+        self.r = QuestionResearch(self.engine, "What is Rivener?")
+        self.r.initial_context = [{}]
+        self.r.event_ids.add("trigger")
+
+    def test_parent_with_no_question_is_comparison_candidate_not_other_support(self):
+        self.r.seed_support_candidates("trigger", ("parent",1))
+        self.r.seed_candidates("trigger", ("parent",1))
+        self.assertEqual([x['thought_id'] for x in self.r.reuse_candidates], ["parent"])
+        self.assertEqual(self.r.reuse_candidates[0]["questions"], ())
+        self.assertNotIn("parent", self.r.support_candidate_ids)
+
+    def test_current_refined_head_supported_by_admitted_new_utterance(self):
+        self.r.seed_support_candidates("trigger", ("parent",1))
+        self.assertEqual([x['thought_id'] for x in self.r.support_candidates], ["refined"])
+        self.assertIn(("refined",2), self.r.bound_heads)
+
+    def test_historical_parent_is_not_reused_as_active_card(self):
+        self.r.seed_candidates("trigger", ("refined",1))
+        self.assertEqual(self.r.reuse_candidates, [])
+
+
 if __name__ == '__main__':
     unittest.main()
