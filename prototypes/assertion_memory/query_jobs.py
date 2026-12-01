@@ -101,10 +101,12 @@ def formulate_capture_questions(model, prompt):
 
 class QueryJobs:
     def __init__(self, db, run, ready, *, wait_seconds=5.0, capture_session_id=None,
-                 capture_question=None, capture_multiple=False, workers=1):
-        if type(workers) is not int or not 1 <= workers <= 4:
-            raise ValueError('question workers must be between 1 and 4')
+                 capture_question=None, capture_multiple=False, workers=1, live_limits=False):
+        from .queue_parallelism import MAXIMUMS
+        if type(workers) is not int or not 1 <= workers <= MAXIMUMS['questions']:
+            raise ValueError('question workers outside admitted range')
         self.workers = workers
+        self.live_limits = live_limits
         self.db, self.run, self.ready = db, run, ready
         self.capture_session_id = capture_session_id
         self.capture_question = capture_question
@@ -262,6 +264,13 @@ class QueryJobs:
     def _claim(self):
         with closing(self._connect()) as c:
             c.execute('BEGIN IMMEDIATE')
+            if self.live_limits:
+                from .queue_parallelism import read_limits
+                limit = min(self.workers, read_limits(c)['questions'])
+                running = c.execute("SELECT count(*) FROM memory_interactive_queries WHERE state='running'").fetchone()[0]
+                if running >= limit:
+                    c.commit()
+                    return None
             row = c.execute(
                 "SELECT id,arguments,created FROM memory_interactive_queries "
                 "WHERE state='queued' AND retry_after<=? ORDER BY created,id LIMIT 1", (time.time(),)).fetchone()
