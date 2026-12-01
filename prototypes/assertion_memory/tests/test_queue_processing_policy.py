@@ -1,7 +1,7 @@
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 
 from prototypes.assertion_memory.capture_batch import authorized_machine_batch, capture, needs_wake
 from prototypes.assertion_memory.mcp_server import ServiceConfig, _processing_selector
@@ -202,3 +202,34 @@ class OwnerPolicyTransport(TestCase):
 
         asyncio.run(verify('test',8893))
         asyncio.run(verify('prod',8903))
+
+
+class QueueParallelismProofTest(IsolatedAsyncioTestCase):
+    async def test_parallelism_is_registered_and_proofs_remain_route_and_lane_bound(self):
+        from hashlib import sha256
+        import hmac
+        from prototypes.assertion_memory.queue_parallelism import PATH as PARALLELISM
+        from prototypes.assertion_memory.queue_pause_proof import (
+            ENVELOPE, PATH as PAUSE, ProofRejected, ProvenOwner, canonical, make_owner_verifier,
+        )
+
+        key, owner, now, revision = b'x'*32, 'a'*64, 1700000000, 'b'*32
+        body = b'{"limits":{"questions":1,"utterances":1,"links":1}}'
+        for lane in ('test','prod'):
+            verify = make_owner_verifier(key, owner, lane=lane, path=PARALLELISM, clock=lambda:now)
+            def scope(proof, request_path=PARALLELISM):
+                signature = hmac.new(key, canonical(body, proof), sha256).hexdigest()
+                values = (owner, str(now), str(now+15), proof.nonce, signature)
+                return {'method':'PUT','path':request_path,
+                        'headers':[(k,v.encode()) for k,v in zip(ENVELOPE,values)]}
+
+            good = ProvenOwner(owner, revision, now, now+15, '1'*32, lane, PARALLELISM)
+            self.assertEqual(await verify(scope(good), body, revision), good)
+            wrong_route = ProvenOwner(owner, revision, now, now+15, '1'*32, lane, PAUSE)
+            wrong_lane = ProvenOwner(owner, revision, now, now+15, '1'*32,
+                                     'prod' if lane=='test' else 'test', PARALLELISM)
+            for rejected in (scope(good, PAUSE), scope(wrong_route), scope(wrong_lane)):
+                with self.assertRaises(ProofRejected):
+                    await verify(rejected, body, revision)
+        with self.assertRaises(ValueError):
+            make_owner_verifier(key, owner, path='/api/v1/unregistered')
