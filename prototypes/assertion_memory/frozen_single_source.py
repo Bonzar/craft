@@ -45,7 +45,9 @@ class FrozenSingleSource:
             initial = parse(body)
         except ModelError:
             self.engine._emit('frozen_construct_rejected', reason='draft_contract')
-            raise
+            if not hasattr(cycle, 'repair_structure'):
+                raise
+            initial = parse(cycle.repair_structure(envelope, body, 'invalid draft envelope or support references'))
         if question is not None and len(initial) != 1:
             self.engine._emit('frozen_construct_rejected', reason='draft_cardinality')
             raise ModelError('Frozen question requires exactly one draft')
@@ -81,11 +83,19 @@ class FrozenSingleSource:
                 if type(supplied) is not dict or set(supplied)!=set(rejected):
                     raise ModelError('frozen repair must revise exactly the rejected slots')
                 current={}
-                for slot, body in supplied.items():
-                    repaired=parse(body)
-                    if len(repaired)!=1:
+                def parse_slot(body):
+                    repaired = parse(body)
+                    if len(repaired) != 1:
                         raise ModelError('frozen repair must return one draft per slot')
-                    current[slot]=repaired[0]
+                    return repaired[0]
+                for slot, body in supplied.items():
+                    try:
+                        current[slot] = parse_slot(body)
+                    except ModelError:
+                        if not hasattr(cycle, 'repair_structure'):
+                            raise
+                        current[slot] = parse_slot(cycle.repair_structure(
+                            envelope, body, 'invalid single-slot repair envelope or support references', slot=slot))
         return []
 
     def resume(self,event,context,accepted,feedback):

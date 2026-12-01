@@ -229,7 +229,8 @@ def _eligible_processing_work(config, *, include_batches=True, batches_only=Fals
             ).fetchone() is not None
         if selector is None and not batches_only:
             return True
-        return processing_deadline(connection,selector,now=now,with_model=True,include_batches=include_batches) is not None
+        return processing_deadline(connection,selector,now=now,with_model=True,include_batches=include_batches,
+                                   include_pairs=bool(config.capture_app_server_roles)) is not None
     finally:
         connection.close()
 

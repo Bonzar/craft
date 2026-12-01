@@ -38,20 +38,22 @@ def enqueue_semantic_dependents(engine_or_store, previous, current, *, work_queu
             raise ThoughtConflict('changed dependency no longer matches its published versions')
 
         cursor, changed, page_size = '', [], 100
-        pins_changed = {previous.version: True, current.version: False}
+        pins_changed = {(current.id,previous.version):True,(current.id,current.version):False}
+        canonical_id = getattr(store,'resolve_alias',lambda identity: identity)
         while True:
             page = store.direct_dependents(current.id, limit=page_size, after_id=cursor)
             for dependent in page:
                 if dependent.id == current.id or not can_refresh(engine, dependent):
                     continue
                 for basis in dependent.bases:
-                    if basis.get('thought_id') != current.id:
+                    if 'thought_id' not in basis or canonical_id(basis['thought_id'])!=current.id:
                         continue
-                    version = basis['version']
-                    if version not in pins_changed:
-                        pinned = store.get(current.id, version)
-                        pins_changed[version] = pinned is not None and not same_meaning_version(pinned, current)
-                    if not pins_changed[version]:
+                    pin = basis['thought_id'],basis['version']
+                    if pin not in pins_changed:
+                        pinned = store.get(*pin)
+                        pins_changed[pin] = pinned is not None and (
+                            pin[0]!=current.id or not same_meaning_version(pinned,current))
+                    if not pins_changed[pin]:
                         continue
                     if work_queue is None:
                         work_queue = ThoughtWorkQueue(CaptureQueue(store.store))

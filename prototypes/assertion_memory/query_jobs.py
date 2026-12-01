@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from . import genai_traces, query_timing as timing
 
+VERSION_CONFLICT_LIMIT = 5
 CAPTURE_REQUEST_PREFIX = 'capture-'
 PUBLISHED_THOUGHT_PREFIX = CAPTURE_REQUEST_PREFIX + 'thought-'
 ID = re.compile(r'[a-zA-Z0-9_-]{1,100}\Z')
@@ -119,6 +120,11 @@ class QueryJobs:
                 id TEXT PRIMARY KEY, request_key TEXT UNIQUE, arguments TEXT NOT NULL,
                 state TEXT NOT NULL CHECK(state IN ('queued','running','completed','failed')),
                 result TEXT, created REAL NOT NULL)""")
+            columns = {r[1] for r in c.execute("PRAGMA table_info(memory_interactive_queries)")}
+            if 'version_conflicts' not in columns:
+                c.execute("ALTER TABLE memory_interactive_queries ADD COLUMN version_conflicts INTEGER NOT NULL DEFAULT 0")
+            if 'retry_after' not in columns:
+                c.execute("ALTER TABLE memory_interactive_queries ADD COLUMN retry_after REAL NOT NULL DEFAULT 0")
             c.execute("""CREATE INDEX IF NOT EXISTS memory_interactive_queries_waiting
                          ON memory_interactive_queries(state,created)""")
             c.execute("""CREATE INDEX IF NOT EXISTS memory_interactive_queries_active_request
@@ -184,7 +190,9 @@ class QueryJobs:
     def _execute(self, key, arguments, *, queue_wait_ms):
         otel = timing.begin_otel('job_total', queue_wait_ms=queue_wait_ms)
         started = time.monotonic()
+        from .thought_store import ThoughtConflict
         state = 'failed'
+        conflict = False
         timing.emit('job_total', 'start')
         timing.emit('queue_wait', 'ok', queue_wait_ms)
         try:
@@ -194,6 +202,10 @@ class QueryJobs:
                     raise ValueError('unexpected query response')
                 serialized = self._wire(result)
                 state = 'completed'
+            except ThoughtConflict:
+                conflict = True
+                serialized = self._wire({'answer_accepted': False, 'answer_error': {
+                    'code': 'version_conflict', 'message': 'Sources kept changing during question processing.'}})
             except Exception:
                 serialized = self._wire({'answer_accepted': False, 'answer_error': {
                     'code': 'query_failed', 'message': 'The interactive query could not finish.'}})
@@ -204,8 +216,20 @@ class QueryJobs:
             while True:
                 try:
                     with closing(self._connect()) as c:
-                        c.execute("UPDATE memory_interactive_queries SET state=?,result=? WHERE id=? AND state='running'",
-                                  (state, serialized, key))
+                        if conflict:
+                            row = c.execute("""UPDATE memory_interactive_queries
+                                SET version_conflicts=version_conflicts+1,
+                                    state=CASE WHEN version_conflicts+1 < ? THEN 'queued' ELSE 'failed' END,
+                                    result=CASE WHEN version_conflicts+1 < ? THEN NULL ELSE ? END,
+                                    retry_after=?
+                                WHERE id=? AND state='running' RETURNING state""", (
+                                    VERSION_CONFLICT_LIMIT, VERSION_CONFLICT_LIMIT, serialized,
+                                    time.time()+0.25, key)).fetchone()
+                            if row is not None:
+                                state = row[0]
+                        else:
+                            c.execute("UPDATE memory_interactive_queries SET state=?,result=? WHERE id=? AND state='running'",
+                                      (state, serialized, key))
                     timing.emit('result_persist', 'ok', timing.elapsed(persisted), signal_count=write_retries)
                     break
                 except sqlite3.OperationalError:
@@ -228,7 +252,7 @@ class QueryJobs:
             c.execute('BEGIN IMMEDIATE')
             row = c.execute(
                 "SELECT id,arguments,created FROM memory_interactive_queries "
-                "WHERE state='queued' ORDER BY created,id LIMIT 1").fetchone()
+                "WHERE state='queued' AND retry_after<=? ORDER BY created,id LIMIT 1", (time.time(),)).fetchone()
             if row:
                 c.execute("UPDATE memory_interactive_queries SET state='running' WHERE id=?", (row[0],))
             c.commit()
@@ -251,10 +275,10 @@ class QueryJobs:
                 return None
             key = proposed_id or uuid4().hex
             if ready is None:
-                c.execute("INSERT INTO memory_interactive_queries VALUES(?,?,?,'queued',NULL,?)",
+                c.execute("INSERT INTO memory_interactive_queries(id,request_key,arguments,state,result,created) VALUES(?,?,?,'queued',NULL,?)",
                           (key, request_key, arguments, time.time()))
             else:
-                c.execute("INSERT INTO memory_interactive_queries VALUES(?,?,?,'completed',?,?)",
+                c.execute("INSERT INTO memory_interactive_queries(id,request_key,arguments,state,result,created) VALUES(?,?,?,'completed',?,?)",
                           (key, request_key, arguments, self._wire(ready), time.time()))
             c.commit()
             return key
@@ -294,7 +318,7 @@ class QueryJobs:
                 before_insert(db)
             ids = [uuid4().hex for _ in arguments]
             db.executemany(
-                "INSERT INTO memory_interactive_queries VALUES(?,?,?,'queued',NULL,?)",
+                "INSERT INTO memory_interactive_queries(id,request_key,arguments,state,result,created) VALUES(?,?,?,'queued',NULL,?)",
                 [(job, f'{key}-{index}', self._wire(args), time.time())
                  for index, (job, args) in enumerate(zip(ids, arguments))])
             db.commit()

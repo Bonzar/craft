@@ -60,6 +60,7 @@ jobs:
             prototypes.assertion_memory.tests.test_unified_source_wiring \
             prototypes.assertion_memory.tests.test_followup_origin_queue \
             prototypes.assertion_memory.tests.test_processing_dependencies \
+            prototypes.assertion_memory.processing_duplicates_test \
             prototypes.assertion_memory.tests.test_processing_provenance \
             prototypes.assertion_memory.tests.test_processing_provenance_graph \
             prototypes.assertion_memory.capture_followup_contract_test \

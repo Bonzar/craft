@@ -54,7 +54,7 @@ class QueueStatusTest(unittest.TestCase):
 
     def interactive(self, ident, state, created):
         with self.store.transaction(write=True) as db:
-            db.execute('INSERT INTO memory_interactive_queries VALUES (?,?,?, ?,NULL,?)',
+            db.execute('INSERT INTO memory_interactive_queries(id,request_key,arguments,state,result,created) VALUES (?,?,?, ?,NULL,?)',
                        (ident, 'PRIVATE KEY ' + ident, 'PRIVATE ARGUMENT', state, created))
 
     def status(self, **options):

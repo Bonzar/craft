@@ -13,6 +13,12 @@ class RefreshResearch(QuestionResearch):
         super().__init__(engine, previous.question or engine.question_texts(previous)[0])
         self.refresh = {'text': previous.text, 'questions': engine.question_texts(previous)}
         self.initial_context = self.offer(packet)
+        for _, basis in packet:
+            if 'thought_id' in basis:
+                thought = self.selection.get(basis['thought_id'], basis['version'])
+                if thought is not None:
+                    self.opened[thought.id] = thought
+        self.opened[previous.id] = previous
         self.event_ids.update(b['event_id'] for _, b in packet if 'event_id' in b)
         self.thought_ids.update(b['thought_id'] for _, b in packet if 'thought_id' in b)
 
@@ -60,6 +66,8 @@ def refresh_in_common_processing(engine, previous, cycle_factory, *, additional=
             research.seal()
         if not isinstance(body, dict):
             raise ModelError('invalid refresh decision')
+        body = dict(body)
+        research.submit_duplicate_candidates(body.pop('duplicate_candidates', ()))
         if not body.get('thoughts'):
             body = cycle.complete_from_frozen(envelope, research.question)
         if body == {'thoughts': [], 'needs_detail': None}:

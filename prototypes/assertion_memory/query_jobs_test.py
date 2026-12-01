@@ -84,12 +84,38 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
             self.assertEqual(calls,['Долгий вопрос?'])
             finish.set()
 
+    async def test_version_conflict_reuses_job_id_and_preserves_receipt(self):
+        from .thought_store import ThoughtConflict
+        invocations = []
+        def run(query):
+            invocations.append(query)
+            if len(invocations) == 1:
+                raise ThoughtConflict('fixture moved')
+            return {'answer_accepted': True, 'answer': 'Updated'}
+        jobs = QueryJobs(self.db, run, lambda **_: None, wait_seconds=0.05)
+        async with jobs.lifespan():
+            first = await jobs(query='Question?', query_request_id='same-id')
+            key = first['query_job_id']
+            for _ in range(35):
+                result = await jobs(query_job_id=key)
+                if result['query_state'] == 'completed':
+                    break
+                await asyncio.sleep(.04)
+            self.assertEqual(result['query_job_id'], key)
+            self.assertEqual(result['answer'], 'Updated')
+            self.assertEqual(invocations, ['Question?'] * 2)
+            self.assertEqual(await jobs(query='Question?', query_request_id='same-id'), result)
+            with sqlite3.connect(self.db) as c:
+                self.assertEqual(c.execute(
+                    "SELECT id,version_conflicts,state FROM memory_interactive_queries").fetchall(),
+                    [(key,1,'completed')])
+
     async def test_worker_restart_reports_interrupted_without_silent_reexecution(self):
         jobs = QueryJobs(self.db,lambda **_: self.fail('must not repeat interrupted model work'),
                          lambda **_: None)
         jobs._init()
         with sqlite3.connect(self.db) as c:
-            c.execute("INSERT INTO memory_interactive_queries VALUES('old',NULL,'{}','running',NULL,0)")
+            c.execute("INSERT INTO memory_interactive_queries(id,request_key,arguments,state,result,created) VALUES('old',NULL,'{}','running',NULL,0)")
         async with jobs.lifespan():
             result = await jobs(query_job_id='old')
             self.assertEqual(result['query_state'],'failed')
@@ -252,7 +278,7 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
                     operation = request['operation']
                     operations.append((self.ident, operation))
                     if operation == 'research':
-                        test.assertEqual([tool['name'] for tool in tools], ['frozen_capture'])
+                        test.assertEqual({tool['name'] for tool in tools}, {'frozen_capture','frozen_validate'})
                         def request_read(**args):
                             return dispatch({**dispatch_read, 'params': {
                                 'name': 'frozen_capture', 'arguments': args}})
@@ -264,6 +290,7 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
                         test.assertIn(prior.id, [row['id'] for row in result['thoughts']])
                         test.assertIn('links', read(action='links', id=prior.id))
                         prior_data = read(action='thought', id=prior.id)
+                        saved['late_read'] = lambda: request_read(action='thought', id=prior.id)
                         if reuse:
                             return {'reuse_id': prior.id}
                         options = [f['option'] for row in prior_data['support']
@@ -283,9 +310,13 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
                         return {'thoughts': [{'text': 'It arrives on Friday.', 'question': None,
                                               'support_fragments': options}], 'needs_detail': None,
                                 **({'target_id': prior.id} if target_verdict else {})}
-                    test.assertEqual(tools, ())
+                    test.assertEqual([item['name'] for item in tools], ['frozen_validate'] if operation=='repair' else [])
                     test.assertIn('error', saved['late_read']())
                     if operation == 'repair':
+                        check=dispatch({**dispatch_read,'params':{'name':'frozen_validate',
+                            'arguments':{'proposal':{'thoughts':[],'target_id':'unknown'}}}})
+                        test.assertFalse(json.loads(check['result']['content'][0]['text'])['valid'])
+
                         return {'0': {'thoughts': [{'text': answer, 'question': None,
                                                    'support_fragments': saved['options']}],
                                       'needs_detail': None}}
@@ -293,6 +324,10 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
                     if operation == 'verify_target':
                         test.assertEqual((request['target']['id'], request['target']['version']),
                                          (prior.id, prior.version))
+                        if reuse:
+                            test.assertEqual(request['target']['question'], request['question'])
+                            test.assertTrue(request['code_validation']['exact_question'])
+                            return {'verdict':'same'}
                         test.assertNotEqual(request['target']['question'], request['question'])
                         return {'verdict': target_verdict}
                     draft = request['offered'][0][1]
@@ -306,11 +341,12 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
                 generator_starts.append('generator')
                 yield Session('generator')
 
-            reviewers = iter(('review-before', 'review-after', 'target-review'))
+            reviewer_starts = []
 
             @contextmanager
             def reviewer():
-                yield Session(next(reviewers))
+                reviewer_starts.append('reviewer')
+                yield Session('reviewer')
 
             def cycle_factory(context_id):
                 test.assertRegex(context_id, r'^[0-9a-f]{32}$')
@@ -398,11 +434,12 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
         self.assertEqual(await jobs(query_job_id=job_id), completed)
         if frozen:
             self.assertEqual(generator_starts, ['generator'])
+            self.assertEqual(reviewer_starts, ['reviewer'])
             expected = [('extractor', 'formulate'), ('generator', 'research')]
             if not reuse:
-                expected += [('review-before', 'verify'), ('generator', 'repair'), ('review-after', 'verify')]
-            if target_verdict:
-                expected.append(('target-review', 'verify_target'))
+                expected += [('reviewer', 'verify'), ('generator', 'repair'), ('reviewer', 'verify')]
+            if target_verdict or reuse:
+                expected.append(('reviewer', 'verify_target'))
             self.assertEqual(operations, expected)
         else:
             self.assertEqual(stages, ['Construct thought', 'Verify thought'])
