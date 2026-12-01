@@ -1,8 +1,10 @@
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 from prototypes.assertion_memory.capture_question_research import QuestionResearch
 from prototypes.assertion_memory.model import ModelError
+from prototypes.assertion_memory.frozen_application_cycle import FrozenApplicationCycle
 
 
 class GroundCandidateTests(unittest.TestCase):
@@ -85,6 +87,60 @@ class IdentityCandidateTests(unittest.TestCase):
         self.assertEqual(material['version'], 1)
         with self.assertRaisesRegex(ModelError, 'historical question origin'):
             self.r.existing_answer('parent')
+
+
+    def test_reuse_candidates_follow_exact_thought_bases_to_same_dialogue(self):
+        answer = SimpleNamespace(id='answer', version=1, text='Rivener operates a warehouse.',
+            origin={'kind':'inference'}, bases=({'thought_id':'parent','version':1},),
+            metadata={'verification':'accepted'})
+        foreign = SimpleNamespace(id='foreign', version=1, text='Rivener is unrelated.',
+            origin={'kind':'inference'}, bases=({'thought_id':'other','version':1},),
+            metadata={'verification':'accepted'})
+        selection = self.engine.thoughts
+        old_get = selection.get
+        cards = {'answer':answer,'foreign':foreign}
+        def get(key, version=None):
+            row = cards.get(key) or old_get(key)
+            return row if row is not None and version in (None,row.version) else None
+        selection.get = get
+        selection.thoughts.get = get
+        selection.list_thoughts = lambda: [self.parent, answer, foreign]
+        selection.search_text = lambda *_, eligible_ids, **kw: [cards[k] for k in eligible_ids]
+        self.engine.question_texts = lambda row: ('What is Rivener?',) if row.id in cards else ()
+        self.r.seed_candidates('trigger', ('parent',1))
+        self.assertEqual([r['thought_id'] for r in self.r.reuse_candidates], ['parent','answer'])
+        self.assertEqual(self.r.raw_anchors(answer.bases), {'trigger'})
+        self.assertEqual(self.r.raw_anchors(foreign.bases), set())
+        self.assertEqual(self.r.raw_anchors([{'thought_id':'parent','version':9}]), set())
+
+
+
+class FollowupDependencyCoverageTests(unittest.TestCase):
+    def test_both_agents_distinguish_event_identity_from_timing(self):
+        thought = 'Reserve A4 paper until the delivery.'
+        calls = []
+
+        class Agent:
+            def turn(self, request, **_):
+                calls.append(request['operation'])
+                self_test.assertIn('ask separately when that specific event is expected',
+                                   request['instruction'])
+                self_test.assertEqual(request['thoughts'], [{'slot': 0, 'text': thought}])
+                if request['operation'] == 'followup_draft':
+                    return {'groups': [{'slot': 0, 'questions': [
+                        {'question': 'What ends the reserve?', 'basis': 'until the delivery'},
+                    ]}]}
+                self_test.assertIn('add a missing question', request['instruction'])
+                return {'edits': [{'slot': 0, 'index': None, 'action': 'add',
+                                   'question': 'When is the A4 paper delivery expected?',
+                                   'basis': 'until the delivery', 'reason': 'missing_meaning'}]}
+
+        self_test = self
+        with FrozenApplicationCycle(lambda: nullcontext(Agent()), lambda: nullcontext(Agent())) as cycle:
+            group, = cycle.followup_questions([thought])
+        self.assertEqual(calls, ['followup_draft', 'followup_verify'])
+        self.assertEqual([x['question'] for x in group['questions']],
+                         ['What ends the reserve?', 'When is the A4 paper delivery expected?'])
 
 
 if __name__ == '__main__':

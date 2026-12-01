@@ -95,6 +95,26 @@ class QuestionResearch:
             if material is not None:
                 self.support_candidates.append(material)
 
+    def raw_anchors(self, bases):
+        """Resolve raw provenance of exact admitted thought pins without widening scope."""
+        pending = list(bases)
+        seen, events = set(), set()
+        while pending:
+            basis = pending.pop()
+            event = basis.get('event_id')
+            if event is not None:
+                if self.selection.permits_capture_event(event):
+                    events.add(event)
+                continue
+            key = (basis.get('thought_id'), basis.get('version'))
+            if not isinstance(key[0], str) or type(key[1]) is not int or key in seen:
+                continue
+            seen.add(key)
+            row = self.selection.get(*key)
+            if row is not None and (row.id, row.version) == key:
+                pending.extend(row.bases)
+        return events
+
     def seed_candidates(self, source_event_id, source_thought=None):
         self.question_parent_id = source_thought[0] if source_thought else None
         if not self.initial_context:
@@ -108,8 +128,7 @@ class QuestionResearch:
                     or row.metadata.get('verification') != 'accepted'
                     or self.engine._is_parallel_alternative(row)):
                 continue
-            raw_ids = {b['event_id'] for b in row.bases if 'event_id' in b
-                       and self.selection.permits_capture_event(b['event_id'])}
+            raw_ids = self.raw_anchors(row.bases)
             if raw_ids & context_ids:
                 for_reuse.add(row.id)
             if (source_event_id is not None and raw_ids and source_event_id not in raw_ids
@@ -503,14 +522,14 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                 if basis not in verified[0][1]:
                     verified[0][1].append(basis)
         if not assertion and target is None and len(verified) == 1:
-            basis_ids = {basis.get('event_id') for basis in verified[0][1] if 'event_id' in basis}
+            basis_ids = research.raw_anchors(verified[0][1])
             for offered in research.reuse_candidates:
                 if offered['thought_id'] == key:
                     continue
                 candidate = research.existing_answer(offered['thought_id'])
                 parent_match = (source_thought is not None and
                                 (candidate.id, candidate.version) == tuple(source_thought))
-                if not parent_match and not any(b.get('event_id') in basis_ids for b in candidate.bases):
+                if not parent_match and not (research.raw_anchors(candidate.bases) & basis_ids):
                     continue
                 if (not parent_match and question in engine.question_texts(candidate) and candidate.text == verified[0][0]['text']
                         or cycle.verify_target(envelope, question, {
