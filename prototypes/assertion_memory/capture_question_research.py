@@ -73,10 +73,13 @@ class QuestionResearch:
                     or row.metadata.get('verification') != 'accepted'
                     or self.engine._is_parallel_alternative(row)):
                 continue
-            anchor = row.origin.get('event_id')
-            if anchor not in self.event_ids or not any(b.get('event_id') == anchor for b in row.bases):
+            # Refinement keeps the original attribution, not necessarily its direct raw basis.
+            grounding_events = {b['event_id'] for b in row.bases
+                                if b.get('event_id') in self.event_ids
+                                and self.selection.permits_capture_event(b['event_id'])}
+            if not grounding_events:
                 continue
-            if anchor == source_event_id:
+            if source_event_id in grounding_events:
                 same_event.append(row.id)
             else:
                 nearby.add(row.id)
@@ -91,7 +94,7 @@ class QuestionResearch:
             if material is not None:
                 self.support_candidates.append(material)
 
-    def seed_candidates(self, source_event_id):
+    def seed_candidates(self, source_event_id, source_thought=None):
         if not self.initial_context:
             return
         # Recent dialogue helps resolve a reference; it is not the history
@@ -129,9 +132,14 @@ class QuestionResearch:
                 shortlisted.append({**material, 'questions': self.engine.question_texts(row)})
                 seen.add(row.id)
 
+        if source_thought is not None:
+            parent = self.selection.get(source_thought[0])
+            if parent is not None and parent.version == source_thought[1]:
+                # An extracted statement can already answer the question despite no question label.
+                add((parent,), self.reuse_candidates, 1)
         if for_reuse:
             add(self.selection.search_text(self.question, limit=10, eligible_ids=for_reuse),
-                self.reuse_candidates, 2)
+                self.reuse_candidates, 2 + len(self.reuse_candidates))
         if for_update:
             # A fresh question can share only a paraphrase with the earlier question.
             # Reserve a second retrieval lane for the trigger's exact source text.
@@ -398,7 +406,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
     research.seed_context(session_id, source_event_id, context_limit)
     if not assertion:
         research.seed_support_candidates(source_event_id, source_thought)
-    research.seed_candidates(source_event_id)
+    research.seed_candidates(source_event_id, source_thought)
     if assertion:
         exact = research.offer([({'role': 'source', 'text': b['meaning'],
                                   'dialogue_context': 'verified_assertion_basis'}, b)
@@ -488,9 +496,11 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                 if offered['thought_id'] == key:
                     continue
                 candidate = research.existing_answer(offered['thought_id'])
-                if not any(b.get('event_id') in basis_ids for b in candidate.bases):
+                parent_match = (source_thought is not None and
+                                (candidate.id, candidate.version) == tuple(source_thought))
+                if not parent_match and not any(b.get('event_id') in basis_ids for b in candidate.bases):
                     continue
-                if (question in engine.question_texts(candidate) and candidate.text == verified[0][0]['text']
+                if (not parent_match and question in engine.question_texts(candidate) and candidate.text == verified[0][0]['text']
                         or cycle.verify_target(envelope, question, {
                             'id': candidate.id, 'version': candidate.version,
                             'question': candidate.question, 'text': candidate.text,
