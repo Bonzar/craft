@@ -258,6 +258,7 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
             query_log_export.configure(stage, enabled=True)
         from prototypes.assertion_memory.mcp_server import WorkerLauncher, _query_with_connection
         from prototypes.assertion_memory.query_jobs import QueryJobs
+        from prototypes.assertion_memory.queue_parallelism import MAXIMUMS
         from prototypes.assertion_memory.storage import MemoryStore
 
         question_cycle = None
@@ -296,7 +297,8 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
             with MemoryStore(config.db) as own:
                 return config.service(own).ready_query(**args)
 
-        jobs = QueryJobs(config.db, query_locked, ready_query, workers=4) if profile['durable_query_jobs'] else None
+        jobs = (QueryJobs(config.db, query_locked, ready_query, workers=MAXIMUMS['questions'], live_limits=True)
+                if profile['durable_query_jobs'] else None)
         operations=create_operations(config,store,background=background,service=service,query_jobs=jobs)
         app=make_app(profile,catalog,read,live_identity,effect_token=effect,operations=operations,machine_digests=machine,
             fresh_mac_digest=personal_mac if config.auto_process_fresh_mac else None,machine_resolver=machine_resolver)
