@@ -19,6 +19,7 @@ import tomllib
 
 from . import query_timing as timing
 from .app_server_transcript import record_native_turn
+from .serial_app_server_audit import record_serial_turn
 from .frozen_application_cycle import FrozenApplicationCycle, frozen_capture_tool, frozen_validate_tool
 from .capture_followup_contract import QUESTION_SCHEMA, REVIEW_SCHEMA
 from .frozen_single_source import FrozenSingleSource
@@ -202,6 +203,7 @@ class NativeSession:
         if self.native_failure is not None:
             self.native_failure['stock_transport'] = counters
 
+    @record_serial_turn
     @record_native_turn
     def turn(self, request, *, tools, dispatch):
         original = self.wire._notification
