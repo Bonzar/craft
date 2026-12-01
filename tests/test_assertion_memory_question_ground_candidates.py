@@ -2,6 +2,7 @@ import unittest
 from types import SimpleNamespace
 
 from prototypes.assertion_memory.capture_question_research import QuestionResearch
+from prototypes.assertion_memory.model import ModelError
 
 
 class GroundCandidateTests(unittest.TestCase):
@@ -73,6 +74,17 @@ class IdentityCandidateTests(unittest.TestCase):
     def test_historical_parent_is_not_reused_as_active_card(self):
         self.r.seed_candidates("trigger", ("refined",1))
         self.assertEqual(self.r.reuse_candidates, [])
+
+    def test_snapshot_parent_stays_evidence_only_after_live_head_advances(self):
+        current = SimpleNamespace(**{**vars(self.parent), 'version': 2})
+        self.engine.thoughts.thoughts.get = lambda key: current if key == 'parent' else None
+        self.r.seed_candidates('trigger', ('parent', 1))
+        self.assertEqual(self.r.reuse_candidates, [])
+        self.r.thought_ids.add('parent')
+        material = self.r.read({'action': 'thought', 'id': 'parent'})
+        self.assertEqual(material['version'], 1)
+        with self.assertRaisesRegex(ModelError, 'historical question origin'):
+            self.r.existing_answer('parent')
 
 
 if __name__ == '__main__':
