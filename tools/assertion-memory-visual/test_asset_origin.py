@@ -231,5 +231,15 @@ class OriginTest(unittest.TestCase):
             origin.make_server(self.root,TOKEN,port=0,environment='prod',queue_origin=addr,queue_token=queue_token)
 
 
+class ReleaseCompanionTest(unittest.TestCase):
+    def test_current_visual_runtime_fits_immutable_companion(self):
+        runtime = load('runtime_companion.py')
+        members = {name: Path(__file__).with_name(name).read_bytes() for name in runtime.RUNTIME_FILES}
+        identity = dict(tag='assertion-memory-visual-v7.0.1', revision='a'*40,
+                        release_id='1', build_run_id='2', static_sha='b'*64)
+        archive = runtime.build(identity, members)
+        self.assertEqual(runtime.verify(archive, identity, runtime.digest(archive)), members)
+
+
 if __name__ == '__main__':
     unittest.main()
