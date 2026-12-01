@@ -33,6 +33,11 @@ Only a `stage: pass` record means acceptance:
   path, including the edge from the exact prior unknown to an extracted thought
   supported by the first utterance. A database row the graph does not expose is
   not counted.
+- The final visible graph must have one connected component of current thoughts
+  from this run. Real thought-to-thought links are traversable both ways. Raw
+  utterances, shared session membership and historical versions cannot bridge
+  separate groups. Failing output lists component sizes and representative
+  thought IDs; a pass reports `connected_components: 1` and `linked_thought_pairs`.
 
 Use `--first-turn-only` to diagnose transport and provider setup; it cannot
 pass acceptance. If the stock setup is not available or a worker fails, the
