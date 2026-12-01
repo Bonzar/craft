@@ -16,6 +16,7 @@ from prototypes.assertion_memory.queue_item_removal import PATH as REMOVE, PREVI
 from prototypes.assertion_memory.queue_pause_proof import ENVELOPE, HEX, PATH as PAUSE, TTL, ProvenOwner, canonical
 from prototypes.assertion_memory.queue_pause_rest import unique
 from prototypes.assertion_memory.queue_processing_policy import PATH as POLICY
+from prototypes.assertion_memory.queue_parallelism import PATH as PARALLELISM, MAXIMUMS, validate_limits
 from prototypes.assertion_memory.queue_session_control import PATH as SESSIONS
 
 from .common import APIError
@@ -34,6 +35,8 @@ _ROUTES = {
     'sessions_set': ('PUT', SESSIONS, frozenset(('selected_session_ids',))),
     'policy_prepare': ('GET', POLICY, frozenset()),
     'policy_set': ('PUT', POLICY, frozenset(('policy',))),
+    'parallelism_prepare': ('GET', PARALLELISM, frozenset()),
+    'parallelism_set': ('PUT', PARALLELISM, frozenset(('limits',))),
     'item_preview': ('PUT', PREVIEW_PATH, frozenset(('queue_id', 'item_id'))),
     'item_remove': ('PUT', REMOVE, frozenset(('queue_id', 'item_id'))),
 }
@@ -135,11 +138,12 @@ class ProdOwnerBridge:
             PAUSE:{'stage','revision','paused'},
             SESSIONS:{'stage','revision','selected_session_ids','sessions'},
             POLICY:{'stage','revision','policy','sessions'},
+            PARALLELISM:{'stage','revision','limits','maximums'},
             PREVIEW_PATH:{'stage','queue_id','item_id','source_preview','source_role'},
             REMOVE:{'stage','queue_id','item_id','removed','effect'},
         }[path]
         if (set(value)!=expected
-                or (path in (PAUSE,SESSIONS,POLICY) and (type(value['revision']) is not str
+                or (path in (PAUSE,SESSIONS,POLICY,PARALLELISM) and (type(value['revision']) is not str
                     or not processing_control.REVISION.fullmatch(value['revision'])))
                 or (path==PAUSE and type(value['paused']) is not bool)
                 or (path in (SESSIONS,POLICY) and type(value['sessions']) is not list)
@@ -151,6 +155,13 @@ class ProdOwnerBridge:
                     or not 0<len(value['source_preview'])<=240
                     or value['source_role'] not in (None,'user','assistant','system','developer','tool')))):
             raise APIError('queue_unavailable','Invalid Base owner receipt',503)
+        if path==PARALLELISM:
+            try:
+                validate_limits(value['limits'])
+            except ValueError as error:
+                raise APIError('queue_unavailable','Invalid queue limits',503) from error
+            if value['maximums']!=MAXIMUMS:
+                raise APIError('queue_unavailable','Invalid queue maximums',503)
         return value
 
     def queue_snapshot(self, *, limit, offset):
