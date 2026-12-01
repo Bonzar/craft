@@ -51,6 +51,15 @@ class ReadBroker:
 
 
 
+FOLLOWUP_DEPENDENCY_GUIDANCE = (
+    'When a decision, restriction, or reserve is explicitly in force until a stated event, '
+    'ask separately when that specific event is expected if its timing is not given. '
+    'A question asking what the event is, or what ends the restriction, does not ask when '
+    'it will happen. Keep known identifiers such as the affected item in the timing '
+    'question. A stated dependency grounds the question, not an invented date or guarantee. '
+)
+
+
 class FrozenApplicationCycle:
     """Explicitly injected composition; no process, credentials or live flags.
 
@@ -132,7 +141,8 @@ class FrozenApplicationCycle:
                 'Keep known details where they identify the subject. Preserve uncertainty in the '
                 'premise and do not add connections the thought does not support. Prefer coverage '
                 'over omitting a distinct grounded question; avoid dictionary entries and duplicates. '
-                'Use the same language as the thought. Do not answer or use evidence from another slot.'),
+                'Use the same language as the thought. Do not answer or use evidence from another slot.'
+                + FOLLOWUP_DEPENDENCY_GUIDANCE),
         }), thoughts)
         reviewer = self._review_session()
         patch = self._turn(reviewer, self._broker, {
@@ -158,7 +168,9 @@ class FrozenApplicationCycle:
                 'Use replace to neutralize a question that has a textual anchor but assumes too much. '
                 'Use add when a distinct supported connection is missing. Use null question and basis '
                 'for drop, and null index for add. Any new basis must be an exact quote from the same '
-                'thought. Do not rewrite any thought or use tools. If no edit is needed, return empty edits.'),
+                'thought. Do not rewrite any thought or use tools. If no edit is needed, return empty edits.'
+                + 'Independently add a missing question about when an explicitly awaited event is expected. '
+                + FOLLOWUP_DEPENDENCY_GUIDANCE),
         })
         return apply_edits(initial, patch, thoughts)
 
