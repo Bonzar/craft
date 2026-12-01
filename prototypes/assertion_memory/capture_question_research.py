@@ -26,6 +26,8 @@ class QuestionResearch:
         self.bound_heads = set()
         self.reuse_candidates = []
         self.successor_candidates = []
+        self.support_candidates = []
+        self.support_candidate_ids = set()
 
     def seed_context(self, session_id, source_event_id, limit):
         # A manual session claim is only a hint for choosing recent context;
@@ -59,6 +61,35 @@ class QuestionResearch:
             used += length
         self.event_ids.update(basis['event_id'] for _, basis in picked)
         self.initial_context = self.offer(picked) if picked else []
+
+    def seed_support_candidates(self, source_event_id, source_thought):
+        """Offer exact admitted versions before the generator sees raw-only context."""
+        if not self.event_ids:
+            return
+        parent_id = source_thought[0] if source_thought else None
+        same_event, nearby = [], set()
+        for row in self.selection.list_thoughts():
+            if (row.id == parent_id or row.origin.get('kind') != 'source_interpretation'
+                    or row.metadata.get('verification') != 'accepted'
+                    or self.engine._is_parallel_alternative(row)):
+                continue
+            anchor = row.origin.get('event_id')
+            if anchor not in self.event_ids or not any(b.get('event_id') == anchor for b in row.bases):
+                continue
+            if anchor == source_event_id:
+                same_event.append(row.id)
+            else:
+                nearby.add(row.id)
+        if len(same_event) > 8:
+            same_event = [row.id for row in self.selection.search_text(
+                self.question, limit=8, eligible_ids=set(same_event))]
+        from_nearby = self.selection.search_text(self.question, limit=6, eligible_ids=nearby) if nearby else ()
+        for key in [*same_event, *(row.id for row in from_nearby)]:
+            self.thought_ids.add(key)
+            self.support_candidate_ids.add(key)
+            material = self.read({'action': 'thought', 'id': key})
+            if material is not None:
+                self.support_candidates.append(material)
 
     def seed_candidates(self, source_event_id):
         if not self.initial_context:
@@ -212,7 +243,9 @@ class QuestionResearch:
                    if 'event_id' in basis and self.selection.permits_capture_event(basis['event_id'])]
         self.event_ids.update(sources)
         return {'thought_id': key, 'version': thought.version, 'sources': sources,
-                'support': self.offer([({'role': 'material', **self.engine._content(thought)},
+                'support': self.offer([({'role': 'material', **self.engine._content(thought),
+                                         **({'question_ground_candidate': True}
+                                            if key in self.support_candidate_ids else {})},
                                         self.engine._basis(thought))])}
 
     def search(self, query):
@@ -363,6 +396,8 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
         return PreparedProcessing(research, origin, reused=row,
             repeated_sources=assertion[2] if assertion else (), question_origin=source_thought)
     research.seed_context(session_id, source_event_id, context_limit)
+    if not assertion:
+        research.seed_support_candidates(source_event_id, source_thought)
     research.seed_candidates(source_event_id)
     if assertion:
         exact = research.offer([({'role': 'source', 'text': b['meaning'],
