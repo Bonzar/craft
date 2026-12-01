@@ -601,7 +601,7 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
                 from .queue_parallelism import INITIAL, MAXIMUMS, read_limits
 
                 def lane_limit(lane):
-                    with closing(sqlite3.connect(Path(config.db).as_uri()+'?mode=ro',
+                    with closing(sqlite3.connect(Path(config.db).resolve().as_uri()+'?mode=ro',
                                                  uri=True, timeout=.1)) as reader:
                         limits=read_limits(reader)
                     if lane == 'source':
