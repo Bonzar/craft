@@ -134,6 +134,59 @@ def visible_lineage(path):
             and edge['source_ref']['thought_id'] != edge['target_ref']['thought_id']]
 
 
+def verify_connected_graph_document(graph, expected):
+    """Require one weak component of real, current thought-to-thought edges."""
+    def ref(value):
+        return value['thought_id'], value['version']
+
+    visible = {ref(node['thought_ref']) for node in graph['nodes']
+               if node.get('is_current') and node.get('thought_ref')}
+    expected = set(expected)
+    missing = expected - visible
+    require(not missing, f'current thoughts are missing from the graph: {sorted(missing)}')
+    require(expected, 'no current thoughts to check for graph connectivity')
+    adjacency = {key: set() for key in expected}
+    pairs = set()
+    for edge in graph['edges']:
+        if (edge.get('kind') not in ('thought_basis', 'thought_question_origin', 'thought_relation')
+                or not edge.get('source_is_current') or not edge.get('target_is_current')
+                or not edge.get('source_ref') or not edge.get('target_ref')):
+            continue
+        a, b = ref(edge['source_ref']), ref(edge['target_ref'])
+        if a == b or a not in expected or b not in expected:
+            continue
+        adjacency[a].add(b)
+        adjacency[b].add(a)
+        pairs.add(tuple(sorted((a, b))))
+    components, unseen = [], set(expected)
+    while unseen:
+        root = min(unseen)
+        unseen.remove(root)
+        group, pending = [root], [root]
+        while pending:
+            for neighbor in sorted(adjacency[pending.pop()] & unseen):
+                unseen.remove(neighbor)
+                group.append(neighbor)
+                pending.append(neighbor)
+        components.append(sorted(group))
+    components.sort(key=lambda component: (-len(component), component[0]))
+    require(len(components) == 1,
+            f'current thought graph has {len(components)} connected components; '
+            f'sizes={[len(group) for group in components]}; example thought per component='
+            f'{[group[0] for group in components]}')
+    return {'current_thoughts': len(expected), 'connected_components': 1,
+            'linked_thought_pairs': len(pairs)}
+
+
+def verify_connected_graph(path, thought_store):
+    from apps.graph_viewer.server.providers.canonical_thoughts import capture
+
+    return verify_connected_graph_document(
+        capture(path, 'assertion-memory'),
+        {(thought.id, thought.version) for thought in thought_store.list_thoughts()},
+    )
+
+
 def dispatch_source_worker(config, repo, work, timeout):
     argv = [sys.executable, '-m', 'prototypes.assertion_memory.mcp_server',
             '--worker-config-json', json.dumps(asdict(config), ensure_ascii=False)]
@@ -256,9 +309,10 @@ async def live(args, manifest, turns, work):
                 if position == 10:
                     current = verify_final_state(thought_store, prior, event_ids[0], event_id)
                     require(graph_links, 'no current, visible automatic question lineage after the continuation')
+                    connectivity = verify_connected_graph(Path(db_path), thought_store)
                     emit('pass', mode='live-stock-app-server', thought_id=current.id, version=current.version,
                          retained_previous_version=prior.version, visible_current_autolinks=len(graph_links),
-                         inputs=len(event_ids))
+                         inputs=len(event_ids), **connectivity)
         if args.first_turn_only:
             emit('diagnostic_only', mode='live-stock-app-server', inputs=1, full_acceptance=False)
 
