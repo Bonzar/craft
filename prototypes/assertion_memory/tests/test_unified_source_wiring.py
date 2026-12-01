@@ -130,3 +130,64 @@ class UnifiedSourceWiringTest(unittest.TestCase):
                         dependents.assert_not_called()
                 finally:
                     fixture.doCleanups()
+
+
+class CurrentUtteranceGroundingTest(unittest.TestCase):
+    @staticmethod
+    def packet():
+        from prototypes.assertion_memory.thought_support import prepare_support
+        return prepare_support(
+            [{'role': 'source', 'text': 'Подтвердили второй вариант.'},
+             {'role': 'context', 'text': 'На складе 18 пачек. Второй вариант: две полки.'}],
+            [{'event_id': 'current'}, {'event_id': 'previous'}],
+        )
+
+    @staticmethod
+    def body(*choices):
+        return {'needs_detail': None, 'thoughts': [
+            {'text': 'Содержание мысли', 'question': None, 'support_fragments': list(options)}
+            for options in choices
+        ]}
+
+    @staticmethod
+    def review(cycle, catalog, result, *, question=None):
+        from prototypes.assertion_memory.frozen_single_source import FrozenSingleSource
+        engine = SimpleNamespace(_emit=lambda *a, **k: None,
+                                 _bind_constructed_drafts=lambda drafts, *a, **k: (drafts, None))
+        return FrozenSingleSource(engine, None).review(cycle, object(), catalog, result, question=question)
+
+    def test_context_only_slot_does_not_reach_reviewer_but_reference_resolution_does(self):
+        seen = []
+        cycle = SimpleNamespace(verify=lambda envelope, offered: seen.extend(offered) or ())
+        result = self.review(cycle, self.packet(), self.body((1,), (0, 2)))
+        self.assertEqual([slot[1]['support_fragments'] for slot in seen], [[0, 2]])
+        self.assertEqual([draft['support_fragments'] for draft in result], [[0, 2]])
+
+    def test_entirely_context_only_draft_uses_existing_contract_repair(self):
+        from unittest.mock import Mock
+        repair = Mock(return_value=self.body((0, 2)))
+        cycle = SimpleNamespace(verify=lambda *_: (), repair_structure=repair)
+        result = self.review(cycle, self.packet(), self.body((1,)))
+        self.assertIn('current source', repair.call_args.args[2])
+        self.assertEqual(result[0]['support_fragments'], [0, 2])
+
+    def test_question_is_not_subject_to_current_utterance_anchor(self):
+        cycle = SimpleNamespace(verify=lambda *_: ())
+        result = self.review(cycle, self.packet(), self.body((1,)), question='Сколько пачек?')
+        self.assertEqual(result[0]['support_fragments'], [1])
+
+    def test_semantic_repair_cannot_replace_a_current_claim_with_old_context(self):
+        from prototypes.assertion_memory.frozen_source_envelope import FrozenObjection
+        from unittest.mock import Mock
+        verify = Mock(side_effect=[(FrozenObjection(0, 0, 'scope_mismatch'),), ()])
+        repair = Mock(return_value=self.body((0, 2)))
+        cycle = SimpleNamespace(
+            verify=verify, repair=lambda *_: {0: self.body((1,))}, repair_structure=repair,
+        )
+        envelope = SimpleNamespace(digest='frozen')
+        from prototypes.assertion_memory.frozen_single_source import FrozenSingleSource
+        engine = SimpleNamespace(_bind_constructed_drafts=lambda drafts, *a, **k: (drafts, None))
+        result = FrozenSingleSource(engine, None).review(cycle, envelope, self.packet(), self.body((0,)))
+        self.assertIn('current source', repair.call_args.args[2])
+        self.assertEqual(repair.call_args.kwargs, {'slot': 0})
+        self.assertEqual(result[0]['support_fragments'], [0, 2])
