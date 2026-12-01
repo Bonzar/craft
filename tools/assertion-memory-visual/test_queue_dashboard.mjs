@@ -5,7 +5,7 @@ import {readFile} from 'node:fs/promises';
 import {runInNewContext} from 'node:vm';
 const script=await readFile(new URL('./queue-dashboard.js',import.meta.url),'utf8');
 
-function harness({stage='test',control=null,session={authenticated:true},prepare,put,standalone=false,sessionPolicy=null,processingPolicy=null,observe=false,clear=null,clearWrite,legacyClearToken,legacyClearTransport=false,nativeProcessing=false,sourceEpoch,startupPacked=false}={}){
+function harness({stage='test',control=null,session={authenticated:true},prepare,put,standalone=false,sessionPolicy=null,processingPolicy=null,observe=false,clear=null,clearWrite,legacyClearToken,legacyClearTransport=false,nativeProcessing=false,sourceEpoch,startupPacked=false,limitsState}={}){
   class Element {
     constructor(tag=''){this.tag=tag;this.items=[];this.listeners={};this.open=false;this.dataset={};}
     addEventListener(name,fn){this.listeners[name]=fn;}
@@ -29,7 +29,9 @@ function harness({stage='test',control=null,session={authenticated:true},prepare
   const clearDom=Object.fromEntries(['database-clear','clear-open','clear-instance','clear-confirmation',
     'clear-label','clear-typed','clear-commit','clear-cancel','clear-feedback'].map(k=>['#queue-'+k,new Element()]));
 
-  const mapping={...clearDom,'#queue-item-feedback':itemFeedback,'#queue-session-policy':sessionPanel,'#queue-session-options':sessionOptions,'#queue-session-feedback':sessionFeedback,'#queue-session-save':sessionSave,'#queue-processing':controlPanel,'#queue-processing-toggle':controlButton,
+  const limitsCalls=[];
+  const limitsDOM=limitsState?Object.fromEntries(['parallelism','parallelism-feedback','parallelism-save','limit-questions','limit-utterances','limit-links'].map(k=>['#queue-'+k,new Element()])):{};
+  const mapping={...clearDom,...limitsDOM,'#queue-item-feedback':itemFeedback,'#queue-session-policy':sessionPanel,'#queue-session-options':sessionOptions,'#queue-session-feedback':sessionFeedback,'#queue-session-save':sessionSave,'#queue-processing':controlPanel,'#queue-processing-toggle':controlButton,
     '#queue-processing-state':controlState,'#queue-processing-feedback':controlFeedback,'#visual-queue':panel,'#visual-queue-open':launcher,'.queue-meta':status,
     '.queue-items':container,'.queue-copy-status':copyStatus,'#visual-queue-close':closer};
   const doc={querySelector:k=>mapping[k],createElement:t=>new Element(t)};
@@ -85,12 +87,19 @@ function harness({stage='test',control=null,session={authenticated:true},prepare
       }
       if(url==='/api/v1/processing/sessions/prepare'){
         assert.equal(options.method,'POST');
+        if(JSON.parse(options.body).format==='parallelism-v1')
+          return limitsState?Response.json({...limitsState,csrf_token:'123.'+'a'.repeat(64)}):Response.json({}, {status:404});
         if(JSON.parse(options.body).format==='policy-v1')
           return processingPolicy?Response.json({...processingPolicy,csrf_token:'123.'+'a'.repeat(64)}):Response.json({}, {status:404});
         return sessionPolicy?Response.json({...sessionPolicy,csrf_token:'123.'+'a'.repeat(64)}):Response.json({}, {status:404});
       }
       if(url==='/api/v1/processing/sessions'){
         const payload=JSON.parse(options.body);
+        if(payload.limits&&limitsState){
+          limitsCalls.push({payload,token:options.headers['x-csrf-token']});
+          limitsState={...limitsState,revision:'f'.repeat(32),limits:payload.limits};
+          return Response.json(limitsState);
+        }
         sessionWrites.push({payload,token:options.headers['x-csrf-token']});
         if(payload.policy&&processingPolicy){
           processingPolicy={...processingPolicy,revision:'f'.repeat(32),policy:payload.policy};
@@ -115,11 +124,11 @@ function harness({stage='test',control=null,session={authenticated:true},prepare
         return Response.json(next);
       }
       const offset=Number(url.split('offset=')[1]);
-      return Response.json({stage,release_generation:'e'.repeat(64),owner_live_epoch:sourceEpoch,database_clear:clear,...(legacyClearToken===undefined?{}:{owner_database_clear_csrf:legacyClearToken}),capabilities:{standalone_pause:standalone,queue_processing_policy:nativeProcessing,standalone_queue_sessions:Boolean(sessionPolicy||processingPolicy),owner_database_clear_post:clear?.can_clear===true,owner_database_clear_legacy_v1:legacyClearTransport},processing_control:control,release_version:'assertion-memory-v1.2.3',queues:offset===0?data:
+      return Response.json({stage,release_generation:'e'.repeat(64),owner_live_epoch:sourceEpoch,database_clear:clear,...(legacyClearToken===undefined?{}:{owner_database_clear_csrf:legacyClearToken}),capabilities:{standalone_pause:standalone,queue_processing_policy:nativeProcessing,standalone_queue_sessions:Boolean(sessionPolicy||processingPolicy||limitsState),owner_database_clear_post:clear?.can_clear===true,owner_database_clear_legacy_v1:legacyClearTransport},processing_control:control,release_version:'assertion-memory-v1.2.3',queues:offset===0?data:
         [{id:'source',status:'active',total:51,items:[{id:'second-page',status:'ready',phase:'extract',position:51}]}]});
     }});
   const signal=async()=>{events.at(-1).listeners.queue_changed();await delay();};
-  return {clearNode:k=>clearDom['#queue-'+k],clearCalls,setClear:x=>{clear=x;},setLegacyClearToken:x=>{legacyClearToken=x;},doc, panel, status, container, launcher, closer, copyStatus, writes, events, urls, text, find, longId,
+  return {limitNode:k=>limitsDOM['#queue-'+k],limitsCalls,clearNode:k=>clearDom['#queue-'+k],clearCalls,setClear:x=>{clear=x;},setLegacyClearToken:x=>{legacyClearToken=x;},doc, panel, status, container, launcher, closer, copyStatus, writes, events, urls, text, find, longId,
     controlPanel,controlButton,controlState,controlFeedback,mutations,sessionPanel,sessionOptions,sessionFeedback,sessionSave,sessionWrites,itemFeedback,removed,intersect:()=>observed([...targets].map(target=>({target,isIntersecting:true}))),timer:()=>scheduled,async ownerEvent(name,detail){windowHandlers['owner-live-'+name]({detail});await delay();},setData:x=>{data=x;},signal,async open(){launcher.listeners.click();await delay();},delay};
 }
 
@@ -631,4 +640,21 @@ for(const stage of ['test','prod'])test(stage+' owner UI respects explicit nativ
   const h=harness({stage,nativeProcessing:true});
   await h.open();
   assert.equal(h.urls.filter(x=>x.endsWith('/processing/sessions/prepare')).length,1);
+});
+
+test('owner edits concurrency independently for each queue',async()=>{
+  const app=harness({limitsState:{stage:'test',revision:'b'.repeat(32),
+    limits:{questions:4,utterances:2,links:1},maximums:{questions:8,utterances:4,links:4}}});
+  await app.open();await app.delay();
+  const panel=app.limitNode('parallelism'), questions=app.limitNode('limit-questions');
+  const save=app.limitNode('parallelism-save');
+  assert.equal(panel.hidden,false);
+  assert.equal(questions.value,'4');
+  questions.value='9';questions.listeners.input();assert.equal(save.disabled,true);
+  questions.value='3';questions.listeners.input();assert.equal(save.disabled,false);
+  await save.listeners.click();
+  assert.deepEqual(app.limitsCalls,[{payload:{stage:'test',expected_revision:'b'.repeat(32),
+    limits:{questions:3,utterances:2,links:1}},token:'123.'+'a'.repeat(64)}]);
+  assert.equal(app.limitNode('parallelism-feedback').textContent,'Лимиты сохранены.');
+  assert.equal(save.disabled,true);
 });
