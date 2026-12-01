@@ -34,6 +34,24 @@ class FrozenSingleSource:
 
     def review(self, cycle, envelope, catalog, body, *, question=None):
         count=len(catalog.fragments)
+        # Prior turns may resolve references, but cannot alone establish what
+        # was said in this intake. Leave the question path unchanged.
+        source_options = {
+            fragment.option for fragment in catalog.fragments
+            if catalog.records[fragment.record_index].get('role') == 'source'
+        } if question is None else set()
+
+        def anchored(draft):
+            return not source_options or any(
+                option in source_options for option in draft['support_fragments']
+            )
+
+        def source_rows(rows):
+            scoped = [draft for draft in rows if anchored(draft)]
+            if not scoped:
+                raise ModelError('every source draft lacks a current source fragment')
+            return scoped
+
         def parse(body):
             if type(body) is not dict or set(body)!={'thoughts','needs_detail'} or body['needs_detail'] is not None:
                 raise ModelError('invalid frozen source draft envelope')
@@ -42,12 +60,12 @@ class FrozenSingleSource:
                 raise ModelError('empty frozen source draft requires coverage review')
             return rows
         try:
-            initial = parse(body)
-        except ModelError:
+            initial = source_rows(parse(body))
+        except ModelError as error:
             self.engine._emit('frozen_construct_rejected', reason='draft_contract')
             if not hasattr(cycle, 'repair_structure'):
                 raise
-            initial = parse(cycle.repair_structure(envelope, body, 'invalid draft envelope or support references'))
+            initial = source_rows(parse(cycle.repair_structure(envelope, body, str(error))))
         if question is not None and len(initial) != 1:
             self.engine._emit('frozen_construct_rejected', reason='draft_cardinality')
             raise ModelError('Frozen question requires exactly one draft')
@@ -87,15 +105,17 @@ class FrozenSingleSource:
                     repaired = parse(body)
                     if len(repaired) != 1:
                         raise ModelError('frozen repair must return one draft per slot')
+                    if not anchored(repaired[0]):
+                        raise ModelError('repaired source draft lacks a current source fragment')
                     return repaired[0]
                 for slot, body in supplied.items():
                     try:
                         current[slot] = parse_slot(body)
-                    except ModelError:
+                    except ModelError as error:
                         if not hasattr(cycle, 'repair_structure'):
                             raise
                         current[slot] = parse_slot(cycle.repair_structure(
-                            envelope, body, 'invalid single-slot repair envelope or support references', slot=slot))
+                            envelope, body, str(error), slot=slot))
         return []
 
     def resume(self,event,context,accepted,feedback):
