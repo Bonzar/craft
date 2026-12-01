@@ -64,6 +64,7 @@ jobs:
             prototypes.assertion_memory.tests.test_processing_provenance \
             prototypes.assertion_memory.tests.test_processing_provenance_graph \
             prototypes.assertion_memory.capture_followup_contract_test \
+            prototypes.assertion_memory.tests.test_native_turn_diagnostics \
             prototypes.assertion_memory.tests.test_query_timing \
             prototypes.assertion_memory.tests.test_genai_traces \
             prototypes.assertion_memory.tests.test_thought_query_graph \
