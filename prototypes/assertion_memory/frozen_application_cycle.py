@@ -392,7 +392,7 @@ class FrozenApplicationCycle:
         listing = broker.dispatch({'jsonrpc': '2.0', 'id': 0, 'method': 'tools/list'})
         return session.turn(request, tools=tuple(listing['result']['tools']), dispatch=broker.dispatch)
 
-    def verify(self, envelope, offered, *, allow_non_durable=False):
+    def verify(self, envelope, offered, *, allow_non_durable=False, event_time_checks=None):
         if envelope is not self._envelope:
             raise ModelError('review source changed after freeze')
         gate = ReadBroker(envelope.payload)
@@ -401,7 +401,8 @@ class FrozenApplicationCycle:
         request = {
             'operation': 'verify', 'snapshot': json.loads(envelope.payload),
             'snapshot_sha256': envelope.digest, 'offered': offered,
-            'code_validation': {'draft_shape': 'valid', 'references': 'admitted'},
+            'code_validation': {'draft_shape': 'valid', 'references': 'admitted',
+                                **({'event_times': event_time_checks} if event_time_checks else {})},
             'instruction': 'Use only the supplied frozen source. Independently dispose each offered slot. '
                            'Every objection must cite a frozen support option and use unsupported_claim, '
                            'missing_meaning or scope_mismatch, plus a short repair_hint naming the '
@@ -425,7 +426,12 @@ class FrozenApplicationCycle:
                            'source alone states the new detail or relationship. Keep both when they play those '
                            'different roles. Require a prior-card option only when it identifies that same '
                            'referent. Do not require support for merely related material. Reject an ' 
-                           'event_time that does not match its exact support, calendar context, or known precision.'
+                           'event_time that does not match its exact support, calendar context, or known precision. '
+                           'For anchor=utterance-day the proposal MUST leave local_date and timezone null. '
+                           'Use the effective date, zone and period shown in code_validation.event_times '
+                           'to judge meaning. Do not require the author to fill these nulls or duplicate '
+                           'the effective date in the prose; it is stored in the structured field. '
+                           'A null effective event time means the source clock was unavailable.'
                            + (' ' + _DURABLE_UTTERANCE +
                               'Use not_durable only for a slot consisting entirely of non-durable '
                               'conversation framing, speculation or an illustrative example. Cite a '

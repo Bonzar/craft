@@ -3,6 +3,7 @@ from copy import deepcopy
 from . import query_timing as timing
 from .frozen_source_envelope import FrozenObjection, FrozenSourceEnvelope
 from .model import ModelError
+from .event_time import bind as bind_event_time
 from .thought_engine import SourceDraftRepairPending
 from .thought_engine_contract import thought_drafts
 from .thought_support import prepare_support
@@ -61,6 +62,11 @@ class FrozenSingleSource:
             if type(body) is not dict or set(body)!={'thoughts','needs_detail'} or body['needs_detail'] is not None:
                 raise ModelError('invalid frozen source draft envelope')
             rows=thought_drafts(body,support_count=count)
+            for draft in rows:
+                try:
+                    bind_event_time(draft.get('event_time'), draft['support_fragments'], catalog)
+                except ValueError as error:
+                    raise ModelError(str(error)) from error
             if not rows and not allow_empty:
                 raise ModelError('empty frozen source draft requires coverage review')
             return rows
@@ -85,7 +91,14 @@ class FrozenSingleSource:
         while current:
             offered=tuple((slot, deepcopy(draft)) for slot,draft in current.items())
             drop_allowed = allow_non_durable and question is None and bool(source_options)
-            objections=tuple(cycle.verify(envelope, offered, **({'allow_non_durable': True} if drop_allowed else {})))
+            review_args = {'allow_non_durable': True} if drop_allowed else {}
+            event_times = [{
+                'slot': slot,
+                'effective': bind_event_time(draft['event_time'], draft['support_fragments'], catalog),
+            } for slot, draft in offered if draft.get('event_time') is not None]
+            if event_times:
+                review_args['event_time_checks'] = event_times
+            objections=tuple(cycle.verify(envelope, offered, **review_args))
             with timing.span('capture_bind_verdict'):
                 rejected={}
                 dropped=set()
