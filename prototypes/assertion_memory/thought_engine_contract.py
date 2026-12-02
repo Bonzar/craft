@@ -698,14 +698,15 @@ def thought_drafts(response, *, support_count=None, single_thought=False):
         raise ModelError('thought draft batch must be a list')
     result = []
     for row in rows:
-        exact_fields(row, {'text', 'question', 'support_fragments'})
+        exact_fields(row, {'text', 'question', 'support_fragments', 'event_time'})
         support = row.get('support_fragments')
         if (not isinstance(support,list) or not support or any(type(value) is not int or value<0
                 or (support_count is not None and value>=support_count) for value in support)):
             raise ModelError('thought support must select existing prepared fragment options')
         result.append({'text':semantic_text(row.get('text')),
                        'question':semantic_text(row.get('question'),'question',nullable=True),
-                       'support_fragments':list(dict.fromkeys(support))})
+                       'support_fragments':list(dict.fromkeys(support)),
+                       **({'event_time': row['event_time']} if row.get('event_time') is not None else {})})
     return result
 
 
