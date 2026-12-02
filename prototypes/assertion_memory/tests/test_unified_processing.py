@@ -57,6 +57,30 @@ class UnifiedProcessingTest(TestCase):
         return prepare_assertion(self.service.engine, event,
             ({'text': event.prompt, 'question': None}, [self.basis(event)]), cycle)
 
+    def test_new_assertion_does_not_attempt_to_revise_a_missing_prior_version(self):
+        event = self.event('The display stand is 18 cm tall.')
+        self_test = self
+
+        @contextmanager
+        def cycle():
+            class Session:
+                def research(self, research):
+                    self_test.assertIsNotNone(research.assertion)
+                    return {'thoughts': [], 'needs_detail': None}, research.envelope()
+
+                def revise_assertion(self, *args):
+                    self_test.fail('A new assertion has no prior version to revise.')
+
+            yield Session()
+
+        plan = prepare_assertion(self.service.engine, event,
+            ({'text': event.prompt, 'question': None}, [self.basis(event)]), cycle)
+        self.assertIsNone(plan.target)
+        actual = plan.commit()
+        self.assertEqual((actual.text, actual.version), (event.prompt, 1))
+        self.assertEqual(actual.origin['event_id'], event.id)
+        self.assertTrue(any(all(b.get(k) == v for k, v in self.basis(event).items()) for b in actual.bases))
+
     def test_update_keeps_same_id_and_other_order_untouched(self):
         first = self.event('First paper order exists; its delivery date is unknown.')
         old = self.publish_seed(first.prompt, first)
@@ -251,3 +275,4 @@ class UnifiedProcessingTest(TestCase):
         self.assertIsNone(source_view.get(future.id))
         historical_view = ThoughtSelection(self.service.thoughts, **screen)
         self.assertIsNone(historical_view.get(candidate.id))
+

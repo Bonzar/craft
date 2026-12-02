@@ -687,7 +687,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                     verified = [(draft, [*bases, engine._basis(target)])]
             elif not (has_previous and has_raw):
                 raise ModelError('answer update must cite its existing version and source evidence')
-        if assertion and hasattr(cycle, 'revise_assertion'):
+        if assertion and target is not None and hasattr(cycle, 'revise_assertion'):
             # The reviewer already confirmed identity; a change fragment is not the whole new version.
             draft, bases = verified[0]
             excerpts = [b['meaning'] for b in bases if b.get('event_id') == source_event_id
