@@ -47,6 +47,7 @@ class EventTimeTests(unittest.TestCase):
         proposal=self.proposal()
         catalog=self.source('2026-12-01T21:02:00Z')
         catalog.records[0]['role']='source'
+        catalog.bases=[{'event_id':'synthetic-source'}]
         catalog.fragments[0].option=0
         payload={'thoughts':[{'text':'Утром поменяли помол.','question':None,
                               'support_fragments':[0],'event_time':proposal}],
