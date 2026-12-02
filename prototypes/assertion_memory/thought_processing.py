@@ -46,49 +46,19 @@ def _keep_group_claims(queue, active_claims):
             stop.set()
 
 
-class _VerifiedCaptureExtractor:
-    def __init__(self, prepared):
-        self.prepared = prepared
-
-    def extract(self, event, context):
-        original, original_context, drafts = self.prepared[event.id]
-        if event != original or tuple(context) != original_context:
-            raise ModelError('Capture source changed after package verification')
-        return drafts
-
-    def resume(self, *_args):
-        raise ModelError('A verified capture package is not a repair checkpoint')
-
-
 class TracedThoughtWorker(ThoughtWorker):
-    def __init__(self, *args, source_batch=None, capture_cycle=None, followup_cycle=None,
+    def __init__(self, *args, capture_cycle=None, followup_cycle=None,
                  followup_config=None, **kwargs):
         self.capture_cycle = capture_cycle
         self.followup_cycle = followup_cycle
         self.followup_config = followup_config
         super().__init__(*args, **kwargs)
-        self.source_batch = source_batch
-        self.batch_contexts = {}
-        self.capture_batch_id = None
-        self._verified_capture_trace = {}
-        self._capture_assertion_plans = None
-
-    def _context(self, event):
-        if event.id in self.batch_contexts:
-            return self.batch_contexts[event.id]
-        return super()._context(event)
 
     @contextmanager
     def _attempt(self, operation, inputs, cancel_claim):
         original = self.engine
         trace = ThoughtTrace(original.store, operation, inputs)
         self.engine = traced_engine(original.thoughts, original.model, original.candidates, trace)
-        if operation == 'source' and self.source_batch is not None:
-            self.engine.gateway = self._batch_initial_construction(trace, self.engine.gateway, inputs)
-        if operation == 'source' and inputs.get('event_id') in self._verified_capture_trace:
-            draft, bindings = self._verified_capture_trace[inputs['event_id']]
-            trace.record('source_batch_draft', inputs=bindings, details={
-                'batch_run_id':draft.run_id, 'source':draft.source, 'event_id':inputs['event_id']})
         try:
             yield trace
         except ProcessingCancelled:
@@ -102,46 +72,7 @@ class TracedThoughtWorker(ThoughtWorker):
         finally:
             self.engine = original
 
-    def _batch_initial_construction(self, trace, fallback, inputs):
-        is_initial = True
-
-        def gateway(task, request, bindings):
-            nonlocal is_initial
-            if task == 'Construct thought' and is_initial:
-                is_initial = False
-                source_records = [row for row in request.records if row.get('role') == 'source']
-                if len(source_records) == 1 and not request.repair_instructions:
-                    draft = self.source_batch.submit(request, bindings, self._generate_source_batch)
-                    if draft is not None:
-                        trace.record('source_batch_draft', inputs=bindings, details={
-                            'batch_run_id': draft.run_id, 'source': draft.source,
-                            'event_id': inputs['event_id'],
-                        })
-                        return draft.body
-            if task=='Construct thought' and self.capture_batch_id is not None:
-                raise ValueError('batch already consumed its sole source generation')
-            return fallback(task, request, bindings)
-
-        return gateway
-
-    def _generate_source_batch(self, request, bindings):
-        source_ids = list(self.batch_contexts) or list(dict.fromkeys(
-            row['event_id'] for row in bindings if 'event_id' in row))
-        batch_trace = ThoughtTrace(self.queue.store, 'source_model_batch',
-                                   {'source_event_ids': source_ids,
-                                    **({'capture_batch_id':self.capture_batch_id} if self.capture_batch_id else {})})
-        try:
-            result = batch_trace.call(self.model, request, bindings)
-        except ProcessingCancelled:
-            batch_trace.finish('interrupted')
-            raise
-        except BaseException:
-            batch_trace.finish('failed')
-            raise
-        batch_trace.finish()
-        return result, batch_trace.id
-
-    def process_source_group(self, event_ids, limit, *, capture_batch_id=None):
+    def process_source_group(self, event_ids, limit):
         from .thought_worker_queue import track_group_followups
         if (len(self.processing_session_ids or ()) != 1 or not 1 <= len(event_ids) <= limit
                 or len(set(event_ids)) != len(event_ids)):
@@ -155,9 +86,6 @@ class TracedThoughtWorker(ThoughtWorker):
                 previous_observer(event, kind, identity, token)
 
         self.claim_observer = observe
-        if capture_batch_id is not None and self.claim_bound_source_extractor_factory is not None:
-            raise ValueError('configured claim-bound extractor has no whole-batch construction capability')
-        self.capture_batch_id=capture_batch_id
         try:
             with (background_write_retry(), track_group_followups(self) as work,
                   _keep_group_claims(self.queue, active_claims) as renewal):
@@ -166,7 +94,6 @@ class TracedThoughtWorker(ThoughtWorker):
         except ProcessingCancelled:
             return
         finally:
-            self.capture_batch_id=None
             self.claim_observer = previous_observer
 
     def _run_source_group(self, event_ids, renewal, active_claims):
@@ -196,13 +123,12 @@ class TracedThoughtWorker(ThoughtWorker):
         return bool(claims)
 
     def _claim_source_group(self, event_ids):
-        from .source_model_batch import pending_sources
+        from .thought_processing_selection import pending_sources
         with self.queue.store.transaction(write=True) as c:
             if processing_paused(c) or (self.is_pausing and self.is_pausing()):
                 return []
-            events = pending_sources(self.queue, self.processing_session_ids[0], event_ids,
-                                     capture_batch_id=self.capture_batch_id)
-            claims = [self._claim_source(event_id=event.id,capture_batch_id=self.capture_batch_id) for event in events]
+            events = pending_sources(self.queue, self.processing_session_ids[0], event_ids)
+            claims = [self._claim_source(event_id=event.id) for event in events]
             if any(claim is None for claim in claims):
                 if self.is_pausing and self.is_pausing():
                     # Roll back any partial admission before returning to the supervisor.
@@ -211,131 +137,13 @@ class TracedThoughtWorker(ThoughtWorker):
             return claims
 
     def _process_claimed_group(self, claims, renewal, active_claims):
-        from .source_model_batch import (PreparedSourceGroup, generate_source_drafts,
-                                         MAX_EXPLICIT_BATCH_CHARACTERS)
-        events = [self.queue.get_event(claim.job.event_id) for claim in claims]
-        try:
-            check_processing_cancelled()
-            # Claim-bound extractors own their paginated context and source windows;
-            # do not run the legacy bounded batch constructor before them.
-            if self.claim_bound_source_extractor_factory is None:
-                self.batch_contexts = {event.id: self._context(event) for event in events}
-                requests = [self.engine.source_construction_request(event, self.batch_contexts[event.id])
-                            for event in events]
-                capture_batch_id = events[0].metadata.get('capture_batch_id')
-                joint_capture = bool(capture_batch_id) and all(
-                    event.metadata.get('capture_batch_id') == capture_batch_id for event in events)
-                drafts = generate_source_drafts(requests, self._generate_source_batch,
-                                               max_characters=MAX_EXPLICIT_BATCH_CHARACTERS, exact=True,
-                                               joint_capture=joint_capture)
-                if any(draft is None for draft in drafts):
-                    raise ValueError('one group response did not cover every source; original jobs remain queued')
-                if joint_capture:
-                    self._verify_and_publish_capture(claims, events, requests, drafts, renewal, active_claims)
-                    return
-                self.source_batch = PreparedSourceGroup(requests, drafts)
-            for claim in claims:
-                check_processing_cancelled()
-                if renewal.done():
-                    renewal.result()
-                self._source(claim)
-                active_claims.observe('released', 'source', claim.job.id, claim.token)
-        finally:
-            self.source_batch = None
-            self.batch_contexts = {}
-
-    def _verify_and_publish_capture(self, claims, events, requests, drafts, renewal, active_claims):
-        from .source_model_batch import verify_capture_group_coverage
-        selected = verify_capture_group_coverage(requests, drafts, self._generate_source_batch)
-        prepared = {}
-        origins = {}
-        retained = []
-        for event, (request, bindings), draft in zip(events, requests, selected, strict=True):
+        for claim in claims:
             check_processing_cancelled()
             if renewal.done():
                 renewal.result()
-            context = tuple(self.batch_contexts[event.id])
-            with processing_cohort((canonical_session_id(event),)), diagnostic_scope():
-                filtered, verified = self._verify_local_capture_source(event, context, request, bindings, draft)
-            retained.append(filtered)
-            prepared[event.id] = (event, context, verified)
-            origins[event.id] = (filtered, bindings)
-        if retained != selected:
-            # This single conditional check covers only the already grounded subset. The
-            # provider cannot rewrite drafts, exclude anything else, or generate again.
-            verify_capture_group_coverage(requests, retained, self._generate_source_batch, allow_discard=False)
-        check_processing_cancelled()
-        if renewal.done():
-            renewal.result()
-        if self.capture_cycle is not None:
-            plans = {}
-            for event, _, verified in prepared.values():
-                check_processing_cancelled()
-                if renewal.done():
-                    renewal.result()
-                with processing_cohort((canonical_session_id(event),)):
-                    plans[event.id] = self._prepare_source_assertions(event, verified)
-            self._capture_assertion_plans = plans
-        previous = self.source_extractor_factory
-        self.source_extractor_factory = lambda _engine: _VerifiedCaptureExtractor(prepared)
-        self._verified_capture_trace = origins
-        try:
-            # All provider work is done. Use the ordinary publication and scheduling
-            # path, but commit thought writes and job completion as a single batch.
-            with self.queue.store.transaction(write=True) as connection:
-                self.queue._scheduler_schema(connection)
-                for claim in claims:
-                    check_processing_cancelled()
-                    self._source(claim)
-                    if self.queue.get(claim.job.id).status != 'completed':
-                        raise ModelError('Capture package could not publish atomically')
-                    active_claims.observe('released', 'source', claim.job.id, claim.token)
-        finally:
-            self.source_extractor_factory = previous
-            self._verified_capture_trace = {}
-            self._capture_assertion_plans = None
+            self._source(claim)
+            active_claims.observe('released', 'source', claim.job.id, claim.token)
 
-    def _verify_local_capture_source(self, event, context, expected, expected_bindings, draft):
-        from .source_model_batch import SourceDraft
-        trace = ThoughtTrace(self.queue.store, 'source_batch_local_verify',
-                             {'event_id':event.id, 'batch_run_id':draft.run_id})
-        original = self.engine
-        engine = traced_engine(original.thoughts, original.model, original.candidates, trace)
-        fallback = engine.gateway
-        def gateway(task, request, bindings):
-            if task == 'Construct thought':
-                if request != expected or tuple(bindings) != tuple(expected_bindings):
-                    raise ModelError('Capture source inputs changed before verification')
-                return draft.body
-            return fallback(task, request, bindings)
-        engine.gateway = gateway
-        try:
-            _, _, origin, records, bases = engine._source_packet(event, context)
-            catalog, wire, instructions, _, _ = engine._construction_material(records, bases)
-            decoded, selections = engine._construct_drafts(catalog, wire, instructions)
-            keep = list(range(len(decoded)))
-            if len(decoded) > 1:
-                review = engine._review_source_drafts(decoded, selections, catalog, origin, [], capture_local=True)
-                if review['missing_meaning'] is not None:
-                    raise ModelError('Unexpected omission in capture source-local entailment')
-                rejected = {row['draft'] for row in review['rejected_drafts']}
-                keep = [i for i in keep if i not in rejected]
-            elif decoded:
-                engine._verify([decoded[0][0]], records, bases, origin,
-                               capture_local=True, support_catalog=catalog, support_selections=selections)
-            body = json.loads(draft.body)
-            selected = [{**decoded[i][0], 'support_fragments':selections[i]} for i in keep]
-            if selected != body['thoughts']:
-                # Program-selected subset only. Preserve every retained fragment ID and
-                # never substitute package records for source-local grounds.
-                body['thoughts'] = selected
-                draft = SourceDraft(json.dumps(body,ensure_ascii=False), draft.run_id, draft.source)
-            result = (draft, [decoded[i] for i in keep])
-        except BaseException:
-            trace.finish('failed')
-            raise
-        trace.finish()
-        return result
     def _process_group_followups(self, work, limit, renewal):
         for _ in range(limit):
             check_processing_cancelled()
@@ -347,8 +155,6 @@ class TracedThoughtWorker(ThoughtWorker):
             self._consolidate(task)
 
     def _prepare_source_assertions(self, event, drafts):
-        if self._capture_assertion_plans is not None:
-            return self._capture_assertion_plans[event.id]
         if self.capture_cycle is None:
             return None
         if self.queue.store._writing:
@@ -363,9 +169,7 @@ class TracedThoughtWorker(ThoughtWorker):
 
     @contextmanager
     def _source_extractor(self, event, claim):
-        from .source_model_batch import PreparedSourceGroup
-        if (self.capture_cycle is None or event.id in self._verified_capture_trace
-                or isinstance(self.source_batch, PreparedSourceGroup)):
+        if self.capture_cycle is None:
             with super()._source_extractor(event, claim) as extractor:
                 yield extractor
             return
@@ -476,7 +280,7 @@ def _recover_selected(queue, session_ids):
         predicate,arguments=source_claim_predicate(db,session_ids)
         db.execute("UPDATE memory_capture_jobs AS j SET status='pending',lease_token=NULL,lease_until=NULL,"
             "available_at=?,updated_at=? WHERE status='running' AND event_id IN "
-            f"(SELECT e.id FROM memory_raw_events e WHERE json_extract(e.metadata,'$.capture_batch_id') IS NULL AND {predicate})",
+            f"(SELECT e.id FROM memory_raw_events e WHERE {predicate})",
             (now,now,*arguments))
         exists=db.execute("SELECT 1 FROM sqlite_master WHERE name='memory_thought_work'").fetchone()
         if session_ids is not None and exists:
@@ -486,12 +290,12 @@ def _recover_selected(queue, session_ids):
                 f'(SELECT w.thought_id FROM memory_thought_work w WHERE {predicate})',(now,*arguments))
 
 
-def _deadline(store, config, *, include_batches=True):
+def _deadline(store, config):
     with store.transaction() as db:
         from .mcp_server import _processing_selector
         return processing_deadline(db,_processing_selector(config,db),
             now=datetime.now(timezone.utc).isoformat(timespec='microseconds'),
-            with_model=config.provider!='none',include_batches=include_batches,
+            with_model=config.provider!='none',
             include_pairs=bool(config.capture_app_server_roles))
 
 
@@ -533,15 +337,15 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
         from .capture_app_server_entry import configured_capture_cycle
         capture_cycle = configured_capture_cycle(config)
     claims = ActiveClaims()
-    from .source_model_batch import SourceModelBatch
-    source_batch = (SourceModelBatch(config.source_workers)
-                    if config.batch_source_construction and config.source_workers > 1 else None)
     with MemoryStore(config.db) as store:
         with store.transaction() as db:
             selector = _processing_selector(config,db)
         if selector == () and limit:
             return
         queue=CaptureQueue(store)
+        from .capture_batch import retire_processing_state
+        with store.transaction(write=True) as db:
+            retire_processing_state(db)
         if config.source_event_ids is not None:
             if not is_pausing():
                 with processing_cancellation(is_cancelling):
@@ -553,16 +357,7 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
                     worker.process_source_group(config.source_event_ids, limit)
             return
         if selector != ():
-            from .fresh_processing import ensure_selector
-            with store.transaction() as db:
-                recover = not config.auto_process_fresh_mac or ensure_selector(db)
-            if recover:
-                _recover_selected(queue,selector)
-        if not limit:
-            from .capture_batch import fence_interrupted
-            with store.transaction(write=True) as db:
-                fence_interrupted(db)
-
+            _recover_selected(queue,selector)
         @contextmanager
         def factory(lane, observer):
             with MemoryStore(config.db) as local, processing_cancellation(is_cancelling):
@@ -570,7 +365,7 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
                 yield TracedThoughtWorker(current.queue, current.engine, lane=lane,
                                           lock_owned=True, claim_observer=observer,
                                           processing_session_ids=selector,
-                                          is_pausing=is_pausing, source_batch=source_batch,
+                                          is_pausing=is_pausing,
                                           capture_cycle=capture_cycle if lane == 'source' else None,
                                           followup_cycle=capture_cycle if lane == 'maintenance' else None,
                                           followup_config=config,
@@ -585,11 +380,6 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
         while not is_pausing():
             with store.transaction() as db:
                 selector=_processing_selector(config,db)
-            if not limit:
-                from .capture_batch import run_next
-                with processing_cancellation(is_cancelling):
-                    if run_next(config,store,is_pausing,capture_cycle=capture_cycle):
-                        continue
             if selector == ():
                 if idle_handoff(lock, lambda: _deadline(store,config)):
                     return
@@ -618,6 +408,7 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
             completed += pool.run()['completed']
             if is_pausing() or (limit and completed >= limit):
                 return
-            if idle_handoff(lock, lambda: _deadline(store,config,include_batches=not limit)):
+            if idle_handoff(lock, lambda: _deadline(store,config)):
                 return
+
 

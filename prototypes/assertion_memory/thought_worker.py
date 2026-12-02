@@ -184,20 +184,14 @@ class ThoughtWorker:
     def _next_pair_review(self):
         return None
 
-    def _claim_source(self, *, event_id=None, capture_batch_id=None):
+    def _claim_source(self, *, event_id=None):
         with self.queue.store.transaction(write=True) as c:
             # SQLite write admission may have waited past the pause request.
             if processing_paused(c) or (self.is_pausing is not None and self.is_pausing()):
                 return None
             now = self.queue._time()
             from .thought_processing_selection import source_claim_predicate
-            eligible,args = (source_claim_predicate(c,self.processing_session_ids) if capture_batch_id is None
-                             else source_predicate(self.processing_session_ids,'e',db=c))
-            if capture_batch_id is None:
-                eligible += " AND json_extract(e.metadata,'$.capture_batch_id') IS NULL"
-            else:
-                eligible += " AND json_extract(e.metadata,'$.capture_batch_id')=?"
-                args = [*args,capture_batch_id]
+            eligible,args = source_claim_predicate(c,self.processing_session_ids)
             if event_id is not None:
                 eligible += ' AND e.id=?'
                 args = [*args, event_id]
@@ -596,3 +590,4 @@ class ThoughtWorker:
                 break
             sleep(min(1, max(.05, delay)))
         return results
+

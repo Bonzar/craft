@@ -3,7 +3,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 
-from prototypes.assertion_memory.capture_batch import authorized_machine_batch, capture, needs_wake
+from prototypes.assertion_memory.thought_processing_selection import source_claim_predicate
+from prototypes.assertion_memory.capture_batch import authorized_machine_batch, capture
 from prototypes.assertion_memory.mcp_server import ServiceConfig, _processing_selector
 from prototypes.assertion_memory.processing_control import Conflict, INITIAL, set_control
 from prototypes.assertion_memory.queue_processing_policy import describe, update
@@ -125,7 +126,7 @@ class ProcessingPolicy(TestCase):
         remaining={work.claim()['thought_id'] for _ in range(4)}
         self.assertEqual(remaining,{'mixed','old','future','unknown'})
 
-    def test_neutral_packet_is_only_dispatched_when_all_jobs_match_and_not_paused(self):
+    def test_packet_members_follow_individual_added_time_policy_and_pause(self):
         stream=self.service.ingest_register('machine-owner','session-b')
         messages=[{'session_id':'session-b','message_id':str(i),'actor_id':'actor','role':'user',
                    'source':'fixture://batch/'+str(i),'text':'fixture',
@@ -136,11 +137,14 @@ class ProcessingPolicy(TestCase):
         with self.store.transaction(write=True) as db:
             ids=[r['event']['id'] for r in receipt]
             db.executemany('UPDATE memory_capture_jobs SET created_at=? WHERE event_id=?',zip((DAY,OLD),ids))
-            self.assertFalse(needs_wake(db))
+            predicate,args=source_claim_predicate(db,FRESH_MAC_ONLY)
+            matched=db.execute(
+                "SELECT j.event_id FROM memory_capture_jobs j JOIN memory_raw_events e ON e.id=j.event_id WHERE "+predicate,args)
+            self.assertEqual([row[0] for row in matched],ids[:1])
             db.execute('UPDATE memory_capture_jobs SET created_at=? WHERE event_id=?',(SOON,ids[1]))
-            self.assertTrue(needs_wake(db))
+            self.assertIsNotNone(processing_deadline(db,FRESH_MAC_ONLY,now=DAY))
             set_control(db,paused=True,expected_revision=INITIAL)
-            self.assertIsNone(processing_deadline(db,FRESH_MAC_ONLY,now=DAY,include_batches=True))
+            self.assertIsNone(processing_deadline(db,FRESH_MAC_ONLY,now=DAY))
 
     def test_unknown_and_historical_prod_source_are_not_admitted_by_owner_opt_in(self):
         self.event('historical','one',DAY)
@@ -233,3 +237,4 @@ class QueueParallelismProofTest(IsolatedAsyncioTestCase):
                     await verify(rejected, body, revision)
         with self.assertRaises(ValueError):
             make_owner_verifier(key, owner, path='/api/v1/unregistered')
+

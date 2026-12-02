@@ -9,6 +9,7 @@ from .thought_processing_selection import (
     maintenance_predicate,
     normalize_session_ids,
     source_claim_predicate,
+    MACHINE_DELIVERY_ONLY,
 )
 
 
@@ -105,31 +106,10 @@ def build_queue_status(connection, *, release_version, stage, processing_session
         if auto_process_fresh_mac:
             selected,args=source_claim_predicate(connection,fresh_selector)
         else:
-            selected,args=source_claim_predicate(connection,ids)
+            selected,args=source_claim_predicate(connection,MACHINE_DELIVERY_ONLY if ids==() else ids)
         exists = _has(connection, 'memory_capture_jobs', 'memory_raw_events')
-        groups = batch_cards and exists and _has(connection,'memory_capture_batches','memory_capture_batch_members')
-        columns = ",NULL AS batch_sequence,NULL AS member_count,NULL AS session_id" if groups else ""
-        exclude = (" AND NOT EXISTS (SELECT 1 FROM memory_capture_batch_members m"
-                   " JOIN memory_capture_batches b USING(batch_id) WHERE m.event_id=e.id"
-                   " AND b.state IN ('pending','dispatching'))") if groups else ""
-        grouped, group_args = "", ()
-        if groups:
-            from .capture_batch import _session_scope
-            scope, group_args = _session_scope(connection, alias='b.')
-            grouped=f"""
-              UNION ALL
-              SELECT 'batch:' || b.batch_id,
-                     CASE WHEN b.state='dispatching' THEN 'running'
-                          WHEN ? THEN 'paused'
-                          WHEN NOT ? THEN 'paused'
-                          WHEN NOT (1 {scope}) THEN 'paused' ELSE 'ready' END,
-                     'extract', min(e.recorded_at),b.rowid,count(*),b.session_id
-              FROM memory_capture_batches b
-              JOIN memory_capture_batch_members m USING(batch_id)
-              JOIN memory_raw_events e ON e.id=m.event_id
-              WHERE b.state IN ('pending','dispatching')
-              GROUP BY b.rowid
-            """
+        if ids==() and model_configured and not globally_paused and exists and _has(connection,'memory_capture_batch_members'):
+            source_mode='active'
         queues.append(_page(connection, f"""
             SELECT j.id, CASE
                 WHEN j.status='waiting_origin' THEN 'waiting_origin'
@@ -140,26 +120,12 @@ def build_queue_status(connection, *, release_version, stage, processing_session
                 ELSE 'delayed' END AS status,
                 CASE WHEN j.phase IN ('extract','audit','link','refresh','done') THEN j.phase
                      ELSE 'source' END AS phase,
-                j.available_at AS available{columns}
+                j.available_at AS available
             FROM memory_capture_jobs j JOIN memory_raw_events e ON e.id=j.event_id
-            WHERE j.status IN ('pending','running','waiting_model','waiting_origin'){exclude}
-            {grouped}
-        """, (stamp, source_mode == 'active', *args, source_expires_exhausted, max_attempts, stamp,
-               *((globally_paused,model_configured,*group_args) if groups else ())),
+            WHERE j.status IN ('pending','running','waiting_model','waiting_origin')
+        """, (stamp, source_mode == 'active', *args, source_expires_exhausted, max_attempts, stamp),
             queue_id='source', status=source_mode,
-            ordering='batch_fifo_then_available_at_then_id' if groups else 'available_at_then_id',
-            exists=exists, groups=groups, **page))
-        if groups:
-            batches={item['id'][6:]:item for item in queues[-1]['items'] if 'member_count' in item}
-            for item in batches.values():
-                if item['status']=='paused':
-                    item['hold_reason']='global_pause' if globally_paused else ('session_excluded' if model_configured else None)
-            if batches:
-                for batch_id,event_id in connection.execute(
-                    'SELECT batch_id,event_id FROM memory_capture_batch_members '
-                    'WHERE batch_id IN (SELECT value FROM json_each(?)) ORDER BY batch_id,ordinal',
-                    (json.dumps(list(batches)),)):
-                    batches[batch_id].setdefault('members',[]).append({'id':event_id})
+            ordering='available_at_then_id', exists=exists, **page))
     if queue_id in (None, 'maintenance'):
         selected, args = maintenance_predicate(connection, ids, 'w')
         queues.append(_page(connection, f"""
@@ -189,3 +155,4 @@ def build_queue_status(connection, *, release_version, stage, processing_session
     return dict(release_version=release_version, stage=stage, global_order=False,
                 snapshot_at=stamp, queues=queues,
                 processing_control={'paused':globally_paused,'revision':revision,'can_change':False})
+

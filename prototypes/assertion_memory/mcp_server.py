@@ -49,7 +49,6 @@ class ServiceConfig:
     review_model: str | None = None
     reasoning_effort: str | None = None
     review_reasoning_effort: str | None = None
-    batch_source_construction: bool = False
     source_event_ids: tuple[str, ...] | None = None
     codex_job_timeout: float | None = None
     auto_process_fresh_mac: bool = False
@@ -195,21 +194,23 @@ class ServiceConfig:
 
 
 def _processing_selector(config, db=None):
-    from .thought_processing_selection import FRESH_MAC_ONLY, OWNER_POLICY
+    from .thought_processing_selection import FRESH_MAC_ONLY, MACHINE_DELIVERY_ONLY, OWNER_POLICY
     from .queue_processing_policy import has_saved
     if config.auto_process_fresh_mac:
         return FRESH_MAC_ONLY
     # A bound one-shot or deployment allowlist is always an additional scope,
     # never replaced by broader saved owner policy.
-    if db is not None and not config.processing_session_ids and has_saved(db):
+    if config.processing_session_ids == ():
+        return MACHINE_DELIVERY_ONLY
+    if db is not None and config.processing_session_ids is None and has_saved(db):
         return OWNER_POLICY
     return config.processing_session_ids
 
 
-def _eligible_processing_work(config, *, include_batches=True, batches_only=False):
+def _eligible_processing_work(config):
     """Model-free read probe; capture from an unselected session cannot wake work."""
     if not Path(config.db).is_file():
-        return config.processing_session_ids is None and not batches_only
+        return config.processing_session_ids is None
     from .thought_processing_selection import processing_deadline
     uri='file:'+quote(str(Path(config.db).resolve()),safe='/')+'?mode=ro'
     connection=sqlite3.connect(uri,uri=True,timeout=5)
@@ -218,18 +219,18 @@ def _eligible_processing_work(config, *, include_batches=True, batches_only=Fals
         connection.execute('PRAGMA query_only=ON')
         connection.execute('BEGIN')
         now=datetime.now(timezone.utc).isoformat(timespec='microseconds')
-        selector = () if batches_only else _processing_selector(config,connection)
+        selector = _processing_selector(config,connection)
         if config.capture_app_server_session is not None:
-            if batches_only or selector != (config.capture_app_server_session,):
+            if selector != (config.capture_app_server_session,):
                 return False
             return connection.execute(
                 "SELECT 1 FROM memory_capture_jobs j JOIN memory_raw_events e ON e.id=j.event_id "
                 "WHERE e.session_id=? AND j.phase='capture_query' AND j.status='pending' LIMIT 1",
                 (config.capture_app_server_session,),
             ).fetchone() is not None
-        if selector is None and not batches_only:
+        if selector is None:
             return True
-        return processing_deadline(connection,selector,now=now,with_model=True,include_batches=include_batches,
+        return processing_deadline(connection,selector,now=now,with_model=True,
                                    include_pairs=bool(config.capture_app_server_roles)) is not None
     finally:
         connection.close()
@@ -259,7 +260,7 @@ class WorkerLauncher:
                 return {'scheduled':False,'reason':'processing lock already owned; raw events remain durable'}
         # Probe after releasing flock: an intake committed during this probe can
         # acquire the same lock and launch its own worker, preserving idle handoff.
-        if not _eligible_processing_work(self.config,include_batches=limit is None):
+        if not _eligible_processing_work(self.config):
             return {'scheduled':False,'reason':'no work eligible for startup processing selection'}
         args = [sys.executable, '-B', '-m', 'prototypes.assertion_memory.mcp_server', '--worker-config-json',
                 json.dumps(asdict(self.config)), '--worker-limit', str(limit or 0)]
@@ -310,7 +311,7 @@ def run_worker(config: ServiceConfig, limit: int = 0, *, capture_query_cycle=Non
             raise ValueError('Local capture query worker requires an admitted frozen cycle factory')
     elif capture_query_cycle is not None:
         raise ValueError('Frozen cycle factory requires a local capture query cohort')
-    if config.processing_session_ids == () and not _eligible_processing_work(config,include_batches=not limit):
+    if config.processing_session_ids == () and not _eligible_processing_work(config):
         return
     from .queue_session_control import worker_selection_changed
     if worker_selection_changed(config):
@@ -510,7 +511,7 @@ def _register_write_tools(mcp, service, launcher, background, *, capture_query_j
     if getattr(mcp,'neutral_results',False):
         @mcp.tool()
         async def memory_capture_batch(batch_id: str, messages: list[dict]) -> dict:
-            """Atomically accept one complete generic ordered raw batch and schedule initial group processing.
+            """Atomically accept one complete generic ordered raw batch and schedule ordinary source processing.
             Stable batch_id is a caller SHA-256 identifier, never inferred from timestamps. Message
             bodies, roles and individual delivery receipts remain separate and immutable. This
             machine operation does not wait for future members or know what occasion they represent.
@@ -524,22 +525,17 @@ def _register_write_tools(mcp, service, launcher, background, *, capture_query_j
     @mcp.tool()
     async def memory_process(limit: int = 100, retry_job_id: str | None = None,
                              session_ids: list[str] | None = None,
-                             batch_source_construction: bool = False,
                              source_event_ids: list[str] | None = None) -> dict:
         """Schedule up to 1..1000 worker attempts asynchronously. Returns immediately; poll status.
         An already-running database worker owns processing. Optionally retry one failed job by its ID.
         Optional session_ids selects exact source sessions and their causal follow-up jobs for
         this launch. It leaves the automatic selection and the worker lock in place.
-        batch_source_construction shares initial draft generation among concurrent source jobs.
-        Independent review, publication and follow-up jobs still use their normal processing.
-        source_event_ids instead defines one exact group of queued messages for a single
-        initial model call. Supply one source session and a limit covering all message IDs.
+        source_event_ids limits processing to exact ready events of one session.
+        Each event still uses the normal source worker and its own model calls.
         """
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError('limit must be between 1 and 1000 attempts')
         worker = launcher
-        if batch_source_construction and session_ids is None:
-            raise ValueError('batch_source_construction requires explicit session_ids')
         if source_event_ids is not None and (
                 not source_event_ids or len(source_event_ids) > limit
                 or len(set(source_event_ids)) != len(source_event_ids)
@@ -557,11 +553,10 @@ def _register_write_tools(mcp, service, launcher, background, *, capture_query_j
             if not isinstance(service, ThoughtService):
                 raise ValueError('session processing selection requires the canonical thought runtime')
             if source_event_ids is not None:
-                from .source_model_batch import pending_sources
+                from .thought_processing_selection import pending_sources
                 pending_sources(service.queue, selected[0], source_event_ids)
             # An empty automatic selection can coexist with an explicit one-time request.
             worker = WorkerLauncher(replace(launcher.config, processing_session_ids=selected,
-                                            batch_source_construction=batch_source_construction,
                                             source_event_ids=source_event_ids, auto_process_fresh_mac=False))
         if retry_job_id is not None:
             if worker.config.processing_session_ids is not None:
@@ -858,4 +853,5 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
 
