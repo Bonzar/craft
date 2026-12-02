@@ -115,6 +115,23 @@ class QuestionResearch:
                 pending.extend(row.bases)
         return events
 
+    def has_question_update_source(self, bases, source_event_id, target):
+        """Accept grounding via an exact checked source thought, not just a raw citation."""
+        if not source_event_id or not self.selection.permits_capture_event(source_event_id):
+            return False
+        for basis in bases:
+            key = (basis.get('thought_id'), basis.get('version'))
+            if not isinstance(key[0], str) or key[0] == target.id or type(key[1]) is not int:
+                continue
+            row = self.selection.get(*key)
+            if (row is not None and (row.id, row.version) == key
+                    and row.origin.get('kind') == 'source_interpretation'
+                    and row.metadata.get('verification') == 'accepted'
+                    and any(b.get('event_id') == source_event_id and b.get('span') and b.get('meaning')
+                            for b in row.bases)):
+                return True
+        return False
+
     def seed_candidates(self, source_event_id, source_thought=None):
         self.question_parent_id = source_thought[0] if source_thought else None
         if not self.initial_context:
@@ -574,11 +591,20 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                     if not any(b.get('thought_id') == target.id and b.get('version') == target.version for b in bases):
                         bases = [*bases, engine._basis(target)]
                     verified = [(dict(current_draft, question=target.question or (current_draft.get('question') if assertion else question)), bases)]
-        if target is not None and (len(verified) != 1 or not all(
-                any(basis.get('thought_id') == target.id and basis.get('version') == target.version
-                    for basis in bases) and any('event_id' in basis for basis in bases)
-                for _, bases in verified)):
-            raise ModelError('answer update must cite its existing version and source evidence')
+        if target is not None:
+            if len(verified) != 1:
+                raise ModelError('answer update must have exactly one verified draft')
+            draft, bases = verified[0]
+            has_previous = any(b.get('thought_id') == target.id and b.get('version') == target.version
+                               for b in bases)
+            has_raw = any('event_id' in b for b in bases)
+            if not assertion and research.has_question_update_source(bases, source_event_id, target):
+                # The exact independently reviewed target is historical provenance,
+                # not an additional evidence option or a new raw citation.
+                if not has_previous:
+                    verified = [(draft, [*bases, engine._basis(target)])]
+            elif not (has_previous and has_raw):
+                raise ModelError('answer update must cite its existing version and source evidence')
     if assertion and target is not None:
         # The original ownership remains discoverable after a version update;
         # the new utterance is carried as exact, versioned evidence.
