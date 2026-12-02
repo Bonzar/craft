@@ -6,6 +6,7 @@ from threading import Lock
 from . import query_timing as timing
 from .frozen_source_envelope import FrozenObjection
 from .model import ModelError
+from .event_time import RULES as EVENT_TIME_RULES
 
 
 _DURABLE_UTTERANCE = (
@@ -124,7 +125,7 @@ class FrozenApplicationCycle:
                                'thoughts array when the current turn establishes no such claim. '
                                + _DURABLE_UTTERANCE +
                                'Return thoughts with text, question '
-                               'and support_fragments, and needs_detail=null.'})
+                               'and support_fragments, and needs_detail=null.' + EVENT_TIME_RULES})
         finally:
             # Also revoke old dispatch references on failure. No reviewer call
             # or next generator turn can precede this transition.
@@ -289,7 +290,7 @@ class FrozenApplicationCycle:
                     'card that does not answer the requested scope. '
                     'Open relevant prior thoughts when they establish a premise or qualification. '
                     'Cite their support options together with source options when both are used. '
-                    'Do not cite thoughts for thematic similarity alone. Search is closed at submission.')) + duplicate_instructions,
+                    'Do not cite thoughts for thematic similarity alone. Search is closed at submission.')) + duplicate_instructions + EVENT_TIME_RULES,
             })
         finally:
             self._seal_generator()
@@ -421,7 +422,8 @@ class FrozenApplicationCycle:
                            'an exact admitted card can establish which referent is meant even if the current '
                            'source alone states the new detail or relationship. Keep both when they play those '
                            'different roles. Require a prior-card option only when it identifies that same '
-                           'referent. Do not require support for merely related material.'
+                           'referent. Do not require support for merely related material. Reject an ' 
+                           'event_time that does not match its exact support, calendar context, or known precision.'
                            + (' ' + _DURABLE_UTTERANCE +
                               'Use not_durable only for a slot consisting entirely of non-durable '
                               'conversation framing, speculation or an illustrative example. Cite a '
