@@ -233,7 +233,7 @@ class CaptureBatchTest(unittest.TestCase):
                     for case, text in zip(request.records[1:], expected, strict=True)
                 })
             if request.task == 'Verify source thought batch':
-                self.assertIn('Uncertainty about one claim is not a missing qualification of another',
+                self.assertIn('uncertainty about one claim does not',
                               request.instructions)
                 return json.dumps({'verdict': 'accept', 'text': 'Covered after discard.',
                                    'discard_drafts': [{'source': 'source_3', 'index': 0}]})
@@ -258,6 +258,48 @@ class CaptureBatchTest(unittest.TestCase):
         self.assertEqual(event.prompt, inputs[0][1])
         self.assertIn(link, event.prompt)
         self.assertNotIn(link, saved[expected[0]].text)
+
+    def test_capture_keeps_actionable_reference_with_status_without_importing_a_guess(self):
+        link = 'https://example.invalid/dispatch/ZX-4721'
+        status = f'The repair shipment ZX-4721 is in transit; carrier tracking: {link}'
+        texts = (status, 'I am guessing it is the lost laboratory sample.',
+                 'I did not find the unrelated sample in a quick search.')
+        rows = [self.messages[0] | {'message_id': f'actionable-{i}', 'actor_id': 'fiction-user',
+                 'role': 'user', 'text': text, 'delivery': self.messages[0]['delivery'] | {'seq': i}}
+                for i, text in enumerate(texts, 1)]
+        receipts = self.capture(rows)['receipts']
+        calls = []
+        draft = None
+
+        def model(request):
+            nonlocal draft
+            calls.append(request.task)
+            if request.task == 'Construct thoughts for multiple source messages':
+                # A controlled provider models the observed omission in the previous
+                # contract; this is a dispatch regression, not a live model score.
+                keep_locator = 'details from its source without which its meaning changes' in request.instructions
+                draft = status if keep_locator else 'The repair shipment is in transit.'
+                return json.dumps({'source_1': {'thoughts': [{'text': draft,
+                    'question': None, 'support_fragments': [0]}], 'needs_detail': None},
+                    'source_2': {'thoughts': [], 'needs_detail': None},
+                    'source_3': {'thoughts': [], 'needs_detail': None}})
+            if request.task == 'Verify source thought batch':
+                retained = draft == status
+                return json.dumps({'verdict':'accept' if retained else 'reject',
+                    'text':'Covered.' if retained else 'Missing the exact operational identity.',
+                    'discard_drafts': []})
+            self.assertEqual(request.task, 'Verify thought')
+            return json.dumps({'verdict':'accept', 'text':'Primary source supports the status and locator.'})
+
+        with patch.object(ServiceConfig, 'components', lambda *_: (model, None, 'fixture')):
+            run_worker(self.config)
+        self.assertEqual(self.status()[0], 'completed')
+        self.assertEqual(calls, ['Construct thoughts for multiple source messages',
+                                'Verify source thought batch', 'Verify thought'])
+        thought, = self.service.thoughts.list_thoughts()
+        self.assertEqual(thought.text, status)
+        self.assertEqual({row['event_id'] for row in thought.bases},
+                         {receipts[0]['event']['id']})
 
     def test_capture_local_rejection_keeps_atomic_publication_blocked(self):
         self.capture()

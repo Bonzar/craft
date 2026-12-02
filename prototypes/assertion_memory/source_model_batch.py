@@ -13,6 +13,14 @@ MAX_BATCH_CHARACTERS = 48000
 MAX_EXPLICIT_BATCH_CHARACTERS = 256000
 
 
+_CAPTURE_FACT_FIDELITY = (
+    'Keep a supported claim that remains useful beyond the immediate step together with the '
+    'details from its source without which its meaning changes or it cannot be used. '
+    'Assess support for each claim independently: uncertainty about one claim does not '
+    'make neighboring supported claims uncertain. '
+)
+
+
 def pending_sources(queue, session_id, event_ids, *, capture_batch_id=None):
     events = []
     now = queue._time()
@@ -117,15 +125,12 @@ def generate_source_drafts(group, generate, *, max_characters=MAX_BATCH_CHARACTE
         'Read the primary records of the complete capture together. Keep each distinct '
         'retention-eligible durable meaning once under the source that directly established it, '
         'not under an echo, paraphrase, or acknowledgment. Apply the shared retention rule even '
-        'to unique content. When retaining an observed outcome, keep the source-provided identity '
-        'of the execution or observation if it distinguishes that specific result from another '
-        'execution of the same activity. Keep the measured outcome and explicit coverage limits '
-        'with it. Omit identifiers that only label a display or message. Other cases may help '
+        'to unique content. Other cases may help '
         'compare meanings but never supply separate '
         'citation evidence for this case. Keep the wording no more specific than this case’s '
         'own records justify. If a label, identity, timing or premise appears only in another '
         'case, leave it unspecified here rather than copying or inferring it. '
-        if joint_capture else 'Apply these rules to each source independently. ')
+        + _CAPTURE_FACT_FIDELITY if joint_capture else 'Apply these rules to each source independently. ')
     instructions = (group[0][0].instructions + '\n' + analysis +
                     'Return a JSON object keyed by the supplied source names. For each retained '
                     'draft use only the records of that source as evidence. Fragment numbers are '
@@ -189,16 +194,13 @@ def verify_capture_group_coverage(group, drafts, generate, *, allow_discard=True
         cases.append({'source': source, 'records': request.records, 'proposed_thoughts': body})
         bindings.extend(source_bindings)
     task = 'Verify source thought batch'
-    instructions = SOURCE_RETENTION_RULES + RAW_PASSAGE + (
+    instructions = SOURCE_RETENTION_RULES + RAW_PASSAGE + _CAPTURE_FACT_FIDELITY + (
         'Review coverage across the complete admitted capture package, not independently per source. '
         'A retained draft may cover the same meaning repeated in another source. An empty source '
         'draft list is valid if it adds no material change or its eligible meaning is already '
         'represented with appropriate scope and qualifications by another source draft. '
         + ('First list any ineligible or unsupported draft in discard_drafts by source and zero-based index. '
-           'A speculative match or a task-only search update with no lasting significance '
-           'does not contribute to material coverage. Judge completeness after discarding '
-           'ineligible drafts. Assess each remaining meaning and its qualifications on its own '
-           'evidence. Uncertainty about one claim is not a missing qualification of another. '
+           'Judge completeness after discarding ineligible drafts. '
            if allow_discard else
            'These selected drafts already passed source-local entailment. This is a coverage-only recheck. '
            'Do not remove any further drafts: discard_drafts must be empty. ')
