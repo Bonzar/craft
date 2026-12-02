@@ -103,6 +103,25 @@ class QuestionResearch:
             if material is not None:
                 self.support_candidates.append(material)
 
+    def seed_unbound_support(self):
+        """Give a standalone question a bounded shortlist of already admitted source cards."""
+        if self.initial_context:
+            return
+        eligible = {
+            row.id for row in self.selection.list_thoughts()
+            if row.origin.get('kind') == 'source_interpretation'
+            and row.metadata.get('verification') == 'accepted'
+            and not self.engine._is_parallel_alternative(row)
+        }
+        if not eligible:
+            return
+        for row in self.selection.search_text(self.question, limit=6, eligible_ids=eligible):
+            self.thought_ids.add(row.id)
+            self.support_candidate_ids.add(row.id)
+            material = self.read({'action': 'thought', 'id': row.id})
+            if material is not None:
+                self.support_candidates.append(material)
+
     def raw_anchors(self, bases):
         """Resolve raw provenance of exact admitted thought pins without widening scope."""
         pending = list(bases)
@@ -506,6 +525,8 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                                 for b in assertion[2]])
         research.initial_context = [*exact, *research.initial_context]
     research.seed_support_candidates(source_event_id, source_thought)
+    if not assertion and source_event_id is None and source_thought is None:
+        research.seed_unbound_support()
     research.seed_candidates(source_event_id, source_thought)
     if assertion:
         research.seed_assertion_candidates()
