@@ -36,6 +36,19 @@ class CompleteRevisionTest(unittest.TestCase):
         self.assertEqual(log[0][1]['previous'],prior)
         self.assertEqual(log[1][1]['verified_update'],update)
 
+    def test_retention_requires_existing_structured_time(self):
+        known = {"date": "2026-12-02", "time": None}
+        for previous_time, expected in [(None, False), (known, True)]:
+            with self.subTest(previous_time=previous_time):
+                cycle, _, _, log = self.run_cycle(iter([
+                    {'text': 'Утром помол был нормальным.', 'retain_previous_time': True},
+                    {'accepted': True, 'feedback': ''},
+                ]))
+                prior = {'text': 'Утром помол был нормальным.', 'event_time': previous_time}
+                result = cycle.revise_assertion(cycle._envelope, prior, {}, ['Помол был нормальным.'])
+                self.assertIs(result['retain_previous_time'], expected)
+                self.assertIs(log[1][1]['candidate']['retain_previous_time'], expected)
+
     def test_rejected_rewrite_is_not_returned_for_publication(self):
         cycle,_,_,_=self.run_cycle(iter([
             {'text':'Факт A опущен.','retain_previous_time':False},
