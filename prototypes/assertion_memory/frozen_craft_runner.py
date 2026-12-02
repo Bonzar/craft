@@ -115,6 +115,12 @@ OUTPUT_SCHEMAS = {
     'construct': CONSTRUCT_SCHEMA, 'verify': VERIFY_SCHEMA, 'research': RESEARCH_SCHEMA,
     'followup_draft': QUESTION_SCHEMA, 'followup_verify': REVIEW_SCHEMA,
     'repair_structure': CONSTRUCT_SCHEMA, 'duplicate_research': PAIR_VERDICT_SCHEMA,
+    'revise_assertion': {'type':'object', 'additionalProperties':False,
+        'properties':{'text':{'type':'string'}, 'retain_previous_time':{'type':'boolean'}},
+        'required':['text','retain_previous_time']},
+    'review_assertion_revision': {'type':'object','additionalProperties':False,
+        'properties':{'accepted':{'type':'boolean'}, 'feedback':{'type':'string'}},
+        'required':['accepted','feedback']},
     'verify_successor': {
         'type': 'object', 'properties': {'candidate_id': {'type': ['string', 'null']}},
         'required': ['candidate_id'], 'additionalProperties': False,
