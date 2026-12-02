@@ -36,7 +36,7 @@ class FrozenSingleSource:
             return self.review(cycle, envelope, catalog, body, question=question,
                                allow_non_durable=allow_non_durable)
 
-    def review(self, cycle, envelope, catalog, body, *, question=None, allow_non_durable=False):
+    def review(self, cycle, envelope, catalog, body, *, question=None, allow_non_durable=False, required_basis=()):
         count=len(catalog.fragments)
         # Prior turns may resolve references, but cannot alone establish what
         # was said in this intake. Leave the question path unchanged.
@@ -57,6 +57,15 @@ class FrozenSingleSource:
             if not scoped:
                 raise ModelError('every source draft lacks a current source fragment')
             return scoped
+
+        required = {}
+        for fragment in catalog.fragments:
+            basis = catalog.bases[fragment.record_index]
+            pin = (basis.get('thought_id'), basis.get('version'))
+            if pin in required_basis:
+                required.setdefault(pin, []).append(fragment.option)
+        if set(required) != set(required_basis):
+            raise ModelError('changed dependencies must be in the admitted review catalog')
 
         def parse(body, *, allow_empty=False):
             if type(body) is not dict or set(body)!={'thoughts','needs_detail'} or body['needs_detail'] is not None:
@@ -89,6 +98,12 @@ class FrozenSingleSource:
         attempts=dict.fromkeys(current,0)
         accepted={}
         while current:
+            # The current versions affected the refresh even when they justify
+            # dropping claims. Keep their exact bases through draft and repair.
+            for draft in current.values():
+                for options in required.values():
+                    if not set(options).intersection(draft['support_fragments']):
+                        draft['support_fragments'].extend(options)
             offered=tuple((slot, deepcopy(draft)) for slot,draft in current.items())
             drop_allowed = allow_non_durable and question is None and bool(source_options)
             review_args = {'allow_non_durable': True} if drop_allowed else {}
@@ -98,6 +113,8 @@ class FrozenSingleSource:
             } for slot, draft in offered if draft.get('event_time') is not None]
             if event_times:
                 review_args['event_time_checks'] = event_times
+            if required:
+                review_args['refresh_causal_options'] = [opt for options in required.values() for opt in options]
             objections=tuple(cycle.verify(envelope, offered, **review_args))
             with timing.span('capture_bind_verdict'):
                 rejected={}
@@ -158,3 +175,4 @@ class FrozenSingleSource:
         # Never silently create a replacement cycle after a sealed, exhausted
         # invocation or adopt an unrelated existing/legacy checkpoint.
         raise ModelError('frozen source checkpoint requires explicit recovery')
+
