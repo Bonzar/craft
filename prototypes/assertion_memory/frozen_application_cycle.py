@@ -12,7 +12,12 @@ _DURABLE_UTTERANCE = (
     'Keep supported real observations, commitments, decisions, and explicit changes or '
     'cancellations regardless of speaker role. Do not turn conversation framing, a proposed '
     'hypothesis, or a clearly hypothetical example into a durable thought just because the '
-    'speaker discussed it. Preserve any separable actual claim in the same turn. '
+    'speaker discussed it. A clarification that a hypothetical or educational discussion is not '
+    'the speaker’s real project, assignment, or decision is still discussion framing when it only '
+    'sets the boundaries of that discussion. It is not a fact to extract and does not need a '
+    'follow-up question. Conversely, keep denials, corrections, or cancellations that identify a '
+    'real commitment or circumstance supported by the conversation; preserve any separable '
+    'actual claim in the same turn. '
 )
 
 
