@@ -488,7 +488,10 @@ class FrozenApplicationCycle:
             'instruction': 'Compare the specific entity, event, parameter and scope of the proposed '
                            'question and prior answer. Return same only if this is an update to '
                            'the same subject, including a paraphrase. Use different for a distinct '
-                           'subject, and ambiguous if the evidence cannot distinguish them.'
+                           'subject, and ambiguous if the evidence cannot distinguish them. Distinct dated '
+                           'observations are separate even with identical wording. A different planned date '
+                           'can update the same card only when the admitted evidence explicitly links it as '
+                           'a correction or reschedule of that very occurrence.'
                            + (' The code found an exact contextual question match. If the admitted previous answer '
                               'is current and answers the question as posed, return same without a separate paraphrase analysis.' if exact else '')
                            + (' Here the candidate is for reuse without modification. Return same '
@@ -526,6 +529,8 @@ class FrozenApplicationCycle:
                            'Require that the exact new excerpt materially changes or '
                            'resolves that prior answer. Shared themes, different requested details, '
                            'rewording, or a possible but unproven reference are not enough. '
+                           'Different dated occurrences are not the same event unless the new excerpt explicitly '
+                           'changes the date of the original named plan or corrects that record. '
                            'Do not infer that a later event occurred or a consequence followed '
                            'if the new source only confirms a plan or expectation. '
                            'Return null if no unique grounded update can be identified.'
@@ -550,7 +555,7 @@ class FrozenApplicationCycle:
                            'sealed source, and the reviewer hint identifies what to fix, not new evidence. '
                            'For missing_meaning preserve the supported current meaning and incorporate '
                            'the missing supported clause or qualification. Cite the precise options. '
-                           'Do not fetch, infer or add outside information.',
+                           'Do not fetch, infer or add outside information.' + EVENT_TIME_RULES,
             'objections': [{'slot': item.slot, 'option': item.option, 'reason': item.reason,
                             'repair_hint': item.repair_hint, 'frozen_excerpt': support.get(item.option)}
                            for item in objections]})
