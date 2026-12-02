@@ -23,6 +23,7 @@ from .serial_app_server_audit import record_serial_turn
 from .frozen_application_cycle import FrozenApplicationCycle, frozen_capture_tool, frozen_validate_tool
 from .capture_followup_contract import QUESTION_SCHEMA, REVIEW_SCHEMA
 from .frozen_single_source import FrozenSingleSource
+from .event_time import SCHEMA as EVENT_TIME_SCHEMA
 from .model import ModelError, check_processing_cancelled
 from .queue import CaptureQueue
 from .storage import MemoryStore
@@ -50,9 +51,10 @@ CONSTRUCT_SCHEMA = {
             'properties': {
                 'text': {'type': 'string'},
                 'question': {'type': ['string', 'null']},
+                'event_time': EVENT_TIME_SCHEMA,
                 'support_fragments': {'type': 'array', 'items': {'type': 'integer'}},
             },
-            'required': ['text', 'question', 'support_fragments'],
+            'required': ['text', 'question', 'support_fragments', 'event_time'],
             'additionalProperties': False,
         }},
         'needs_detail': {'type': 'null'},
