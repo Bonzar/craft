@@ -49,12 +49,8 @@ class CanonicalThoughtProjection(unittest.TestCase):
                 combined=next(card for card in cards if card['thought_ref']['thought_id']==composite.id)
                 self.assertEqual(combined['bases'][0]['version'],1)
                 self.assertEqual(combined['session_ids'],['first','second'])
-                own_topic=next(topic for topic in graph.topics()['topics']
-                               if topic['source_ref'].get('source_version_id')==combined['id'])
-                self.assertNotIn(own_topic['id'],combined['topic_ids'])
-                self.assertEqual(own_topic['full_title'],'Сводка по двум записям')
-                original=next(card for card in cards if card['id']=='thought-version:a:1')
-                self.assertIn(own_topic['id'],original['topic_ids'])
+                self.assertEqual(graph.topics()['topics'],[])
+                self.assertEqual(combined['topic_ids'],[])
                 edges=[edge_card(c,graph,id=row['id']) for row in c.execute('SELECT id FROM edges')]
                 basis=next(edge for edge in edges if edge['relation_type']=='derivation' and edge['target_ref']['thought_id']=='a')
                 self.assertEqual(basis['target_ref']['version'],1)
@@ -89,7 +85,9 @@ class CanonicalThoughtProjection(unittest.TestCase):
                 self.assertEqual(card['thought']['questions'],['Где смотреть сводку?'])
             from apps.graph_viewer.server.search import search
             lexical=search(current,{'q':'сводку'})
-            self.assertTrue(any(hit['id']==combined['id'] for hit in lexical['hits']))
+            self.assertEqual([hit['id'] for hit in lexical['hits']],[combined['id']])
+            self.assertFalse(any(hit.get('result_kind') == 'saved_view' for hit in lexical['hits']))
+            self.assertFalse(source.capabilities()['capabilities']['topics'])
             from apps.graph_viewer.server import semantic
             class AliasModel:
                 identity='fixture:equal-question-inputs'

@@ -61,52 +61,6 @@ def capture(path, provider_id):
         connection.close()
 
 
-def _overview_title(node, metadata):
-    title = metadata.get('title')
-    if isinstance(title, str) and title.strip():
-        return title
-    questions = node.get('questions', node['thought'].get('questions', ()))
-    short = [question for question in questions if len(question) <= 80 and len(question.splitlines()) == 1]
-    return short[0] if len(questions) == len(short) == 1 else 'Обзор без краткого названия'
-
-
-def _thought_groups(nodes):
-    exact={(node['thought_ref']['thought_id'],node['thought_ref']['version']):node['id'] for node in nodes}
-    groups,children,unknowns=[],{},set()
-    for node in nodes:
-        origin=node.get('origin') or node['thought'].get('origin',{})
-        metadata=node.get('metadata') or node['thought'].get('metadata',{})
-        # Migrated assertions and native source interpretations stay leaves even
-        # when source context references other thoughts.
-        if origin.get('kind') in ('legacy_assertion','source_interpretation') or metadata.get('legacy',{}).get('kind')=='assertion':
-            continue
-        bases=[basis for basis in node.get('bases',[]) if 'thought_id' in basis]
-        if not bases:
-            continue
-        published=node.get('recorded_at')
-        if not published:
-            unknowns.add('thought_group_publication_time_unknown')
-            continue
-        members=[]
-        for basis in bases:
-            key=(basis['thought_id'],basis['version'])
-            if key not in exact:
-                raise ValueError('canonical group basis has no exact thought version node')
-            members.append(exact[key])
-        children[node['id']]=list(dict.fromkeys(members))
-        groups.append({'id':node['id'],'title':_overview_title(node, metadata),
-            'question':None,'current_version_id':node['id'],
-            'versions':[{'version_id':node['id'],'published_at':published,
-                'member_ids':list(dict.fromkeys([node['id'],*members])),'summary':node['text']}]})
-    grouped={group['id'] for group in groups}
-    dates={group['id']:group['versions'][0]['published_at'] for group in groups}
-    links=[{'id':parent+'::basis::'+child,'parent_id':parent,'child_id':child,
-        'relation':'subquestion','recorded_at':dates[parent],
-        'provenance':{'kind':'canonical_thought_basis','parent_thought_version':parent,'child_thought_version':child}}
-        for parent,members in children.items() for child in members if child in grouped and child!=parent]
-    return groups,links,sorted(unknowns)
-
-
 def compatibility_document(document):
     if document.get('schema') != SCHEMA or document.get('semantic_model') != 'thought':
         raise ValueError('expected canonical thought graph')
@@ -115,9 +69,10 @@ def compatibility_document(document):
         if node.get('entity_type') != 'thought' or not isinstance(node.get('thought'), dict):
             raise ValueError('canonical graph contains a non-thought semantic node')
         nodes.append(dict(node, kind=None))
-    groups,links,unknowns=_thought_groups(nodes)
-    return dict(document,nodes=nodes,overviews=groups,topic_links=links,
-                unknowns=list(dict.fromkeys([*document.get('unknowns',[]),*unknowns])))
+    # The shared viewer IR still accepts saved views for legacy providers.
+    # Never synthesize one from a canonical thought: its exact version, text,
+    # aliases and evidence are already available through the thought node.
+    return dict(document, nodes=nodes, overviews=[], topic_links=[])
 
 
 class CanonicalThoughtSource(JsonSnapshotSource):
@@ -129,7 +84,6 @@ class CanonicalThoughtSource(JsonSnapshotSource):
         self._revision = None
         self._dirty = None
         self._semantic_stamp = None
-        self._group_unknowns = []
         self._watch = readonly(self.source_path, check_same_thread=False)
         stat = self.source_path.stat()
         self._identity = (stat.st_dev, stat.st_ino)
@@ -165,8 +119,7 @@ class CanonicalThoughtSource(JsonSnapshotSource):
                 self._dirty = dirty
                 return self._revision
             document = compatibility_document(capture(self.source_path, self.provider_id))
-            self._group_unknowns = [code for code in document.get('unknowns',[]) if code.startswith('thought_group_')]
-            fingerprint = hashlib.sha256(json.dumps({'adaptation':'canonical-thought-groups-v2',
+            fingerprint = hashlib.sha256(json.dumps({'adaptation':'canonical-thoughts-only-v3',
                 'document':document}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
             revision = 'sha256:' + fingerprint
             if revision != self._revision or generation!=getattr(self,'_reset_generation',None):
@@ -195,8 +148,7 @@ class CanonicalThoughtSource(JsonSnapshotSource):
 
     def capabilities(self):
         result = super().capabilities()
-        result['capabilities'].update(topics=True, topic_hierarchy=True, live=True)
+        result['capabilities'].update(topics=False, topic_hierarchy=False, live=True)
         result['readiness'] = [{'code': 'canonical_thoughts', 'message': 'Canonical thoughts and exact version bases; unknown timestamps remain unknown'}]
-        result['readiness'].extend({'code':code,'message':'A composite thought has no known publication time; its original node is retained without a visual group'} for code in self._group_unknowns)
         result['limits']['source_format'] = SCHEMA
         return result
