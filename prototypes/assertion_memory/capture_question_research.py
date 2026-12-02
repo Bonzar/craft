@@ -139,7 +139,10 @@ class QuestionResearch:
             return None
 
         def stable(basis):
-            return {k: v for k, v in basis.items() if k != 'observed_head_version'}
+            # Publication computes the fragment hash and drops the observed-head guard.
+            # Immutable identity/version, coordinates and exact meaning still have to match.
+            return {k: v for k, v in basis.items()
+                    if k not in ('observed_head_version', 'content_hash')}
 
         expected = [stable(basis) for basis in bases]
         for row in self.selection.list_thoughts():
