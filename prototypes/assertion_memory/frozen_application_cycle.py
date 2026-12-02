@@ -201,6 +201,12 @@ class FrozenApplicationCycle:
             'Use frozen_capture search to get references; open issued thoughts and sources and follow relevant '
             'links by ID when needed. Use reuse_id only for a semantic repeat and target_id only for a '
             'source-supported change to the same precise thought. If the reference is unresolved, pick neither. '
+            'When the current assertion explicitly explains how a previously described specific thing or event '
+            'relates to another, inspect the supporting_thought_candidates for each referent separately. '
+            'If a prior card identifies the same referent with evidence, cite its exact option together with '
+            'the current source, even when only the current source establishes the relationship. Search for an '
+            'explicit referent separately if the supplied candidates do not identify it. Do not cite topic '
+            'matches, nearby utterances, or cards about a different occurrence. Never assume identity. '
             'When composing a draft, include exact verified source options with any additional grounds. '
             'If no change to the independently verified draft is warranted you may return an empty thoughts '
             'list; the host will retain that input. Return resolved_question=null. Do not turn this into a question. '
@@ -232,8 +238,11 @@ class FrozenApplicationCycle:
                     'Use context as exact admitted support. Before drafting, identify the factual '
                     'premises the answer needs and inspect the supplied supporting_thought_candidates. '
                     'When a separate admitted thought establishes a necessary premise, cite its exact '
-                    'thought support option, even if a raw excerpt repeats the same premise. Use '
-                    'raw excerpts for evidence not covered by the chosen thought and to preserve '
+                    'thought support option, even if a raw excerpt repeats the same premise. '
+                    'When the question explicitly refers to a specific previously described event or thing, '
+                    'a saved thought can ground which one is meant even if the current source supplies the '
+                    'requested detail. Include that exact thought option only if it identifies that same '
+                    'referent; do not attach topic matches. Use raw excerpts to preserve '
                     'source-grounded details. Search for the relevant saved thought when referring '
                     'to a premise not covered by the supplied candidates; raw dialogue alone is '
                     'not a reason to skip that check. '
@@ -389,7 +398,11 @@ class FrozenApplicationCycle:
                            'is cited by its own option, not only by an equivalent raw excerpt. '
                            'If that exact dependency is missing, cite its option in a missing_meaning '
                            'objection and ask to preserve the answer and add the dependency. '
-                           'Do not require support for related material the answer does not rely on.',
+                           'For an explicit reference to a specific previously described thing or event, '
+                           'an exact admitted card can establish which referent is meant even if the current '
+                           'source alone states the new detail or relationship. Keep both when they play those '
+                           'different roles. Require a prior-card option only when it identifies that same '
+                           'referent. Do not require support for merely related material.',
             'response': {'accepted': 'slot identifiers',
                          'objections': 'slot, option, reason, repair_hint for every nonaccepted slot'}}
         feedback = self._turn(reviewer, gate, request)

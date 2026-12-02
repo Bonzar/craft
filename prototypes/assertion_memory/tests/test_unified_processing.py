@@ -71,6 +71,51 @@ class UnifiedProcessingTest(TestCase):
         self.assertEqual(self.service.thoughts.get(other.id), other)
         self.assertEqual(len(self.service.thoughts.list_thoughts()), 2)
 
+    def test_assertion_offers_earlier_exact_referents_without_widening_dialogue(self):
+        first = self.event('The blue gel pen trial took place near the checkout.')
+        old = self.publish_seed(first.prompt, first)
+        foreign = self.event('The blue gel pen trial took place elsewhere.', session='foreign')
+        other = self.publish_seed(foreign.prompt, foreign)
+        self.event('Unrelated note just before the update.')
+        update = self.event('The blue gel pen trial belongs to the sales-floor report.')
+        future = self.event('A later blue gel pen trial is planned.')
+        later = self.publish_seed(future.prompt, future)
+        test = self
+
+        @contextmanager
+        def cycle():
+            class Session:
+                def research(self, research):
+                    test.assertNotIn(first.id, {
+                        basis.get('event_id') for basis in research.bases
+                    })
+                    supplied = {row['thought_id']: row['version']
+                                for row in research.support_candidates}
+                    test.assertEqual(supplied, {old.id: old.version})
+                    test.assertNotIn(other.id, research.thought_ids)
+                    test.assertNotIn(later.id, research.thought_ids)
+                    options = [fragment.option for fragment in research.catalog().fragments
+                               if fragment.text in (first.prompt, update.prompt)]
+                    return {'thoughts': [{'text': update.prompt, 'question': None,
+                                         'support_fragments': sorted(set(options))}],
+                            'needs_detail': None}, research.envelope()
+
+                def verify(self, envelope, offered):
+                    return ()
+
+            yield Session()
+
+        result = prepare_assertion(self.service.engine, update,
+            ({'text': update.prompt, 'question': None}, [self.basis(update)]),
+            cycle, context_limit=1).commit()
+        self.assertNotEqual(result.id, old.id)
+        self.assertEqual(self.service.thoughts.get(old.id), old)
+        self.assertIn((old.id, old.version), {
+            (edge['target_id'], edge['target_version'])
+            for edge in self.service.thoughts.links(result.id)
+            if edge['metadata']['kind'] == 'verified_thought_support'
+        })
+
     def test_repeated_assertion_records_its_source_without_new_version(self):
         source = self.event('The first paper order arrives on 3 December.')
         old = self.publish_seed(source.prompt, source)
