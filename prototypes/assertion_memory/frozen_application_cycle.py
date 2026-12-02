@@ -326,6 +326,15 @@ class FrozenApplicationCycle:
         if envelope is not self._envelope:
             raise ModelError('repair source changed after freeze')
         repairing_source_scope = 'current source fragment' in problem
+        recovering_empty_source = (
+            slot is None
+            and problem == 'empty utterance draft requires current source coverage review'
+            and any(
+                record.get('role') == 'source'
+                for records in json.loads(envelope.payload)['slots'].values()
+                for record in records
+            )
+        )
         instruction = (
             'Correct current utterance grounding using only this frozen evidence. Drop earlier-only '
             'claims and recover claims genuinely introduced, repeated, confirmed or clarified by a '
@@ -333,6 +342,12 @@ class FrozenApplicationCycle:
             'resolve or qualify it. Do not search or invent a claim. When repairing one slot, stay '
             'within that slot and its review feedback. '
             if repairing_source_scope else
+            'The empty draft omitted coverage. Read the records marked source and recover every '
+            'independent claim actually introduced, repeated, confirmed or clarified there. Choose '
+            'an exact source fragment for each claim. Prior context may resolve references but may '
+            'not establish a claim by itself. Do not search or invent claims. '
+            'If the current source makes no supported claim, do not invent one. '
+            if recovering_empty_source else
             'Correct only the response structure using the same frozen evidence. '
             'Do not search, add claims or select different support. '
         )
@@ -341,7 +356,7 @@ class FrozenApplicationCycle:
             'snapshot_sha256': envelope.digest,
             'slot': slot, 'rejected_body': rejected_body, 'problem': problem,
             'instruction': instruction + 'Return one JSON draft envelope containing thoughts and needs_detail=null.',
-            **({'snapshot': json.loads(envelope.payload)} if repairing_source_scope else {}),
+            **({'snapshot': json.loads(envelope.payload)} if repairing_source_scope or recovering_empty_source else {}),
         })
 
     @staticmethod
