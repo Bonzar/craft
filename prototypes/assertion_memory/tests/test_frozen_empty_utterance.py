@@ -4,7 +4,7 @@ import pytest
 
 from prototypes.assertion_memory.frozen_application_cycle import FrozenApplicationCycle
 from prototypes.assertion_memory.frozen_single_source import FrozenSingleSource
-from prototypes.assertion_memory.frozen_source_envelope import FrozenSourceEnvelope
+from prototypes.assertion_memory.frozen_source_envelope import FrozenObjection, FrozenSourceEnvelope
 from prototypes.assertion_memory.model import ModelError
 
 
@@ -83,3 +83,37 @@ def test_empty_after_utterance_coverage_is_success_without_publication():
     cycle = SimpleNamespace(repair_structure=repair_structure, verify=fail)
     assert FrozenSingleSource(engine, None).review(cycle, envelope, catalog, empty) == []
     assert calls == ["empty utterance draft requires current source coverage review"]
+
+
+@pytest.mark.parametrize("include_fact", [False, True])
+def test_review_can_drop_illustration_without_dropping_supported_fact(include_fact):
+    records = [{"role": "source", "text":
+                "Use fictional bookings as an example. I submitted the completed plans today."},
+               {"role": "context", "text": "We are comparing data stores."}]
+    envelope = FrozenSourceEnvelope.bind("test", [("current-turn", records)])
+    catalog = SimpleNamespace(records=records, fragments=[
+        SimpleNamespace(option=0, record_index=0),
+        SimpleNamespace(option=1, record_index=0),
+    ])
+    example = {"text": "Fictional bookings will serve as an example.", "question": None,
+               "support_fragments": [0]}
+    fact = {"text": "The speaker submitted the completed plans.", "question": None,
+            "support_fragments": [1]}
+    drafts = [example, fact] if include_fact else [example]
+
+    def verify(current, offered, **kwargs):
+        assert current is envelope
+        return [FrozenObjection(slot=0, option=0, reason="not_durable")]
+
+    def bind(rows, *args, **kwargs):
+        assert include_fact and rows == [fact]
+        return (rows,)
+
+    engine = SimpleNamespace(_emit=lambda *args, **kwargs: None, _bind_constructed_drafts=bind)
+    adapter = FrozenSingleSource(engine, None)
+    verifier = SimpleNamespace(verify=verify)
+    model = {"thoughts": drafts, "needs_detail": None}
+    assert adapter.review(verifier, envelope, catalog, model,
+                          allow_non_durable=True) == ([fact] if include_fact else [])
+    with pytest.raises(ModelError, match="unbound non-durable disposition"):
+        adapter.review(verifier, envelope, catalog, model)

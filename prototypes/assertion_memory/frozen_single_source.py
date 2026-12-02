@@ -19,9 +19,11 @@ class FrozenSingleSource:
     def extract(self,event,context,*,arm_dispatch):
         _, identity, _, records, bases=self.engine._source_packet(event,context)
         catalog=prepare_support(records,bases)
-        return self.prepare(event.scope, identity, catalog, catalog.wire, arm_dispatch=arm_dispatch)
+        return self.prepare(event.scope, identity, catalog, catalog.wire, arm_dispatch=arm_dispatch,
+                            allow_non_durable=True)
 
-    def prepare(self, scope, identity, catalog, wire, *, arm_dispatch, question=None, on_handoff=None):
+    def prepare(self, scope, identity, catalog, wire, *, arm_dispatch, question=None, on_handoff=None,
+                allow_non_durable=False):
         envelope=FrozenSourceEnvelope.bind(scope,[(identity,wire)])
         arm_dispatch(envelope.digest)
         with self.admitted_cycle() as cycle:
@@ -30,9 +32,10 @@ class FrozenSingleSource:
             finally:
                 if on_handoff is not None:
                     on_handoff()
-            return self.review(cycle, envelope, catalog, body, question=question)
+            return self.review(cycle, envelope, catalog, body, question=question,
+                               allow_non_durable=allow_non_durable)
 
-    def review(self, cycle, envelope, catalog, body, *, question=None):
+    def review(self, cycle, envelope, catalog, body, *, question=None, allow_non_durable=False):
         count=len(catalog.fragments)
         # Prior turns may resolve references, but cannot alone establish what
         # was said in this intake. Leave the question path unchanged.
@@ -81,22 +84,35 @@ class FrozenSingleSource:
         accepted={}
         while current:
             offered=tuple((slot, deepcopy(draft)) for slot,draft in current.items())
-            objections=tuple(cycle.verify(envelope,offered))
+            drop_allowed = allow_non_durable and question is None and bool(source_options)
+            objections=tuple(cycle.verify(envelope, offered, **({'allow_non_durable': True} if drop_allowed else {})))
             with timing.span('capture_bind_verdict'):
                 rejected={}
+                dropped=set()
                 for ref in objections:
                     if (type(ref) is not FrozenObjection or type(ref.slot) is not int or ref.slot not in current
-                            or type(ref.option) is not int or not 0<=ref.option<count or ref.reason not in REASONS
-                            or ref.slot in rejected):
+                            or type(ref.option) is not int or not 0<=ref.option<count
+                            or ref.slot in rejected or ref.slot in dropped):
                         raise ModelError('unbound frozen source objection')
-                    rejected[ref.slot]=ref
-                accepted.update((slot,draft) for slot,draft in current.items() if slot not in rejected)
+                    if ref.reason == 'not_durable':
+                        if (not drop_allowed or ref.option not in source_options
+                                or ref.option not in current[ref.slot]['support_fragments']):
+                            raise ModelError('unbound non-durable disposition')
+                        dropped.add(ref.slot)
+                    elif ref.reason in REASONS:
+                        rejected[ref.slot]=ref
+                    else:
+                        raise ModelError('unbound frozen source objection')
+                accepted.update((slot,draft) for slot,draft in current.items()
+                                if slot not in rejected and slot not in dropped)
+                if dropped:
+                    self.engine._emit('frozen_non_durable_slots_dropped', count=len(dropped))
             def verified():
                 with timing.span('capture_bind_drafts'):
                     return self.engine._bind_constructed_drafts(
                         [accepted[slot] for slot in sorted(accepted)], catalog, question=question)[0]
             if not rejected:
-                return verified()
+                return verified() if accepted else []
             if any(attempts[slot]>=3 for slot in rejected):
                 raise SourceDraftRepairPending('frozen source repair exhausted',verified(),
                     [{'role':'frozen_residual','slot':ref.slot,'option':ref.option,'reason':ref.reason,
