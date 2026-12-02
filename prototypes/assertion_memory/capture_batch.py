@@ -76,12 +76,13 @@ def capture(service, batch_id, messages):
         raise ValueError('batch content exceeds the cumulative character limit')
     first=messages[0]
     session=first['session_id']
+    scope=first.get('scope','default')
     stream,epoch,seq=(first['delivery'][k] for k in ('stream_id','epoch','seq'))
     members=[row['message_id'] for row in messages]
     if (type(seq) is not int or seq<1 or len(set(members))!=len(members)
-            or any(row['session_id']!=session or row['delivery']!={'stream_id':stream,'epoch':epoch,'seq':seq+i}
+            or any(row['session_id']!=session or row.get('scope','default')!=scope or row['delivery']!={'stream_id':stream,'epoch':epoch,'seq':seq+i}
                    for i,row in enumerate(messages))):
-        raise ValueError('batch requires one stream, distinct messages and consecutive ordered delivery')
+        raise ValueError('batch requires one scope and stream, distinct messages and consecutive ordered delivery')
     # An ownership-validated epoch may rotate without changing the same envelope.
     member_digest=digest(members)
     request_digest=digest([row | {'delivery':{k:v for k,v in row['delivery'].items() if k!='epoch'}} for row in messages])
@@ -220,3 +221,4 @@ def run_next(config, store, is_pausing, *, capture_cycle=None):
                        "AND event_id IN (SELECT event_id FROM memory_capture_batch_members WHERE batch_id=?)",
                        (batch_id,))
     return True
+

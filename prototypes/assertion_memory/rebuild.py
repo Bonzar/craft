@@ -98,7 +98,6 @@ def _provider_identity(settings):
   configured=asdict(ServiceConfig(db=str(Path(settings['db']).resolve()),**settings['worker_service']))
   configured.pop('db');configured.pop('worker_idle_seconds')
   # A scoped queue launch is independent of the provider used by a rebuild.
-  configured.pop('batch_source_construction')
   configured.pop('source_event_ids')
   configured.pop('queue_sessions_revision')
   configured.pop('auto_process_fresh_mac')

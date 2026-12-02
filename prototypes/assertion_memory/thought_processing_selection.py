@@ -145,3 +145,32 @@ def processing_deadline(db,session_ids,*,now,with_model=True,lane='all',include_
         from .processing_duplicates import pair_deadline
         deadlines.append(pair_deadline(db,ids))
     return min(value for value in deadlines if value is not None) if any(value is not None for value in deadlines) else None
+
+
+
+def pending_sources(queue, session_id, event_ids, *, capture_batch_id=None):
+    from .thought_source_policy import event_eligibility
+    events = []
+    now = queue._time()
+    for event_id in event_ids:
+        event = queue.get_event(event_id)
+        job = queue.get(event_id)
+        if event is None or canonical_session_id(event) != session_id or (capture_batch_id is None and not event_eligibility(event)['allowed']):
+            raise ValueError(f'source event is outside the admitted session: {event_id}')
+        if event.metadata.get('capture_batch_id') != capture_batch_id:
+            raise ValueError('source event belongs to a different capture dispatch mode')
+        if (job is None or job.event_id != event_id or job.phase != 'extract'
+                or job.extracted_ids or not _is_ready(queue, job, now)):
+            raise ValueError(f'source event is not ready for initial generation: {event_id}')
+        events.append(event)
+    if capture_batch_id is not None:
+        return events  # exact producer order, not adjacent clocks
+    return sorted(events, key=lambda event: (
+        event.metadata.get('source_message_at') or event.recorded_at, event.id))
+
+
+def _is_ready(queue, job, now):
+    return (job.status == 'waiting_model'
+            or (job.status == 'pending' and job.available_at <= now)
+            or (job.status == 'running' and job.attempts < queue._max_attempts
+                and queue._has_expired_claim(job.id, now)))

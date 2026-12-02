@@ -524,11 +524,13 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(len(self.store.session('physical')['blocked_interrupted_batch']['members']),3)
 
     def test_commentary_steering_one_real_batch_and_construct_through_pause(self):
+        from contextlib import contextmanager
         from prototypes.assertion_memory.capture_batch import authorized_machine_batch, capture, run_next
-        from prototypes.assertion_memory.mcp_server import ServiceConfig, run_worker
+        from prototypes.assertion_memory.mcp_server import ServiceConfig
         from prototypes.assertion_memory.processing_control import INITIAL, set_control
         from prototypes.assertion_memory.storage import MemoryStore
-        from prototypes.assertion_memory.tests.test_capture_batch import CaptureBatchTest
+        from prototypes.assertion_memory.tests.test_source_window import Cycle, body, draft
+        from prototypes.assertion_memory.thought_processing import TracedThoughtWorker
         from synthetic_memory_adapter.frontier import Coordinator
         from unittest.mock import patch
         self.config['capture_batch']=True
@@ -567,11 +569,17 @@ class CaptureTest(unittest.TestCase):
                 self.assertEqual(db.execute('SELECT state FROM memory_capture_batches').fetchone()[0],'pending')
             with local.transaction(write=True) as db:
                 set_control(db,paused=False,expected_revision=revision)
-            tasks=[]
-            with patch.object(ServiceConfig,'components',lambda *_:(CaptureBatchTest.model(tasks),None,'test')):
-                run_worker(cfg)
-                run_worker(cfg)
-            self.assertEqual(tasks.count('Construct thoughts for multiple source messages'),1)
+            cycle = Cycle(body(*(draft(row['text'], index)
+                                 for index, row in enumerate(submitted[0]['messages']))))
+
+            @contextmanager
+            def capture_cycle(_):
+                yield cycle
+
+            with patch.object(TracedThoughtWorker, '_prepare_source_assertions', return_value=None):
+                self.assertTrue(run_next(cfg, local, lambda: False, capture_cycle=capture_cycle))
+                self.assertFalse(run_next(cfg, local, lambda: False, capture_cycle=capture_cycle))
+            self.assertEqual(cycle.calls.count('construct'), 1)
             with local.transaction() as db:
                 self.assertEqual(db.execute('SELECT state FROM memory_capture_batches').fetchone()[0],'completed')
                 self.assertEqual(db.execute('SELECT count(*) FROM memory_raw_events').fetchone()[0],4)

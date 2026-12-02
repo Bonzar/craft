@@ -161,7 +161,7 @@ class ModelReviewRoutingTest(unittest.TestCase):
         separate={'db':self.db,'worker_service':dict(options,review_reasoning_effort='low')}
         self.assertNotEqual(_provider_identity(separate),expected)
         selected = {'db': self.db, 'worker_service': dict(
-            options, batch_source_construction=True, source_event_ids=('selected-event',))}
+            options, source_event_ids=('selected-event',))}
         self.assertEqual(_provider_identity(selected), expected)
         idle = {'db':self.db,'worker_service':dict(options,processing_session_ids=[])}
         fresh = {'db':self.db,'worker_service':dict(options,processing_session_ids=[],auto_process_fresh_mac=True)}
