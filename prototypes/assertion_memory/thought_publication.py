@@ -13,6 +13,8 @@ def _one(engine,draft,bases,origin,target,whole_refresh=None,title=None):
     alternative = target is not None and current is not None and current.version!=target.version
     metadata = {'protocol':PROTOCOL,'verification':'accepted'}
     display_title = title or (target.metadata.get('title') if whole_refresh is not None and target else None)
+    if draft.get('event_time') is not None:
+        metadata['event_time'] = draft['event_time']
     if display_title:
         metadata['title'] = display_title
     if whole_refresh is not None and target is not None and target.metadata.get('publication'):
@@ -21,6 +23,8 @@ def _one(engine,draft,bases,origin,target,whole_refresh=None,title=None):
         if not alternative and target.metadata.get('verification') == 'accepted':
             metadata['meaning_version'] = target.metadata.get('meaning_version', target.version)
             draft = dict(draft, text=target.text, question=target.question)
+            if target.metadata.get('event_time'):
+                metadata['event_time'] = target.metadata['event_time']
     draft = {key: draft[key] for key in ('text', 'question')}
     if alternative:
         metadata['publication'] = {'state':'parallel_alternative','target_id':target.id,

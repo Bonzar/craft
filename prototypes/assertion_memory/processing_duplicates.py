@@ -154,6 +154,7 @@ def pair_deadline(db, session_ids):
 def process_pair(engine, queue, claim, cycle_factory):
     from .capture_question_research import QuestionResearch
     from .model import ModelError
+    from .event_time import different_days
     from .processing_merge import merge_confirmed_pair, same_admission
     from .thought_engine import ThoughtEngine
     from .thought_selection import ThoughtSelection
@@ -177,6 +178,9 @@ def process_pair(engine, queue, claim, cycle_factory):
             return refresh_or_finish(rows)
         if not same_admission(arch,*rows):
             queue.settle(claim,'different_admission')
+            return {'pair_review_job_id':claim['id']}
+        if different_days(*(row.metadata.get('event_time') for row in rows)):
+            queue.settle(claim,'different')
             return {'pair_review_job_id':claim['id']}
         selection=ThoughtSelection(arch,thought_ids=ids,agent_bound=True,current_only=True,
                                    lexical_retrieval=engine.retrieval)

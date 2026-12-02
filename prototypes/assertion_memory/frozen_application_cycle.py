@@ -6,6 +6,7 @@ from threading import Lock
 from . import query_timing as timing
 from .frozen_source_envelope import FrozenObjection
 from .model import ModelError
+from .event_time import RULES as EVENT_TIME_RULES
 
 
 _DURABLE_UTTERANCE = (
@@ -20,7 +21,8 @@ def frozen_capture_tool():
     return {'name': 'frozen_capture', 'description': 'Read admitted frozen capture context.',
             'inputSchema': {'type': 'object', 'properties': {
                 'action': {'enum': ['search', 'thought', 'links', 'source']},
-                'query': {'type': 'string'}, 'id': {'type': 'string'}},
+                'query': {'type': 'string'}, 'id': {'type': 'string'},
+                'event_date': {'type': 'string', 'description': 'Exact event calendar date (YYYY-MM-DD) for thought search'}},
                 'additionalProperties': False}}
 
 
@@ -124,7 +126,7 @@ class FrozenApplicationCycle:
                                'thoughts array when the current turn establishes no such claim. '
                                + _DURABLE_UTTERANCE +
                                'Return thoughts with text, question '
-                               'and support_fragments, and needs_detail=null.'})
+                               'and support_fragments, and needs_detail=null.' + EVENT_TIME_RULES})
         finally:
             # Also revoke old dispatch references on failure. No reviewer call
             # or next generator turn can precede this transition.
@@ -261,7 +263,8 @@ class FrozenApplicationCycle:
                     'to a premise not covered by the supplied candidates; raw dialogue alone is '
                     'not a reason to skip that check. '
                     'Use frozen_capture with action=search and query to find candidate thoughts and saved '
-                    'messages. Open an issued thought with action=thought and id, follow its graph with '
+                    'messages. When the question specifies a particular calendar day, search with event_date set to the '
+                    'ISO day and distinguish event date from message date. Open an issued thought with action=thought and id, follow its graph with '
                     'action=links and id, or open an issued message with action=source and id. '
                     'Return {"reuse_id": ID} if an opened verified thought already answers this exact '
                     'self-contained question. If the wording differs but the meaning may be the same, '
@@ -289,7 +292,7 @@ class FrozenApplicationCycle:
                     'card that does not answer the requested scope. '
                     'Open relevant prior thoughts when they establish a premise or qualification. '
                     'Cite their support options together with source options when both are used. '
-                    'Do not cite thoughts for thematic similarity alone. Search is closed at submission.')) + duplicate_instructions,
+                    'Do not cite thoughts for thematic similarity alone. Search is closed at submission.')) + duplicate_instructions + EVENT_TIME_RULES,
             })
         finally:
             self._seal_generator()
@@ -421,7 +424,8 @@ class FrozenApplicationCycle:
                            'an exact admitted card can establish which referent is meant even if the current '
                            'source alone states the new detail or relationship. Keep both when they play those '
                            'different roles. Require a prior-card option only when it identifies that same '
-                           'referent. Do not require support for merely related material.'
+                           'referent. Do not require support for merely related material. Reject an ' 
+                           'event_time that does not match its exact support, calendar context, or known precision.'
                            + (' ' + _DURABLE_UTTERANCE +
                               'Use not_durable only for a slot consisting entirely of non-durable '
                               'conversation framing, speculation or an illustrative example. Cite a '
@@ -484,7 +488,10 @@ class FrozenApplicationCycle:
             'instruction': 'Compare the specific entity, event, parameter and scope of the proposed '
                            'question and prior answer. Return same only if this is an update to '
                            'the same subject, including a paraphrase. Use different for a distinct '
-                           'subject, and ambiguous if the evidence cannot distinguish them.'
+                           'subject, and ambiguous if the evidence cannot distinguish them. Distinct dated '
+                           'observations are separate even with identical wording. A different planned date '
+                           'can update the same card only when the admitted evidence explicitly links it as '
+                           'a correction or reschedule of that very occurrence.'
                            + (' The code found an exact contextual question match. If the admitted previous answer '
                               'is current and answers the question as posed, return same without a separate paraphrase analysis.' if exact else '')
                            + (' Here the candidate is for reuse without modification. Return same '
@@ -522,6 +529,8 @@ class FrozenApplicationCycle:
                            'Require that the exact new excerpt materially changes or '
                            'resolves that prior answer. Shared themes, different requested details, '
                            'rewording, or a possible but unproven reference are not enough. '
+                           'Different dated occurrences are not the same event unless the new excerpt explicitly '
+                           'changes the date of the original named plan or corrects that record. '
                            'Do not infer that a later event occurred or a consequence followed '
                            'if the new source only confirms a plan or expectation. '
                            'Return null if no unique grounded update can be identified.'
@@ -546,7 +555,7 @@ class FrozenApplicationCycle:
                            'sealed source, and the reviewer hint identifies what to fix, not new evidence. '
                            'For missing_meaning preserve the supported current meaning and incorporate '
                            'the missing supported clause or qualification. Cite the precise options. '
-                           'Do not fetch, infer or add outside information.',
+                           'Do not fetch, infer or add outside information.' + EVENT_TIME_RULES,
             'objections': [{'slot': item.slot, 'option': item.option, 'reason': item.reason,
                             'repair_hint': item.repair_hint, 'frozen_excerpt': support.get(item.option)}
                            for item in objections]})

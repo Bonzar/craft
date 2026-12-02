@@ -300,10 +300,14 @@ class QuestionResearch:
 
     def read(self, args):
         action = args.get('action')
-        if action == 'search' and set(args) == {'action', 'query'}:
-            query = args['query']
+        if action == 'search' and set(args) in ({'action', 'query'}, {'action', 'query', 'event_date'}):
+            query, day = args['query'], args.get('event_date')
+            if 'event_date' in args:
+                from .event_time import is_calendar_day
+                if not is_calendar_day(day):
+                    return None
             if isinstance(query, str) and query.strip() and len(query) <= 1000:
-                return self.search(query)
+                return self.search(query) if day is None else self.search(query, event_date=day)
         if set(args) != {'action', 'id'} or not isinstance(args['id'], str):
             return None
         key = args['id']
@@ -325,13 +329,19 @@ class QuestionResearch:
                    if 'event_id' in basis and self.selection.permits_capture_event(basis['event_id'])]
         self.event_ids.update(sources)
         return {'thought_id': key, 'version': thought.version, 'sources': sources,
+                **({'event_time': thought.metadata['event_time']} if thought.metadata.get('event_time') else {}),
                 'support': self.offer([({'role': 'material', **self.engine._content(thought),
                                          **({'question_ground_candidate': True}
                                             if key in self.support_candidate_ids else {})},
                                         self.engine._basis(thought))])}
 
-    def search(self, query):
-        thoughts = self.selection.search_text(query, limit=10)
+    def search(self, query, *, event_date=None):
+        eligible = None if event_date is None else {
+            row.id for row in self.selection.list_thoughts()
+            if (row.metadata.get('event_time') or {}).get('date') == event_date
+        }
+        thoughts = (self.selection.search_text(query, limit=10) if eligible is None else
+                    self.selection.search_text(query, limit=10, eligible_ids=eligible))
         self.thought_ids.update(thought.id for thought in thoughts)
         with self.engine.store.transaction() as db:
             rows = db.execute(
@@ -343,7 +353,9 @@ class QuestionResearch:
         sources = self.engine.candidates.rank_relevance(query, raw, limit=6) if raw else ()
         self.event_ids.update(source.id for source in sources)
         return {'thoughts': [{'id': row.id, 'version': row.version,
-                              'questions': self.engine.question_texts(row)} for row in thoughts],
+                              'questions': self.engine.question_texts(row),
+                              **({'event_time': row.metadata['event_time']}
+                                 if row.metadata.get('event_time') else {})} for row in thoughts],
                 'sources': [source.id for source in sources]}
 
     def offer(self, packet):
@@ -480,6 +492,10 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                 or linked.origin.get('kind') != 'source_interpretation'
                 or not any(b.get('event_id') == source_event_id for b in linked.bases)):
             raise PermissionError('question origin is outside the admitted source thought')
+    from .event_time import different_days
+
+    assertion_time = assertion[0].get('event_time') if assertion else None
+
     def reused(row):
         return PreparedProcessing(research, origin, reused=row,
             repeated_sources=assertion[2] if assertion else (), question_origin=source_thought)
@@ -515,11 +531,14 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                 candidate = research.existing_answer(key)
             except ModelError:
                 candidate = None
+            if candidate is not None and different_days(assertion_time, candidate.metadata.get('event_time')):
+                candidate = None
             if candidate is not None:
                 if not assertion and question in engine.question_texts(candidate):
                     fast = getattr(cycle,'verify_exact_reuse',None)
                     exact = {'id':candidate.id,'version':candidate.version,
-                             'question':candidate.question,'text':candidate.text}
+                             'question':candidate.question,'text':candidate.text,
+                             **({'event_time': candidate.metadata['event_time']} if candidate.metadata.get('event_time') else {})}
                     if fast is None or fast(envelope,question,exact):
                         engine._emit('reuse', thought=engine._basis(candidate), reason='reviewed exact contextual question')
                         return reused(candidate)
@@ -530,6 +549,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                 verdict = cycle.verify_target(envelope, question, {
                     'id': candidate.id, 'version': candidate.version,
                     'question': candidate.question, 'text': candidate.text,
+                    **({'event_time': candidate.metadata['event_time']} if candidate.metadata.get('event_time') else {}),
                 }, (body.get('thoughts') or [assertion[0] if assertion else {}])[0], reuse=True,
                     **({'assertion': True} if assertion else {}))
                 if verdict == 'same':
@@ -569,6 +589,8 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
             if len(verified) != 1:
                 raise ModelError('assertion review did not retain exactly one grounded draft')
             draft, bases = verified[0]
+            if assertion_time is not None and 'event_time' not in draft:
+                draft = dict(draft, event_time=assertion_time)
             verified = [(draft, list(bases))]
             # Do not let general dialogue evidence replace the actual assertion.
             for basis in assertion[2]:
@@ -588,6 +610,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                         or cycle.verify_target(envelope, question, {
                             'id': candidate.id, 'version': candidate.version,
                             'question': candidate.question, 'text': candidate.text,
+                    **({'event_time': candidate.metadata['event_time']} if candidate.metadata.get('event_time') else {}),
                         }, verified[0][0], reuse=True) == 'same'):
                     engine._emit('reuse', thought=engine._basis(candidate),
                                  reason='same accepted answer in frozen dialogue evidence')
@@ -596,6 +619,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
             verdict = cycle.verify_target(envelope, question, {
                 'id': target.id, 'version': target.version,
                 'question': target.question, 'text': target.text,
+                **({'event_time': target.metadata['event_time']} if target.metadata.get('event_time') else {}),
             }, verified[0][0] if len(verified) == 1 else {},
                 **({'assertion': True} if assertion else {}))
             if verdict == 'ambiguous':
@@ -603,7 +627,8 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
             if verdict == 'different':
                 target = None
             elif assertion:
-                if target.text == verified[0][0]['text']:
+                if (target.text == verified[0][0]['text'] and
+                        not different_days(verified[0][0].get('event_time'), target.metadata.get('event_time'))):
                     return reused(target)
                 if not any(b.get('thought_id') == target.id and b.get('version') == target.version
                            for b in verified[0][1]):
