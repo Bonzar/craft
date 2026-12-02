@@ -47,16 +47,18 @@ class FrozenSingleSource:
             )
 
         def source_rows(rows):
+            if not rows:
+                return []
             scoped = [draft for draft in rows if anchored(draft)]
             if not scoped:
                 raise ModelError('every source draft lacks a current source fragment')
             return scoped
 
-        def parse(body):
+        def parse(body, *, allow_empty=False):
             if type(body) is not dict or set(body)!={'thoughts','needs_detail'} or body['needs_detail'] is not None:
                 raise ModelError('invalid frozen source draft envelope')
             rows=thought_drafts(body,support_count=count)
-            if not rows:
+            if not rows and not allow_empty:
                 raise ModelError('empty frozen source draft requires coverage review')
             return rows
         try:
@@ -66,9 +68,11 @@ class FrozenSingleSource:
             if not hasattr(cycle, 'repair_structure'):
                 raise
             problem = str(error)
-            if question is None and problem == 'empty frozen source draft requires coverage review':
+            coverage_review = question is None and problem == 'empty frozen source draft requires coverage review'
+            if coverage_review:
                 problem = 'empty utterance draft requires current source coverage review'
-            initial = source_rows(parse(cycle.repair_structure(envelope, body, problem)))
+            initial = source_rows(parse(cycle.repair_structure(envelope, body, problem),
+                                        allow_empty=coverage_review))
         if question is not None and len(initial) != 1:
             self.engine._emit('frozen_construct_rejected', reason='draft_cardinality')
             raise ModelError('Frozen question requires exactly one draft')
