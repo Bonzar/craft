@@ -138,6 +138,7 @@ class ThoughtEngine:
     def _content(self, thought):
         return {'text': thought.text, 'questions': self.question_texts(thought),
                 'origin': ThoughtEngine._model_origin(thought.origin),
+                **({'event_time': thought.metadata['event_time']} if thought.metadata.get('event_time') else {}),
                 'verification': thought.metadata.get('verification', 'unknown'),
                 'qualifications': {**({'parallel_alternative': PARALLEL_ALTERNATIVE_NOTICE}
                     if thought.metadata.get('publication', {}).get('state') == 'parallel_alternative' else {}),
@@ -383,6 +384,14 @@ class ThoughtEngine:
             if question is not None or whole:
                 draft['question'] = question if not whole else None
             grounds, actual_bases = self._resolve_support(supported_draft, catalog)
+            from .event_time import bind as bind_event_time
+            try:
+                time = bind_event_time(supported_draft.get('event_time'),
+                                       supported_draft['support_fragments'], catalog)
+            except ValueError as error:
+                raise ModelError(str(error)) from error
+            if time is not None:
+                draft['event_time'] = time
             if primary_ids and not any(record.get('role') == 'source' for record in grounds):
                 self._emit('source_context_repeat_omitted',reason='The draft has only earlier context grounds, not new primary speech')
                 continue
