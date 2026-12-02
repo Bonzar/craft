@@ -69,6 +69,7 @@ class QuestionResearch:
             return
         parent_id = source_thought[0] if source_thought else None
         same_event, nearby, earlier = [], set(), set()
+        use_history = source_event_id is not None and getattr(self.selection, 'capture_bound', False)
         for row in self.selection.list_thoughts():
             if (row.id == parent_id or row.origin.get('kind') != 'source_interpretation'
                     or row.metadata.get('verification') != 'accepted'
@@ -76,9 +77,9 @@ class QuestionResearch:
                 continue
             # Refinement keeps the original attribution, not necessarily its direct raw basis.
             grounding_events = {b['event_id'] for b in row.bases
-                                if (b.get('event_id') in self.event_ids
-                                    or (source_event_id is not None and self.selection.capture_bound))
-                                and b.get('event_id') and self.selection.permits_capture_event(b['event_id'])}
+                                if (key := b.get('event_id')) is not None
+                                and (key in self.event_ids or use_history)
+                                and self.selection.permits_capture_event(key)}
             if not grounding_events:
                 continue
             if source_event_id in grounding_events:
