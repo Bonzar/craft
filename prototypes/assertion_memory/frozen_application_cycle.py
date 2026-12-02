@@ -109,6 +109,11 @@ class FrozenApplicationCycle:
                                'introduced, repeated, confirmed or clarified in a record marked source. '
                                'Each thought needs a literal fragment from that record; context may '
                                'supply needed referents or qualifications, never a standalone old claim. '
+                               'A question or request alone does not establish its possible answer, '
+                               'presuppositions or the durable fact that someone asked. A factual '
+                               'statement within the same turn, or a short turn that explicitly changes '
+                               'a decision in context, can still establish a claim. Return an empty '
+                               'thoughts array when the current turn establishes no such claim. '
                                'Return thoughts with text, question '
                                'and support_fragments, and needs_detail=null.'})
         finally:
@@ -351,11 +356,13 @@ class FrozenApplicationCycle:
             'resolve or qualify it. Do not search or invent a claim. When repairing one slot, stay '
             'within that slot and its review feedback. '
             if repairing_source_scope else
-            'The empty draft omitted coverage. Read the records marked source and recover every '
+            'Check the empty draft for coverage. Read the records marked source and recover every '
             'independent claim actually introduced, repeated, confirmed or clarified there. Choose '
             'an exact source fragment for each claim. Prior context may resolve references but may '
             'not establish a claim by itself. Do not search or invent claims. '
-            'If the current source makes no supported claim, do not invent one. '
+            'A bare question or request establishes neither its answer nor a durable claim that it was asked. '
+            'Keep any actual factual statement or explicit change of decision, even if it shares the turn '
+            'with a question. If the current source establishes none, return an empty thoughts array. '
             if recovering_empty_source else
             'Correct only the response structure using the same frozen evidence. '
             'Do not search, add claims or select different support. '
@@ -392,6 +399,9 @@ class FrozenApplicationCycle:
                            'not contingent on unrelated material in another slot. For utterance extraction, '
                            'check that the selected source fragment actually supports the claim or its '
                            'confirmation, not just an incidental mention alongside older context. '
+                           'Reject verbal descriptions of a question or request as unsupported_claim '
+                           'when they merely restate the interaction and carry over old claims. '
+                           'A question can contain a separately asserted fact; keep that supported fact. '
                            'Do not add external '
                            'information. When the frozen source contains question_ground_candidate '
                            'records, check that a distinct saved thought used for a necessary premise '
