@@ -200,10 +200,10 @@ def _processing_selector(config, db=None):
         return FRESH_MAC_ONLY
     # A bound one-shot or deployment allowlist is always an additional scope,
     # never replaced by broader saved owner policy.
+    if db is not None and not config.processing_session_ids and has_saved(db):
+        return OWNER_POLICY
     if config.processing_session_ids == ():
         return MACHINE_DELIVERY_ONLY
-    if db is not None and config.processing_session_ids is None and has_saved(db):
-        return OWNER_POLICY
     return config.processing_session_ids
 
 

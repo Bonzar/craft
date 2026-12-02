@@ -130,46 +130,25 @@ class Route(unittest.IsolatedAsyncioTestCase):
         queue = rest.make_queue_rest(fingerprint=KEY,port=port,project=do_read)
         return AuthenticatedMemoryApp(self.base.app,LEGACY,queue_rest=queue),port
 
-    async def test_dense_batch_page_preserves_all_members_and_exact_offsets(self):
+    async def test_dense_machine_delivery_pages_individual_jobs(self):
         hdr = [(b'x-memory-queue-format',b'batch-cards-v1')]
-        expected = self.seed_dense_batch_queue(0,12)
-        original = self.db.read_bytes()
-        for lane in ('test','prod'):
-            with self.subTest(lane=lane, batches=12):
-                app,port = self.owner_queue_app(lane)
-                status, body, headers = await self.send(extra=hdr,app=app,port=port)
-                self.assertEqual(status, 200)
-                source = body['queues'][0]
-                self.assertEqual((source['total'],source['source_count'],source['next_offset']),
-                                 (12,12*128,None))
-                self.assertEqual(body['stage'],lane)
-                self.assertGreater(int(headers[b'content-length']),131_072)
-        self.assertEqual(self.db.read_bytes(),original)
-
-        expected.update(self.seed_dense_batch_queue(12,53))
+        expected = sorted(eid for ids in self.seed_dense_batch_queue(0,12).values() for eid in ids)
         original = self.db.read_bytes()
         for lane in ('test','prod'):
             app,port = self.owner_queue_app(lane)
-            cards = []
-            for offset,count,next_offset in ((0,50,50),(50,3,None),(53,0,None)):
+            for offset in (0,50,len(expected)-5,len(expected)):
                 with self.subTest(lane=lane,offset=offset):
                     status,body,headers = await self.send(extra=hdr,app=app,port=port,
                                                          raw=f'limit=50&offset={offset}'.encode())
                     self.assertEqual(status,200)
+                    self.assertEqual(body['stage'],lane)
                     self.assertLessEqual(int(headers[b'content-length']),2_400_000)
                     source = body['queues'][0]
-                    self.assertEqual((source['total'],source['source_count'],source['next_offset']),
-                                     (53,53*128,next_offset))
-                    self.assertEqual(len(source['items']),count)
-                    self.assertEqual(body['queues'][2]['total'],1)
-                    cards.extend(source['items'])
-            self.assertEqual([c['id'] for c in cards],list(expected))
-            self.assertEqual([c['position'] for c in cards],list(range(1,54)))
-            for card in cards:
-                self.assertEqual([m['id'] for m in card['members']],expected[card['id']])
-                self.assertEqual(card['member_count'],128)
-                self.assertTrue(all(len(m['preview_revision'])==32 for m in card['members']))
-            self.assertNotIn('SYNTHETIC RAW TEXT',json.dumps(cards))
+                    self.assertEqual(source['total'],len(expected))
+                    self.assertEqual(source['next_offset'],offset+50 if offset+50<len(expected) else None)
+                    self.assertEqual([row['id'] for row in source['items']],expected[offset:offset+50])
+                    self.assertTrue(all('members' not in row for row in source['items']))
+                    self.assertNotIn('SYNTHETIC RAW TEXT',json.dumps(body))
         self.assertEqual(self.db.read_bytes(),original)
 
     async def test_response_budget_is_negotiated_and_byte_bounded(self):
@@ -236,3 +215,4 @@ class Route(unittest.IsolatedAsyncioTestCase):
                 patch.object(rest.os.path,'lexists',return_value=False) as exists:
             self.assertIsNone(rest.configured_queue_rest('/srv/assertion-release/test/state/http.json',PORT,LEGACY))
             exists.assert_called_once_with(rest.TEST_CONFIG/'queue-read-rest-v1.json')
+
