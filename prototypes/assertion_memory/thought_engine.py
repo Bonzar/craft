@@ -208,6 +208,14 @@ class ThoughtEngine:
                     pinned = self.thoughts.get(basis['thought_id'], basis['version'])
                     if not same_meaning_version(pinned, latest):
                         return False
+                # The exact prior version is retained for attribution, but it
+                # is not current support for a newly reviewed state. Otherwise a
+                # canceled plan can make every refreshed successor appear stale.
+                if historical_self and any(
+                        ('event_id' in ref or
+                         ('thought_id' in ref and ref['thought_id'] != current.id))
+                        for ref in current.bases):
+                    continue
                 pending.append(latest)
         return True
 
@@ -924,3 +932,4 @@ class ThoughtEngine:
     def consolidate(self, changed, *, on_affected=None):
         from .thought_maintenance import consolidate
         return consolidate(self, changed, on_affected=on_affected)
+

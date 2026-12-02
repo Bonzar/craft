@@ -6,6 +6,7 @@ from .thought_answering import can_refresh, whole_refresh_scope
 from .thought_engine import ThoughtEngine
 from .thought_publication import _fresh_material
 from .thought_selection import ThoughtSelection
+from .thought_store import same_meaning_version
 
 
 class RefreshResearch(QuestionResearch):
@@ -49,6 +50,30 @@ def refresh_in_common_processing(engine, previous, cycle_factory, *, additional=
     _, records, bases = _fresh_material(engine, [({'text': previous.text, 'question': None}, roots)],
                                       previous.origin, whole_refresh=scope)
     packet = list(zip(records[1:], bases[1:]))
+    prior_versions = {}
+    canonical = getattr(engine.thoughts, 'resolve_alias', lambda key:key)
+    for basis in roots:
+        if 'thought_id' not in basis or basis['thought_id'] == previous.id:
+            continue
+        key = canonical(basis['thought_id'])
+        old = engine.thoughts.get(basis['thought_id'], basis['version'])
+        if old is not None and (key not in prior_versions or old.version > prior_versions[key].version):
+            prior_versions[key] = old
+
+    changed = {}
+    for key, old in prior_versions.items():
+        head = engine.thoughts.get(key)
+        if head is not None and (head.id != old.id or
+                                  (head.version != old.version and not same_meaning_version(old, head))):
+            changed[key] = head.version
+    # Ensure causal updates remain directly exposed even when ordinary search
+    # expands a not-yet-fresh node to other underlying material. A not-yet-fresh
+    # revision is not itself safe to offer as support.
+    present = {basis['thought_id']:basis['version'] for _, basis in packet if 'thought_id' in basis}
+    if any(present.get(key) != version for key,version in changed.items()):
+        raise ModelError('current changed dependency is not ready for refresh')
+    packet = [(dict(record, refresh_causal_update=True) if basis.get('thought_id') in changed else record, basis)
+              for record,basis in packet]
     admitted = {b['thought_id'] for _, b in packet if 'thought_id' in b}
     selection = ThoughtSelection(engine.thoughts, thought_ids=tuple(admitted | {previous.id}),
                                  agent_bound=True, current_only=True,
@@ -71,11 +96,13 @@ def refresh_in_common_processing(engine, previous, cycle_factory, *, additional=
         if not body.get('thoughts'):
             body = cycle.complete_from_frozen(envelope, research.question)
         if body == {'thoughts': [], 'needs_detail': None}:
-            # No update is justified. Do not schedule any further dependents.
+            if changed:
+                raise ModelError('refresh cannot leave the old state after a semantic dependency update')
             return previous
         draft = {key: body.get(key) for key in ('thoughts', 'needs_detail')}
+        required_basis = {(key, version) for key, version in changed.items()}
         verified = adapter.review(cycle, envelope, research.catalog(), draft,
-                                  question=research.question)
+                                  question=research.question, required_basis=required_basis)
         if len(verified) != 1:
             raise ModelError('refresh review requires a single supported result')
         current, reviewed_bases = verified[0]
@@ -89,3 +116,4 @@ def refresh_in_common_processing(engine, previous, cycle_factory, *, additional=
                      [selected._basis(previous), *reviewed_bases]),)
     return PreparedProcessing(research, previous.origin, verified=verified, target=previous,
                               whole_refresh=scope).commit()
+

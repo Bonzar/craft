@@ -223,7 +223,9 @@ class UnifiedProcessingTest(TestCase):
                     research.seal()
                     return body, research.envelope()
 
-                def verify(self, envelope, offered):
+                def verify(self, envelope, offered, *, refresh_causal_options):
+                    test.assertTrue(refresh_causal_options)
+                    test.assertEqual(set(refresh_causal_options), set(offered[0][1]['support_fragments']))
                     return ()
 
                 def verify_target(self, envelope, question, target, draft, *, reuse=False):
