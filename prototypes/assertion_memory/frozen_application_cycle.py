@@ -21,7 +21,8 @@ def frozen_capture_tool():
     return {'name': 'frozen_capture', 'description': 'Read admitted frozen capture context.',
             'inputSchema': {'type': 'object', 'properties': {
                 'action': {'enum': ['search', 'thought', 'links', 'source']},
-                'query': {'type': 'string'}, 'id': {'type': 'string'}},
+                'query': {'type': 'string'}, 'id': {'type': 'string'},
+                'event_date': {'type': 'string', 'description': 'Exact event calendar date (YYYY-MM-DD) for thought search'}},
                 'additionalProperties': False}}
 
 
@@ -262,7 +263,8 @@ class FrozenApplicationCycle:
                     'to a premise not covered by the supplied candidates; raw dialogue alone is '
                     'not a reason to skip that check. '
                     'Use frozen_capture with action=search and query to find candidate thoughts and saved '
-                    'messages. Open an issued thought with action=thought and id, follow its graph with '
+                    'messages. When the question specifies a particular calendar day, search with event_date set to the '
+                    'ISO day and distinguish event date from message date. Open an issued thought with action=thought and id, follow its graph with '
                     'action=links and id, or open an issued message with action=source and id. '
                     'Return {"reuse_id": ID} if an opened verified thought already answers this exact '
                     'self-contained question. If the wording differs but the meaning may be the same, '
