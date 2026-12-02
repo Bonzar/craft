@@ -197,6 +197,10 @@ class ThoughtEngine:
                     continue
                 historical_self = basis['thought_id'] == current.id
                 latest = self.thoughts.get(basis['thought_id'], basis['version'] if historical_self else None)
+                if latest is None and historical_self:
+                    in_snapshot = getattr(self.thoughts, '_historical_self_for_freshness', None)
+                    if in_snapshot is not None:
+                        latest = in_snapshot(current, basis)
                 if latest is None:
                     return False
                 if latest.version != basis['version']:
