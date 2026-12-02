@@ -41,5 +41,27 @@ class EventTimeTests(unittest.TestCase):
         self.assertTrue(different_days(left,right))
         self.assertFalse(different_days(left,None))
 
+
+    def test_frozen_review_receives_effective_date_without_requiring_wire_redundancy(self):
+        from prototypes.assertion_memory.frozen_single_source import FrozenSingleSource
+        proposal=self.proposal()
+        catalog=self.source('2026-12-01T21:02:00Z')
+        catalog.records[0]['role']='source'
+        catalog.fragments[0].option=0
+        payload={'thoughts':[{'text':'Утром поменяли помол.','question':None,
+                              'support_fragments':[0],'event_time':proposal}],
+                 'needs_detail':None}
+        checked=[]
+        def verify(envelope,offered,**kwargs):
+            checked.extend(kwargs['event_time_checks'])
+            self.assertIsNone(offered[0][1]['event_time']['local_date'])
+            self.assertIsNone(offered[0][1]['event_time']['timezone'])
+            return ()
+        engine=SimpleNamespace(_bind_constructed_drafts=lambda rows,*_,**__: (rows,[]))
+        adapter=FrozenSingleSource(engine,None)
+        self.assertEqual(adapter.review(SimpleNamespace(verify=verify),None,catalog,payload),payload['thoughts'])
+        self.assertEqual(checked,[{'slot':0,'effective':{'date':'2026-12-02','time':None,
+                          'timezone':'Europe/Moscow','part_of_day':'утром'}}])
+
 if __name__ == '__main__':
     unittest.main()
