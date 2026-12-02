@@ -5,16 +5,17 @@ import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 from run import DEFAULT_REPO, drain, emit, require
 
 SESSION = 'dialogue-eval-origin-calendar'
 TURN = (
     ('Утром на моей кофемолке «Искра» на делении 4 помол оказался слишком мелким.',
-     '2026-12-01T21:10:00+00:00', '2026-12-02'),
+     '2026-12-02T15:10:00+00:00', '2026-12-02'),
     ('Утром на той же кофемолке «Искра» на делении 4 помол оказался слишком крупным.',
-     '2026-12-02T21:10:00+00:00', '2026-12-03'),
-    ('В прошлый вторник после обеда я разобрал и почистил кофемолку «Искра».',
+     '2026-12-03T15:10:00+00:00', '2026-12-03'),
+    ('Во вторник этой недели после обеда я разобрал и почистил кофемолку «Искра».',
      '2026-12-04T10:00:00+00:00', '2026-12-01'),
     ('По утрам я обычно пью кофе после завтрака.',
      '2026-12-04T11:00:00+00:00', None),
@@ -72,7 +73,20 @@ async def live(repo, work, timeout):
                         require(t.id not in tested,'two different events unexpectedly reused a card')
                         tested[t.id]=day
                 emit('check_pass',case='origin-calendar',turn=i+1,event_id=event,expected_day=day)
-    emit('pass',case='origin-calendar',model='gpt-6.2-sol',turns=len(TURN))
+        for day,yes,no in (('2','мелк','крупн'),('3','крупн','мелк')):
+            result=await jobs(query=f'Каким оказался помол моей кофемолки «Искра» утром {day} декабря 2026?',
+                              scope=scope,request_session_id=scope,query_request_id=scope+'-control-'+day)
+            deadline=monotonic()+timeout
+            while result.get('query_state') in ('queued','running'):
+                require(monotonic()<deadline,'calendar control question timed out')
+                await asyncio.sleep(.2)
+                result=await jobs(query_job_id=result['query_job_id'])
+            answer=(result.get('answer') or '').casefold()
+            require(result.get('query_state')=='completed' and result.get('answer_accepted') is True
+                    and yes in answer and no not in answer, f'wrong observation for December {day}')
+            emit('check_pass',case='origin-calendar',expected_day='2026-12-0'+day,
+                 query_job_id=result.get('query_job_id'))
+    emit('pass',case='origin-calendar',model='gpt-6.2-sol',turns=len(TURN),control_questions=2)
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
