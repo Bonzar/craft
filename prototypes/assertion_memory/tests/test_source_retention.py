@@ -36,112 +36,81 @@ def test_source_admission_and_coverage_share_scope_and_attribution():
     assert 'retention-eligible omitted material meanings' in _REPAIR
 
 
-def test_complete_capture_compares_novelty_in_one_call_with_local_evidence():
-    import json
-    from ..model import ModelRequest
-    from ..source_model_batch import generate_source_drafts
-
-    examples = (
-        ('user', 'Call me Rowan.'),
-        ('assistant', 'I will also use a checklist in my next reply.'),
-        ('tool', 'Telescope repair completed; ticket 51 closed by the technician.'),
-    )
-    group = [(ModelRequest('Construct thought', [{'role': 'source', 'text': text, 'origin': {'role': role}}],
-                           construction_instructions(), response_schema={'type': 'object'}),
-              [{'event_id': f'event-{idx}'}]) for idx, (role, text) in enumerate(examples)]
-    replies = {'source_1': {'thoughts': ['name preference']}, 'source_2': {'thoughts': []},
-               'source_3': {'thoughts': ['ticket 51 completed']}}
-    calls = []
-
-    def generate(request, bindings):
-        calls.append((request, bindings))
-        return json.dumps(replies), 'run-fixture'
-
-    result = generate_source_drafts(group, generate, exact=True, joint_capture=True)
-    assert len(calls) == 1
-    request, bindings = calls[0]
-    assert SOURCE_RETENTION_RULES in request.instructions
-    assert 'complete capture together' in request.instructions
-    assert 'only the records of that source as evidence' in request.instructions
-    assert 'Keep the wording no more specific' in request.instructions
-    assert 'leave it unspecified here' in request.instructions
-    assert bindings == [item[1][0] for item in group]
-    assert [json.loads(d.body) for d in result] == list(replies.values())
-    generate_source_drafts(group, generate, exact=True)
-    assert 'Apply these rules to each source independently' in calls[-1][0].instructions
-    assert SOURCE_RETENTION_RULES in calls[-1][0].instructions
-
-
-def test_missing_original_does_not_turn_a_memory_read_into_provenance():
-    import json
-    from ..model import ModelRequest
-    from ..source_model_batch import generate_source_drafts
+def test_joint_extractor_preserves_roles_and_does_not_promote_a_recap_to_evidence():
+    from contextlib import contextmanager
+    from ..frozen_application_cycle import FrozenApplicationCycle
+    from ..frozen_single_source import FrozenSingleSource
+    from .test_source_window import Raw, TraceEngine, body, draft
 
     recap = 'Memory search said a prior utterance gave a name; results may be incomplete.'
-    fresh = 'Independent deployment monitor: exact release 18 served successfully at 11:38.'
-    originals = [{'role': 'source', 'text': recap, 'origin': {'role': 'assistant'}},
-                 {'role': 'source', 'text': fresh, 'origin': {'role': 'tool'}}]
-    requests = [(ModelRequest('Construct thought', [record], construction_instructions(),
-                              response_schema={'type': 'object'}), [{'event_id': f'event-{i}'}])
-                for i, record in enumerate(originals)]
+    measurement = 'I measured the stand: 18 cm.'
     calls = []
 
-    def stub(request, bindings):
-        calls.append((request, bindings))
-        return json.dumps({'source_1': {'thoughts': []},
-                           'source_2': {'thoughts': [{'text': fresh, 'support_fragments': [0]}]}}), 'fake'
+    class Engine(TraceEngine):
+        def _source_packet(self, event, context=()):
+            prompt, identity, origin, records, bases = super()._source_packet(event, context)
+            records[0]['origin']['role'] = 'assistant' if event.id == 'recap' else 'user'
+            return prompt, identity, origin, records, bases
 
-    drafts = generate_source_drafts(requests, stub, exact=True, joint_capture=True)
-    assert len(calls) == 1
-    assert json.loads(drafts[0].body)['thoughts'] == []
-    assert json.loads(drafts[1].body)['thoughts'][0]['text'] == fresh
-    for instructions in (calls[0][0].instructions, VERIFY, _COVERAGE):
-        assert 'Different wording' in instructions
-        assert 'an indirect account cannot stand in for an unavailable underlying source' in instructions
-    assert 'no knowledge change' in _COVERAGE
+    class Session:
+        def turn(self, request, *, tools, dispatch):
+            calls.append(request)
+            match request['operation']:
+                case 'construct':
+                    fragment = request['snapshot']['slots']['recap'][1]['fragments'][0]
+                    return body(draft(measurement, fragment['option']))
+                case 'verify':
+                    return {'accepted': [0], 'objections': []}
+                case 'source_coverage':
+                    return {'omissions': []}
+            raise AssertionError(request['operation'])
+
+    @contextmanager
+    def open_session():
+        yield Session()
+
+    def cycle():
+        return FrozenApplicationCycle(open_session, open_session)
+
+    result = FrozenSingleSource(Engine(), cycle).extract_sources(
+        [Raw('recap', recap), Raw('measurement', measurement)], (), arm_dispatch=lambda _: None)
+    assert [r['operation'] for r in calls] == ['construct', 'verify', 'source_coverage']
+    assert [r['origin']['role'] for r in calls[0]['snapshot']['slots']['recap']] == ['assistant', 'user']
+    assert 'Read every primary source in its given order' in calls[0]['instruction']
+    assert 'Flag eligible durable meaning' in calls[2]['instruction']
+    assert result['recap'] == []
+    assert {basis['event_id'] for basis in result['measurement'][0][1]} == {'measurement'}
 
 
-def test_package_coverage_rejects_omission_and_cannot_expand_local_evidence():
-    import json
-    from ..model import ModelError, ModelRequest
-    from ..source_model_batch import SourceDraft, verify_capture_group_coverage, PreparedSourceGroup
+def test_frozen_coverage_rejects_an_omission_outside_the_admitted_primary_window():
+    from contextlib import contextmanager
+    from ..frozen_application_cycle import FrozenApplicationCycle
+    from ..frozen_single_source import FrozenSingleSource
+    from ..model import ModelError
+    from .test_source_window import Raw, TraceEngine, body
 
-    primary = ('Coffee without sugar.', 'Coffee without sugar. Never serve after dinner.')
-    requests = [(ModelRequest('Construct thought', [{'role':'source', 'fragments':[
-                    {'option': 0, 'text': text}]}], 'fixture',
-                   response_schema={'type':'object'}), [{'event_id':str(i)}])
-                for i,text in enumerate(primary, 1)]
-    drafts = [SourceDraft(json.dumps({'thoughts': [{'text': primary[0], 'support_fragments':[0]}], 'needs_detail': None}), 'f', 'source_1'),
-              SourceDraft(json.dumps({'thoughts': [], 'needs_detail': None}), 'f', 'source_2')]
-    def reject(request, _):
-        assert request.task == 'Verify source thought batch'
-        assert 'Reject if any distinct admissible meaning' in request.instructions
-        assert request.records[1]['source'] == 'source_1'
-        assert request.records[2]['source'] == 'source_2'
-        return json.dumps({'verdict':'reject','text':'No evening coffee was omitted.', 'discard_drafts': []}), 'coverage'
+    operations = []
+
+    class Session:
+        def turn(self, request, *, tools, dispatch):
+            operations.append(request['operation'])
+            if request['operation'] == 'construct':
+                return body()
+            assert request['operation'] == 'source_coverage'
+            return {'omissions': [{'option': 99, 'hint': 'fixture invalid option'}]}
+
+    @contextmanager
+    def open_session():
+        yield Session()
+
+    def cycle():
+        return FrozenApplicationCycle(open_session, open_session)
+
     try:
-        verify_capture_group_coverage(requests, drafts, reject)
+        FrozenSingleSource(TraceEngine(), cycle).extract_sources(
+            [Raw('only', 'I measured the stand: 18 cm.')], (), arm_dispatch=lambda _: None)
     except ModelError as failure:
-        assert 'omitted eligible meaning' in str(failure)
+        assert 'valid primary source' in str(failure)
     else:
-        raise AssertionError('package omission was accepted')
-    for selections in ([{'source':'source_2','index':0}], [{'source':'foreign','index':0}],
-                       [{'source':'source_1','index':False}],
-                       [{'source':'source_1','index':0}]*2):
-        def invalid(request, bindings):
-            return json.dumps({'verdict':'accept','text':'invalid selection',
-                               'discard_drafts':selections}), 'coverage'
-        try:
-            verify_capture_group_coverage(requests, drafts, invalid)
-        except ModelError as failure:
-            assert 'Invalid capture package draft selection' in str(failure)
-        else:
-            raise AssertionError('invalid draft exclusion was accepted')
-    def accept(request, bindings):
-        return json.dumps({'verdict':'accept','text':'Complete', 'discard_drafts': []}), 'coverage'
-    verify_capture_group_coverage(requests, drafts, accept)
-    group = PreparedSourceGroup(requests, drafts)
-    case = group.submit(*requests[1], None)
-    assert json.loads(case.body)['thoughts'] == []
-    assert primary[0] not in case.body
-    assert requests[1][0].records[0]['fragments'][0]['text'] == primary[1]
+        raise AssertionError('An unadmitted omission was accepted.')
+    assert operations == ['construct', 'source_coverage', 'source_coverage']

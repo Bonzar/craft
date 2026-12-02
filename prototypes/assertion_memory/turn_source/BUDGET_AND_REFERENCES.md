@@ -119,10 +119,9 @@ This audit is confined to `prototypes/assertion_memory`.
   The explicit unavailable-provider circuit breaker remains; it is a technical
   failure state, not successful processing or a content-size restriction.
   Other workers/public MCP behavior retain their existing policies.
-* `thought_engine_inputs` legacy paragraph windows are lossless, and the legacy
-  engine performs source-batch review; `source_model_batch` falls back to individual
-  processing or explicitly rejects an oversized exact group. Their character
-  sizes are batching policies, not purported tokenization.
+* `thought_engine_inputs` legacy paragraph windows are lossless. The native source
+  window uses the ordinary frozen extractor and reviewer with each admitted message's
+  own receipts and clocks; it does not fall back to per-message model calls.
 * Legacy `dialogue`/`dialogue_context` retain explicit input/output errors,
   unavailable-context markers, recovery pages and incomplete-coverage handling.
   `overview`, `navigation_overview`, `overview_projection`, source/relation-gap

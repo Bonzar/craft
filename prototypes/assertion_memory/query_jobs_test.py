@@ -550,6 +550,8 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
                 if self.role == 'extractor':
                     return {'thoughts': [{'text': text, 'question': None,
                                           'support_fragments': [0]}], 'needs_detail': None}
+                if request['operation'] == 'source_coverage':
+                    return {'omissions': []}
                 return {'accepted': [0], 'objections': []}
 
         @contextmanager
@@ -576,7 +578,7 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
             self.assertEqual(first, replay)
             self.assertEqual(len(first), 1)
         self.assertEqual(stages, [('extractor', 'construct'), ('source_reviewer', 'verify'),
-                                  ('formulator', 'questions')])
+                                  ('source_reviewer', 'source_coverage'), ('formulator', 'questions')])
         with self.assertRaisesRegex(RuntimeError, 'already dispatched'):
             await asyncio.to_thread(extraction, event.id)
 
@@ -611,6 +613,8 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
                                           'support_fragments': [0]}], 'needs_detail': None}
                 if op == 'verify':
                     return {'accepted': [0], 'objections': []}
+                if op == 'source_coverage':
+                    return {'omissions': []}
                 case.assertNotIn(raw, str(request))
                 case.assertEqual(tools, ())
                 if op == 'followup_draft':
@@ -646,6 +650,7 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
         self.assertEqual(calls, [dict(query=query, scope='fixture', request_session_id='approved',
                                       recorded_as_of=event.recorded_at)])
         self.assertEqual(operations, [('construct', 'generator'), ('verify', 'reviewer'),
+                                      ('source_coverage', 'reviewer'),
                                       ('followup_draft', 'generator'), ('followup_verify', 'reviewer')])
 
     async def test_one_capture_plans_two_independent_jobs_once(self):

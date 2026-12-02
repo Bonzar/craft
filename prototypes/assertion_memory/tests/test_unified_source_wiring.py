@@ -1,14 +1,14 @@
 """Unified assertion handling follows the existing source receipt ownership."""
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from prototypes.assertion_memory.capture_batch import run_next
-from prototypes.assertion_memory.mcp_server import ServiceConfig
 from prototypes.assertion_memory.thought_store import ThoughtConflict
 from prototypes.assertion_memory.thought_processing import TracedThoughtWorker
 from prototypes.assertion_memory.tests import test_capture_batch as capture_fixture_module
+from prototypes.assertion_memory.tests.test_source_window import Cycle, body, draft
 
 
 class UnifiedSourceWiringTest(unittest.TestCase):
@@ -19,11 +19,13 @@ class UnifiedSourceWiringTest(unittest.TestCase):
                 fixture.setUp()
                 try:
                     events = [row['event']['id'] for row in fixture.capture()['receipts']]
-                    model_tasks = []
                     calls = []
+                    cycle = Cycle(body(*(draft(row['text'], i) for i, row in enumerate(fixture.messages))))
 
-                    def capture_cycle(_):
-                        self.fail('native batch must not invoke standalone extraction')
+                    @contextmanager
+                    def capture_cycle(identity):
+                        self.assertEqual(identity, events[0])
+                        yield cycle
 
                     def prepare(engine, event, verified_pair, cycle_factory, *, context_limit):
                         self.assertFalse(engine.store._writing)
@@ -46,16 +48,13 @@ class UnifiedSourceWiringTest(unittest.TestCase):
 
                         return SimpleNamespace(commit=commit)
 
-                    with (
-                        patch.object(ServiceConfig, 'components',
-                                     lambda *_: (fixture.model(model_tasks), None, 'test')),
-                        patch('prototypes.assertion_memory.capture_question_research.prepare_assertion', prepare),
-                    ):
+                    with patch('prototypes.assertion_memory.capture_question_research.prepare_assertion', prepare):
                         self.assertTrue(run_next(fixture.config, fixture.store, lambda: False,
                                                  capture_cycle=capture_cycle))
                         self.assertFalse(run_next(fixture.config, fixture.store, lambda: False,
                                                   capture_cycle=capture_cycle))
 
+                    self.assertEqual(cycle.calls.count('construct'), 1)
                     self.assertEqual(calls, [(step, identity) for step in ('prepare', 'commit')
                                             for identity in events])
                     self.assertEqual(fixture.status()[0], 'blocked' if fail_second else 'completed')
