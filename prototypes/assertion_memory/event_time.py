@@ -32,6 +32,16 @@ RULES = (
     'Do not apply an event date to unrelated claims.'
 )
 
+def is_calendar_day(value):
+    if not isinstance(value, str) or not DATE.fullmatch(value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
 def bind(proposal, selected_options, catalog):
     """Only an actually selected evidence option may supply temporal context."""
     if proposal is None:
@@ -66,9 +76,8 @@ def bind(proposal, selected_options, catalog):
         day = instant.astimezone(tz).date().isoformat()
     elif anchor != 'stated':
         raise ValueError('unknown event-time anchor')
-    if not isinstance(day, str) or not DATE.fullmatch(day):
+    if not is_calendar_day(day):
         raise ValueError('event date must be an ISO calendar day')
-    date.fromisoformat(day)
     if time is not None and (not isinstance(time, str) or not TIME.fullmatch(time)):
         raise ValueError('event time must be a local hour and minute')
     if part is not None and (not isinstance(part,str) or not part.strip() or len(part)>64):
