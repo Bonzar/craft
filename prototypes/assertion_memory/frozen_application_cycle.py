@@ -328,7 +328,7 @@ class FrozenApplicationCycle:
         repairing_source_scope = 'current source fragment' in problem
         recovering_empty_source = (
             slot is None
-            and problem == 'empty frozen source draft requires coverage review'
+            and problem == 'empty utterance draft requires current source coverage review'
             and any(
                 record.get('role') == 'source'
                 for records in json.loads(envelope.payload)['slots'].values()
