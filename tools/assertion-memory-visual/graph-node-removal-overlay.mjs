@@ -1,6 +1,6 @@
 // Node deletion is dark until native Graph publishes an explicit lane capability.
 const hex=(s,n)=>typeof s==='string'&&new RegExp('^[a-f0-9]{'+n+'}$').test(s);
-export const nodeRemovalCss='[data-owner-node-removal]{padding:12px 16px;border-top:1px solid #59657e80}[data-owner-node-removal] button{margin-right:8px}.owner-node-removal-button{color:#ffd5d8;border:1px solid #ae5865;background:#341d2b;border-radius:7px;padding:7px 11px}[data-owner-node-removal] p:empty{display:none}';
+export const nodeRemovalCss='[data-owner-node-removal]{padding:12px 16px;border-top:1px solid #59657e80}[data-owner-node-removal] button{margin-right:8px}.owner-node-removal-button{color:#ffd5d8;border:1px solid #ae5865;background:#341d2b;border-radius:7px;padding:7px 11px}[data-owner-node-removal] p:empty{display:none}\n#universe:has([data-owner-node-removal]) #notice{left:50%;top:12px;bottom:auto;height:max-content}\n';
 export function attachNodeRemoval(app,card,manifest,doc=document,send=fetch){
   const cap=app.capabilities?.owner_graph_node_removal;
   const anchor=doc.getElementById('reader');
@@ -16,7 +16,10 @@ export function attachNodeRemoval(app,card,manifest,doc=document,send=fetch){
   const action=doc.createElement('button');action.type='button';action.textContent='Удалить мысль';
   action.className='owner-node-removal-button';
   const cancel=doc.createElement('button');cancel.type='button';cancel.textContent='Отмена';cancel.hidden=true;
-  const current=()=>panel.isConnected&&app.authenticated&&app.manifest===manifest&&app.selectedNodeId===card.id;
+  // A polling refresh can replace the manifest object for an unchanged revision.
+  const current=()=>panel.isConnected&&app.authenticated&&app.manifest?.revision===manifest.revision
+    &&app.manifest?.provider_id===manifest.provider_id&&app.capabilities?.owner_graph_node_removal?.stage===identity.stage
+    &&app.selectedNodeId===card.id;
   const root='/api/v1/processing/graph-nodes/remove';
   const fail={
     dependent_thoughts:'Другие сохранённые мысли опираются на эту. Удаление не выполнено.',
