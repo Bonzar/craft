@@ -18,10 +18,38 @@ class FrozenSingleSource:
         self.admitted_cycle=admitted_cycle
 
     def extract(self,event,context,*,arm_dispatch):
-        _, identity, _, records, bases=self.engine._source_packet(event,context)
-        catalog=prepare_support(records,bases)
-        return self.prepare(event.scope, identity, catalog, catalog.wire, arm_dispatch=arm_dispatch,
-                            allow_non_durable=True)
+        result = self.extract_sources((event,), context, arm_dispatch=arm_dispatch)
+        return result[event.id]
+
+    def extract_sources(self, events, context, *, arm_dispatch):
+        """One frozen model cycle, independent of how many source messages were delivered."""
+        events = tuple(events)
+        if not events or len({event.id for event in events}) != len(events):
+            raise ModelError('source window requires distinct primary receipts')
+        scope = events[0].scope
+        if any(event.scope != scope or event.session_id != events[0].session_id for event in events):
+            raise ModelError('source window crosses its admitted session or scope')
+        outputs = {event.id: [] for event in events}
+        records, bases = [], []
+        for event in events:
+            _, _, _, source, support = self.engine._source_packet(event)
+            records.extend(source)
+            bases.extend(support)
+        _, _, _, earlier, earlier_support = self.engine._source_packet(
+            events[0], [event for event in context if event.id not in outputs])
+        catalog = prepare_support(records + earlier[1:], bases + earlier_support[1:])
+        order = {event.id:i for i,event in enumerate(events)}
+        identity = events[0].id
+        bound = self.prepare(scope, identity, catalog, catalog.wire, arm_dispatch=arm_dispatch,
+                             allow_non_durable=True)
+        for draft, grounds in bound:
+            parents = {basis.get('event_id') for basis in grounds} & order.keys()
+            if not parents:
+                raise ModelError('published source draft requires a primary receipt')
+            # Later explicitly cited speech is the publishing origin. All exact
+            # evidence remains pinned, including any earlier primary sources.
+            outputs[max(parents, key=order.__getitem__)].append((draft, grounds))
+        return outputs
 
     def prepare(self, scope, identity, catalog, wire, *, arm_dispatch, question=None, on_handoff=None,
                 allow_non_durable=False):
@@ -80,7 +108,8 @@ class FrozenSingleSource:
                 raise ModelError('empty frozen source draft requires coverage review')
             return rows
         try:
-            initial = source_rows(parse(body))
+            initial = source_rows(parse(body, allow_empty=(
+                allow_non_durable and question is None and hasattr(cycle, 'source_coverage'))))
         except ModelError as error:
             self.engine._emit('frozen_construct_rejected', reason='draft_contract')
             if not hasattr(cycle, 'repair_structure'):
@@ -97,7 +126,25 @@ class FrozenSingleSource:
         current=dict(enumerate(initial))
         attempts=dict.fromkeys(current,0)
         accepted={}
-        while current:
+        coverage_passes = 0
+        next_slot = len(current)
+        coverage = getattr(cycle, 'source_coverage', None) if allow_non_durable and question is None else None
+        while current or coverage is not None:
+            if not current:
+                gaps = coverage(envelope, tuple(sorted(accepted.items())), sorted(source_options))
+                if not gaps:
+                    break
+                if coverage_passes >= 3:
+                    raise ModelError('frozen source coverage remains unresolved after repair')
+                coverage_passes += 1
+                added = source_rows(parse(cycle.add_source_meanings(envelope, gaps)))
+                for gap in gaps:
+                    if not any(gap['option'] in row['support_fragments'] for row in added):
+                        raise ModelError('coverage repair did not cite the omitted primary fragment')
+                for new in added:
+                    current[next_slot] = new
+                    attempts[next_slot] = 0
+                    next_slot += 1
             # The current versions affected the refresh even when they justify
             # dropping claims. Keep their exact bases through draft and repair.
             for draft in current.values():
@@ -142,7 +189,10 @@ class FrozenSingleSource:
                     return self.engine._bind_constructed_drafts(
                         [accepted[slot] for slot in sorted(accepted)], catalog, question=question)[0]
             if not rejected:
-                return verified() if accepted else []
+                if coverage is None:
+                    return verified() if accepted else []
+                current = {}
+                continue
             if any(attempts[slot]>=3 for slot in rejected):
                 raise SourceDraftRepairPending('frozen source repair exhausted',verified(),
                     [{'role':'frozen_residual','slot':ref.slot,'option':ref.option,'reason':ref.reason,
@@ -169,7 +219,8 @@ class FrozenSingleSource:
                             raise
                         current[slot] = parse_slot(cycle.repair_structure(
                             envelope, body, str(error), slot=slot))
-        return []
+        return self.engine._bind_constructed_drafts(
+            [accepted[slot] for slot in sorted(accepted)], catalog, question=question)[0]
 
     def resume(self,event,context,accepted,feedback):
         # Never silently create a replacement cycle after a sealed, exhausted

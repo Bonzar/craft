@@ -125,6 +125,10 @@ class FrozenApplicationCycle:
                                'a decision in context, can still establish a claim. Return an empty '
                                'thoughts array when the current turn establishes no such claim. '
                                + _DURABLE_UTTERANCE +
+                               'Read every primary source in its given order, jointly, before drafting. '
+                               'An explicit correction or cancellation in a later primary source supersedes '
+                               'the earlier current decision; do not keep the withdrawn plan as active. '
+                               'Cite all exact primary fragments necessary to establish a combined meaning. '
                                'Return thoughts with text, question '
                                'and support_fragments, and needs_detail=null.' + EVENT_TIME_RULES})
         finally:
@@ -394,6 +398,50 @@ class FrozenApplicationCycle:
         listing = broker.dispatch({'jsonrpc': '2.0', 'id': 0, 'method': 'tools/list'})
         return session.turn(request, tools=tuple(listing['result']['tools']), dispatch=broker.dispatch)
 
+    def source_coverage(self, envelope, accepted, primary_options):
+        if envelope is not self._envelope:
+            raise ModelError('coverage source changed after freeze')
+        broker = ReadBroker(envelope.payload)
+        broker.seal()
+        request = {
+            'operation': 'source_coverage', 'snapshot': json.loads(envelope.payload),
+            'snapshot_sha256': envelope.digest, 'accepted': accepted,
+            'primary_options': primary_options,
+            'instruction': 'Check what the ordered primary messages jointly establish. '
+                           'Flag eligible durable meaning still absent from accepted drafts. '
+                           'Cite the exact primary option and give a short correction hint. '
+                           'Do not include old context alone, canceled intentions as current '
+                           'plans, repeats already covered, hypotheticals, or questions alone. '
+                           'For cancellations distinguish absence of an active plan from an '
+                           'actual canceled reservation. Report a supported material '
+                           'qualification only when not already covered. A fully covered or '
+                           'non-durable window has no omissions. ' + _DURABLE_UTTERANCE,
+        }
+        review = self._review_session()
+        for attempt in range(2):
+            result = self._turn(review, broker, request)
+            gaps = result.get('omissions') if type(result) is dict and set(result)=={'omissions'} else None
+            if type(gaps) is list and all(
+                    type(gap) is dict and set(gap)=={'option','hint'} and
+                    type(gap['option']) is int and gap['option'] in primary_options and
+                    type(gap['hint']) is str and gap['hint'].strip() for gap in gaps):
+                return gaps
+            request['contract_correction'] = 'Only return omissions citing valid primary options.'
+        raise ModelError('coverage reviewer did not cite a valid primary source')
+
+    def add_source_meanings(self, envelope, gaps):
+        if envelope is not self._envelope:
+            raise ModelError('coverage repair source changed after freeze')
+        return self._turn(self._generator, self._broker, {
+            'operation': 'source_coverage_repair', 'snapshot_sha256': envelope.digest,
+            'snapshot': json.loads(envelope.payload), 'omissions': gaps,
+            'instruction': 'Return only drafts addressing the listed omissions. '
+                           'Do not rewrite accepted drafts. Cite the omitted primary option '
+                           'and exact additional fragments that its meaning depends on. '
+                           'Respect order, corrections and cancellations. Do not invent facts.'
+                           + EVENT_TIME_RULES,
+        })
+
     def verify(self, envelope, offered, *, allow_non_durable=False, event_time_checks=None, refresh_causal_options=None):
         if envelope is not self._envelope:
             raise ModelError('review source changed after freeze')
@@ -418,6 +466,8 @@ class FrozenApplicationCycle:
                            'Reject verbal descriptions of a question or request as unsupported_claim '
                            'when they merely restate the interaction and carry over old claims. '
                            'A question can contain a separately asserted fact; keep that supported fact. '
+                           'When primary messages explicitly correct or cancel an earlier claim, do not approve '
+                           'the earlier claim as current. Preserve the actual change with its exact sources. '
                            'Do not add external '
                            'information. When the frozen source contains question_ground_candidate '
                            'records, check that a distinct saved thought used for a necessary premise '

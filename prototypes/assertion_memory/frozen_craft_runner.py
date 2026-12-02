@@ -111,8 +111,18 @@ RESEARCH_SCHEMA = {
     'required': ['reuse_id', 'target_id', 'thoughts', 'needs_detail', 'resolved_question', 'duplicate_candidates'],
     'additionalProperties': False,
 }
+SOURCE_COVERAGE_SCHEMA = {
+    'type': 'object', 'additionalProperties': False,
+    'properties': {'omissions': {'type': 'array', 'items': {
+        'type': 'object', 'additionalProperties': False,
+        'properties': {'option': {'type': 'integer'}, 'hint': {'type': 'string'}},
+        'required': ['option','hint'],
+    }}},
+    'required': ['omissions'],
+}
 OUTPUT_SCHEMAS = {
     'construct': CONSTRUCT_SCHEMA, 'verify': VERIFY_SCHEMA, 'research': RESEARCH_SCHEMA,
+    'source_coverage': SOURCE_COVERAGE_SCHEMA, 'source_coverage_repair': CONSTRUCT_SCHEMA,
     'followup_draft': QUESTION_SCHEMA, 'followup_verify': REVIEW_SCHEMA,
     'repair_structure': CONSTRUCT_SCHEMA, 'duplicate_research': PAIR_VERDICT_SCHEMA,
     'revise_assertion': {'type':'object', 'additionalProperties':False,
@@ -593,3 +603,4 @@ def main():
 
 if __name__=='__main__':
     raise SystemExit(main())
+
