@@ -65,7 +65,10 @@ class FrozenSingleSource:
             self.engine._emit('frozen_construct_rejected', reason='draft_contract')
             if not hasattr(cycle, 'repair_structure'):
                 raise
-            initial = source_rows(parse(cycle.repair_structure(envelope, body, str(error))))
+            problem = str(error)
+            if question is None and problem == 'empty frozen source draft requires coverage review':
+                problem = 'empty utterance draft requires current source coverage review'
+            initial = source_rows(parse(cycle.repair_structure(envelope, body, problem)))
         if question is not None and len(initial) != 1:
             self.engine._emit('frozen_construct_rejected', reason='draft_cardinality')
             raise ModelError('Frozen question requires exactly one draft')
