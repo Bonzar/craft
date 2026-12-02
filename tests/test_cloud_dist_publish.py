@@ -100,13 +100,14 @@ class CloudDistPublishTest(unittest.TestCase):
         self.assertIn('main', done.stderr)
         self.assertEqual(self.target('for-each-ref', '--format=%(refname)', 'refs/heads'), '')
 
-    def test_rejected_push_preserves_main_and_reports_server_reason(self):
+    def test_rejected_push_preserves_main_and_reports_safe_operation(self):
         hook = self.remote / 'hooks/pre-receive'
         hook.write_text('#!/bin/sh\necho "rejected for test" >&2\nexit 1\n')
         hook.chmod(0o755)
         done = self.publish()
         self.assertEqual(done.returncode, 1)
-        self.assertIn('rejected for test', done.stderr)
+        self.assertIn('dist_push: remote_git_failed', done.stderr)
+        self.assertNotIn('rejected for test', done.stderr)
         self.assertEqual(self.target('for-each-ref', '--format=%(refname)', 'refs/heads'), '')
 
     def test_missing_cross_repo_token_is_an_explicit_error_before_network(self):
