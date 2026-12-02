@@ -22,10 +22,10 @@ def test_sibling_reuse_requires_exact_answer_and_all_reviewed_grounds(change, ex
     question = "What is the shop?"
     text = "It is an art shop that also sells pastel paper."
     fact = {"thought_id": "fact", "version": 1, "meaning": "It sells pastel paper.",
-            "span": {"start": 0, "end": 22}, "content_hash": "exact"}
+            "span": {"start": 0, "end": 22}}
     raw = {"event_id": "current"}
     source = SimpleNamespace(id="fact", version=1, bases=[raw])
-    stored = dict(fact)
+    stored = dict(fact, content_hash='added-at-publish')
     if change == "other exact version":
         stored["version"] = 2
     if change == "other exact fragment":
