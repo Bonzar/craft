@@ -666,6 +666,20 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                     verified = [(draft, [*bases, engine._basis(target)])]
             elif not (has_previous and has_raw):
                 raise ModelError('answer update must cite its existing version and source evidence')
+        if assertion and hasattr(cycle, 'revise_assertion'):
+            # The reviewer already confirmed identity; a change fragment is not the whole new version.
+            draft, bases = verified[0]
+            excerpts = [b['meaning'] for b in bases if b.get('event_id') == source_event_id
+                        and isinstance(b.get('meaning'), str)]
+            if not excerpts:
+                raise ModelError('complete assertion revision requires exact new-source excerpts')
+            prior = {'text':target.text, 'version':target.version,
+                     'event_time':target.metadata.get('event_time')}
+            revision = cycle.revise_assertion(envelope, prior, draft, excerpts)
+            completed = dict(draft, text=revision['text'])
+            if not completed.get('event_time') and revision['retain_previous_time'] and prior['event_time']:
+                completed['event_time'] = prior['event_time']
+            verified = [(completed, bases)]
     if not assertion and source_thought is not None and target is None and len(verified) == 1:
         draft, bases = verified[0]
         same = research.matching_sibling_answer(question, draft, bases, source_event_id,
