@@ -68,7 +68,8 @@ class QuestionResearch:
         if not self.event_ids:
             return
         parent_id = source_thought[0] if source_thought else None
-        same_event, nearby = [], set()
+        same_event, nearby, earlier = [], set(), set()
+        use_history = source_event_id is not None and getattr(self.selection, 'capture_bound', False)
         for row in self.selection.list_thoughts():
             if (row.id == parent_id or row.origin.get('kind') != 'source_interpretation'
                     or row.metadata.get('verification') != 'accepted'
@@ -76,19 +77,26 @@ class QuestionResearch:
                 continue
             # Refinement keeps the original attribution, not necessarily its direct raw basis.
             grounding_events = {b['event_id'] for b in row.bases
-                                if b.get('event_id') in self.event_ids
-                                and self.selection.permits_capture_event(b['event_id'])}
+                                if (key := b.get('event_id')) is not None
+                                and (key in self.event_ids or use_history)
+                                and self.selection.permits_capture_event(key)}
             if not grounding_events:
                 continue
             if source_event_id in grounding_events:
                 same_event.append(row.id)
-            else:
+            elif grounding_events & self.event_ids:
                 nearby.add(row.id)
+            else:
+                earlier.add(row.id)
         if len(same_event) > 8:
             same_event = [row.id for row in self.selection.search_text(
                 self.question, limit=8, eligible_ids=set(same_event))]
         from_nearby = self.selection.search_text(self.question, limit=6, eligible_ids=nearby) if nearby else ()
-        for key in [*same_event, *(row.id for row in from_nearby)]:
+        # An explicit reference can point further back than the raw dialogue window.
+        # Offer a small retrieval lane of exact prior cards, without adding raw dialogue
+        # or changing what is admitted. The reviewer still decides whether they ground it.
+        from_earlier = self.selection.search_text(self.question, limit=4, eligible_ids=earlier) if earlier else ()
+        for key in [*same_event, *(row.id for row in from_nearby), *(row.id for row in from_earlier)]:
             self.thought_ids.add(key)
             self.support_candidate_ids.add(key)
             material = self.read({'action': 'thought', 'id': key})
@@ -476,14 +484,14 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
         return PreparedProcessing(research, origin, reused=row,
             repeated_sources=assertion[2] if assertion else (), question_origin=source_thought)
     research.seed_context(session_id, source_event_id, context_limit)
-    if not assertion:
-        research.seed_support_candidates(source_event_id, source_thought)
-    research.seed_candidates(source_event_id, source_thought)
     if assertion:
         exact = research.offer([({'role': 'source', 'text': b['meaning'],
                                   'dialogue_context': 'verified_assertion_basis'}, b)
                                 for b in assertion[2]])
         research.initial_context = [*exact, *research.initial_context]
+    research.seed_support_candidates(source_event_id, source_thought)
+    research.seed_candidates(source_event_id, source_thought)
+    if assertion:
         research.seed_assertion_candidates()
     adapter = FrozenSingleSource(engine, cycle_factory)
     with cycle_factory() as cycle:
