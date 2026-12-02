@@ -329,6 +329,7 @@ class QuestionResearch:
                    if 'event_id' in basis and self.selection.permits_capture_event(basis['event_id'])]
         self.event_ids.update(sources)
         return {'thought_id': key, 'version': thought.version, 'sources': sources,
+                **({'event_time': thought.metadata['event_time']} if thought.metadata.get('event_time') else {}),
                 'support': self.offer([({'role': 'material', **self.engine._content(thought),
                                          **({'question_ground_candidate': True}
                                             if key in self.support_candidate_ids else {})},
@@ -536,7 +537,8 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                 if not assertion and question in engine.question_texts(candidate):
                     fast = getattr(cycle,'verify_exact_reuse',None)
                     exact = {'id':candidate.id,'version':candidate.version,
-                             'question':candidate.question,'text':candidate.text}
+                             'question':candidate.question,'text':candidate.text,
+                             **({'event_time': candidate.metadata['event_time']} if candidate.metadata.get('event_time') else {})}
                     if fast is None or fast(envelope,question,exact):
                         engine._emit('reuse', thought=engine._basis(candidate), reason='reviewed exact contextual question')
                         return reused(candidate)
@@ -547,6 +549,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                 verdict = cycle.verify_target(envelope, question, {
                     'id': candidate.id, 'version': candidate.version,
                     'question': candidate.question, 'text': candidate.text,
+                    **({'event_time': candidate.metadata['event_time']} if candidate.metadata.get('event_time') else {}),
                 }, (body.get('thoughts') or [assertion[0] if assertion else {}])[0], reuse=True,
                     **({'assertion': True} if assertion else {}))
                 if verdict == 'same':
@@ -607,6 +610,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                         or cycle.verify_target(envelope, question, {
                             'id': candidate.id, 'version': candidate.version,
                             'question': candidate.question, 'text': candidate.text,
+                    **({'event_time': candidate.metadata['event_time']} if candidate.metadata.get('event_time') else {}),
                         }, verified[0][0], reuse=True) == 'same'):
                     engine._emit('reuse', thought=engine._basis(candidate),
                                  reason='same accepted answer in frozen dialogue evidence')
@@ -615,6 +619,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
             verdict = cycle.verify_target(envelope, question, {
                 'id': target.id, 'version': target.version,
                 'question': target.question, 'text': target.text,
+                **({'event_time': target.metadata['event_time']} if target.metadata.get('event_time') else {}),
             }, verified[0][0] if len(verified) == 1 else {},
                 **({'assertion': True} if assertion else {}))
             if verdict == 'ambiguous':
