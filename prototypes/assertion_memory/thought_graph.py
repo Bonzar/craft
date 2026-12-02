@@ -156,6 +156,7 @@ def _display_text(row, limit=80):
 
 
 def _node(row, current, sessions, unresolved, raw, session_id, questions, repeats):
+    from .event_time import project as project_event_time
     refs = []
     for basis in row.bases:
         event = raw.get(basis.get('event_id'))
@@ -175,7 +176,7 @@ def _node(row, current, sessions, unresolved, raw, session_id, questions, repeat
             'scope': row.origin.get('scope'), 'recorded_at': row.created_at,
             'episode_id': refs[0]['episode_id'] if refs else None, 'evidence_refs': refs,
             'repeat_source_refs': repeat_refs,
-            'valid_at': None, 'valid_precision': 'unknown', 'is_current': current,
+            **project_event_time(row.metadata), 'is_current': current,
             'session_ids': sorted(sessions),
             'session_membership': 'partial' if sessions and unresolved else 'known' if sessions else 'unknown',
             'session_context_only': session_id is not None and session_id not in sessions,
