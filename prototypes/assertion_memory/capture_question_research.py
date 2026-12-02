@@ -132,6 +132,34 @@ class QuestionResearch:
                 return True
         return False
 
+    def matching_sibling_answer(self, question, draft, bases, source_event_id, *, excluded=()):
+        """Use exact grounded equality, independent of a relevance shortlist."""
+        if (not source_event_id or not self.selection.capture_bound
+                or source_event_id not in self.raw_anchors(bases)):
+            return None
+
+        def stable(basis):
+            # Publication computes the fragment hash and drops the observed-head guard.
+            # Immutable identity/version, coordinates and exact meaning still have to match.
+            return {k: v for k, v in basis.items()
+                    if k not in ('observed_head_version', 'content_hash')}
+
+        expected = [stable(basis) for basis in bases]
+        for row in self.selection.list_thoughts():
+            if (row.id == self.question_parent_id or row.id in excluded
+                    or row.origin.get('kind') != 'inference'
+                    or row.text != draft['text'] or question not in self.engine.question_texts(row)):
+                continue
+            present = [stable(basis) for basis in row.bases]
+            if not all(basis in present for basis in expected):
+                continue
+            self.opened[row.id] = row
+            try:
+                return self.existing_answer(row.id)
+            except ModelError:
+                continue
+        return None
+
     def seed_candidates(self, source_event_id, source_thought=None):
         self.question_parent_id = source_thought[0] if source_thought else None
         if not self.initial_context:
@@ -605,6 +633,13 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                     verified = [(draft, [*bases, engine._basis(target)])]
             elif not (has_previous and has_raw):
                 raise ModelError('answer update must cite its existing version and source evidence')
+    if not assertion and source_thought is not None and target is None and len(verified) == 1:
+        draft, bases = verified[0]
+        same = research.matching_sibling_answer(question, draft, bases, source_event_id,
+                                                excluded=(key, target_id))
+        if same is not None:
+            engine._emit('reuse', thought=engine._basis(same), reason='exact grounded sibling answer')
+            return reused(same)
     if assertion and target is not None:
         # The original ownership remains discoverable after a version update;
         # the new utterance is carried as exact, versioned evidence.

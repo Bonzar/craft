@@ -222,6 +222,16 @@ class ThoughtSelection:
             return self._nodes.get(key) if key in self._capture_versions else None
         return self.thoughts.get(thought_id, version)
 
+    def _historical_self_for_freshness(self, thought, basis):
+        # Only validate an already pinned predecessor of this same snapshot node.
+        # Do not expose historical versions through the agent-facing get().
+        identity, version = basis.get('thought_id'), basis.get('version')
+        if (identity != thought.id or type(version) is not int or version >= thought.version
+                or basis not in thought.bases
+                or self._nodes.get((thought.id, thought.version)) is not thought):
+            return None
+        return self._nodes.get((identity, version))
+
     def list_thoughts(self, *, limit=None, after_id=None, **_):
         result = [self._selected[key] for key in sorted(self._selected) if key > (after_id or '')]
         return result if limit is None else result[:limit]
