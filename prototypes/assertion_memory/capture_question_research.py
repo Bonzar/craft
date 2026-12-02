@@ -300,10 +300,14 @@ class QuestionResearch:
 
     def read(self, args):
         action = args.get('action')
-        if action == 'search' and set(args) == {'action', 'query'}:
-            query = args['query']
+        if action == 'search' and set(args) in ({'action', 'query'}, {'action', 'query', 'event_date'}):
+            query, day = args['query'], args.get('event_date')
+            if 'event_date' in args:
+                from .event_time import is_calendar_day
+                if not is_calendar_day(day):
+                    return None
             if isinstance(query, str) and query.strip() and len(query) <= 1000:
-                return self.search(query)
+                return self.search(query) if day is None else self.search(query, event_date=day)
         if set(args) != {'action', 'id'} or not isinstance(args['id'], str):
             return None
         key = args['id']
@@ -330,8 +334,13 @@ class QuestionResearch:
                                             if key in self.support_candidate_ids else {})},
                                         self.engine._basis(thought))])}
 
-    def search(self, query):
-        thoughts = self.selection.search_text(query, limit=10)
+    def search(self, query, *, event_date=None):
+        eligible = None if event_date is None else {
+            row.id for row in self.selection.list_thoughts()
+            if (row.metadata.get('event_time') or {}).get('date') == event_date
+        }
+        thoughts = (self.selection.search_text(query, limit=10) if eligible is None else
+                    self.selection.search_text(query, limit=10, eligible_ids=eligible))
         self.thought_ids.update(thought.id for thought in thoughts)
         with self.engine.store.transaction() as db:
             rows = db.execute(
@@ -343,7 +352,9 @@ class QuestionResearch:
         sources = self.engine.candidates.rank_relevance(query, raw, limit=6) if raw else ()
         self.event_ids.update(source.id for source in sources)
         return {'thoughts': [{'id': row.id, 'version': row.version,
-                              'questions': self.engine.question_texts(row)} for row in thoughts],
+                              'questions': self.engine.question_texts(row),
+                              **({'event_time': row.metadata['event_time']}
+                                 if row.metadata.get('event_time') else {})} for row in thoughts],
                 'sources': [source.id for source in sources]}
 
     def offer(self, packet):
