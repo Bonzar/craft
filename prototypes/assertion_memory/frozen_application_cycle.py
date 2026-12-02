@@ -13,7 +13,12 @@ _DURABLE_UTTERANCE = (
     'Keep supported real observations, commitments, decisions, and explicit changes or '
     'cancellations regardless of speaker role. Do not turn conversation framing, a proposed '
     'hypothesis, or a clearly hypothetical example into a durable thought just because the '
-    'speaker discussed it. Preserve any separable actual claim in the same turn. '
+    'speaker discussed it. A clarification solely about the framing of a fictional, '
+    'hypothetical or teaching example is still framing: if someone says that the example '
+    'is not their project, job, or actual situation, do not store the denial as a durable '
+    'thought, and do not generate a question about the example. This rule does not apply '
+    'to a sourced negation, correction or cancellation concerning a real event, '
+    'commitment or entity. Preserve any separable actual claim in the same turn. '
 )
 
 
