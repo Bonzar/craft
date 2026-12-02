@@ -8,6 +8,14 @@ from .frozen_source_envelope import FrozenObjection
 from .model import ModelError
 
 
+_DURABLE_UTTERANCE = (
+    'Keep supported real observations, commitments, decisions, and explicit changes or '
+    'cancellations regardless of speaker role. Do not turn conversation framing, a proposed '
+    'hypothesis, or a clearly hypothetical example into a durable thought just because the '
+    'speaker discussed it. Preserve any separable actual claim in the same turn. '
+)
+
+
 def frozen_capture_tool():
     return {'name': 'frozen_capture', 'description': 'Read admitted frozen capture context.',
             'inputSchema': {'type': 'object', 'properties': {
@@ -114,6 +122,7 @@ class FrozenApplicationCycle:
                                'statement within the same turn, or a short turn that explicitly changes '
                                'a decision in context, can still establish a claim. Return an empty '
                                'thoughts array when the current turn establishes no such claim. '
+                               + _DURABLE_UTTERANCE +
                                'Return thoughts with text, question '
                                'and support_fragments, and needs_detail=null.'})
         finally:
@@ -363,7 +372,7 @@ class FrozenApplicationCycle:
             'A bare question or request establishes neither its answer nor a durable claim that it was asked. '
             'Keep any actual factual statement or explicit change of decision, even if it shares the turn '
             'with a question. If the current source establishes none, return an empty thoughts array. '
-            if recovering_empty_source else
+            + _DURABLE_UTTERANCE if recovering_empty_source else
             'Correct only the response structure using the same frozen evidence. '
             'Do not search, add claims or select different support. '
         )
@@ -380,7 +389,7 @@ class FrozenApplicationCycle:
         listing = broker.dispatch({'jsonrpc': '2.0', 'id': 0, 'method': 'tools/list'})
         return session.turn(request, tools=tuple(listing['result']['tools']), dispatch=broker.dispatch)
 
-    def verify(self, envelope, offered):
+    def verify(self, envelope, offered, *, allow_non_durable=False):
         if envelope is not self._envelope:
             raise ModelError('review source changed after freeze')
         gate = ReadBroker(envelope.payload)
@@ -412,7 +421,14 @@ class FrozenApplicationCycle:
                            'an exact admitted card can establish which referent is meant even if the current '
                            'source alone states the new detail or relationship. Keep both when they play those '
                            'different roles. Require a prior-card option only when it identifies that same '
-                           'referent. Do not require support for merely related material.',
+                           'referent. Do not require support for merely related material.'
+                           + (' ' + _DURABLE_UTTERANCE +
+                              'Use not_durable only for a slot consisting entirely of non-durable '
+                              'conversation framing, speculation or an illustrative example. Cite a '
+                              'current source fragment selected by the draft; a not_durable '
+                              'slot is discarded, not rewritten. If it includes a real claim, use '
+                              'scope_mismatch and request retaining that claim instead.'
+                              if allow_non_durable else ''),
             'response': {'accepted': 'slot identifiers',
                          'objections': 'slot, option, reason, repair_hint for every nonaccepted slot'}}
         feedback = self._turn(reviewer, gate, request)
