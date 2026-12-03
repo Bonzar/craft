@@ -76,6 +76,7 @@ class LockHarness(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.tmp = tempfile.TemporaryDirectory()
         cls.root = Path(cls.tmp.name)
+        subprocess.run(['git', 'init', '-q', str(cls.root)], check=True)
         modules = cls.root / 'modules'
         ignore = shutil.ignore_patterns('__pycache__')
         module_dir = modules / SLUG
@@ -97,12 +98,13 @@ class LockHarness(unittest.TestCase):
         cls.tmp.cleanup()
 
     def run_raw(self, raw: dict) -> subprocess.CompletedProcess:
+        if self.root == type(self).root and self.api_base:
+            (self.root / '.env').write_text(f'CRAFT_API_BASE={self.api_base}\n', encoding='utf-8')
         return subprocess.run(
             [sys.executable, str(self.entry), '--harness', 'claude',
              '--event', EVENT_OF[raw['hook_event_name']]],
             input=json.dumps(raw, ensure_ascii=False), text=True, capture_output=True, cwd=self.root,
-            env={'PATH': '/usr/bin:/bin', 'HOME': str(self.root),
-                 **({'CRAFT_API_BASE': self.api_base} if self.api_base else {})},
+            env={'PATH': '/usr/bin:/bin', 'HOME': str(self.root), 'CRAFT_API_BASE': DOWN},
         )
 
     def fire(self, raw: dict) -> subprocess.CompletedProcess:

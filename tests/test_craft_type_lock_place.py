@@ -76,7 +76,6 @@ class PageTypeLockTest(ApiLockHarness):
                             '--detach', str(worktree)], check=True)
             (main / '.env').write_text(f'export CRAFT_API_BASE="{self.api_base}"\n')
             self.root = worktree
-            self.api_base = None
             self.start('p-dotenv', PAGE)
             result = self.fire(write('p-dotenv', f'blocks update --id {D1} --json {BULLET_JSON}'))
             self.assert_denied(result, SECTION, 'craft-section')

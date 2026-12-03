@@ -1,6 +1,5 @@
-"""Read the Craft Connect address from the environment or the main checkout."""
+"""Read the Craft Connect address from the main checkout dotenv."""
 
-import os
 import re
 import subprocess
 from pathlib import Path
@@ -47,8 +46,5 @@ def dotenv_base(path: Path) -> str | None:
 
 
 def craft_api_base(directory: Path) -> str | None:
-    base = os.environ.get(BASE_ENV)
-    if base:
-        return base
     env_file = repository_env(directory)
     return dotenv_base(env_file) if env_file is not None else None
