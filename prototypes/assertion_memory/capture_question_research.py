@@ -122,6 +122,37 @@ class QuestionResearch:
             if material is not None:
                 self.support_candidates.append(material)
 
+    def seed_unbound_raw(self):
+        """Offer a few relevant original messages, not new durable assumptions."""
+        if self.initial_context or len(self.selection.capture_event_ids()) > 2048:
+            return
+        # The same frozen admission, date/scope checks and ranking as the
+        # normal search action. Cap disclosure separately; no neighbor expansion.
+        already = {basis.get('event_id') for basis in self.bases}
+        ranked = self.search(self.question[:1000])['sources']
+        offered, size, seen_text = [], 0, set()
+        for ident in ranked:
+            if ident in already:
+                continue
+            packet = self.engine._raw_packet(ident, context_limit=0)
+            if not packet:
+                continue
+            record, basis = packet[0]
+            text = record['text'].strip()
+            role = (record.get('origin') or {}).get('role')
+            key = (role, text)
+            if (role not in ('user', 'assistant') or not text or key in seen_text
+                    or size + len(text) > 2500):
+                continue
+            if basis.get('event_id') != ident:
+                raise ModelError('raw question result does not bind its source ID')
+            offered.extend(self.offer([(dict(record, dialogue_context='retrieved_original'), basis)]))
+            size += len(text)
+            seen_text.add(key)
+            if len(offered) == 3:
+                break
+        self.initial_context.extend(offered)
+
     def raw_anchors(self, bases):
         """Resolve raw provenance of exact admitted thought pins without widening scope."""
         pending = list(bases)
@@ -543,6 +574,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
     research.seed_support_candidates(source_event_id, source_thought)
     if not assertion and source_event_id is None and source_thought is None:
         research.seed_unbound_support()
+        research.seed_unbound_raw()
     research.seed_candidates(source_event_id, source_thought)
     if assertion:
         research.seed_assertion_candidates()

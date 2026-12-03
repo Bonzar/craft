@@ -140,7 +140,8 @@
             "role": "assistant",
             "visibility": "final",
             "text": "Понял обновление плана. Бронирование я не оформлял.",
-            "synthetic_addition": "neutral_turn_close"
+            "synthetic_addition": "neutral_turn_close",
+            "eval_ground": "assistant-booking-action"
           }
         ]
       },
@@ -156,7 +157,8 @@
             "role": "assistant",
             "visibility": "final",
             "text": "Понял обновление плана. Бронирование я не оформлял.",
-            "synthetic_addition": "neutral_turn_close"
+            "synthetic_addition": "neutral_turn_close",
+            "eval_ground": "assistant-booking-action"
           }
         ]
       }

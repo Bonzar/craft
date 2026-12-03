@@ -59,6 +59,7 @@ async def run_case(name, case, options, work):
     shopping_observations = []
     search_before = None
     cancellation = None
+    actor_action_sources = set()
     search_verdict = None
     capture_verdict = None
     capture_snapshots = []
@@ -99,7 +100,8 @@ async def run_case(name, case, options, work):
                 (work / "capture-storage.json").write_text(
                     json.dumps(capture_snapshots, ensure_ascii=False, indent=2), encoding="utf-8")
                 if options.max_batches is None and name == "cancel-plan":
-                    from cross_chat_search_acceptance import thought_heads
+                    from cross_chat_search_acceptance import actor_reference_ids, thought_heads
+                    actor_action_sources.update(actor_reference_ids(case["batches"][i-1], payload, members))
                     if i == 1:
                         search_before = thought_heads(service)
                     elif i == 2:
@@ -110,7 +112,8 @@ async def run_case(name, case, options, work):
         if options.max_batches is None and name == "cancel-plan":
             from cross_chat_search_acceptance import evaluate
             require(search_before is not None and cancellation is not None, "missing historical cut")
-            search_verdict = await evaluate(cfg, jobs, search_before, session, cancellation, work, options)
+            search_verdict = await evaluate(cfg, jobs, search_before, session, cancellation, work, options,
+                                            actor_action_sources=actor_action_sources)
     if search_verdict is not None:
         if capture_verdict["capture_raw"] != "PASS":
             search_verdict["structured"] = "FAIL"

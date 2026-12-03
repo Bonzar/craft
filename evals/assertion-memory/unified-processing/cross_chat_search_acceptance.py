@@ -65,7 +65,29 @@ def additional_receipt_issues(receipts):
     ]
 
 
-async def evaluate(cfg, jobs, before, source_session, cancellation, work, options):
+def actor_reference_ids(fixture_batch, captured, event_ids):
+    """Bind only test annotations, not keyword matches or model-chosen IDs."""
+    expected = [item for item in fixture_batch['items'] if item.get('visibility') != 'internal']
+    result = set()
+    for authored, actual, event_id in zip(expected, captured, event_ids, strict=True):
+        if authored['role'] != actual['role'] or authored['text'] != actual['text']:
+            raise ValueError('synthetic fixture and actual raw source differ')
+        if authored.get('eval_ground') == 'assistant-booking-action':
+            if actual['role'] != 'assistant':
+                raise ValueError('actor-action source must be an actual assistant event')
+            result.add(event_id)
+    return result
+
+
+def actor_grounding_issues(action_receipt, actor_action_sources):
+    if not actor_action_sources:
+        return ['assistant_action_control_missing_ground_fixture']
+    if not set(actor_action_sources).intersection(action_receipt.get('raw_basis_ids', ())):
+        return ['assistant_action_answer_missing_assistant_source']
+    return []
+
+
+async def evaluate(cfg, jobs, before, source_session, cancellation, work, options, *, actor_action_sources):
     """Run through the same native interfaces as ordinary search/query/history."""
     import asyncio
     import time
@@ -118,7 +140,8 @@ async def evaluate(cfg, jobs, before, source_session, cancellation, work, option
                                  raw_basis_ids=sorted(raw_ids))
     issues = structure(result, heads, before, receipts['current'], receipts['history'], archived, cancellation)
     issues.extend(additional_receipt_issues(receipts))
-    evidence = {'booking-status':receipts['booking-status'], 'assistant-action':receipts['assistant-action'],
+    issues.extend(actor_grounding_issues(receipts['assistant-action'], actor_action_sources))
+    evidence = {'assistant-action-expected-raw':sorted(actor_action_sources), 'booking-status':receipts['booking-status'], 'assistant-action':receipts['assistant-action'],
                 'search':result, 'current':receipts['current'], 'explicit-history':receipts['history'],
                 'archived-versions':archived}
     Path(work, 'cross-chat-search.json').write_text(json.dumps({'failures':issues, **evidence},
