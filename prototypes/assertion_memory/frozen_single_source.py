@@ -99,6 +99,8 @@ class FrozenSingleSource:
             if type(body) is not dict or set(body)!={'thoughts','needs_detail'} or body['needs_detail'] is not None:
                 raise ModelError('invalid frozen source draft envelope')
             rows=thought_drafts(body,support_count=count)
+            if question is not None and len(rows) != 1:
+                raise ModelError('Frozen question requires exactly one draft')
             for draft in rows:
                 try:
                     bind_event_time(draft.get('event_time'), draft['support_fragments'], catalog)
@@ -120,9 +122,6 @@ class FrozenSingleSource:
                 problem = 'empty utterance draft requires current source coverage review'
             initial = source_rows(parse(cycle.repair_structure(envelope, body, problem),
                                         allow_empty=coverage_review))
-        if question is not None and len(initial) != 1:
-            self.engine._emit('frozen_construct_rejected', reason='draft_cardinality')
-            raise ModelError('Frozen question requires exactly one draft')
         current=dict(enumerate(initial))
         attempts=dict.fromkeys(current,0)
         accepted={}
