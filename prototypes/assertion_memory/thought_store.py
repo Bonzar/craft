@@ -38,6 +38,10 @@ class ThoughtConflict(RuntimeError):
     """A publication was prepared against a head that has since changed."""
 
 
+class ThoughtVersionConflict(ThoughtConflict):
+    """An optimistic, local write-time version check lost its observed head."""
+
+
 @dataclass(frozen=True)
 class Thought:
     id: str

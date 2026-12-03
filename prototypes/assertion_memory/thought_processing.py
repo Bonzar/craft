@@ -178,6 +178,7 @@ class TracedThoughtWorker(ThoughtWorker):
     def _publish_source_window(self, claims, renewal, active_claims):
         if self.capture_cycle is None:
             raise ModelError('Atomic source windows require the ordinary App Server extraction cycle')
+        from .capture_batch import atomic_member_publication
         from .frozen_single_source import FrozenSingleSource
         from .thought_source_policy import event_eligibility
 
@@ -238,7 +239,8 @@ class TracedThoughtWorker(ThoughtWorker):
                         guard_worker_window(self, db, claims, scoped_window)
                     for claim in claims:
                         check()
-                        self._source(claim)
+                        with atomic_member_publication():
+                            self._source(claim)
                         if self.queue.get(claim.job.id).status != 'completed':
                             raise ModelError('Capture window cannot publish atomically')
                         active_claims.observe('released','source',claim.job.id,claim.token)

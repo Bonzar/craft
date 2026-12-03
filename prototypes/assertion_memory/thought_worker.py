@@ -311,6 +311,8 @@ class ThoughtWorker:
         except LeaseLost:
             return self.queue.get(claim.job.id)
         except Exception as error:
+            from .capture_batch import local_atomic_write_conflict
+            local_atomic_write_conflict(error)
             try:
                 return self.queue._fail(claim, ProtectedContextError() if restricted() else error,
                     retry_without_limit=self.claim_bound_source_extractor_factory is not None)

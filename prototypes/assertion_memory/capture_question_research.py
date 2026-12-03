@@ -454,14 +454,14 @@ class PreparedProcessing:
 
     def commit(self):
         from .processing_provenance import attach_repeat_source, publish_grounded_links
-        from .thought_store import ThoughtConflict
+        from .thought_store import ThoughtConflict, ThoughtVersionConflict
 
         engine = self.research.engine
         canonical = self.research.selection.thoughts
         with engine.store.transaction(write=True):
             previous = self.reused or self.target
             if previous is not None and canonical.get(previous.id) != previous:
-                raise ThoughtConflict('semantic decision target changed after research')
+                raise ThoughtVersionConflict('semantic decision target changed after research')
             used = {(b['thought_id'], b['version']) for _, bases in self.verified
                     for b in bases if 'thought_id' in b}
             if self.reused is not None:
@@ -469,7 +469,7 @@ class PreparedProcessing:
             for identity, expected in used & self.research.bound_heads:
                 head = canonical.get(identity)
                 if head is None or head.id != identity or head.version != expected:
-                    raise ThoughtConflict('used semantic basis changed after research')
+                    raise ThoughtVersionConflict('used semantic basis changed after research')
             if self.target is not None and self.reused is None:
                 from .processing_dependencies import circular_current_bases
                 if any(circular_current_bases(canonical, self.target, bases) for _, bases in self.verified):

@@ -11,6 +11,31 @@ MAX_RAW_CHARACTERS = 256000
 OPTIONAL = frozenset(('position','scope','source_message_at','source_message_clock_basis','timezone','artifact_ids'))
 REQUIRED = frozenset(('session_id','message_id','actor_id','role','text','source','delivery'))
 _API_AUTHORIZED = ContextVar('capture_batch_api_authorized', default=False)
+_ATOMIC_MEMBER_PUBLICATION = ContextVar('capture_batch_member_publication', default=False)
+_WRITE_CONFLICT_CODE = 'atomic_rollback_write_version_conflict'
+
+
+class _LocalAtomicWriteConflict(RuntimeError):
+    """Only the outer atomic publication may allow replay of this local failure."""
+
+
+@contextmanager
+def atomic_member_publication():
+    token = _ATOMIC_MEMBER_PUBLICATION.set(True)
+    try:
+        yield
+    finally:
+        _ATOMIC_MEMBER_PUBLICATION.reset(token)
+
+
+def local_atomic_write_conflict(error):
+    if _ATOMIC_MEMBER_PUBLICATION.get():
+        from .thought_store import ThoughtVersionConflict
+        if isinstance(error, ThoughtVersionConflict):
+            # Use a fixed reason, never the source contents or the original
+            # exception (restricted conversations use this path too).
+            raise _LocalAtomicWriteConflict(_WRITE_CONFLICT_CODE) from None
+
 
 
 @contextmanager
@@ -169,6 +194,49 @@ def fence_interrupted(db):
                    "WHERE state='dispatching'")
 
 
+
+def _retry_schema(db):
+    # Keep the existing native table shape: older releases use positional
+    # INSERTs and must still be able to take new batches after a rollback.
+    db.execute("CREATE TABLE IF NOT EXISTS memory_capture_batch_retry ("
+               "batch_id TEXT PRIMARY KEY REFERENCES memory_capture_batches(batch_id) ON DELETE CASCADE,"
+               "first_error_code TEXT NOT NULL, receipt_digest TEXT NOT NULL)")
+
+
+def _claimed_state(db, batch_id):
+    row=db.execute("SELECT b.state,b.session_id,b.member_digest,b.stream_id,b.request_digest,r.receipt_digest "
+                   "FROM memory_capture_batches b LEFT JOIN memory_capture_batch_retry r "
+                   "ON r.batch_id=b.batch_id WHERE b.batch_id=?", (batch_id,)).fetchone()
+    return tuple(row) if row is not None else None
+
+
+def _exact_pending_members(db, batch_id, stream, session, membership, *, initial=False):
+    """Read native receipts and verify untouched jobs, in producer order."""
+    rows = db.execute("""
+        SELECT m.ordinal, m.event_id, r.message_id, d.delivery_seq, j.attempts,
+               r.payload
+        FROM memory_capture_batch_members m
+        LEFT JOIN memory_raw_events e ON e.id=m.event_id
+          AND json_extract(e.metadata,'$.capture_batch_id')=m.batch_id
+        LEFT JOIN memory_message_receipts r ON r.session_id=?
+          AND r.message_id=json_extract(e.metadata,'$.message_id') AND r.event_id=m.event_id
+        LEFT JOIN memory_ingest_receipts d ON d.stream_id=? AND d.event_id=e.id
+        LEFT JOIN memory_capture_jobs j ON j.id=e.id AND j.event_id=e.id
+          AND (j.status='pending' OR (? AND j.status='waiting_model'))
+          AND j.phase='extract' AND j.extracted_ids='[]'
+          AND j.lease_token IS NULL AND j.lease_until IS NULL AND j.waiting_model=0
+        WHERE m.batch_id=? ORDER BY m.ordinal
+    """, (session,stream,initial,batch_id)).fetchall()
+    if not rows or any(row[0]!=i or any(value is None for value in row)
+                       or row[3]!=rows[0][3]+i for i,row in enumerate(rows)):
+        return None
+    if digest([row[2] for row in rows]) != membership:
+        return None
+    # _cancel_source resets availability to now after the rollback. The
+    # durable reply payload is compared by fingerprint only, never logged.
+    return tuple((row[1],row[2],row[3],row[4],digest(row[5])) for row in rows)
+
+
 def run_next(config, store, is_pausing, *, capture_cycle=None):
     """Use the existing exclusive worker. Unknown interrupted provider outcome is never retried."""
     if is_pausing():
@@ -178,23 +246,26 @@ def run_next(config, store, is_pausing, *, capture_cycle=None):
     with store.transaction(write=True) as db:
         if processing_paused(db) or not batch_table_exists(db):
             return False
-        scope,args=_session_scope(db)
-        batch=db.execute("SELECT batch_id,session_id,member_digest FROM memory_capture_batches "
-                         "WHERE state='pending'"+scope+" ORDER BY rowid LIMIT 1",args).fetchone()
+        scope,args=_session_scope(db,alias='b.')
+        _retry_schema(db)
+        batch=db.execute("SELECT b.batch_id,b.session_id,b.member_digest,b.stream_id,b.request_digest,r.receipt_digest "
+                         "FROM memory_capture_batches b LEFT JOIN memory_capture_batch_retry r "
+                         "ON r.batch_id=b.batch_id WHERE b.state='pending'"+scope+" ORDER BY b.rowid LIMIT 1",args).fetchone()
         if batch is None:
             return False
-        batch_id,session,membership=batch
-        rows=db.execute("SELECT m.event_id,json_extract(e.metadata,'$.message_id') "
-                        'FROM memory_capture_batch_members m JOIN memory_raw_events e ON e.id=m.event_id '
-                        'WHERE m.batch_id=? ORDER BY m.ordinal',(batch_id,)).fetchall()
-        if not rows or digest([row[1] for row in rows])!=membership:
-            db.execute("UPDATE memory_capture_batches SET state='blocked',error_code='batch_member_removed' "
-                       "WHERE batch_id=?",(batch_id,))
+        batch_id,session,membership,stream,request,retry_receipt=batch
+        identity=(stream,session,membership,request)
+        receipt_snapshot=_exact_pending_members(db,batch_id,stream,session,membership,initial=retry_receipt is None)
+        if (receipt_snapshot is None
+                or (retry_receipt is not None and retry_receipt != digest((identity,receipt_snapshot)))):
+            db.execute("UPDATE memory_capture_batches SET state='blocked',error_code='batch_receipt_fence_invalid' "
+                       "WHERE batch_id=?", (batch_id,))
             return True
-        # Take the one dispatch permit before provider IO. On crash no other
-        # worker can replay this uncertain call; the raw receipt remains durable.
-        db.execute("UPDATE memory_capture_batches SET state='dispatching' WHERE batch_id=?",(batch_id,))
-        event_ids=[r[0] for r in rows]
+        # A crash before a positively confirmed rollback (including after
+        # taking the retry dispatch permit) remains unknown and is fenced.
+        db.execute("UPDATE memory_capture_batches SET state='dispatching' WHERE batch_id=? AND state='pending'",
+                   (batch_id,))
+        event_ids=[row[0] for row in receipt_snapshot]
     state,code='blocked','provider_outcome_or_review_unconfirmed'
     try:
         if capture_cycle is None and config.capture_app_server_roles:
@@ -208,13 +279,30 @@ def run_next(config, store, is_pausing, *, capture_cycle=None):
         worker.process_source_group(event_ids,len(event_ids),capture_batch_id=batch_id)
         if event_ids and all(current.queue.get(e).status=='completed' for e in event_ids):
             state,code='completed',None
+    except _LocalAtomicWriteConflict:
+        # The outer write transaction and the worker's member-lease cleanup
+        # have both unwound. A failure in either would mask this signal.
+        code=_WRITE_CONFLICT_CODE
     except Exception as exc:
         # The group trace already keeps stage/call outcome. No bodies or arbitrary
         # exception text in group state or automatic per-message fallback.
         code='batch_'+type(exc).__name__[:70]
     with store.transaction(write=True) as db:
-        db.execute('UPDATE memory_capture_batches SET state=?,error_code=? WHERE batch_id=?',
-                   (state,code,batch_id))
+        expected=('dispatching',session,membership,stream,request,retry_receipt)
+        if _claimed_state(db,batch_id)!=expected:
+            # The scoped writer can atomically set completed with the member
+            # receipts. Never overwrite a committed or externally fenced batch.
+            return True
+        if code==_WRITE_CONFLICT_CODE and retry_receipt is None:
+            if _exact_pending_members(db,batch_id,stream,session,membership)==receipt_snapshot:
+                db.execute("INSERT INTO memory_capture_batch_retry VALUES (?,?,?)",
+                           (batch_id,code,digest((identity,receipt_snapshot))))
+                db.execute("UPDATE memory_capture_batches SET state='pending',error_code=? "
+                           "WHERE batch_id=? AND state='dispatching'", (code,batch_id))
+                return True
+            code='atomic_rollback_receipt_fence_invalid'
+        db.execute('UPDATE memory_capture_batches SET state=?,error_code=? WHERE batch_id=? AND state=?',
+                   (state,code,batch_id,'dispatching'))
         if state=='blocked':
             db.execute("UPDATE memory_capture_jobs SET status='failed',lease_token=NULL,lease_until=NULL,"
                        "error='Atomic source batch requires manual review' WHERE status!='completed' "
