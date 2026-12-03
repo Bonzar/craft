@@ -80,6 +80,17 @@ class ReadBroker:
 
 
 
+FOLLOWUP_MATERIAL_IDENTITY = (
+    'A named reference is not by itself an unresolved identity. Do not ask a separate identity '
+    'question when the source already supplies the kind or role needed in context, such as '
+    'a venue named alongside its type. Do not ask for absent attributes merely because they '
+    'might exist. Form an identity or attribute question only if the identity is genuinely '
+    'undetermined, the source makes it a live dependency, or a separately useful relation '
+    'would otherwise be omitted. Keep distinct grounded questions about the subject and '
+    'material open information; do not turn a paraphrase or bare omission into a new fact. '
+)
+
+
 FOLLOWUP_DEPENDENCY_GUIDANCE = (
     'When a decision, restriction, or reserve is explicitly in force until a stated event, '
     'ask separately when that specific event is expected if its timing is not given. '
@@ -172,10 +183,8 @@ class FrozenApplicationCycle:
                 'Use only the finalized thoughts. Return one separate group for each slot. '
                 'Write independent questions and exact contiguous basis from that slot only. '
                 'Cover separately identifiable subjects and the relationships stated between them. '
-                'Ask a standalone identity question for a distinctly named subject whose identity '
-                'or role is not explained by the thought, in addition to asking about its '
-                'particular actions or relationships. Do not turn this into a dictionary question '
-                'about a generic word or a label that is only a descriptive modifier. '
+                'Ask separately about genuinely distinct subjects or roles only when the result would '
+                'add information rather than restate the role already visible in the thought. '
                 'If one part of the thought depends on another whose details remain open, ask about '
                 'that part separately: restating what depends on it does not cover the dependency. '
                 'The thought must establish the connection; it need not already contain the answer. '
@@ -185,7 +194,7 @@ class FrozenApplicationCycle:
                 'premise and do not add connections the thought does not support. Prefer coverage '
                 'over omitting a distinct grounded question; avoid dictionary entries and duplicates. '
                 'Use the same language as the thought. Do not answer or use evidence from another slot.'
-                + FOLLOWUP_DEPENDENCY_GUIDANCE),
+                + FOLLOWUP_MATERIAL_IDENTITY + FOLLOWUP_DEPENDENCY_GUIDANCE),
         }), thoughts)
         reviewer = self._review_session()
         patch = self._turn(reviewer, self._broker, {
@@ -194,17 +203,18 @@ class FrozenApplicationCycle:
                 'Return only surgical edits. Address original questions by zero-based slot and index. '
                 'Keep supported questions by default, especially distinct named subjects and specific '
                 'relationships. Drop an obvious semantic duplicate, generic dictionary question, or '
-                'unsupported premise only. A group-wide question and a narrower one are redundant '
+                'unsupported premise. Also drop an identity question already answered in context, or an '
+                'attribute question whose only basis is that the detail was not stated. A group-wide '
+                'question and a narrower one are redundant '
                 'when they ask about the same attribute and the broader wording adds no distinct link; '
                 'keep the more precise grounded wording. Ask about the subject, not about '
                 'whether the text mentions it. Independently scan every thought, even if the draft '
                 'looks complete. Add a missing question when the thought has a distinct subject '
-                'or relationship not covered by the draft. For a distinctly named subject, '
-                'a question about what it did does not cover what it is. When the thought does not '
-                'already explain that identity or role, preserve or add a separate identity question '
-                'without rewriting it as an incident detail. In particular, a question about a '
+                'or relationship not covered by the draft. A genuinely unestablished role or identity '
+                'may warrant a separate question if it is consequential to the statement. '
+                'Verify the source did not already establish the role. A question about a '
                 'statement does not also cover a separate open part on which it depends. '
-                'Do not drop a question just because its answer is absent. If the thought resolves '
+                'Do not drop a materially grounded question just because its answer is absent. If the thought resolves '
                 'such an open question, keep or add that question without including its answer. '
                 'The connection must be grounded in the thought. Preserve uncertainty in '
                 'premises rather than turning them into facts. '
@@ -213,7 +223,7 @@ class FrozenApplicationCycle:
                 'for drop, and null index for add. Any new basis must be an exact quote from the same '
                 'thought. Do not rewrite any thought or use tools. If no edit is needed, return empty edits.'
                 + 'Independently add a missing question about when an explicitly awaited event is expected. '
-                + FOLLOWUP_DEPENDENCY_GUIDANCE),
+                + FOLLOWUP_MATERIAL_IDENTITY + FOLLOWUP_DEPENDENCY_GUIDANCE),
         })
         return apply_edits(initial, patch, thoughts)
 
