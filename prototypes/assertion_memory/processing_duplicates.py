@@ -151,6 +151,31 @@ def pair_deadline(db, session_ids):
     return None if value is None else datetime.fromtimestamp(value,timezone.utc).isoformat(timespec='microseconds')
 
 
+def shared_primary_sources(archive, cards, *, budget=64):
+    """Collect shared raw provenance from exact pins, never from the current head."""
+    def leaves(card):
+        pending, seen, events = list(card.bases), set(), set()
+        for _ in range(budget):
+            if not pending:
+                return events
+            ref = pending.pop()
+            event = ref.get('event_id')
+            if isinstance(event, str) and event:
+                events.add(event)
+                continue
+            key = ref.get('thought_id'), ref.get('version')
+            if not isinstance(key[0], str) or type(key[1]) is not int or key in seen:
+                continue
+            seen.add(key)
+            pin = archive.get(*key)
+            if pin is not None and (pin.id, pin.version) == key:
+                pending.extend(pin.bases)
+        return events if not pending else set()
+
+    left, right = cards
+    return sorted(leaves(left) & leaves(right))
+
+
 def process_pair(engine, queue, claim, cycle_factory):
     from .capture_question_research import QuestionResearch
     from .model import ModelError
@@ -190,7 +215,9 @@ def process_pair(engine, queue, claim, cycle_factory):
         packet=[search.read({'id':key,'action':'thought'}) for key in ids]
         if any(search.opened.get(key) != row for key,row in zip(ids,rows)):
             return refresh_or_finish(heads())
+        shared_sources = shared_primary_sources(arch, rows)
         for row,item in zip(rows,packet):
+            item['shared_primary_source_ids'] = shared_sources
             item['text']=row.text
             item['question']=row.question
         with cycle_factory() as cycle:

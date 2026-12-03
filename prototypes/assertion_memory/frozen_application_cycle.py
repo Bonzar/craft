@@ -319,9 +319,17 @@ class FrozenApplicationCycle:
         if hasattr(self,'_broker'):
             raise ModelError('frozen cycle can construct only once')
         self._broker=search
-        rules=('Compare the exact propositions, including scope, qualifiers and temporal meaning. '
-               'Use same only for equivalent claims supported by both records. A shared topic, '
-               'a refinement, or distinct dates/states is not a duplicate. Return ambiguous if unsure.')
+        rules=('Compare exact propositions including subject, scope and time. Resolve each '
+               'reference to the concrete occurrence before comparing question wording. If '
+               'a date, place or title only identifies the same grounded occurrence, such '
+               'wording does not introduce a new claim. The shared primary source IDs are '
+               'reference evidence, not proof of equivalence: one utterance can mention '
+               'distinct occurrences and separate facts. Compare who did what, including '
+               'whether the statement concerns their own action or the situation generally. '
+               'A denial of performing an action is not an unknown status or a reversal. '
+               'Different occurrences, incompatible states or genuinely new information '
+               'are not duplicates. Use same only for equivalent supported claims; return '
+               'ambiguous if the references cannot be grounded in the same occurrence.')
         request=dict(operation='duplicate_research',cards=cards,
             instruction=rules+' Optionally list additional opened saved pairs in duplicate_candidates, never this pair.')
         try:
