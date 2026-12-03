@@ -56,7 +56,12 @@ async def run_case(name, case, options, work):
 
     seq = 1
     event_roles = {}
-    async with QueryJobs(path, run_question, lambda **_: None, workers=1).lifespan():
+    shopping_observations = []
+    search_before = None
+    cancellation = None
+    search_verdict = None
+    jobs = QueryJobs(path, run_question, lambda **_: None, workers=1)
+    async with jobs.lifespan():
         for i, group in enumerate(groups[:options.max_batches], 1):
             payload = [row | {"delivery": {"stream_id": stream["stream_id"], "epoch": stream["epoch"], "seq": seq+n}}
                        for n, row in enumerate(group["messages"])]
@@ -75,13 +80,40 @@ async def run_case(name, case, options, work):
             await drain(cfg, ROOT, work, members[-1], options.turn_timeout)
             with MemoryStore(path) as db:
                 service = cfg.service(db)
-                require(all(service.queue.get(ev).status == "completed" for ev in members), "batch member lost")
+                statuses = [service.queue.get(ev).status for ev in members]
+                require(all(status == "completed" for status in statuses), "batch member lost")
                 with db.transaction() as c:
                     status = c.execute("SELECT state,error_code FROM memory_capture_batches WHERE batch_id=?",
                                        (group["batch_id"],)).fetchone()
                     require(tuple(status) == ("completed", None), f"native batch not completed: {tuple(status)}")
                 print(json.dumps({"case": name, "batch": i, "phase": "processed", "members": len(members)},
                                  ensure_ascii=False), flush=True)
+                if options.max_batches is None and name == "shopping-lists":
+                    from shopping_acceptance import batch_observation
+                    shopping_observations.append(batch_observation(group, receipt, replay, statuses, status))
+                if options.max_batches is None and name == "cancel-plan":
+                    from cross_chat_search_acceptance import thought_heads
+                    if i == 1:
+                        search_before = thought_heads(service)
+                    elif i == 2:
+                        cancellation = members[0]
+        if options.max_batches is None and name == "cancel-plan":
+            from cross_chat_search_acceptance import evaluate
+            require(search_before is not None and cancellation is not None, "missing historical cut")
+            search_verdict = await evaluate(cfg, jobs, search_before, session, cancellation, work, options)
+    if search_verdict is not None:
+        return {"case": name, "transport_and_processing": "PASS", **search_verdict}
+    if options.max_batches is None and name == "shopping-lists":
+        from shopping_acceptance import grade_live, structure
+        checks = structure(groups, shopping_observations)
+        with MemoryStore(path) as db:
+            rows = [{"id": r.id, "version": r.version, "text": r.text, "bases": r.bases}
+                    for r in cfg.service(db).thoughts.list_thoughts()]
+        semantic = grade_live(rows, checks, work / "shopping-judge", options.binary,
+                              options.home, options.catalog)
+        return {"case": name, "transport_and_processing": "PASS",
+                "structured": checks["structured"], "semantic": semantic,
+                "search_and_graph": "not graded"}
     if options.max_batches is not None or name != "code-development":
         return {"case": name, "transport_and_processing": "PASS", "semantic": "not graded"}
     with MemoryStore(path) as db:
@@ -114,16 +146,21 @@ def main():
     p.add_argument("--case", required=True)
     p.add_argument("--max-batches", type=int)
     p.add_argument("--turn-timeout", type=float, default=720)
+    p.add_argument("--evidence-dir", type=Path, help="New directory for synthetic receipts")
     for name in ("binary", "home", "catalog"):
         p.add_argument("--" + name, type=Path, required=True)
     a = p.parse_args()
     require(a.max_batches is None or a.max_batches > 0, "positive batch limit required")
     require("ASSERTION_MEMORY_LOCAL_CAPTURE_QUERY_SESSION" not in os.environ, "obsolete lane is configured")
     data = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    with tempfile.TemporaryDirectory(prefix="craft-autocapture-") as d:
-        status = asyncio.run(run_case(a.case, data[a.case], a, Path(d)))
+    if a.evidence_dir:
+        a.evidence_dir.mkdir(mode=0o700, exist_ok=False)
+        status = asyncio.run(run_case(a.case, data[a.case], a, a.evidence_dir.resolve()))
+    else:
+        with tempfile.TemporaryDirectory(prefix="craft-autocapture-") as d:
+            status = asyncio.run(run_case(a.case, data[a.case], a, Path(d)))
     print(json.dumps(status, ensure_ascii=False))
-    return 1 if status["semantic"] == "FAIL" else 0
+    return int(any(value in {"FAIL", "INCOMPLETE"} for value in status.values()))
 
 
 if __name__ == "__main__":
