@@ -470,6 +470,10 @@ class PreparedProcessing:
                 head = canonical.get(identity)
                 if head is None or head.id != identity or head.version != expected:
                     raise ThoughtConflict('used semantic basis changed after research')
+            if self.target is not None and self.reused is None:
+                from .processing_dependencies import circular_current_bases
+                if any(circular_current_bases(canonical, self.target, bases) for _, bases in self.verified):
+                    raise ThoughtConflict('current semantic update grounds would depend on the target itself')
             if self.reused is not None:
                 thought = self.reused
                 for basis in self.repeated_sources:
@@ -699,6 +703,10 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
         if target is not None:
             if len(verified) != 1:
                 raise ModelError('answer update must have exactly one verified draft')
+            from .processing_dependencies import repair_circular_current_update
+            verified = repair_circular_current_update(
+                cycle, envelope, adapter, research, target, verified,
+                question=question, assertion=assertion)
             draft, bases = verified[0]
             has_previous = any(b.get('thought_id') == target.id and b.get('version') == target.version
                                for b in bases)
@@ -737,3 +745,4 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
         origin = dict(target.origin)
     return PreparedProcessing(research, origin, verified=tuple(verified), target=target,
                               question_origin=source_thought)
+
