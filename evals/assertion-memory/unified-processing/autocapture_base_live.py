@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from functools import partial
 import sys
 import tempfile
 
@@ -14,7 +15,6 @@ sys.path.insert(0, str(ROOT))
 from run import dispatch_source_worker, queue_state, require
 from progress_drain import bind
 
-drain = bind(queue_state, dispatch_source_worker, require)
 
 JUDGE_SCHEMA = {
     "type": "object",
@@ -33,6 +33,9 @@ DEV_CRITERIA = [
 
 
 async def run_case(name, case, options, work):
+    from native_audit_worker import canonical_synthetic_dir
+    canonical_synthetic_dir(work)
+    drain = bind(queue_state, partial(dispatch_source_worker, audit_case=name), require)
     from prototypes.assertion_memory.capture_app_server_entry import configured_capture_cycle
     from prototypes.assertion_memory.capture_batch import authorized_machine_batch, capture
     from prototypes.assertion_memory.frozen_craft_runner import OUTPUT_SCHEMAS, serve_cycle
@@ -88,6 +91,14 @@ async def run_case(name, case, options, work):
                     status = c.execute("SELECT state,error_code FROM memory_capture_batches WHERE batch_id=?",
                                        (group["batch_id"],)).fetchone()
                     require(tuple(status) == ("completed", None), f"native batch not completed: {tuple(status)}")
+                    from batch_attempt_report import read_batch, join_model_records, _records_from_protected_dir
+                    attempt_report = read_batch(c, group["batch_id"])
+                join_model_records(attempt_report, session,
+                                   _records_from_protected_dir(work / "isolated-model-evidence"))
+                require(attempt_report["save_audit"] == "recorded"
+                        and attempt_report["model_audit"] == "recorded"
+                        and all(x["save"] and x["model"] for x in attempt_report["attempts"]),
+                        "native batch completed but its correlated diagnostic history is missing")
                 print(json.dumps({"case": name, "batch": i, "phase": "processed", "members": len(members)},
                                  ensure_ascii=False), flush=True)
                 if options.max_batches is None and name == "shopping-lists":
@@ -168,11 +179,14 @@ def main():
     require("ASSERTION_MEMORY_LOCAL_CAPTURE_QUERY_SESSION" not in os.environ, "obsolete lane is configured")
     data = json.loads(FIXTURE.read_text(encoding="utf-8"))
     if a.evidence_dir:
-        a.evidence_dir.mkdir(mode=0o700, exist_ok=False)
-        status = asyncio.run(run_case(a.case, data[a.case], a, a.evidence_dir.resolve()))
+        work = a.evidence_dir.resolve()
+        if not work.is_relative_to(Path("/dev/shm")) or work == Path("/dev/shm"):
+            p.error("native synthetic audit evidence must target a new directory under /dev/shm")
+        work.mkdir(mode=0o700, exist_ok=False)
     else:
-        with tempfile.TemporaryDirectory(prefix="craft-autocapture-") as d:
-            status = asyncio.run(run_case(a.case, data[a.case], a, Path(d)))
+        work = Path(tempfile.mkdtemp(prefix="craft-autocapture-", dir="/dev/shm"))
+    print(json.dumps({"case":a.case,"private_evidence_dir":str(work)}), flush=True)
+    status = asyncio.run(run_case(a.case, data[a.case], a, work))
     print(json.dumps(status, ensure_ascii=False))
     return int(any(value in {"FAIL", "INCOMPLETE"} for value in status.values()))
 

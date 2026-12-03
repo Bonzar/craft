@@ -187,9 +187,10 @@ def verify_connected_graph(path, thought_store):
     )
 
 
-def dispatch_source_worker(config, repo, work, timeout):
-    argv = [sys.executable, '-m', 'prototypes.assertion_memory.mcp_server',
-            '--worker-config-json', json.dumps(asdict(config), ensure_ascii=False)]
+def dispatch_source_worker(config, repo, work, timeout, *, audit_case=None):
+    launch = ['-m', 'prototypes.assertion_memory.mcp_server'] if audit_case is None else [
+        str(Path(__file__).with_name('native_audit_worker.py').resolve()), audit_case]
+    argv = [sys.executable, *launch, '--worker-config-json', json.dumps(asdict(config), ensure_ascii=False)]
     with (work / 'source-worker.log').open('ab') as output:
         child = subprocess.Popen(argv, cwd=repo, stdout=output, stderr=output)
         try:
