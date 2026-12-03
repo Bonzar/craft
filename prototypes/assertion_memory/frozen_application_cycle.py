@@ -656,9 +656,13 @@ class FrozenApplicationCycle:
                            'Do not infer that a later event occurred or a consequence followed '
                            'if the new source only confirms a plan or expectation. '
                            'Return null if no unique grounded update can be identified.'
-                           + (' The input is an assertion, not a question. Compare its specific established '
-                              'meaning against the previous thought and preserve a different subject or role '
-                              'as a separate record.' if assertion else ''),
+                           + (' The input is an assertion, not a question. An explicit state change, correction '
+                              'or cancellation of the same grounded plan is a revision of that existing plan, '
+                              'not a new parallel plan. A direct source target may have no question label. If a '
+                              'direct source card owns the changed fact and a derived card merely summarizes it, '
+                              'select the direct source card. Require the exact identified occurrence; do not '
+                              'treat a different scheduled event or an ambiguous cancellation as this update. '
+                              'Preserve a different subject or role as a separate record.' if assertion else ''),
         })
         if (type(result) is not dict or set(result) != {'candidate_id'}
                 or (result['candidate_id'] is not None and not isinstance(result['candidate_id'], str))):

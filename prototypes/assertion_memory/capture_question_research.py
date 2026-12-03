@@ -194,13 +194,23 @@ class QuestionResearch:
         # Recent dialogue helps resolve a reference; it is not the history
         # boundary for a source-proven update in the same admitted session.
         context_ids = set(self.event_ids)
-        for_reuse, for_update = set(), set()
+        for_reuse, for_update, direct_source_updates = set(), set(), set()
         for row in self.selection.list_thoughts():
-            if (not self.engine.question_texts(row)
-                    or row.metadata.get('verification') != 'accepted'
+            if (row.metadata.get('verification') != 'accepted'
                     or self.engine._is_parallel_alternative(row)):
                 continue
+            questions = self.engine.question_texts(row)
+            if not questions and (self.assertion is None or row.origin.get('kind') != 'source_interpretation'):
+                continue
             raw_ids = self.raw_anchors(row.bases)
+            if (self.assertion is not None and source_event_id is not None
+                    and row.origin.get('kind') == 'source_interpretation'
+                    and raw_ids & context_ids and source_event_id not in raw_ids):
+                head = self.selection.thoughts.get(row.id)
+                if head is not None and (head.id, head.version) == (row.id, row.version):
+                    direct_source_updates.add(row.id)
+            if not questions:
+                continue
             if raw_ids & context_ids:
                 for_reuse.add(row.id)
             if (source_event_id is not None and raw_ids and source_event_id not in raw_ids
@@ -222,7 +232,8 @@ class QuestionResearch:
                     continue
                 self.thought_ids.add(row.id)
                 material = self.read({'action': 'thought', 'id': row.id})
-                shortlisted.append({**material, 'questions': self.engine.question_texts(row)})
+                shortlisted.append({**material, 'questions': self.engine.question_texts(row),
+                                    **({'direct_source_target': True} if row.id in direct_source_updates else {})})
                 seen.add(row.id)
 
         if source_thought is not None:
@@ -233,6 +244,11 @@ class QuestionResearch:
         if for_reuse:
             add(self.selection.search_text(self.question, limit=10, eligible_ids=for_reuse),
                 self.reuse_candidates, 2 + len(self.reuse_candidates))
+        if direct_source_updates:
+            # A sourced update can revise a source fact without a stored answer question.
+            # The reviewer still proves the exact same occurrence before selecting any target.
+            add(self.selection.search_text(self.question, limit=8, eligible_ids=direct_source_updates),
+                self.successor_candidates, 4)
         if for_update:
             # A fresh question can share only a paraphrase with the earlier question.
             # Reserve a second retrieval lane for the trigger's exact source text.
