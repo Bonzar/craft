@@ -5,6 +5,8 @@ import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from . import capture_batch_attempt as audit
+
 BATCH_ID = re.compile(r'[0-9a-f]{64}')
 MAX_MEMBERS = 128
 MAX_RAW_CHARACTERS = 256000
@@ -30,6 +32,7 @@ def atomic_member_publication():
 
 def local_atomic_write_conflict(error):
     if _ATOMIC_MEMBER_PUBLICATION.get():
+        audit.note_save_fault(error)
         from .thought_store import ThoughtVersionConflict
         if isinstance(error, ThoughtVersionConflict):
             # Use a fixed reason, never the source contents or the original
@@ -186,6 +189,19 @@ def needs_wake(db):
 
 def fence_interrupted(db):
     if batch_table_exists(db):
+        audit.schema(db)
+        _retry_schema(db)
+        for identity,retry in db.execute(
+                "SELECT b.batch_id,r.batch_id FROM memory_capture_batches b "
+                "LEFT JOIN memory_capture_batch_retry r ON r.batch_id=b.batch_id "
+                "WHERE b.state='dispatching'").fetchall():
+            attempt=1 if retry is None else 2
+            if audit.published(db,identity,attempt):
+                failure=('completion_fence_interrupted',None,None)
+            else:
+                failure=('dispatch_interrupted',None,None)
+                audit.record(db,identity,attempt,'recovery','unknown',fault=failure)
+            audit.record(db,identity,attempt,'recovery','blocked',fault=failure)
         db.execute("UPDATE memory_capture_jobs SET status='failed',lease_token=NULL,lease_until=NULL,"
                    "error='Unknown batch provider outcome requires review' WHERE status!='completed' "
                    "AND event_id IN (SELECT m.event_id FROM memory_capture_batch_members m "
@@ -248,6 +264,7 @@ def run_next(config, store, is_pausing, *, capture_cycle=None):
             return False
         scope,args=_session_scope(db,alias='b.')
         _retry_schema(db)
+        audit.schema(db)
         batch=db.execute("SELECT b.batch_id,b.session_id,b.member_digest,b.stream_id,b.request_digest,r.receipt_digest "
                          "FROM memory_capture_batches b LEFT JOIN memory_capture_batch_retry r "
                          "ON r.batch_id=b.batch_id WHERE b.state='pending'"+scope+" ORDER BY b.rowid LIMIT 1",args).fetchone()
@@ -255,55 +272,85 @@ def run_next(config, store, is_pausing, *, capture_cycle=None):
             return False
         batch_id,session,membership,stream,request,retry_receipt=batch
         identity=(stream,session,membership,request)
+        attempt=1 if retry_receipt is None else 2
         receipt_snapshot=_exact_pending_members(db,batch_id,stream,session,membership,initial=retry_receipt is None)
         if (receipt_snapshot is None
                 or (retry_receipt is not None and retry_receipt != digest((identity,receipt_snapshot)))):
             db.execute("UPDATE memory_capture_batches SET state='blocked',error_code='batch_receipt_fence_invalid' "
                        "WHERE batch_id=?", (batch_id,))
+            failure=('receipt_fence_invalid',None,None)
+            audit.record(db,batch_id,attempt,'admission','rejected',fault=failure)
+            audit.record(db,batch_id,attempt,'admission','blocked',fault=failure)
             return True
         # A crash before a positively confirmed rollback (including after
         # taking the retry dispatch permit) remains unknown and is fenced.
         db.execute("UPDATE memory_capture_batches SET state='dispatching' WHERE batch_id=? AND state='pending'",
                    (batch_id,))
+        audit.record(db,batch_id,attempt,'dispatch','started')
         event_ids=[row[0] for row in receipt_snapshot]
     state,code='blocked','provider_outcome_or_review_unconfirmed'
-    try:
-        if capture_cycle is None and config.capture_app_server_roles:
-            from .capture_app_server_entry import configured_capture_cycle
-            capture_cycle = configured_capture_cycle(config)
-        current=config.service(store)
-        worker=TracedThoughtWorker(current.queue,current.engine,lock_owned=True,
-                                    processing_session_ids=(session,),is_pausing=is_pausing,
-                                    capture_cycle=capture_cycle,
-                                    context_limit=config.conversation_context_limit)
-        worker.process_source_group(event_ids,len(event_ids),capture_batch_id=batch_id)
-        if event_ids and all(current.queue.get(e).status=='completed' for e in event_ids):
-            state,code='completed',None
-    except _LocalAtomicWriteConflict:
-        # The outer write transaction and the worker's member-lease cleanup
-        # have both unwound. A failure in either would mask this signal.
-        code=_WRITE_CONFLICT_CODE
-    except Exception as exc:
-        # The group trace already keeps stage/call outcome. No bodies or arbitrary
-        # exception text in group state or automatic per-message fallback.
-        code='batch_'+type(exc).__name__[:70]
+    failure=('model_unconfirmed',None,None)
+    with audit.bind_attempt(batch_id,attempt) as diagnostic:
+        try:
+            if capture_cycle is None and config.capture_app_server_roles:
+                from .capture_app_server_entry import configured_capture_cycle
+                capture_cycle = configured_capture_cycle(config)
+            current=config.service(store)
+            worker=TracedThoughtWorker(current.queue,current.engine,lock_owned=True,
+                                        processing_session_ids=(session,),is_pausing=is_pausing,
+                                        capture_cycle=capture_cycle,
+                                        context_limit=config.conversation_context_limit)
+            worker.process_source_group(event_ids,len(event_ids),capture_batch_id=batch_id)
+            if event_ids and all(current.queue.get(e).status=='completed' for e in event_ids):
+                state,code='completed',None
+        except _LocalAtomicWriteConflict:
+            # The outer write transaction and the worker's member-lease cleanup
+            # have both unwound. A failure in either would mask this signal.
+            code=_WRITE_CONFLICT_CODE
+        except Exception as exc:
+            # The group trace already keeps stage/call outcome. No bodies or arbitrary
+            # exception text in group state or automatic per-message fallback.
+            code='batch_'+type(exc).__name__[:70]
+            failure=diagnostic.save_fault or audit.classify(exc)
     with store.transaction(write=True) as db:
         expected=('dispatching',session,membership,stream,request,retry_receipt)
-        if _claimed_state(db,batch_id)!=expected:
+        actual=_claimed_state(db,batch_id)
+        committed=audit.published(db,batch_id,attempt)
+        if actual is not None and actual[0]=='completed' and actual[1:]==expected[1:]:
+            if not committed:
+                audit.record(db,batch_id,attempt,'save','published')
+            return True
+        if actual!=expected:
             # The scoped writer can atomically set completed with the member
             # receipts. Never overwrite a committed or externally fenced batch.
             return True
-        if code==_WRITE_CONFLICT_CODE and retry_receipt is None:
+        if committed:
+            if state!='completed':
+                failure=('completion_fence_interrupted',None,None)
+        elif code==_WRITE_CONFLICT_CODE:
+            failure=diagnostic.save_fault or ('version_conflict',None,None)
+            audit.record(db,batch_id,attempt,'save','rolled_back',fault=failure)
+        elif state=='completed':
+            audit.record(db,batch_id,attempt,'save','published')
+        else:
+            uncertain=failure[0] in ('storage_unconfirmed','model_unconfirmed','provider_unavailable','internal_error')
+            audit.record(db,batch_id,attempt,diagnostic.stage,'unknown' if uncertain else 'rejected',fault=failure)
+        if not committed and code==_WRITE_CONFLICT_CODE and retry_receipt is None:
             if _exact_pending_members(db,batch_id,stream,session,membership)==receipt_snapshot:
                 db.execute("INSERT INTO memory_capture_batch_retry VALUES (?,?,?)",
                            (batch_id,code,digest((identity,receipt_snapshot))))
                 db.execute("UPDATE memory_capture_batches SET state='pending',error_code=? "
                            "WHERE batch_id=? AND state='dispatching'", (code,batch_id))
+                audit.record(db,batch_id,attempt,'finalize','requeued',fault=failure)
                 return True
             code='atomic_rollback_receipt_fence_invalid'
+            failure=('receipt_fence_invalid',None,None)
+        elif not committed and code==_WRITE_CONFLICT_CODE:
+            failure=('retry_exhausted',None,None)
         db.execute('UPDATE memory_capture_batches SET state=?,error_code=? WHERE batch_id=? AND state=?',
                    (state,code,batch_id,'dispatching'))
         if state=='blocked':
+            audit.record(db,batch_id,attempt,'finalize','blocked',fault=failure)
             db.execute("UPDATE memory_capture_jobs SET status='failed',lease_token=NULL,lease_until=NULL,"
                        "error='Atomic source batch requires manual review' WHERE status!='completed' "
                        "AND event_id IN (SELECT event_id FROM memory_capture_batch_members WHERE batch_id=?)",

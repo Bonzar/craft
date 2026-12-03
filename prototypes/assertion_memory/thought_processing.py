@@ -179,9 +179,11 @@ class TracedThoughtWorker(ThoughtWorker):
         if self.capture_cycle is None:
             raise ModelError('Atomic source windows require the ordinary App Server extraction cycle')
         from .capture_batch import atomic_member_publication
+        from .capture_batch_attempt import mark_stage, note_published
         from .frozen_single_source import FrozenSingleSource
         from .thought_source_policy import event_eligibility
 
+        mark_stage('prepare')
         events = [self.queue.get_event(claim.job.event_id) for claim in claims]
         admitted = [event for event in events if event_eligibility(event)['allowed']]
         prepared = {}
@@ -232,6 +234,7 @@ class TracedThoughtWorker(ThoughtWorker):
             previous = self.source_extractor_factory
             self.source_extractor_factory = lambda _engine: _VerifiedCaptureExtractor(prepared)
             self._verified_capture_ids = frozenset(prepared)
+            mark_stage('save')
             try:
                 with self.queue.store.transaction(write=True) as db:
                     self.queue._scheduler_schema(db)
@@ -246,6 +249,7 @@ class TracedThoughtWorker(ThoughtWorker):
                         active_claims.observe('released','source',claim.job.id,claim.token)
                     if scoped_window is not None:
                         finalize_worker_window(self, db, scoped_window)
+                    note_published(db)
             finally:
                 self.source_extractor_factory = previous
         finally:

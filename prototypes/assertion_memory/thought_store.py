@@ -41,6 +41,10 @@ class ThoughtConflict(RuntimeError):
 class ThoughtVersionConflict(ThoughtConflict):
     """An optimistic, local write-time version check lost its observed head."""
 
+    def __init__(self,message,*,kind=None,expected=None,observed=None):
+        super().__init__(message)
+        self.kind,self.expected,self.observed=kind,expected,observed
+
 
 @dataclass(frozen=True)
 class Thought:
