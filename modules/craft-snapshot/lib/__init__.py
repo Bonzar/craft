@@ -43,23 +43,15 @@ import subprocess
 import time
 from pathlib import Path
 
-from jarvis import registry
+from jarvis import craft_env, registry
+from jarvis.craft_env import BASE_ENV, dotenv_base
 
 # Документ «🧠 Память агента», читается целиком одним блоком.
 MEMORY_ROOT = 'e8132891-81f4-2d63-36f1-d3623d0147b6'
 
-BASE_ENV = 'CRAFT_API_BASE'
 BINARY_NAME = 'craft-sync'
 JOURNAL_FILE = 'craft-snapshot.jsonl'
 MODULE_DIR = Path(__file__).resolve().parents[1]
-
-# `.env` — машинный, gitignored источник connect-ссылки Craft. В worktree его
-# нет: общий git-dir живёт в главном checkout, рядом с которым и лежит файл.
-# Читаем только нужную переменную, а не исполняем пользовательский `.env` как
-# shell-код из хука.
-DOTENV_BASE = re.compile(
-    r'''^\s*(?:export\s+)?CRAFT_API_BASE\s*=\s*(?:"(?P<double>[^"]*)"|'(?P<single>[^']*)'|(?P<plain>[^\s#]*))(?:\s*#.*)?\s*$'''
-)
 
 # Замер 17.09.2026: память — один блок, ~1,1 с.
 # Лестницы заданы паузами, а число попыток из них выводится: пауза стоит между
@@ -116,41 +108,7 @@ def binary(storage=None) -> str:
 
 
 def repository_env() -> Path | None:
-    """Найти `.env` главного checkout и не вывести ни его путь, ни содержимое.
-
-    `git-common-dir` одинаково работает в основном checkout и в отдельном
-    worktree. Вне git-репозитория это штатно `None`: облако передаёт значение
-    через окружение, а поставщик тогда ничего локального не ищет.
-    """
-    try:
-        done = subprocess.run(
-            ['git', '-C', str(Path.cwd()), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-            capture_output=True, text=True, timeout=5, check=False,
-        )
-    except OSError:
-        return None
-    if done.returncode != 0:
-        return None
-    candidate = Path(done.stdout.strip()).parent / '.env'
-    return candidate if candidate.is_file() else None
-
-
-def dotenv_base(path: Path) -> str | None:
-    """Извлечь прямое значение `CRAFT_API_BASE` из обычного dotenv-файла.
-
-    Поддерживаются `KEY=value`, `export KEY=value` и одинарные/двойные
-    кавычки. Сложные shell-выражения намеренно не исполняем: `.env` — секрет,
-    а не программа, которую SessionStart должен запускать.
-    """
-    try:
-        lines = path.read_text(encoding='utf-8').splitlines()
-    except OSError:
-        return None
-    for line in lines:
-        found = DOTENV_BASE.match(line)
-        if found is not None:
-            return next(value for value in found.group('double', 'single', 'plain') if value is not None) or None
-    return None
+    return craft_env.repository_env(Path.cwd())
 
 
 def craft_environment() -> dict[str, str] | None:

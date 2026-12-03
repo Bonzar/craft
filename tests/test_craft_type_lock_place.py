@@ -1,7 +1,10 @@
 """Замок craft-type-lock: место записи через connect-API и цена проверки."""
 
 import json
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 from .craft_type_lock_harness import (
     ARCHIVE,
@@ -60,6 +63,22 @@ class PageTypeLockTest(ApiLockHarness):
         self.assert_denied(result, SECTION, '#раздел → craft-section', 'не вызван скилл: craft-section.',
                            'повтори запись')
         self.assertNotIn('craft-decisions', self.reason(result))
+
+    def test_untagged_write_uses_the_main_checkout_dotenv(self) -> None:
+        with tempfile.TemporaryDirectory(dir=self.root) as checkout:
+            main = Path(checkout)
+            worktree = main / 'linked'
+            subprocess.run(['git', 'init', '-q', checkout], check=True)
+            subprocess.run(['git', '-C', checkout, '-c', 'user.name=Fixture',
+                            '-c', 'user.email=fixture@example.test', 'commit', '-qm',
+                            'Fixture', '--allow-empty'], check=True)
+            subprocess.run(['git', '-C', checkout, 'worktree', 'add', '-q',
+                            '--detach', str(worktree)], check=True)
+            (main / '.env').write_text(f'export CRAFT_API_BASE="{self.api_base}"\n')
+            self.root = worktree
+            self.start('p-dotenv', PAGE)
+            result = self.fire(write('p-dotenv', f'blocks update --id {D1} --json {BULLET_JSON}'))
+            self.assert_denied(result, SECTION, 'craft-section')
 
     def test_craft_section_this_turn_opens_the_write(self) -> None:
         self.start('p-open', PAGE)
