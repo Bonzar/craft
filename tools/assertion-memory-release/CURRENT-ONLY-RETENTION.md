@@ -1,10 +1,33 @@
-# Current-only generated release builds
+# Generated release build retention
 
 Base TEST/PROD and both **packed Visual** lanes call current-only retention in
 the normal receiver, behind one host-bootstrap marker per scope. It is not an
 external scheduled delete, age policy, or global filesystem collector.
 Authenticated legacy static-only deploy and the separate legacy runtime switch
 are not new automatic retention entry points.
+
+**Base TEST local-rollback variant.** The protected transactional TEST
+receiver keeps the exact current build and one previous build that passed
+the already configured smoke while it was still the live current pointer.
+It writes the exact current/previous pair only after the new build has
+passed its own smoke and the activation journal has committed. It then
+considers other generated builds using the existing lock, trusted manifest,
+independent host proof and filesystem recheck. Neither issuance of a tag nor
+an acknowledged simple-launcher handoff can trigger cleanup. No cleanup is
+attempted before prepare or from a failed TEST deployment. The headroom
+check still requires 768 MiB before unpack. PROD and Visual retain their
+existing behavior.
+
+A missing/invalid/stale fallback seal, unsuccessful old smoke, or denied
+host proof preserves builds instead of guessing which version can be
+rolled back. Redeploying the exact current build does not rotate the known
+fallback. A crash after activation but before fallback sealing leaves
+cleanup deferred on the next call: an independently verified rollback
+artifact should still be available. The first qualification must be
+completed under the host bootstrap below; this change never creates
+the root-owned enable marker automatically. If no prior exact working
+release is available, deploy a compatible new build and establish a prior
+working version before expecting cleanup.
 
 | Scope | Canonical writer root | Eligible stores |
 |---|---|---|
@@ -24,7 +47,7 @@ For Base PROD's proof/unlink the receiver nonblockingly takes a shared
 legacy transition fence; the root witness refuses outstanding permit/pending
 markers. The fence is never held by retention across restart/prepare/smoke.
 Neither the prior nor unverified new build is pruned while a rollback journal
-exists. After committed activation and exact smoke it repeats the sweep while
+exists. Except for the Base TEST variant above, it sweeps both before and after activation. After committed activation and exact smoke it repeats the sweep while
 the lock is still held. A failed prepare/recovered activation tries only its
 exact unactivated candidate and never the prior active build. Failed cleanup
 is reported, not passed off as success or used to fabricate rollback.
@@ -102,7 +125,8 @@ cleanup. A live or interrupted deployment always takes priority over cleanup.
    authenticated runtime_host.retention_reader_ready callback). This opens only
    existing lock files and invokes the live witness without any unlink; compare
    the would_remove count with trusted deployment history and rollback
-   reachability. Also test denial on a known busy candidate and independent
+   reachability. Dry inventory is a host-proof review, not an unlink; its
+   Base TEST count may include the release reserved as the local fallback. Also test denial on a known busy candidate and independent
    transfer/smoke in TEST. Do not auto-enable because an offline test passed.
 5. With TEST satisfactory on the protected release path, enable the exact
    root-owned unshared 0644 SCOPE.enabled file containing on followed by a
@@ -128,3 +152,4 @@ are currently redeployable after Actions artifact expiry. Verify at least
 one independent compatible prior GitHub version before arming the first
 host scope. Preserve unknown local residues rather than treat them as usable
 rollback copies or quietly delete them.
+

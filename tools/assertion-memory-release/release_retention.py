@@ -15,6 +15,7 @@ import socket
 import ssl
 import stat
 import struct
+import tempfile
 
 SCOPES={
     'base-test': (Path('/srv/assertion-release/test'),768*1024**2),
@@ -32,6 +33,7 @@ GEN_PATH={'base':'releases','visual-static':'releases','visual-runtime':'runtime
 VENV_PY=re.compile(r'python3\.(?:11|12|13|14)\Z')
 CERT_NAMES={('pip','_vendor','certifi','cacert.pem'):'pip',('certifi','cacert.pem'):'certifi'}
 MAX_PROVENANCE_FILE=2*1024**2
+TEST_ROLLBACK='.retention-verified-rollback-v1'
 HOLD=('runtime/.runtime-transition','runtime/.visual-runtime-joint-transition','.activation-pending-v1')
 LOG=logging.getLogger(__name__)
 SAFE_ERRORS=(OSError, ValueError, RuntimeError, TypeError, csv.Error)
@@ -145,7 +147,8 @@ def bindings(root, stores, *, ready=None):
         raise ValueError('retention_enable_marker')
     ca=approved_base_ca(scope) if scope.startswith('base-') else {}
     return lambda lock: Retention(root,stores,lock_fd=lock,proof=host_proof(scope,lock),
-                                  minimum=SCOPES[scope][1],ready=ready,approved_ca=ca)
+                                  minimum=SCOPES[scope][1],ready=ready,approved_ca=ca,
+                                  keep_local_previous=scope=='base-test')
 
 
 def regular_at(directory,name,expected,owner,device):
@@ -330,7 +333,7 @@ def guard_prod_fence(path, owner=0):
 
 
 class Retention:
-    def __init__(self, root, stores, *, lock_fd, proof, minimum, ready=None, approved_ca=None):
+    def __init__(self, root, stores, *, lock_fd, proof, minimum, ready=None, approved_ca=None, keep_local_previous=False):
         self.root=Path(root)
         self.owner=os.geteuid()
         self.stores=tuple(stores)
@@ -339,6 +342,63 @@ class Retention:
         self.minimum=minimum
         self.ready=ready
         self.approved_ca=approved_ca or {}
+        self.keep_local_previous=keep_local_previous
+        if keep_local_previous and tuple(s.kind for s in self.stores)!=('base',):
+            raise ValueError('retention_rollback_scope')
+
+    def check_prior(self, smoke):
+        """Check the exact current Base TEST build before it stops being active."""
+        self.settled()
+        old=self.active(self.stores[0])
+        if old is None:
+            return None
+        old_stat=safe_root(old,self.owner)
+        smoke(old)
+        self.settled()
+        if self.active(self.stores[0])!=old or not os.path.samestat(old_stat,old.lstat()):
+            raise ValueError('retention_prior_changed_during_smoke')
+        return old,old_stat
+
+    def bind_prior(self, observed, new):
+        """Commit a local fallback only after successful core activation."""
+        self.settled()
+        if observed is None:
+            return
+        old,old_stat=observed
+        if old==new:
+            return
+        store=self.stores[0]
+        if self.active(store)!=new or old.parent!=new.parent or not BASE_NAME.fullmatch(old.name):
+            raise ValueError('retention_prior_binding')
+        if not os.path.samestat(old_stat,safe_root(old,self.owner)):
+            raise ValueError('retention_prior_identity_changed')
+        store.qualified(old)
+        with tempfile.TemporaryDirectory(prefix='.retention-proof-',dir=self.root) as temp:
+            marker=Path(temp)/'rollback'
+            with marker.open('x',encoding='ascii') as file:
+                os.fchmod(file.fileno(),0o600)
+                file.write(new.name+'\n'+old.name+'\n')
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(marker,self.root/TEST_ROLLBACK)
+            root=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            try:
+                os.fsync(root)
+            finally:
+                os.close(root)
+
+    def retained_prior(self, store, active):
+        # Missing or stale metadata (e.g. interrupted after activation)
+        # is not permission to delete the previous known-good build.
+        saved=trusted_file(self.root/TEST_ROLLBACK,self.owner,214).decode('ascii')
+        names=saved.split('\n')
+        if (len(names)!=3 or names[2] or active is None or names[0]!=active.name or
+                names[1]==names[0] or not BASE_NAME.fullmatch(names[1])):
+            raise ValueError('retention_prior_unproven')
+        previous=active.parent/names[1]
+        safe_root(previous,self.owner)
+        store.qualified(previous)
+        return previous
 
     def reader_ready(self):
         try:
@@ -392,6 +452,9 @@ class Retention:
         matcher=BASE_NAME if store.kind=='base' else VISUAL_NAME
         if (not active or inactive==active or inactive.parent!=directory or not matcher.fullmatch(inactive.name)):
             return False
+        prior=self.retained_prior(store,active) if self.keep_local_previous else None
+        if inactive==prior:
+            return False
         meta=safe_root(inactive,self.owner)
         outer=safe_root(directory,self.owner)
         if meta.st_dev!=outer.st_dev or os.path.ismount(inactive):
@@ -407,6 +470,8 @@ class Retention:
                 return False
             self.settled()
             if not self.reader_ready() or self.active(store)!=active or not os.path.samestat(meta,inactive.lstat()):
+                return False
+            if self.keep_local_previous and self.retained_prior(store,active)!=prior:
                 return False
             if not os.path.samestat(outer,directory.lstat()):
                 return False
@@ -449,12 +514,16 @@ class Retention:
         return deleted,skipped,unknown
 
     def preflight(self):
-        self.sweep('before_prepare')
+        if not self.keep_local_previous:
+            self.sweep('before_prepare')
         fs=os.statvfs(self.root)
         if fs.f_bavail*fs.f_frsize<self.minimum or fs.f_favail<1024:
             raise ValueError('release_retention_insufficient_headroom')
 
     def failed(self, store, candidate):
+        if self.keep_local_previous:
+            LOG.warning('release_retention phase=failed_prepare deferred=1')
+            return
         # No old directory is discarded on failure. Only a newly supplied
         # exact candidate is considered, and only once rollback is settled.
         try:
@@ -491,3 +560,4 @@ def dry_inventory(scope, stores, *, ready=None):
         engine=Retention(root,stores,lock_fd=lock.fileno(),proof=host_proof(scope,lock.fileno()),minimum=minimum,ready=ready,
                          approved_ca=approved_base_ca(scope) if scope.startswith('base-') else None)
         return engine.sweep('dry_inventory',dry=True)
+

@@ -341,8 +341,15 @@ def deploy(stream, expected_sha, *, root, spec, validate, hook, retained=None, h
         else:
             verify_forward(root,forward,witness)
         retention=retention_factory(lock.fileno()) if retention_factory else None
+        prior=None
+        keep_previous=retention is not None and getattr(retention,'keep_local_previous',False) is True
         if retention:
             retention.preflight()
+            if keep_previous:
+                try:
+                    prior=retention.check_prior(lambda location:dispatch('smoke',location))
+                except Exception:
+                    logging.getLogger(__name__).warning('release_retention phase=verify_prior deferred=1')
         with tempfile.TemporaryDirectory(prefix='.incoming-',dir=root) as temp:
             staged=unpack(stream,Path(temp),expected_sha,spec)
             release_id=validate(staged)
@@ -364,8 +371,10 @@ def deploy(stream, expected_sha, *, root, spec, validate, hook, retained=None, h
                 if retention and os.path.lexists(target):
                     retention.failed(store,target)
                 raise
-            if retention:
+            if retention and (not keep_previous or prior is not None):
                 try:
+                    if keep_previous:
+                        retention.bind_prior(prior,target)
                     retention.sweep('after_commit')
                 except Exception:
                     logging.getLogger(__name__).warning('release_retention phase=after_commit incomplete=1')
@@ -375,3 +384,4 @@ def deploy(stream, expected_sha, *, root, spec, validate, hook, retained=None, h
                 except Exception:
                     logging.getLogger(__name__).warning('release_post_commit_housekeeping_incomplete')
     return release_id
+
