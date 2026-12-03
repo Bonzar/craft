@@ -37,8 +37,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import jarvis  # noqa: E402
 import tree as read_tree  # noqa: E402
 from entities import TagEntry, entity_reason, load_entities, load_tag_skills  # noqa: E402
-from jarvis import events, wrappers
-from jarvis.craft_env import craft_api_base  # noqa: E402  # noqa: E402
+from jarvis import events, wrappers  # noqa: E402
+from jarvis.craft_env import craft_api_base  # noqa: E402
 from payload import write_of  # noqa: E402
 from place import Place, Verdict, page_types  # noqa: E402
 from review_row import append_row, entity_row, hold_row, release_row, row_key, skill_row  # noqa: E402
