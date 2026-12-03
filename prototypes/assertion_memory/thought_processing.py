@@ -205,6 +205,11 @@ class TracedThoughtWorker(ThoughtWorker):
             for event in admitted:
                 windows[event.scope].append(event)
             plans = {}
+            scoped_window = None
+            scoped = getattr(self, 'scoped_projection_factory', None) is not None
+            if scoped:
+                from .scoped_worker_batch import (prepare_worker_window, guard_worker_window,
+                                                 finalize_worker_window)
             for sources in windows.values():
                 check()
                 first = sources[0]
@@ -215,8 +220,13 @@ class TracedThoughtWorker(ThoughtWorker):
                     check()
                     context = tuple(self.batch_contexts[event.id])
                     prepared[event.id] = (event, context, bound[event.id])
-                    with processing_cohort((canonical_session_id(event),)):
-                        plans[event.id] = self._prepare_source_assertions(event, bound[event.id])
+                    if not scoped:
+                        with processing_cohort((canonical_session_id(event),)):
+                            plans[event.id] = self._prepare_source_assertions(event, bound[event.id])
+            if scoped:
+                scoped_window = prepare_worker_window(self, events, admitted,
+                    {ev.id: prepared[ev.id][2] for ev in admitted}, check)
+                plans = scoped_window[2]
             self._capture_assertion_plans = plans
             previous = self.source_extractor_factory
             self.source_extractor_factory = lambda _engine: _VerifiedCaptureExtractor(prepared)
@@ -224,12 +234,16 @@ class TracedThoughtWorker(ThoughtWorker):
             try:
                 with self.queue.store.transaction(write=True) as db:
                     self.queue._scheduler_schema(db)
+                    if scoped_window is not None:
+                        guard_worker_window(self, db, claims, scoped_window)
                     for claim in claims:
                         check()
                         self._source(claim)
                         if self.queue.get(claim.job.id).status != 'completed':
                             raise ModelError('Capture window cannot publish atomically')
                         active_claims.observe('released','source',claim.job.id,claim.token)
+                    if scoped_window is not None:
+                        finalize_worker_window(self, db, scoped_window)
             finally:
                 self.source_extractor_factory = previous
         finally:

@@ -271,7 +271,19 @@ class ThoughtStore:
         _text(text, 'text')
         if question is not None:
             _text(question, 'question')
-        thought_id = _text(thought_id, 'thought_id') if thought_id is not None else 'thought-' + uuid.uuid4().hex
+        from .atomic_batch_reservations import identity_and_clock
+
+        reservation = identity_and_clock(thought_id)
+        created_at = None
+        if reservation is None:
+            thought_id = _text(thought_id, 'thought_id') if thought_id is not None else 'thought-' + uuid.uuid4().hex
+        else:
+            thought_id, created_at, reserved_absence = reservation
+            if reserved_absence is not None:
+                if expected_version not in (None, reserved_absence):
+                    raise ThoughtConflict('reserved new identity cannot update an existing thought')
+                expected_version = reserved_absence
+            _text(thought_id, 'thought_id')
         if expected_version is not None and (type(expected_version) is not int or expected_version < 0):
             raise ValueError('expected_version must be a nonnegative integer')
         origin, metadata = _object(origin, 'origin'), _object(metadata, 'metadata')
@@ -294,7 +306,7 @@ class ThoughtStore:
             material = dict(text=text, question=question, origin=origin, bases=pinned, metadata=metadata)
             if current and _same_material(current, material):
                 return current
-            thought = Thought(id=thought_id, version=actual + 1, created_at=datetime.now(timezone.utc).isoformat(), **material)
+            thought = Thought(id=thought_id, version=actual + 1, created_at=created_at or datetime.now(timezone.utc).isoformat(), **material)
             self._insert(c, thought)
             if on_publish is not None:
                 on_publish(current, thought)

@@ -12,9 +12,10 @@ from .thought_support import prepare_support
 
 
 class QuestionResearch:
-    def __init__(self, engine, question, *, assertion=None):
+    def __init__(self, engine, question, *, assertion=None, pair_review_sink=None):
         self.engine, self.question = engine, question
         self.assertion = assertion
+        self.pair_review_sink = pair_review_sink
         self.selection = engine.thoughts
         self.records = [{'role': 'verified_assertion' if assertion else 'question', 'text': question}]
         self.bases = [{}]
@@ -420,7 +421,10 @@ class QuestionResearch:
             from .thought_processing_selection import current_cohort
             cohort=current_cohort()
             session=self.selection._session_id or (cohort[0] if isinstance(cohort,tuple) and len(cohort)==1 else None)
-            PairReviewQueue(self.engine.store).enqueue(pairs,session_id=session)
+            if self.pair_review_sink is None:
+                PairReviewQueue(self.engine.store).enqueue(pairs, session_id=session)
+            else:
+                self.pair_review_sink(pairs, self.opened, session_id=session)
 
     def existing_answer(self, key):
         row = self.opened.get(key) if isinstance(key, str) else None
@@ -490,7 +494,8 @@ def answer_with_research(engine, question, cycle_factory, *, session_id=None,
         source_thought=source_thought).commit()
 
 
-def prepare_assertion(engine, event, verified_pair, cycle_factory, *, context_limit=8):
+def prepare_assertion(engine, event, verified_pair, cycle_factory, *, context_limit=8,
+                      pair_review_sink=None):
     from .thought_engine import ThoughtEngine
     from .thought_selection import ThoughtSelection
 
@@ -507,14 +512,16 @@ def prepare_assertion(engine, event, verified_pair, cycle_factory, *, context_li
     origin = engine._source_packet(event)[2]
     return _prepare_processing(selected, draft['text'], cycle_factory, session_id=event.session_id,
         source_event_id=event.id, context_limit=context_limit,
-        assertion=(draft, tuple(bases), required), origin=origin)
+        assertion=(draft, tuple(bases), required), origin=origin,
+        pair_review_sink=pair_review_sink)
 
 
 def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                         source_event_id=None, context_limit=8, source_thought=None,
-                        assertion=None, origin=None):
+                        assertion=None, origin=None, pair_review_sink=None):
     question = semantic_text(question, 'question')
-    research = QuestionResearch(engine, question, assertion=assertion)
+    research = QuestionResearch(engine, question, assertion=assertion,
+                                pair_review_sink=pair_review_sink)
     origin = origin or {'kind': 'inference'}
     if source_thought is not None:
         if (not source_event_id or not isinstance(source_thought, (tuple, list))
