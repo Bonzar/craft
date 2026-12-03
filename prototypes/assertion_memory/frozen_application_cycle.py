@@ -80,6 +80,17 @@ class ReadBroker:
 
 
 
+CURRENT_VS_HISTORY = (
+    'For a question about the state now, follow the admitted sequence for the same event. '
+    'A later explicit cancellation or correction supersedes the original plan or value; '
+    'they are not conflicting evidence about the same point in time. If a current thought '
+    'states the change and pins that later source, do not downgrade the established current '
+    'state to uncertainty merely because its history includes the old intent. Answer the '
+    'current status first and avoid reconstructing the full old plan unless asked for history. '
+    'Do not let a related but separate uncertainty change the established status. Preserve '
+    'real unresolved contradictions and distinguish actual cancellation from absence of confirmation. '
+)
+
 FOLLOWUP_MATERIAL_IDENTITY = (
     'A named reference is not by itself an unresolved identity. Do not ask a separate identity '
     'question when the source already supplies the kind or role needed in context, such as '
@@ -327,7 +338,8 @@ class FrozenApplicationCycle:
                     'card that does not answer the requested scope. '
                     'Open relevant prior thoughts when they establish a premise or qualification. '
                     'Cite their support options together with source options when both are used. '
-                    'Do not cite thoughts for thematic similarity alone. Search is closed at submission.')) + duplicate_instructions + EVENT_TIME_RULES,
+                    'Do not cite thoughts for thematic similarity alone. Search is closed at submission. '
+                    + CURRENT_VS_HISTORY)) + duplicate_instructions + EVENT_TIME_RULES,
             })
         finally:
             self._seal_generator()
@@ -522,6 +534,11 @@ class FrozenApplicationCycle:
                            'to judge meaning. Do not require the author to fill these nulls or duplicate '
                            'the effective date in the prose; it is stored in the structured field. '
                            'A null effective event time means the source clock was unavailable.'
+                           + (' ' + CURRENT_VS_HISTORY +
+                              'If the answer says the status is unknown while the disclosed later source '
+                              'or its exact current thought establishes it for the same event, object '
+                              'with missing_meaning or scope_mismatch and cite an option establishing the change. '
+                              if not allow_non_durable else '')
                            + (' The options in code_validation.refresh_causal_options are current, '
                               'semantic dependency changes. Compare the draft to them independently. '
                               'An old raw statement or a prior version is not proof of the current status '
