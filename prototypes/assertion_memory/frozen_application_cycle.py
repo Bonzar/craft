@@ -19,6 +19,11 @@ _DURABLE_UTTERANCE = (
     'thought, and do not generate a question about the example. This rule does not apply '
     'to a sourced negation, correction or cancellation concerning a real event, '
     'commitment or entity. Preserve any separable actual claim in the same turn. '
+    'For an explicitly performed diagnostic test, retain the tested condition, observed '
+    'outcome, and its reporting speaker. If supported by the admitted sources, preserve the '
+    'earlier hypothesis as attributed diagnostic history that explains that test, clearly '
+    'marked as unconfirmed or superseded. Do not retain free-standing speculation, or '
+    'promote a discarded hypothesis to a current cause. '
 )
 
 
