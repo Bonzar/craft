@@ -60,6 +60,8 @@ async def run_case(name, case, options, work):
     search_before = None
     cancellation = None
     search_verdict = None
+    capture_verdict = None
+    capture_snapshots = []
     jobs = QueryJobs(path, run_question, lambda **_: None, workers=1)
     async with jobs.lifespan():
         for i, group in enumerate(groups[:options.max_batches], 1):
@@ -91,18 +93,30 @@ async def run_case(name, case, options, work):
                 if options.max_batches is None and name == "shopping-lists":
                     from shopping_acceptance import batch_observation
                     shopping_observations.append(batch_observation(group, receipt, replay, statuses, status))
+                from capture_storage_acceptance import capture_snapshot
+                with db.transaction() as c:
+                    capture_snapshots.append(capture_snapshot(c, i, dict(zip(members, payload, strict=True))))
+                (work / "capture-storage.json").write_text(
+                    json.dumps(capture_snapshots, ensure_ascii=False, indent=2), encoding="utf-8")
                 if options.max_batches is None and name == "cancel-plan":
                     from cross_chat_search_acceptance import thought_heads
                     if i == 1:
                         search_before = thought_heads(service)
                     elif i == 2:
                         cancellation = members[0]
+        if options.max_batches is None:
+            from capture_storage_acceptance import evaluate_capture
+            capture_verdict = evaluate_capture(name, capture_snapshots, work, options)
         if options.max_batches is None and name == "cancel-plan":
             from cross_chat_search_acceptance import evaluate
             require(search_before is not None and cancellation is not None, "missing historical cut")
             search_verdict = await evaluate(cfg, jobs, search_before, session, cancellation, work, options)
     if search_verdict is not None:
-        return {"case": name, "transport_and_processing": "PASS", **search_verdict}
+        if capture_verdict["capture_raw"] != "PASS":
+            search_verdict["structured"] = "FAIL"
+        if capture_verdict["capture_semantic"] != "PASS":
+            search_verdict["semantic"] = "FAIL"
+        return {"case": name, "transport_and_processing": "PASS", **search_verdict, **capture_verdict}
     if options.max_batches is None and name == "shopping-lists":
         from shopping_acceptance import grade_live, structure
         checks = structure(groups, shopping_observations)
@@ -113,9 +127,9 @@ async def run_case(name, case, options, work):
                               options.home, options.catalog)
         return {"case": name, "transport_and_processing": "PASS",
                 "structured": checks["structured"], "semantic": semantic,
-                "search_and_graph": "not graded"}
+                "search_and_graph": "not graded", **capture_verdict}
     if options.max_batches is not None or name != "code-development":
-        return {"case": name, "transport_and_processing": "PASS", "semantic": "not graded"}
+        return {"case": name, "transport_and_processing": "PASS", "semantic": "not graded", **(capture_verdict or {})}
     with MemoryStore(path) as db:
         service = cfg.service(db)
         rows = service.thoughts.list_thoughts()
@@ -138,7 +152,7 @@ async def run_case(name, case, options, work):
             and isinstance(result["reason"], str) and result["reason"].strip(), "invalid grading receipt")
     print(json.dumps({"case": name, "criteria": DEV_CRITERIA, "judge": result, "thoughts": output},
                      ensure_ascii=False), flush=True)
-    return {"case": name, "transport_and_processing": "PASS", "semantic": "PASS" if result["pass"] else "FAIL"}
+    return {"case": name, "transport_and_processing": "PASS", "semantic": "PASS" if result["pass"] else "FAIL", **capture_verdict}
 
 
 def main():
