@@ -6,7 +6,8 @@ from time import monotonic
 def bind(queue_state, dispatch_source_worker, require):
     async def drain(config, repo, work, event_id, timeout):
         deadline = monotonic() + timeout
-        best_done = (-1, -1)
+        lanes_to_complete = ('query', 'maintenance', 'pair_review')
+        best_done = (-1,) * len(lanes_to_complete)
         while True:
             # One source/maintenance pass still has its own stall/process cap.
             remaining = deadline - monotonic()
@@ -17,9 +18,9 @@ def bind(queue_state, dispatch_source_worker, require):
                 if source[0] != 'completed' or source[1] != 'done':
                     raise RuntimeError(f'raw source did not complete: status={source[0]}, '
                                        f'phase={source[1]}, receipt={source[2]}')
-                require(not lanes['query'].get('failed'), f'hosted question work failed: {lanes}')
-                require(not lanes['maintenance'].get('failed'), f'maintenance work failed: {lanes}')
-                done = tuple(lanes[k].get('completed', 0) for k in ('query', 'maintenance'))
+                for name in lanes_to_complete:
+                    require(not lanes[name].get('failed'), f'{name} work failed: {lanes}')
+                done = tuple(lanes[k].get('completed', 0) for k in lanes_to_complete)
                 if any(current > best for current, best in zip(done, best_done, strict=True)):
                     best_done = tuple(max(current, best) for current, best in zip(done, best_done, strict=True))
                     deadline = monotonic() + timeout
@@ -27,7 +28,8 @@ def bind(queue_state, dispatch_source_worker, require):
                 if not any(lanes['query'].get(k, 0) for k in ('queued', 'running')):
                     break
                 await asyncio.sleep(.2)
-            if not any(lanes['maintenance'].get(k, 0) for k in ('pending', 'running')):
+            if not any(lanes[lane].get(k, 0) for lane in ('maintenance', 'pair_review')
+                       for k in ('pending', 'running')):
                 return lanes
             await asyncio.sleep(.2)
     return drain

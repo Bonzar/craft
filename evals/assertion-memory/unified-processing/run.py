@@ -214,7 +214,8 @@ def queue_state(path, event_id):
         counts = {}
         for lane, table, status in (
                 ('query', 'memory_interactive_queries', 'state'),
-                ('maintenance', 'memory_thought_work', 'status')):
+                ('maintenance', 'memory_thought_work', 'status'),
+                ('pair_review', 'memory_thought_pair_reviews', 'status')):
             exists = db.execute('SELECT 1 FROM sqlite_master WHERE type=? AND name=?',
                                 ('table', table)).fetchone()
             counts[lane] = dict(db.execute(f'SELECT {status},count(*) FROM {table} GROUP BY {status}')
