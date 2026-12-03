@@ -26,7 +26,6 @@ hooks/owner.py, hooks/api.py). Цель не лежит ни на одной п�
 """
 
 import json
-import os
 import shlex
 import sys
 import time
@@ -38,9 +37,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import jarvis  # noqa: E402
 import tree as read_tree  # noqa: E402
 from entities import TagEntry, entity_reason, load_entities, load_tag_skills  # noqa: E402
-from jarvis import events, wrappers  # noqa: E402
+from jarvis import events, wrappers
+from jarvis.craft_env import craft_api_base  # noqa: E402  # noqa: E402
 from payload import write_of  # noqa: E402
-from place import BASE_ENV, Place, Verdict, page_types  # noqa: E402
+from place import Place, Verdict, page_types  # noqa: E402
 from review_row import append_row, entity_row, hold_row, release_row, row_key, skill_row  # noqa: E402
 from state import (  # noqa: E402
     READS_KEY,
@@ -359,7 +359,7 @@ class Module(jarvis.Module):
             tree = read_tree.load(storage, time.time())
             parts = [(craft.write_targets(part), write_of(craft.verb_of(part), craft.parse_command(part)))
                      for part in craft.split_commands(command) or [command]]
-            place = settle(entries, page_types(parts, state[READS_KEY], os.environ.get(BASE_ENV),
+            place = settle(entries, page_types(parts, state[READS_KEY], craft_api_base(Path.cwd()),
                                                lambda text: craft.find_tags(text, entries), tree=tree))
             targets = [anchor for found, _ in parts for anchor in found.anchors]
             # Тип записи — в объём ревью, когда запись случится: только выбор

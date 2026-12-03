@@ -100,7 +100,7 @@ class LockHarness(unittest.TestCase):
         return subprocess.run(
             [sys.executable, str(self.entry), '--harness', 'claude',
              '--event', EVENT_OF[raw['hook_event_name']]],
-            input=json.dumps(raw, ensure_ascii=False), text=True, capture_output=True,
+            input=json.dumps(raw, ensure_ascii=False), text=True, capture_output=True, cwd=self.root,
             env={'PATH': '/usr/bin:/bin', 'HOME': str(self.root),
                  **({'CRAFT_API_BASE': self.api_base} if self.api_base else {})},
         )
