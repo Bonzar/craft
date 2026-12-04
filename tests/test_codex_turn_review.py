@@ -1,6 +1,8 @@
 """Настоящее ревью через обёртку Codex: вопрос и ответ текстом."""
 
 import json
+import shlex
+import subprocess
 import sys
 
 from .test_turn_review import EVENT_OF, QUESTION, TurnReviewCase, prompt, stop, tool
@@ -17,6 +19,19 @@ class CodexTurnReviewTest(TurnReviewCase):
         if 'prompt_id' in native:
             native['turn_id'] = native.pop('prompt_id')
         return super().fire(native, autonomous)
+
+    def test_codex_prepares_anchor_review_before_stop(self):
+        session = 'cx-proactive'
+        result = self.fire(prompt(session))
+        context = json.loads(result.stdout)['hookSpecificOutput']['additionalContext']
+        command = context.split('текущей сессии: ', 1)[1]
+        prepared = subprocess.run(shlex.split(command), text=True, capture_output=True, check=True)
+        self.assertIn('критерии anchor', prepared.stdout)
+        self.assertEqual(self.state(session)['nudges'], 0)
+        self.write_verdict(session, self.state(session)['volume_id'], [
+            {'criterion': 'anchor', 'where': 'сессия', 'text': 'у сессии нет якоря'},
+        ])
+        self.assertIn('[anchor] сессия', self.blocked(self.fire(stop(session))))
 
     def question_after_three_nudges(self, session):
         self.start_with_write(session)
@@ -80,11 +95,11 @@ class CodexTurnReviewTest(TurnReviewCase):
         self.assertEqual(answers[-1]['answer'], {'answers': {QUESTION: ['Закончить без ревью']}})
         self.assert_silent(self.fire(stop(session)))
 
-    def test_old_volume_does_not_interrupt_a_new_conversation_turn(self):
+    def test_old_volume_remains_under_review_in_a_new_conversation_turn(self):
         session = 'cx-conversation'
         self.start_with_write(session)
         self.fire(prompt(session, 'Объясни текущее решение'))
-        self.assert_silent(self.fire(stop(session)))
+        self.assertIn('ревью хода не сделано', self.blocked(self.fire(stop(session))))
         self.assertTrue(self.volume(session))
 
     def test_new_write_invalidates_a_previously_shown_question(self):

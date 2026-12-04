@@ -9,9 +9,9 @@ from dataclasses import replace
 from types import MappingProxyType
 
 from .records import KIND_ANCHOR, VolumeRecord
-from .state import ReviewState, load_state, save_state
+from .state import ReviewState, load_state, new_volume_id, save_state
 from .verdict import drop_verdict
-from .volume import rewrite_volume
+from .volume import fingerprint, rewrite_volume
 
 # Поле id реплики в сыром событии Claude. Замер 02.11.2026 (Claude Code
 # 2.1.316, `claude -p`): UserPromptSubmit, PreToolUse, PostToolUse и Stop одной
@@ -44,7 +44,9 @@ def claim_prompt_turn(storage, event) -> tuple[int, str | None]:
     prompt_turns = state.prompt_turns
     if prompt_id is not None:
         prompt_turns = MappingProxyType({**prompt_turns, prompt_id: turn})
-    save_state(storage, replace(state, turn=turn, prompt_turns=prompt_turns))
+    # A reviewer from an earlier turn can still write its verdict after this prompt.
+    save_state(storage, replace(state, turn=turn, prompt_turns=prompt_turns,
+                                volume_id=new_volume_id(), settled_fingerprint=None))
     return turn, problem
 
 
@@ -64,12 +66,13 @@ def clear_volume(storage, state: ReviewState, *, expected_fingerprint: str | Non
     только номера текущего хода: записи прежних ходов ушли с очисткой, а
     запись, дописанная в этом же ходе после очистки, свой ход знать должна.
     """
-    _, problems = rewrite_volume(storage, keep_after_clear, expected_fingerprint=expected_fingerprint)
+    records, problems = rewrite_volume(storage, keep_after_clear, expected_fingerprint=expected_fingerprint)
     if expected_fingerprint is not None and problems:
         return None
     drop_verdict(storage)
     current = {prompt_id: turn for prompt_id, turn in state.prompt_turns.items()
                if turn == state.turn}
-    cleared = ReviewState(turn=state.turn, prompt_turns=MappingProxyType(current))
+    cleared = ReviewState(turn=state.turn, prompt_turns=MappingProxyType(current),
+                          settled_fingerprint=fingerprint(keep_after_clear(records)))
     save_state(storage, cleared)
     return cleared

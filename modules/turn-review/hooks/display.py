@@ -44,7 +44,7 @@ def display_gate(event, review) -> str | None:
 
 
 def answer_hidden(storage, state, runtime, review) -> bool:
-    """Прятать ли ответ: ход писал в Craft, а чистого вердикта по объёму нет.
+    """Прятать ли ответ, пока нет чистого вердикта по объёму.
 
     Вердикт с замечаниями или по другому объёму ответ не открывает: ход
     закончится блоком, и ответ придёт заново после чистого вердикта.
@@ -55,16 +55,13 @@ def answer_hidden(storage, state, runtime, review) -> bool:
     volume, damage = review.parse_volume_file(storage.path(review.VOLUME_FILE))
     if state is None or damage:
         return True
-    if not review.count_writes(volume):
-        return False
-    if review.writes_before_turn(volume, state.turn, state.prompt_turns):
-        return False
-    if state.released and state.release_fingerprint == review.fingerprint(volume):
+    fingerprint = review.fingerprint(volume)
+    if state.settled_fingerprint == fingerprint or (state.released and state.release_fingerprint == fingerprint):
         return False
     criteria, problem = required_criteria(state, runtime, review, volume)
     verdict = review.peek_verdict(storage, state.volume_id, criteria, problem)
     return not (verdict is not None and verdict[review.CLEAN_KEY]
-                and verdict.get(review.FINGERPRINT_KEY) == review.fingerprint(volume))
+                and verdict.get(review.FINGERPRINT_KEY) == fingerprint)
 
 
 def note_summary(storage, saved, before, review, volume: list, head: str,

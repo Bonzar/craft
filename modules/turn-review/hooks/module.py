@@ -8,11 +8,11 @@ Craft видны только целиком, в конце хода, поэто
 поставщиков»), и lib этого модуля не импортируют. Критерии привозят они же
 файлом data/review-criterion.md. Формат строк объёма описывает сам ревью:
 data/review-records.md этого модуля.
-Хук на остановке собирает из них поручение подагенту
+Агент готовит поручение перед финальным ответом. На остановке хук проверяет его
 и смотрит вердикт по объёму: либо отпускает ход, либо возвращает его с
 замечаниями или поручением.
 
-На событии model-message модуль прячет ответ за ход с записями, пока нет
+На событии model-message модуль прячет ответ за ход, пока нет
 чистого вердикта: вместо ответа человек видит строку о том, что идёт ревью.
 Модель этот текст не видит: меняется только показ. Там же отладочный вывод
 (временный): при data/debug.json с {"debug": true} под показанным текстом
@@ -27,13 +27,13 @@ data/review-records.md этого модуля.
 В Craft и в сеть модуль не ходит: только хранилище и вход события.
 """
 
+import shlex
 import sys
 from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '_core'))
-# Соседние файлы хука грузятся простым импортом, как place у craft-type-lock;
-# пакет jarvis они берут из того же пути поиска.
+# Соседние файлы хука берут jarvis из того же пути поиска.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import jarvis  # noqa: E402
@@ -43,14 +43,11 @@ from display import (  # noqa: E402
 )
 from jarvis import events, wrappers
 from jarvis.questions import delivered_questions  # noqa: E402
-from nudge import nudge_text  # noqa: E402
+from nudge import nudge_text, review_context_text  # noqa: E402
 from review_access import SourcesError, load_review, required_criteria, sources  # noqa: E402
 
 RELEASE_ACTION = 'release'
 
-NO_WRITES_REASON = 'записей в Craft не было'
-# Ход-разговор: объём с прежних ходов ждёт следующего хода с записями.
-QUIET_TURN_REASON = 'в этом ходе записей не было, объём ждёт хода с записями'
 CLEAN_REASON = 'ревью чистое, ход отпущен'
 RELEASED_REASON = 'ревью не было по решению человека'
 SUBAGENT_REASON = 'вызов внутри подагента: ревью не касается'
@@ -67,6 +64,8 @@ class Module(jarvis.Module):
     """
 
     def handle(self, event: jarvis.Event, runtime: jarvis.Runtime) -> jarvis.Response:
+        if event.agent_id:
+            return jarvis.Silence(reason=SUBAGENT_REASON)
         handlers = {
             events.PROMPT: self.on_prompt,
             events.POST_TOOL: self.on_post_tool,
@@ -94,7 +93,14 @@ class Module(jarvis.Module):
             self.restart_review(runtime, review, state)
         elif answer in (review.OPTION_RELEASE, review.RELEASE_PHRASE) and (has_question or has_grant):
             return self.accept_release(runtime, review, state)
-        return jarvis.Silence(reason=review.with_problem(f'начался ход {turn}', problem))
+        if has_question and answer != review.OPTION_REVIEW:
+            return jarvis.Silence(reason=review.with_problem(f'начался ход {turn}', problem))
+        return self.review_context(runtime, problem)
+
+    def review_context(self, runtime, problem=None):
+        script = Path(__file__).with_name('nudge.py').resolve()
+        command = shlex.join(['python3', str(script), str(runtime.storage.session_dir.resolve())])
+        return jarvis.Context(review_context_text(command, problem))
 
     def accept_release(self, runtime, review, state) -> jarvis.Response:
         volume, damage = review.parse_volume_file(runtime.storage.path(review.VOLUME_FILE))
@@ -117,8 +123,7 @@ class Module(jarvis.Module):
         storage = runtime.storage
         state, problem = review.load_state(storage)
         review.save_state(storage, replace(state, nudges=0))
-        return jarvis.Silence(reason=review.with_problem(
-            'после сжатия счёт поручений обнулён, объём сохранён', problem))
+        return self.review_context(runtime, problem)
 
     def on_model_message(self, event, runtime, review) -> jarvis.Response:
         # Подмена только показа: сообщение модели и её контекст не меняются.
@@ -182,8 +187,6 @@ class Module(jarvis.Module):
 
     def on_post_tool(self, event, runtime, review) -> jarvis.Response:
         # Объём копят поставщики. Здесь только ответ на вопрос самого ревью.
-        if event.agent_id:
-            return jarvis.Silence(reason=SUBAGENT_REASON)
         storage = runtime.storage
         state, _ = review.load_state(storage)
         if state.question_fingerprint is not None and review.question_accepted(delivered_questions(event)):
@@ -225,18 +228,15 @@ class Module(jarvis.Module):
             # тот вердикт чужим, и ревью идёт по тому, что осталось.
             state = replace(state, volume_id=review.new_volume_id())
             review.save_state(storage, state)
-        # Без поставщика объём пуст не потому, что записей не было: такой
-        # ход молча не отпускается. Строки замка без единой записи write —
-        # тот же случай: записи были, а положить их в объём было некому.
-        no_provider = review.joined(review.providers_problem(sources(runtime, review)),
-                                    review.lost_writes_problem(volume))
-        if not review.count_writes(volume) and no_provider is None:
-            if damage:
-                return jarvis.Block(reason=f'Ход не отпущен: {damage}. Скажи об этом человеку '
-                                           'и закончи ход снова.')
-            return jarvis.Silence(reason=review.with_problem(NO_WRITES_REASON, state_problem))
+        provider_problem = review.providers_problem(sources(runtime, review))
+        # Сверка пар по формату объёма нужна независимо от того, кто их поставил.
+        volume_problem = review.lost_writes_problem(volume)
+        if not (damage or state_problem or provider_problem or volume_problem) and (
+            state.settled_fingerprint == review.fingerprint(volume)
+        ):
+            return jarvis.Silence(reason='вердикт по этому ходу уже принят')
         criteria, criteria_problem = required_criteria(state, runtime, review, volume)
-        blocking = review.joined(no_provider, criteria_problem)
+        blocking = review.joined(review.joined(provider_problem, volume_problem), criteria_problem)
         verdict, verdict_problem = review.read_verdict(
             storage, state.volume_id, review.fingerprint(volume), criteria)
         settled = None if verdict is None else self.settle(storage, state, runtime, review,
@@ -252,10 +252,10 @@ class Module(jarvis.Module):
                 return self.press(storage, state, runtime, review, volume, problem)
             return self.finish_review(runtime, review, state, volume, review.REPORT_RELEASED,
                                       review.with_problem(RELEASED_REASON, problem))
-        waiting = self.wait_or_defer(event, runtime, review, state, volume, problem, repair)
+        waiting = self.wait_for_answer(event, runtime, review, state, volume, problem, repair)
         return waiting if waiting is not None else self.press(storage, state, runtime, review, volume, problem)
 
-    def wait_or_defer(self, event, runtime, review, state, volume, problem, repair):
+    def wait_for_answer(self, event, runtime, review, state, volume, problem, repair):
         storage = runtime.storage
         if state.question_fingerprint is not None:
             fingerprint = review.fingerprint(volume)
@@ -265,16 +265,6 @@ class Module(jarvis.Module):
             if not repair and (state.is_question_delivered or review.question_shown(event.message_text)):
                 review.save_state(storage, replace(state, is_question_delivered=True))
                 return jarvis.Silence(reason='вопрос показан, объём ждёт ответа человека')
-        if not state.review_requested and review.writes_before_turn(volume, state.turn, state.prompt_turns):
-            # Человек разговаривает с агентом, а не ждёт записи: поручение и
-            # вопрос о ревью посреди разговора мешают, а объём никуда не
-            # денется и пойдёт на ревью в конце ближайшего хода с записями.
-            # Порча объёма или состояния молча не отпускается: о ней человек
-            # узнаёт сейчас, как и на ходе без записей.
-            if repair:
-                return jarvis.Block(reason=f'Ход не отпущен: {repair}. '
-                                           'Скажи об этом человеку и закончи ход снова.')
-            return jarvis.Silence(reason=review.with_problem(QUIET_TURN_REASON, problem))
         return None
 
     def settle(self, storage, state, runtime, review, verdict: dict, volume: list,

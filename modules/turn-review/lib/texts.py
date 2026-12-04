@@ -40,10 +40,11 @@ def remark_line(item: dict) -> str:
     return f'- [{item.get(CRITERION_KEY)}] {item.get(WHERE_KEY)}: {item.get(TEXT_KEY)}'
 
 
-def nudge_text(facts: NudgeFacts, problem: str | None) -> str:
+def nudge_text(facts: NudgeFacts, problem: str | None, *, proactive: bool = False) -> str:
     """Блок с просьбой запустить подагента по собранному поручению."""
+    prefix = '' if proactive else 'Ход не отпущен: ревью хода не сделано. '
     return (
-        f'{problem_prefix(problem)}Ход не отпущен: ревью хода не сделано. Запусти подагента '
+        f'{problem_prefix(problem)}{prefix}Запусти подагента '
         f'доступным инструментом не в фоне, дождись его ответа '
         f'тем же ходом. Поручение подагенту лежит в файле {facts.brief}, передай ему пути: '
         f'объём {facts.volume_file}, вердикт {facts.verdict_file}, '
@@ -51,7 +52,7 @@ def nudge_text(facts: NudgeFacts, problem: str | None) -> str:
         f'«{facts.fingerprint_command}»; записей write в объёме сейчас '
         f'{facts.writes}, отпечаток {facts.fingerprint}, критерии '
         f'{", ".join(facts.criteria) or "нет"}. Итоговый ответ '
-        f'напиши его заново после вердикта.'
+        f'напиши после вердикта.'
     )
 
 
