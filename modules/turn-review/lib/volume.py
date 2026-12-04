@@ -18,7 +18,7 @@ from .records import KIND_WRITE, VolumeRecord, WriteRecord, parse_record, record
 VOLUME_FILE = 'turn-review-volume.jsonl'
 FINGERPRINT_CHARS = 16
 
-# Отпечаток записей write, которые проверил подагент. Id объёма меняется
+# Отпечаток записей write и anchor, которые проверил подагент. Id объёма меняется
 # только при очистке, и без отпечатка чистый вердикт отпустил бы и запись,
 # сделанную уже после ревью. Отпечаток, а не число записей: он говорит, что
 # именно проверено, а не сколько.
@@ -126,12 +126,12 @@ def writes_before_turn(volume: list[VolumeRecord], turn: int,
 
 
 def fingerprint(volume: list[VolumeRecord]) -> Fingerprint:
-    """Отпечаток записей `write` объёма: одна и та же строка у хука и у подагента.
+    """Отпечаток записей `write` и `anchor` объёма: одна и та же строка у хука и у подагента.
 
     Считается по записям в каноническом виде, а не по байтам файла: починка
     объёма переписывает файл, а записи в нём те же.
     """
     lines = [json.dumps(record_row(record), ensure_ascii=False, sort_keys=True)
-             for record in volume if isinstance(record, WriteRecord)]
+             for record in volume if record.kind in ('write', 'anchor')]
     digest = hashlib.sha256('\n'.join(lines).encode('utf-8')).hexdigest()
     return Fingerprint(digest[:FINGERPRINT_CHARS])

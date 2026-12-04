@@ -163,7 +163,7 @@ class AnchorRecord(_Record):
 
 @dataclass(frozen=True, kw_only=True)
 class EntityRecord(_Record):
-    """Тип записи от замка craft-type-lock: только выбор критериев, не довод.
+    """Тип записи от поставщика типа: только выбор критериев, не довод.
 
     `command` — команда записи как есть: по ней и `prompt_id` строка находит
     свою запись `write`. `targets` — id целей записи. `place_types` — теги типа

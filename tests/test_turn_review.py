@@ -292,11 +292,44 @@ class TurnReviewCase(unittest.TestCase):
 
 class TurnReviewTest(TurnReviewCase):
 
-    def test_stop_without_writes_is_silent(self) -> None:
-        self.fire(prompt('s-empty'))
-        self.fire(read('s-empty', f'blocks get {BLOCK} --depth -1'))
-        self.assert_silent(self.fire(stop('s-empty', active=False)))
-        self.assertEqual(self.last_reason('s-empty'), 'записей в Craft не было')
+    def test_stop_without_writes_requires_the_anchor_criterion(self) -> None:
+        session = 's-empty'
+        self.fire(prompt(session))
+        self.fire(read(session, f'blocks get {BLOCK} --depth -1'))
+        reason = self.blocked(self.fire(stop(session, active=False)))
+        self.assertIn('записей write в объёме сейчас 0', reason)
+        self.assertEqual(self.state(session)['criteria'], ['anchor'])
+        self.write_verdict(session, self.state(session)['volume_id'])
+        self.assert_silent(self.fire(stop(session)))
+
+    def test_agent_can_prepare_review_before_stop(self) -> None:
+        session = 's-prepare'
+        result = self.fire(prompt(session))
+        storage = self.storage(session)
+        self.assertIn('nudge.py', result.stdout)
+        prepared = subprocess.run(
+            [sys.executable, str(self.entry.with_name('nudge.py')), str(storage.session_dir)],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn('критерии anchor', prepared.stdout)
+        self.assertEqual(self.state(session)['nudges'], 0)
+        self.write_verdict(session, self.state(session)['volume_id'])
+        self.assert_silent(self.fire(stop(session)))
+
+    def test_new_turn_rejects_late_verdict_for_prior_empty_turn(self) -> None:
+        session = 's-late-empty-verdict'
+        self.fire(prompt(session))
+        self.blocked(self.fire(stop(session)))
+        prior = self.state(session)['volume_id']
+        self.fire(prompt(session, 'Новая реплика'))
+        self.write_verdict(session, prior, checked=('anchor',))
+        self.assertIn('ревью хода не сделано', self.blocked(self.fire(stop(session))))
+
+    def test_subagent_stop_does_not_trigger_review(self) -> None:
+        session = 's-subagent-stop'
+        self.fire(prompt(session))
+        self.assert_silent(self.fire({**stop(session), 'agent_id': 'reviewer'}))
+        self.assertEqual(self.state(session)['nudges'], 0)
 
     def test_a_write_blocks_the_stop_with_the_instruction_and_paths(self) -> None:
         self.start_with_write('s-nudge')
@@ -459,26 +492,24 @@ class TurnReviewTest(TurnReviewCase):
         # Номер хода по id реплики знает ревью.
         self.assertEqual(self.state(session)['prompt_turns'], {prompt_id: 1})
 
-    def test_a_turn_without_writes_is_released_and_keeps_the_volume(self) -> None:
+    def test_a_turn_without_writes_keeps_earlier_writes_under_review(self) -> None:
         session = 's-quiet'
         self.start_with_write(session)
         self.blocked(self.fire(stop(session)))
         self.fire(prompt(session, 'А почему так?'))
-        self.assert_silent(self.fire(stop(session)))
-        self.assertEqual(self.last_reason(session), 'в этом ходе записей не было, объём ждёт хода с записями')
+        self.assertIn('записей write в объёме сейчас 1', self.blocked(self.fire(stop(session))))
         self.assertEqual([row['kind'] for row in self.volume(session)], ['write'])
-        self.assertEqual(self.state(session)['nudges'], 1)
-        # Ход с записью снова под ревью, объём общий.
+        self.assertEqual(self.state(session)['nudges'], 2)
         self.fire(write(session))
         self.assertIn('записей write в объёме сейчас 2', self.blocked(self.fire(stop(session))))
 
-    def test_a_turn_without_writes_does_not_ask_the_stuck_question(self) -> None:
+    def test_a_turn_without_writes_still_asks_the_stuck_question(self) -> None:
         session = 's-quiet-stuck'
         self.start_with_write(session)
         self.nudge_three_times(session)
         self.assert_question(self.fire(stop(session)))
         self.fire(prompt(session, 'Расскажи подробнее'))
-        self.assert_silent(self.fire(stop(session)))
+        self.assert_question(self.fire(stop(session)))
         self.assertEqual(len(self.volume(session)), 1)
 
     def test_a_damaged_volume_on_a_quiet_turn_is_named(self) -> None:
@@ -488,7 +519,7 @@ class TurnReviewTest(TurnReviewCase):
         self.storage(session).append_line('turn-review-volume.jsonl', '{не json')
         reason = self.blocked(self.fire(stop(session)))
         self.assertIn('был испорчен', reason)
-        self.assertIn('Скажи об этом человеку', reason)
+        self.assertIn('эти строки убраны, их ревью не было', reason)
         self.assertEqual([row['kind'] for row in self.volume(session)], ['write'])
 
     def test_a_lost_state_does_not_release_earlier_writes(self) -> None:
@@ -570,7 +601,7 @@ class TurnReviewTest(TurnReviewCase):
         self.blocked(self.fire(stop('s-compact')))
         self.blocked(self.fire(stop('s-compact')))
         volume_id = self.state('s-compact')['volume_id']
-        self.assert_silent(self.fire(compact('s-compact')))
+        self.assertIn('nudge.py', self.fire(compact('s-compact')).stdout)
         state = self.state('s-compact')
         self.assertEqual((state['nudges'], state['volume_id']), (0, volume_id))
         self.assertEqual(len(self.volume('s-compact')), 1)
@@ -702,8 +733,8 @@ class TurnReviewTest(TurnReviewCase):
         self.storage(session).append_line('turn-review-volume.jsonl', '{"kind": "write", обрыв')
         reason = self.blocked(self.fire(stop(session)))
         self.assertIn('их ревью не было', reason)
-        self.assertIn('Скажи об этом человеку', reason)
-        self.assert_silent(self.fire(stop(session)))
+        self.assertIn('критерии anchor', reason)
+        self.assertNotIn('их ревью не было', self.blocked(self.fire(stop(session))))
 
     def test_a_broken_state_is_made_anew_and_the_review_is_asked(self) -> None:
         session = 's-broken-state'
@@ -1126,7 +1157,7 @@ class EntityTypeTest(unittest.TestCase):
         # Чистый вердикт по всем критериям принимается: тип выбирает критерии, не вердикт.
         self.assertIsNone(self.taken(volume).problem)
         brief = self.brief(volume)
-        for needle in ('Тип записи не известен', 'запись write № 1', 'строки типа от замка',
+        for needle in ('Тип записи не известен', 'запись write № 1', 'строки типа нет',
                        'Определи сам, какие сущности задела'):
             self.assertIn(needle, brief)
 
@@ -1205,7 +1236,7 @@ class EntityTypeTest(unittest.TestCase):
         volume = [self.row(place=['#раздел']), write_record(DECISION_ADD, 'p')]
         brief = self.brief(volume)
         self.assertIn('Тип выбирает только критерии. Это не довод, что запись верна', brief)
-        self.assertIn('записанный блок ты читаешь сам', brief)
+        self.assertIn('Проверяй содержание по свежему чтению записанного блока', brief)
 
 
 class TakenCriteriaTest(unittest.TestCase):
@@ -1683,7 +1714,7 @@ class LostWritesTest(TurnReviewCase):
         self.assert_silent(self.fire(write(session)))
         self.assertEqual(self.volume(session), [])
         reason = self.blocked(self.fire(stop(session)))
-        self.assertIn('строки типа записей от замка', reason)
+        self.assertIn('строки типа записей', reason)
         self.assertIn('записей write в объёме нет', reason)
         self.assertNotEqual(self.last_reason(session), 'записей в Craft не было')
 

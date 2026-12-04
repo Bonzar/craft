@@ -85,6 +85,7 @@ CHECKS = (
     ('first_nudge_at', _is_optional_text, 'строка или null'),
     ('summary', _is_optional_text, 'строка или null'),
     ('summary_shown', lambda value: isinstance(value, bool), 'true или false'),
+    ('settled_fingerprint', _is_optional_text, 'строка или null'),
     ('shown_verdict', _is_optional_text, 'строка или null'),
     (UNKNOWN_FIELD, lambda value: _is_unknown(value), 'объект без известных полей'),
 )
@@ -114,6 +115,7 @@ class ReviewState:
     summary_shown: bool = False
     # Какой вердикт уже показан превью до stop: id объёма и отпечаток записей write.
     shown_verdict: str | None = None
+    settled_fingerprint: str | None = None
     # Поля с диска, которых этот код не знает: пишутся обратно как были.
     unknown: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
 

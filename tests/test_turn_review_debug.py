@@ -173,9 +173,9 @@ class TurnReviewDebugTest(TurnReviewCase):
         self.assertEqual(self.shown(self.fire(message('d-foreign', 'Готово.'))),
                          'Ревью хода идёт, отчёт после него.')
 
-    def test_a_final_message_without_a_summary_is_silent(self) -> None:
+    def test_a_final_message_without_a_verdict_is_hidden(self) -> None:
         self.fire(prompt('d-empty'))
-        self.assert_silent(self.fire(message('d-empty', 'Привет.')))
+        self.assertIn('Ревью хода идёт', self.shown(self.fire(message('d-empty', 'Привет.'))))
 
     def test_a_chunk_that_is_not_final_is_silent_and_keeps_the_summary(self) -> None:
         self.clean_review('d-chunk')
@@ -183,16 +183,14 @@ class TurnReviewDebugTest(TurnReviewCase):
         self.assertFalse(self.state('d-chunk')['summary_shown'])
         self.assertIn('Ревью хода:', self.shown(self.fire(message('d-chunk', 'во.'))))
 
-    def test_a_turn_without_writes_leaves_no_summary(self) -> None:
-        self.fire(prompt('d-nowrite'))
-        self.assert_silent(self.fire(stop('d-nowrite')))
-        self.assert_silent(self.fire(message('d-nowrite', 'Готово.')))
-        self.fire(write('d-nowrite'))
-        # Ход с записью и без вердикта: ответ спрятан, итога под ним нет.
-        self.assertEqual(self.shown(self.fire(message('d-nowrite', 'Записал.'))),
-                         'Ревью хода идёт, отчёт после него.')
-
-
+    def test_a_turn_without_writes_reports_anchor_review(self) -> None:
+        session = 'd-nowrite'
+        self.fire(prompt(session))
+        self.blocked(self.fire(stop(session)))
+        self.write_verdict(session, self.state(session)['volume_id'])
+        self.assert_silent(self.fire(stop(session)))
+        shown = self.shown(self.fire(message(session, 'Готово.')))
+        self.assertIn('Критерии: anchor. Записей write 0', shown)
 
 
 class HiddenAnswerTest(TurnReviewCase):
@@ -242,11 +240,11 @@ class HiddenAnswerTest(TurnReviewCase):
         self.assertEqual(self.displayed(self.fire(message(session, 'Отчёт.'))),
                          'Ревью хода идёт, отчёт после него.')
 
-    def test_a_turn_without_writes_and_a_release_show_the_answer(self) -> None:
+    def test_unreviewed_turn_hides_answer_and_release_shows_it(self) -> None:
         session = 'h-quiet'
         self.start_with_write(session)
         self.fire(prompt(session, 'А что это?'))
-        self.assert_silent(self.fire(message(session, 'Это ревью.')))
+        self.assertIn('Ревью хода идёт', self.displayed(self.fire(message(session, 'Это ревью.'))))
         session = 'h-released'
         self.start_with_write(session)
         self.nudge_three_times(session)
