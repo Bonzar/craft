@@ -1,0 +1,95 @@
+x-postgres-image: &postgres-image postgres@sha256:71280c83ff4f237f613c69f706729310e1ab65f70f6c06824bc53ba6b7480875
+
+services:
+  stage:
+    image: *postgres-image
+    network_mode: none
+    entrypoint: ["/bin/sh", "/stage.sh"]
+    volumes:
+      - type: bind
+        source: ./restore.tar
+        target: /bundle.tar
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./import/stage.sh:/stage.sh:ro
+      - import-stage:/stage
+
+  postgres:
+    image: *postgres-image
+    environment:
+      POSTGRES_USER: coolify
+      POSTGRES_DB: coolify
+      POSTGRES_PASSWORD_FILE: /stage/ready/postgres-password
+    depends_on:
+      stage:
+        condition: service_completed_successfully
+    volumes:
+      - import-stage:/stage:ro
+      - coolify-db:/var/lib/postgresql/data
+    networks: [database]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "coolify", "-d", "coolify"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  restore:
+    image: *postgres-image
+    entrypoint: ["/bin/sh", "/restore.sh"]
+    volumes:
+      - ./import/restore.sh:/restore.sh:ro
+      - import-stage:/stage:ro
+    networks: [database]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  redis:
+    image: redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    entrypoint: ["/bin/sh", "-ec", 'exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$$(cat /stage/ready/redis-password)"']
+    volumes:
+      - import-stage:/stage:ro
+      - coolify-redis:/data
+    networks: [database]
+    depends_on:
+      stage:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$(cat /stage/ready/redis-password)" redis-cli ping | grep -qx PONG']
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  coolify:
+    image: ghcr.io/coollabsio/coolify@sha256:3fa2d560cb41a1761c1dc3ad2ef83f0171993041e3609a9369dda9bc381094f0
+    entrypoint: ["/bin/sh", "/start-coolify.sh"]
+    ports:
+      - "127.0.0.1:${COOLIFY_LOCAL_PORT:-18080}:8080"
+    networks: [front, database]
+    volumes:
+      - ./import/start-coolify.sh:/start-coolify.sh:ro
+      - import-stage:/stage:ro
+      - coolify-storage:/var/www/html/storage/app
+    depends_on:
+      restore:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://127.0.0.1:8080/api/health && curl -fsS -o /dev/null http://127.0.0.1:6001/up"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+
+volumes:
+  import-stage:
+  coolify-db:
+  coolify-redis:
+  coolify-storage:
+
+networks:
+  database:
+    internal: true
+  front:
