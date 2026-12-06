@@ -7,7 +7,9 @@ on:
         default: false
     secrets:
       RELEASE_DOCKER_TEST_SSH_HOST_PIN: {required: false}
+      RELEASE_DIRECT_TEST_SSH_HOST_PIN: {required: false}
       RELEASE_DOCKER_TEST_SSH_KEY: {required: false}
+      RELEASE_DIRECT_TEST_SSH_KEY: {required: false}
       RELEASE_SSH_HOST_PIN: {required: true}
       RELEASE_SSH_KEY: {required: true}
       RELEASE_SIGNING_KEY: {required: true}
