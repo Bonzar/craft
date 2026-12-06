@@ -69,6 +69,20 @@ services:
       broker: {condition: service_healthy}
     ports:
       - "${TEST_BIND_ADDRESS:-127.0.0.1}:${TEST_BIND_PORT:-22222}:22222"
+    healthcheck:
+      test: [CMD, /usr/bin/python3, -c, "import socket; socket.create_connection(('127.0.0.1',22222),1).close()"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+  register:
+    <<: *runtime
+    profiles: [live-test]
+    depends_on:
+      live-receiver: {condition: service_healthy}
+    volumes:
+      - .:/fixture:ro
+      - ${TEST_BOOTSTRAP_BUNDLE:?provide owner-only TEST JSON}:/run/input.json:ro
+    entrypoint: [/usr/bin/python3, -B, /fixture/stage_test.py]
   verify:
     <<: *runtime
     profiles: [synthetic]

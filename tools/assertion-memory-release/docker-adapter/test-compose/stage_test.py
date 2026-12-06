@@ -70,7 +70,11 @@ def prepare(config):
     return app,candidates
 
 
-def stage(app,candidates, request=github):
+def stage(app, candidates, request=github, *, mode="candidate"):
+    if mode not in ("candidate", "register-test-target") or set(candidates) != set(TEST):
+        raise ValueError("unexpected TEST registration mode or scope")
+    active = mode == "register-test-target"
+    prefix = "RELEASE_" if active else "RELEASE_DIRECT_TEST_"
     root=f"/repos/{REPO}"
     grant=request("POST",f"/app/installations/{app['installation_id']}/access_tokens",app_jwt(app),
                   {"repositories":["craft"],"permissions":{"environments":"write"}})
@@ -85,39 +89,42 @@ def stage(app,candidates, request=github):
         for scope,(item,pin,_) in candidates.items():
             env=f"{root}/environments/{scope}"
             public=request("GET",f"{env}/secrets/public-key",token)
-            variables={f"RELEASE_DIRECT_TEST_{label}":item[field]
+            variables={f"{prefix}{label}":item[field]
                        for label,field in (("VM_ID","vm_id"),("SSH_HOST","ssh_host"),("SSH_PORT","ssh_port"))}
-            for name,wanted in variables.items():
-                prior=request("GET",f"{env}/variables/{name}",token,missing=True)
-                if prior is not None and prior.get("value")!=wanted:
-                    raise ValueError(f"{scope}: candidate variable already differs")
             secrets={
-                "RELEASE_DIRECT_TEST_SSH_HOST_PIN":pin,
-                "RELEASE_DIRECT_TEST_SSH_KEY":item["ssh_key"],
+                f"{prefix}SSH_HOST_PIN":pin,
+                f"{prefix}SSH_KEY":item["ssh_key"],
             }
             resolved[env]=(public,variables,secrets)
         for env,(public,variables,secrets) in resolved.items():
-            for name,wanted in variables.items():
-                if request("GET",f"{env}/variables/{name}",token,missing=True) is None:
-                    request("POST",f"{env}/variables",token,{"name":name,"value":wanted})
-                if request("GET",f"{env}/variables/{name}",token).get("value")!=wanted:
-                    raise ValueError("candidate variable read-back mismatch")
-            for name,secret in secrets.items():
-                path=f"{env}/secrets/{name}"
-                if request("GET",path,token,missing=True) is None:
-                    request("PUT",path,token,{"key_id":public["key_id"],
-                                              "encrypted_value":seal(secret.encode(),public["key"])})
-                request("GET",path,token)
-            print(f"{env.rsplit('/',1)[-1]}: candidate variables verified, candidate secret names present",flush=True)
+            for name, secret in secrets.items():
+                path = f"{env}/secrets/{name}"
+                if active or request("GET", path, token, missing=True) is None:
+                    request("PUT", path, token, {"key_id": public["key_id"],
+                                                  "encrypted_value": seal(secret.encode(), public["key"])})
+                request("GET", path, token)
+            for name, wanted in variables.items():
+                path = f"{env}/variables/{name}"
+                prior = request("GET", path, token, missing=True)
+                if prior is None:
+                    request("POST", f"{env}/variables", token, {"name": name, "value": wanted})
+                elif prior.get("value") != wanted:
+                    request("PATCH", path, token, {"name": name, "value": wanted})
+                if request("GET", path, token).get("value") != wanted:
+                    raise ValueError("TEST variable read-back mismatch")
+            print(f"{env.rsplit('/',1)[-1]}: {mode} variables verified, secret names present", flush=True)
     finally:
         request("DELETE","/installation/token",token)
 
 
 if __name__=="__main__":
     try:
-        raw=json.loads(private_file(Path("/run/secrets/test-bootstrap.json")),object_pairs_hook=unique)
+        raw=json.loads(private_file(Path("/run/input.json")),object_pairs_hook=unique)
+        mode = raw.pop("registration_mode", "candidate")
+        raw.pop("receiver_host_key")
+        raw.pop("broker")
         app,candidates=prepare(raw)
-        stage(app,candidates)
+        stage(app,candidates,mode=mode)
     except (KeyError,TypeError,OSError,UnicodeError,ValueError) as error:
         if type(error) is ValueError:
             print(str(error),file=sys.stderr)

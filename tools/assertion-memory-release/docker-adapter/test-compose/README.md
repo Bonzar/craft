@@ -19,27 +19,18 @@ Visual поступают только из штатных релизов.
 
 Закрытый файл принадлежит root, имеет права 0600 и хранится вне checkout:
 
-```json
-{
-  "github_app": {"client_id":"APP_CLIENT_ID","installation_id":"INSTALLATION_ID","private_key_pem":"APP_PEM"},
-  "receiver_host_key":"RECEIVER_OPENSSH_PRIVATE_KEY",
-  "environments":{
-    "configured-release-base-test":{"vm_id":"TEST_VM_ID","ssh_host":"TEST_PUBLIC_IPV4","ssh_port":"22222","ssh_host_pin":"ED25519_PUBLIC_PIN","ssh_key":"BASE_TEST_OPENSSH_PRIVATE_KEY"},
-    "configured-release-visual-test":{"vm_id":"TEST_VM_ID","ssh_host":"TEST_PUBLIC_IPV4","ssh_port":"22222","ssh_host_pin":"ED25519_PUBLIC_PIN","ssh_key":"VISUAL_TEST_OPENSSH_PRIVATE_KEY"}
-  },
-  "broker":{
-    "environment_node_id":"BASE_TEST_ENVIRONMENT_NODE_ID",
-    "visual_signing_public_key":"ssh-ed25519 VISUAL_TEST_SIGNING_PUBLIC_KEY",
-    "public_origin":"https://test.example",
-    "owner_password":"TEST_OWNER_PASSWORD",
-    "visual_read_token":"TEST_VISUAL_READ_TOKEN"
-  }
-}
-```
+Пример всех полей — [test.example.json](test.example.json).
 
-Bootstrap регистрирует только кандидатные `RELEASE_DIRECT_TEST_*` в двух
-TEST Environments. Перед включением рабочего релиза требуется согласованное
-переключение активных TEST-параметров. На старте проверяются соответствие host
+
+По умолчанию `registration_mode: candidate` обновляет только кандидатные
+`RELEASE_DIRECT_TEST_*` в двух TEST Environments. Явный
+`registration_mode: register-test-target` обновляет активные
+`RELEASE_SSH_HOST`, `RELEASE_SSH_PORT`, `RELEASE_VM_ID`,
+`RELEASE_SSH_HOST_PIN` и `RELEASE_SSH_KEY` тех же двух TEST Environments.
+Сервис `register` ждёт локальной готовности broker и SSH.
+GitHub применяет отдельные API-операции, поэтому запускать регистрацию
+активной цели следует вне релизного прогона. Повтор сверяет значения
+переменных и повторно шифрует Secrets, содержимое которых API не возвращает. На старте проверяются соответствие host
 pin ключу приёмника и одинаковый TEST VM ID. Broker хранит nonce ledger и
 раздельное состояние Base/Visual в `/var/lib/craft-docker-release-test`, путь
 можно переопределить отдельным `TEST_STATE_ROOT`.
@@ -90,3 +81,38 @@ Cloud Shell или Tailscale. Адрес берётся из JSON. Минима�
 версия принимает фиксированные ключи из входа, чтобы повторный запуск не
 менял host pin и identities. Перенос авторизации Codex в эту инфраструктурную
 команду не входит.
+
+
+## От чистой ВМ до первого TEST-релиза
+
+1. Подготовьте Linux x86-64, Docker Engine и Compose v2. Настройте DNS для
+   исходящих HTTPS-запросов и, если используется имя приёмника, запись на
+   публичный IPv4. Разрешите исходящие DNS и HTTPS к GitHub API, GitHub OIDC,
+   Docker Hub, Debian и PyPI. Опубликуйте только входящий TCP 22222 к TEST
+   приёмнику. Правило для административного SSH здесь не требуется.
+2. Сделайте доверенный checkout ревизии из принятого PR. По примеру выше
+   подготовьте один внешний JSON под root с правами `0600`. GitHub App
+   должен быть заранее выпущен и установлен на репозиторий. Имена и
+   источники остальных входов приведены в таблице. MCP token создаётся
+   автоматически и сохраняется в состоянии Base.
+3. В каталоге `tools/assertion-memory-release/docker-adapter/test-compose`
+   выполните команду Compose в начале инструкции. При NAT передайте
+   `TEST_BIND_ADDRESS` с IPv4 интерфейса. Проверьте `docker compose --profile
+   live-test ps -a` с тем же файлом: подготовка и регистрация завершились
+   с кодом 0, broker и SSH healthy. Ошибки ищите в `docker compose --profile
+   live-test logs prepare broker live-receiver register`.
+4. После проверки прямого TEST SSH и согласованной регистрации цели
+   используйте штатные GitHub Actions **Base Release** и **Visual Release**
+   с опубликованным тегом соответствующего продукта. Проверяйте точный
+   SHA в квитанции, readiness Base и штатный Visual TEST. Тег и условия
+   существующего релиза определяют, какие stages могут выполняться;
+   для проверки этой установки реальный релиз не запускался.
+5. Для рабочего Visual понадобятся отдельные application-маршруты
+   Sites/Gateway → Visual TEST и Visual → Base browser API с настроенным
+   origin. Этот Compose их не публикует. Если включается модель,
+   отдельно нужны авторизованный Codex, его разрешённый HTTPS-маршрут и
+   связь Base с провайдером. В проверяемом здесь профиле provider=none.
+6. Состояние Base и Visual разделено внутри `TEST_STATE_ROOT`. Новый путь
+   даёт чистую установку. Повторный запуск с тем же путём сохраняет состояние.
+   Данные со старой ВМ не копировались. Инструкция и входы относятся только
+   к TEST; PROD здесь не настраивается.

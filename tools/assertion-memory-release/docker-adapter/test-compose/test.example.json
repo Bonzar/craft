@@ -1,0 +1,16 @@
+{
+  "registration_mode":"candidate",
+  "github_app": {"client_id":"APP_CLIENT_ID","installation_id":"INSTALLATION_ID","private_key_pem":"APP_PEM"},
+  "receiver_host_key":"RECEIVER_OPENSSH_PRIVATE_KEY",
+  "environments":{
+    "configured-release-base-test":{"vm_id":"TEST_VM_ID","ssh_host":"TEST_PUBLIC_IPV4","ssh_port":"22222","ssh_host_pin":"ED25519_PUBLIC_PIN","ssh_key":"BASE_TEST_OPENSSH_PRIVATE_KEY"},
+    "configured-release-visual-test":{"vm_id":"TEST_VM_ID","ssh_host":"TEST_PUBLIC_IPV4","ssh_port":"22222","ssh_host_pin":"ED25519_PUBLIC_PIN","ssh_key":"VISUAL_TEST_OPENSSH_PRIVATE_KEY"}
+  },
+  "broker":{
+    "environment_node_id":"BASE_TEST_ENVIRONMENT_NODE_ID",
+    "visual_signing_public_key":"ssh-ed25519 VISUAL_TEST_SIGNING_PUBLIC_KEY",
+    "public_origin":"https://test.example",
+    "owner_password":"TEST_OWNER_PASSWORD",
+    "visual_read_token":"TEST_VISUAL_READ_TOKEN"
+  }
+}
