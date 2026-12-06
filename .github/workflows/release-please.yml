@@ -2,12 +2,6 @@ name: Release Please
 on:
   push:
     branches: [main]
-    paths:
-      - 'prototypes/assertion_memory/**'
-      - 'tools/assertion-memory-visual/**'
-      - 'tools/assertion-memory-release/oci/**'
-      - '.github/workflows/release-please.yml'
-      - 'release-please-config.json'
   pull_request:
     types: [opened, synchronize, reopened, closed]
     branches: [main]
@@ -23,120 +17,57 @@ on:
         type: boolean
         default: false
         required: true
-      redeploy_tag:
-        description: Re-use the accepted image for a published Base or Visual tag (staged, disabled)
-        type: string
-        required: false
 permissions: {}
-concurrency:
-  group: release-please-main
-  cancel-in-progress: false
-  queue: max
 
 jobs:
-  validate_release_pr:
-    name: Validate generated release PR
+  discover:
     if: >-
-      github.event_name == 'pull_request' && github.event.action != 'closed' &&
       github.repository == 'Bonzar/craft' &&
-      github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.head.repo.full_name == 'Bonzar/craft' &&
-      github.event.pull_request.head.ref == 'release-please--branches--main'
+      (github.event_name != 'workflow_dispatch' || (inputs.propose_release_prs && !inputs.probe_coolify))
     runs-on: ubuntu-latest
-    timeout-minutes: 3
     permissions:
       contents: read
-      pull-requests: read
+    outputs:
+      matrix: ${{ steps.services.outputs.matrix }}
     steps:
-      - name: Verify release metadata against exact GitHub event commits
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+      - id: services
         env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_APP_BOT_ID: ${{ vars.CRAFT_RELEASE_PR_APP_BOT_ID }}
-        run: |
-          python3 - <<'PYCODE'
-          import json
-          import os
-          import re
-          import subprocess
-          from pathlib import Path
+          RELEASE_HEAD: ${{ github.event.pull_request.head.ref }}
+          RELEASE_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          EVENT: ${{ github.event_name }}
+        run: python3 tools/assertion-memory-release/oci/release-service-matrix.py
 
-          def require(condition, reason):
-              if not condition:
-                  raise SystemExit(reason)
-
-          def api(path):
-              return json.loads(subprocess.check_output(
-                  ["gh", "api", f"repos/Bonzar/craft/{path}"], timeout=20
-              ))
-
-          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-          pr = event["pull_request"]
-          bot = os.environ["RELEASE_APP_BOT_ID"]
-          sender = event["sender"]
-          require(re.fullmatch(r"[1-9][0-9]*", bot) and
-                  sender["type"] == "Bot" and str(sender["id"]) == bot and
-                  pr["user"]["type"] == "Bot" and
-                  str(pr["user"]["id"]) in {bot, "41898282"},
-                  "Release proposal actor or author is outside the policy.")
-
-          number = event["number"]
-          require(isinstance(number, int) and number > 0, "Invalid PR number.")
-          base, head = (pr[side]["sha"] for side in ("base", "head"))
-          merge = os.environ["GITHUB_SHA"]
-          require(all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head, merge)),
-                  "Invalid event revision.")
-          require([parent["sha"] for parent in api(f"commits/{merge}")["parents"]] == [base, head],
-                  "The GitHub check revision does not bind the event base and head.")
-
-          def check_current_pr():
-              current = api(f"pulls/{number}")
-              require(current["state"] == "open" and
-                      current["base"]["repo"]["full_name"] == "Bonzar/craft" and
-                      current["head"]["repo"]["full_name"] == "Bonzar/craft" and
-                      current["base"]["ref"] == "main" and
-                      current["head"]["ref"] == "release-please--branches--main" and
-                      current["base"]["sha"] == base and current["head"]["sha"] == head,
-                      "PR identity or revision changed.")
-
-          check_current_pr()
-          comparison = api(f"compare/{base}...{head}")
-          require(comparison["merge_base_commit"]["sha"] == base,
-                  "Refresh the release proposal against current main.")
-          files = {item["filename"]: item["status"] for item in comparison["files"]}
-          manifest = ".release-please-manifest.json"
-          products = ("prototypes/assertion_memory", "tools/assertion-memory-visual")
-          allowed = {f"{product}/CHANGELOG.md" for product in products}
-          require(files.get(manifest) == "modified" and
-                  set(files) <= allowed | {manifest} and
-                  all(status in {"added", "modified"} for status in files.values()),
-                  "Release PR contains changes outside generated metadata.")
-
-          def versions(sha):
-              import base64
-              result = api(f"contents/{manifest}?ref={sha}")
-              return json.loads(base64.b64decode(result["content"]))
-
-          def version(value):
-              require(isinstance(value, str) and re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value),
-                      "Release manifest must contain stable semantic versions.")
-              return tuple(map(int, value.split(".")))
-
-          before, after = versions(base), versions(head)
-          require(set(before) == set(after) == set(products), "Unexpected release manifest components.")
-          changed = {product for product in products if version(after[product]) > version(before[product])}
-          require(changed and all(version(after[p]) >= version(before[p]) for p in products) and
-                  set(files) == {manifest} | {f"{product}/CHANGELOG.md" for product in changed},
-                  "Manifest changes and changelogs must match increasing product versions.")
-          check_current_pr()
-          print(f"Verified metadata for PR #{number}, base {base}, head {head}.")
-          PYCODE
+  service:
+    needs: discover
+    if: needs.discover.outputs.matrix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    permissions:
+      actions: read
+      contents: write
+      issues: write
+      pull-requests: write
+      packages: write
+      attestations: write
+      id-token: write
+    uses: ./.github/workflows/release-craft-service.yml
+    with:
+      product: ${{ matrix.service.product }}
+      component: ${{ matrix.service.component }}
+      source_path: ${{ matrix.service.path }}
 
   probe_coolify:
     if: >-
       github.repository == 'Bonzar/craft' &&
       github.ref == 'refs/heads/main' &&
       github.ref_protected &&
-      inputs.probe_coolify && !inputs.propose_release_prs && !inputs.redeploy_tag
+      inputs.probe_coolify && !inputs.propose_release_prs
     runs-on: ubuntu-latest
     environment: configured-release-visual-test
     permissions: {}
@@ -174,481 +105,3 @@ jobs:
           jq -e --arg uuid "$SERVICE_UUID" 'type == "object" and .uuid == $uuid and
             (.status | type == "string" and length > 0)' "$dir/body" >/dev/null
           echo "Synthetic TEST Service GET verified over HTTPS/mTLS; no release or deploy."
-
-  propose_release_pr:
-    if: >-
-      github.repository == 'Bonzar/craft' &&
-      github.ref == 'refs/heads/main' &&
-      github.ref_protected &&
-      !inputs.redeploy_tag && !inputs.probe_coolify &&
-      ((github.event_name == 'workflow_dispatch' && inputs.propose_release_prs) ||
-       (github.event_name == 'push' &&
-        github.event.before != '22c021570904b20148dc974f29a0b63ee6104dec' &&
-        github.event.before != '752569b5015abb503ebae65be8fce1330fb12740'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: configured-release-pr-proposal
-    permissions: {}
-    steps:
-      - name: Mint a repository-scoped token for proposing release PRs
-        id: proposal-token
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
-        with:
-          app-id: '6088266'
-          private-key: ${{ secrets.CRAFT_RELEASE_PR_APP }}
-          owner: Bonzar
-          repositories: craft
-          permission-contents: write
-          permission-pull-requests: write
-          permission-issues: write
-      - name: Propose Base and Visual release PRs
-        id: release
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
-        with:
-          token: ${{ steps.proposal-token.outputs.token }}
-          target-branch: main
-          config-file: release-please-config.json
-          manifest-file: .release-please-manifest.json
-          skip-github-release: true
-          skip-github-pull-request: false
-
-  propose:
-    if: >-
-      github.repository == 'Bonzar/craft' &&
-      github.ref == 'refs/heads/main' &&
-      github.ref_protected &&
-      !inputs.redeploy_tag && !inputs.probe_coolify &&
-      ((github.event_name == 'pull_request' &&
-        github.event.pull_request.merged &&
-        github.event.pull_request.head.repo.full_name == 'Bonzar/craft' &&
-        github.event.pull_request.head.ref == 'release-please--branches--main' &&
-        github.sha == github.event.pull_request.merge_commit_sha &&
-        contains(github.event.pull_request.labels.*.name, 'autorelease: pending')) ||
-       (github.event_name == 'push' &&
-        github.event.before == '752569b5015abb503ebae65be8fce1330fb12740'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      base_release_created: ${{ steps.release.outputs['prototypes/assertion_memory--release_created'] || steps.resume.outputs.base_release_created }}
-      base_tag: ${{ steps.release.outputs['prototypes/assertion_memory--tag_name'] || steps.resume.outputs.base_tag }}
-      base_sha: ${{ steps.release.outputs['prototypes/assertion_memory--sha'] || steps.resume.outputs.base_sha }}
-      base_draft_id: ${{ steps.release.outputs['prototypes/assertion_memory--id'] || steps.resume.outputs.base_draft_id }}
-      base_draft: ${{ steps.release.outputs['prototypes/assertion_memory--draft'] || steps.resume.outputs.base_draft }}
-      visual_release_created: ${{ steps.release.outputs['tools/assertion-memory-visual--release_created'] || steps.resume.outputs.visual_release_created }}
-      visual_tag: ${{ steps.release.outputs['tools/assertion-memory-visual--tag_name'] || steps.resume.outputs.visual_tag }}
-      visual_sha: ${{ steps.release.outputs['tools/assertion-memory-visual--sha'] || steps.resume.outputs.visual_sha }}
-      visual_draft_id: ${{ steps.release.outputs['tools/assertion-memory-visual--id'] || steps.resume.outputs.visual_draft_id }}
-      visual_draft: ${{ steps.release.outputs['tools/assertion-memory-visual--draft'] || steps.resume.outputs.visual_draft }}
-    permissions:
-      actions: read
-      contents: write
-      issues: write
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        if: github.event_name == 'push'
-        with:
-          persist-credentials: false
-      - name: Resume the two verified unpublished drafts
-        id: resume
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: 6c5ec13193b4f9c0c514e359c7ff18268af42899
-        run: |
-          gh api repos/Bonzar/craft/pulls/526 | jq -e --arg sha "$SOURCE_SHA" '
-            .merged == true and .merge_commit_sha == $sha and
-            .base.repo.full_name == "Bonzar/craft" and .base.ref == "main" and
-            .head.repo.full_name == "Bonzar/craft" and
-            .head.ref == "release-please--branches--main" and
-            .head.sha == "db9aa403976f844a60a08ddbc4755ca7f8ca4225" and
-            any(.labels[]; .name == "autorelease: tagged")
-          ' >/dev/null
-          gh api repos/Bonzar/craft/actions/runs/47691551018 --jq '
-            .conclusion == "success" and .head_sha == "db9aa403976f844a60a08ddbc4755ca7f8ca4225"
-          ' | grep -qx true
-          for spec in base:471473455:assertion-memory-v9.1.32 visual:471473459:assertion-memory-visual-v7.0.4; do
-            IFS=: read -r product id tag <<< "$spec"
-            PRODUCT="$product" DRAFT_RELEASE_ID="$id" RELEASE_TAG="$tag" \
-              bash tools/assertion-memory-release/oci/require-draft.sh >/dev/null
-            printf '%s_release_created=true\n%s_draft=true\n%s_tag=%s\n%s_sha=%s\n%s_draft_id=%s\n' \
-              "$product" "$product" "$product" "$tag" "$product" "$SOURCE_SHA" "$product" "$id" >> "$GITHUB_OUTPUT"
-          done
-      - name: Create draft releases from the accepted proposal
-        if: github.event_name == 'pull_request'
-        id: release
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
-        with:
-          token: ${{ github.token }}
-          target-branch: main
-          config-file: release-please-config.json
-          manifest-file: .release-please-manifest.json
-          skip-github-release: false
-          skip-github-pull-request: true
-
-  # Draft outputs from Release Please are the only entry to OCI publication.
-
-  prepare_base:
-    needs: propose
-    if: ${{ needs.propose.outputs.base_release_created == 'true' && needs.propose.outputs.base_draft == 'true' }}
-    permissions:
-      contents: write
-      packages: write
-      attestations: write
-      id-token: write
-    uses: ./.github/workflows/prepare-craft-release-image.yml
-    with:
-      product: base
-      release_tag: ${{ needs.propose.outputs.base_tag }}
-      source_sha: ${{ needs.propose.outputs.base_sha }}
-      draft_release_id: ${{ needs.propose.outputs.base_draft_id }}
-
-  prepare_visual:
-    needs: propose
-    if: ${{ needs.propose.outputs.visual_release_created == 'true' && needs.propose.outputs.visual_draft == 'true' }}
-    permissions:
-      contents: write
-      packages: write
-      attestations: write
-      id-token: write
-    uses: ./.github/workflows/prepare-craft-release-image.yml
-    with:
-      product: visual
-      release_tag: ${{ needs.propose.outputs.visual_tag }}
-      source_sha: ${{ needs.propose.outputs.visual_sha }}
-      draft_release_id: ${{ needs.propose.outputs.visual_draft_id }}
-
-  # Staging only. A trusted Docker-side observer is required before writes.
-  # Current cold-start candidate only accepts when both prepared outputs exist.
-  test_stack:
-    needs: [propose, prepare_base, prepare_visual]
-    if: ${{ false && needs.prepare_base.result == 'success' && needs.prepare_visual.result == 'success' }}
-    runs-on: ubuntu-latest
-    environment: TEST
-    concurrency:
-      group: coolify-test-${{ vars.COOLIFY_TEST_SERVICE_UUID }}
-      cancel-in-progress: false
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      packages: read
-      attestations: read
-    outputs:
-      base_observed_digest: ${{ steps.deploy.outputs.base_observed_digest }}
-      visual_observed_digest: ${{ steps.deploy.outputs.visual_observed_digest }}
-      observation_id: ${{ steps.deploy.outputs.observation_id }}
-    steps:
-      - name: Validate, request and independently observe one TEST deployment
-        id: deploy
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_IMAGE: ${{ needs.prepare_base.outputs.image }}
-          VISUAL_IMAGE: ${{ needs.prepare_visual.outputs.image }}
-          BASE_SHA: ${{ needs.propose.outputs.base_sha }}
-          VISUAL_SHA: ${{ needs.propose.outputs.visual_sha }}
-          SIGNER_SHA: 63806d99cb294a5c03b1c0bc8c5beb9da8036967
-          API_ORIGIN: ${{ vars.COOLIFY_TEST_ORIGIN }}
-          OBSERVER_ORIGIN: ${{ vars.COOLIFY_TEST_OBSERVER_ORIGIN }}
-          SERVICE_UUID: ${{ vars.COOLIFY_TEST_SERVICE_UUID }}
-          BASE_ENV_UUID: ${{ vars.COOLIFY_TEST_BASE_ENV_UUID }}
-          VISUAL_ENV_UUID: ${{ vars.COOLIFY_TEST_VISUAL_ENV_UUID }}
-          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TEST_TOKEN }}
-          MTLS_CERT: ${{ secrets.COOLIFY_TEST_CLIENT_CERT }}
-          MTLS_KEY: ${{ secrets.COOLIFY_TEST_CLIENT_KEY }}
-        run: |
-          set -euo pipefail
-          for origin in "$API_ORIGIN" "$OBSERVER_ORIGIN"; do
-            [[ "$origin" =~ ^https://[a-zA-Z0-9.-]+$ ]] || { echo "Private TEST endpoints not configured" >&2; exit 1; }
-          done
-          for uuid in "$SERVICE_UUID" "$BASE_ENV_UUID" "$VISUAL_ENV_UUID"; do
-            [[ "$uuid" =~ ^[a-z0-9]{20,32}$ ]]
-          done
-          [[ "$BASE_ENV_UUID" != "$VISUAL_ENV_UUID" ]]
-          [[ "$BASE_IMAGE" =~ ^ghcr\.io/bonzar/assertion-memory@sha256:[a-f0-9]{64}$ ]]
-          [[ "$VISUAL_IMAGE" =~ ^ghcr\.io/bonzar/assertion-memory-visual@sha256:[a-f0-9]{64}$ ]]
-          [[ "$BASE_SHA" =~ ^[a-f0-9]{40}$ && "$VISUAL_SHA" =~ ^[a-f0-9]{40}$ ]]
-          [[ -n "$COOLIFY_TOKEN" && -n "$MTLS_CERT" && -n "$MTLS_KEY" ]]
-          [[ "$COOLIFY_TOKEN" =~ ^[a-zA-Z0-9_.\|-]+$ ]]
-          gh_version="$(gh version | awk 'NR == 1 {print $3}')"
-          [[ "$gh_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          printf '2.102.0\n%s\n' "$gh_version" | sort -VC
-          umask 077
-          dir="$(mktemp -d "$RUNNER_TEMP/craft-test.XXXXXXXX")"
-          trap 'rm -rf -- "$dir"' EXIT
-          printf '%s\n' "$MTLS_CERT" > "$dir/cert.pem"
-          printf '%s\n' "$MTLS_KEY" > "$dir/key.pem"
-          printf 'Authorization: Bearer %s\n' "$COOLIFY_TOKEN" > "$dir/api-header"
-          unset COOLIFY_TOKEN MTLS_CERT MTLS_KEY
-          export DOCKER_CONFIG="$dir/docker"
-          mkdir "$DOCKER_CONFIG"
-          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          attest() {
-            gh attestation verify "oci://$1" --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow Bonzar/craft/.github/workflows/prepare-craft-release-image.yml \
-              --signer-digest "$SIGNER_SHA" --source-ref refs/heads/main \
-              --source-digest "$2" --deny-self-hosted-runners
-          }
-          attest "$BASE_IMAGE" "$BASE_SHA"
-          attest "$VISUAL_IMAGE" "$VISUAL_SHA"
-          https() {
-            curl --disable --proto '=https' --tlsv1.2 --silent --show-error --fail \
-              --connect-timeout 5 --max-time 10 --cert "$dir/cert.pem" --key "$dir/key.pem" "$@"
-          }
-          observe() {
-            # Proposed private observer contract; do not send the Coolify bearer here.
-            https --get "$OBSERVER_ORIGIN/v1/craft-test/observe" \
-              --data-urlencode "service_uuid=$SERVICE_UUID" --data-urlencode "challenge=$challenge"
-          }
-          api() { https --header @"$dir/api-header" "$@"; }
-          endpoint="$API_ORIGIN/api/v1/services/$SERVICE_UUID"
-          challenge="$(openssl rand -hex 24)"
-          initial="$(observe)"
-          jq -e --arg uuid "$SERVICE_UUID" --arg challenge "$challenge" '
-            .service_uuid == $uuid and .challenge == $challenge and
-            .capabilities.control_env_readback == true and .capabilities.docker_observation == true and
-            (.generation|type == "string" and length > 0)
-          ' <<< "$initial" >/dev/null
-          previous="$(jq -er .generation <<< "$initial")"
-          status="$(api "$endpoint" | jq -er --arg uuid "$SERVICE_UUID" 'select(.uuid == $uuid) | .status')"
-          case "$status" in
-            exited|stopped|exited:*|stopped:*) operation=start ;;
-            running|running:*) operation='restart?latest=true' ;;
-            *) echo "Refusing to alter a TEST service in an unknown state" >&2; exit 1 ;;
-          esac
-          set_image() {
-            api --request PATCH --header 'Content-Type: application/json' \
-              --data "$(jq -nc --arg key "$2" --arg value "$3" '{key:$key,value:$value}')" \
-              "$endpoint/envs/$1" >/dev/null
-          }
-          set_image "$BASE_ENV_UUID" BASE_IMAGE "$BASE_IMAGE"
-          set_image "$VISUAL_ENV_UUID" VISUAL_IMAGE "$VISUAL_IMAGE"
-          jq -e --arg uuid "$SERVICE_UUID" --arg challenge "$challenge" --arg base "$BASE_IMAGE" --arg visual "$VISUAL_IMAGE" '
-            .service_uuid == $uuid and .challenge == $challenge and
-            .configured.base == $base and .configured.visual == $visual
-          ' <<< "$(observe)" >/dev/null
-          # Request once: an unknown result is not grounds to issue another start.
-          api --request POST "$endpoint/$operation" >/dev/null
-          deadline=$((SECONDS + 240))
-          while (( SECONDS < deadline )); do
-            status="$(api "$endpoint" | jq -er --arg uuid "$SERVICE_UUID" 'select(.uuid == $uuid) | .status')" || status=
-            result="$(observe)" || result=
-            if [[ "$status" == running || "$status" == running:* ]] && jq -e \
-              --arg uuid "$SERVICE_UUID" --arg challenge "$challenge" --arg previous "$previous" \
-              --arg base "$BASE_IMAGE" --arg visual "$VISUAL_IMAGE" '
-                .service_uuid == $uuid and .challenge == $challenge and
-                (.generation|type == "string" and test("^[a-zA-Z0-9_-]{1,128}$")) and
-                .generation != $previous and .runtime.base.image == $base and .runtime.visual.image == $visual and
-                .checks.base_health == 200 and .checks.base_unauthenticated == 401 and
-                .checks.visual_unauthenticated == 401 and .checks.visual_authenticated == 200 and
-                .checks.mcp_publication == false
-              ' <<< "$result" >/dev/null; then
-              printf 'base_observed_digest=%s\nvisual_observed_digest=%s\nobservation_id=%s\n' \
-                "${BASE_IMAGE##*@}" "${VISUAL_IMAGE##*@}" "$(jq -er .generation <<< "$result")" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "No independent proof of the requested TEST runtime; no receipt or publication" >&2
-          exit 1
-
-  resolve_accepted_image:
-    # Separate read-only mode; never calls either prepare job.
-    if: ${{ false && github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' && github.ref_protected && !inputs.propose_release_prs && !inputs.probe_coolify && inputs.redeploy_tag != '' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      packages: read
-      attestations: read
-    outputs:
-      product: ${{ steps.resolve.outputs.product }}
-      image: ${{ steps.resolve.outputs.image }}
-      image_digest: ${{ steps.resolve.outputs.image_digest }}
-      release_tag: ${{ steps.resolve.outputs.release_tag }}
-      source_sha: ${{ steps.resolve.outputs.source_sha }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: resolve
-        name: Resolve the immutable release receipt to its exact attested digest
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.redeploy_tag }}
-          SIGNER_SHA: 63806d99cb294a5c03b1c0bc8c5beb9da8036967
-        run: |
-          set -euo pipefail
-
-          if [[ "$RELEASE_TAG" =~ ^assertion-memory-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            product=base
-            repo=ghcr.io/bonzar/assertion-memory
-          elif [[ "$RELEASE_TAG" =~ ^assertion-memory-visual-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            product=visual
-            repo=ghcr.io/bonzar/assertion-memory-visual
-          else
-            echo "Unrecognized published version tag" >&2
-            exit 1
-          fi
-
-          sha="$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")"
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          git merge-base --is-ancestor "$sha" "$GITHUB_SHA"
-          gh_version="$(gh version | awk 'NR == 1 {print $3}')"
-          [[ "$gh_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          printf '2.102.0\n%s\n' "$gh_version" | sort -VC
-          export DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/craft-redeploy.XXXXXXXX")"
-          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
-
-          receipt="$RUNNER_TEMP/craft-accepted-${product}.json"
-          release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")"
-          asset_id="$(jq -er --arg tag "$RELEASE_TAG" --arg name "${receipt##*/}" '
-            select(.tag_name == $tag and .draft == false and
-                   .prerelease == false and .published_at != null)
-            | [.assets[] | select(.name == $name)]
-            | select(length == 1) | .[0] | select(.state == "uploaded")
-            | .id | select(type == "number" and . > 0)
-          ' <<< "$release")" || { echo "No unique immutable TEST receipt for this release" >&2; exit 1; }
-          gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" \
-            -H 'Accept: application/octet-stream' > "$receipt"
-          gh release verify-asset "$RELEASE_TAG" "$receipt" --repo "$GITHUB_REPOSITORY"
-
-          # The signed release asset, not a mutable GHCR tag, is the acceptance authority.
-          digest="$(jq -er --arg product "$product" --arg tag "$RELEASE_TAG" --arg sha "$sha" \
-            --arg repo "$repo" --arg release_id "$(jq -er .id <<< "$release")" '
-            select(.schema_version == 1 and .product == $product and .release_tag == $tag and
-              .source_sha == $sha and .release_id == ($release_id|tonumber) and
-              (.image_digest|test("^sha256:[0-9a-f]{64}$")) and
-              .image == ($repo + "@" + .image_digest) and
-              .test.environment == "TEST" and .test.result == "PASS" and
-              .test.observed_image_digest == .image_digest and
-              (.test.workflow_run_id|type == "number" and . > 0) and
-              (.test.deployment_id|type == "string" and length > 0))
-             | .image_digest
-          ' "$receipt")"
-          image="$repo@$digest"
-          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          gh attestation verify "oci://$image" --repo "$GITHUB_REPOSITORY" \
-            --signer-workflow Bonzar/craft/.github/workflows/prepare-craft-release-image.yml \
-            --signer-digest "$SIGNER_SHA" --source-ref refs/heads/main --deny-self-hosted-runners
-          docker buildx imagetools inspect "$image" --format '{{json .Image}}' | \
-            jq -e --arg revision "$sha" --arg version "$RELEASE_TAG" \
-              '.config.Labels["org.opencontainers.image.revision"] == $revision and
-               .config.Labels["org.opencontainers.image.version"] == $version' > /dev/null
-          printf 'product=%s\nimage=%s\nimage_digest=%s\nrelease_tag=%s\nsource_sha=%s\n' \
-            "$product" "$image" "$digest" "$RELEASE_TAG" "$sha" >> "$GITHUB_OUTPUT"
-
-  verify_public_pair:
-    needs: [propose, prepare_base, prepare_visual]
-    if: needs.propose.result == 'success' && needs.prepare_base.result == 'success' && needs.prepare_visual.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      attestations: read
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - name: Verify independent anonymous pulls and provenance for both products
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_TAG: ${{ needs.propose.outputs.base_tag }}
-          VISUAL_TAG: ${{ needs.propose.outputs.visual_tag }}
-          BASE_SHA: ${{ needs.propose.outputs.base_sha }}
-          VISUAL_SHA: ${{ needs.propose.outputs.visual_sha }}
-          BASE_IMAGE: ${{ needs.prepare_base.outputs.image }}
-          VISUAL_IMAGE: ${{ needs.prepare_visual.outputs.image }}
-        run: |
-          set -euo pipefail
-          for image in "$BASE_IMAGE" "$VISUAL_IMAGE"; do
-            gh attestation verify "oci://$image" --repo Bonzar/craft \
-              --signer-workflow Bonzar/craft/.github/workflows/prepare-craft-release-image.yml \
-              --signer-digest "$GITHUB_SHA" --source-ref refs/heads/main --deny-self-hosted-runners
-          done
-          p=tools/assertion-memory-release/oci/verify-public-release-image.sh
-          bash "$p" base "$BASE_IMAGE" "$BASE_SHA" "$BASE_TAG"
-          bash "$p" visual "$VISUAL_IMAGE" "$VISUAL_SHA" "$VISUAL_TAG"
-
-  finalize_public_oci:
-    needs: [propose, prepare_base, prepare_visual, verify_public_pair]
-    if: needs.verify_public_pair.result == 'success'
-    strategy:
-      fail-fast: false
-      matrix:
-        product: [base, visual]
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
-    permissions:
-      contents: write
-      attestations: write
-      id-token: write
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Independently pull anonymously and prepare the release receipt
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PRODUCT: ${{ matrix.product }}
-          SOURCE_SHA: ${{ needs.propose.outputs[format('{0}_sha', matrix.product)] }}
-          RELEASE_TAG: ${{ needs.propose.outputs[format('{0}_tag', matrix.product)] }}
-          DRAFT_RELEASE_ID: ${{ needs.propose.outputs[format('{0}_draft_id', matrix.product)] }}
-          IMAGE: ${{ (matrix.product == 'base' && needs.prepare_base.outputs.image || needs.prepare_visual.outputs.image) }}
-          IMAGE_DIGEST: ${{ (matrix.product == 'base' && needs.prepare_base.outputs.image_digest || needs.prepare_visual.outputs.image_digest) }}
-          ATTESTATION_URL: ${{ (matrix.product == 'base' && needs.prepare_base.outputs.attestation_url || needs.prepare_visual.outputs.attestation_url) }}
-          PAYLOAD_SHA256: ${{ (matrix.product == 'base' && needs.prepare_base.outputs.payload_sha256 || needs.prepare_visual.outputs.payload_sha256) }}
-          TRANSFER_SHA256: ${{ (matrix.product == 'base' && needs.prepare_base.outputs.transfer_sha256 || needs.prepare_visual.outputs.transfer_sha256) }}
-        run: |
-          set -euo pipefail
-          bash tools/assertion-memory-release/oci/require-draft.sh >/dev/null
-          bash tools/assertion-memory-release/oci/verify-public-release-image.sh "$PRODUCT" "$IMAGE" "$SOURCE_SHA" "$RELEASE_TAG"
-          [[ "$IMAGE" == *"@$IMAGE_DIGEST" && "$ATTESTATION_URL" == https://github.com/Bonzar/craft/attestations/* ]]
-          jq -n --arg repo "$GITHUB_REPOSITORY" --arg tag "$RELEASE_TAG" --arg prod "$PRODUCT" \
-            --arg id "$DRAFT_RELEASE_ID" --arg sha "$SOURCE_SHA" --arg image "$IMAGE" --arg digest "$IMAGE_DIGEST" \
-            --arg provenance "$ATTESTATION_URL" --arg payload "$PAYLOAD_SHA256" --arg transfer "$TRANSFER_SHA256" \
-            '{schema_version:1,repo:$repo,product:$prod,draft_release_id:($id|tonumber),release_tag:$tag,
-              source_sha:$sha,image:$image,image_digest:$digest,provenance:$provenance,
-              payload_sha256:$payload,transfer_sha256:$transfer,anonymous_pull:"PASS"}' > "$RUNNER_TEMP/craft-oci-receipt.json"
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
-        with:
-          subject-path: ${{ runner.temp }}/craft-oci-receipt.json
-      - name: Attach and verify the receipt before sealing the draft
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PRODUCT: ${{ matrix.product }}
-          SOURCE_SHA: ${{ needs.propose.outputs[format('{0}_sha', matrix.product)] }}
-          RELEASE_TAG: ${{ needs.propose.outputs[format('{0}_tag', matrix.product)] }}
-          DRAFT_RELEASE_ID: ${{ needs.propose.outputs[format('{0}_draft_id', matrix.product)] }}
-        run: |
-          bash tools/assertion-memory-release/oci/seal-draft.sh "$RUNNER_TEMP/craft-oci-receipt.json"
-
-
-  promote_public_latest:
-    needs: [propose, prepare_base, prepare_visual, finalize_public_oci]
-    if: needs.finalize_public_oci.result == 'success'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - name: Promote the two finalized public digests without rebuilding
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_TAG: ${{ needs.propose.outputs.base_tag }}
-          VISUAL_TAG: ${{ needs.propose.outputs.visual_tag }}
-          BASE_SHA: ${{ needs.propose.outputs.base_sha }}
-          VISUAL_SHA: ${{ needs.propose.outputs.visual_sha }}
-          BASE_IMAGE: ${{ needs.prepare_base.outputs.image }}
-          VISUAL_IMAGE: ${{ needs.prepare_visual.outputs.image }}
-        run: bash tools/assertion-memory-release/oci/promote-public-latest.sh

@@ -1,0 +1,26 @@
+[
+  {
+    "product": "base",
+    "path": "prototypes/assertion_memory",
+    "component": "assertion-memory",
+    "dockerfile": "tools/assertion-memory-release/oci/Base.Dockerfile",
+    "image": "ghcr.io/bonzar/assertion-memory",
+    "health": "base-browser",
+    "rollout": [
+      "test",
+      "prod"
+    ]
+  },
+  {
+    "product": "visual",
+    "path": "tools/assertion-memory-visual",
+    "component": "assertion-memory-visual",
+    "dockerfile": "tools/assertion-memory-release/oci/Visual.Dockerfile",
+    "image": "ghcr.io/bonzar/assertion-memory-visual",
+    "health": "visual-assets",
+    "rollout": [
+      "test",
+      "prod"
+    ]
+  }
+]

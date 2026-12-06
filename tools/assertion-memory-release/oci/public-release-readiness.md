@@ -36,10 +36,12 @@ digest and verifies the digest, linux/amd64 platform, revision and version
 labels. Separately verify the pinned publisher's provenance. These are
 independent checks from deployment to any environment.
 
-## Automatic paired publication candidate
+## Independent product publication
 
-On a protected main push with product changes, Release Please proposes a
-combined PR. Its same-repo merge is the only new publication trigger.
+On protected main, each service proposes its own component PR using
+its own Release Please config and version manifest. A verified same-repo
+merge starts only that component's publication. The old combined PR
+branch is excluded from release routing.
 Release Please creates drafts with no remote tag. The reusable builder
 admits only a fresh draft with an exact tag, numeric release ID and source
 commit on protected main. A tag existing remotely, a completed release or
@@ -57,18 +59,21 @@ The producer does not query or modify that setting. It verifies the published
 tag and source SHA and downloads the attached receipt to compare exact bytes.
 It does not require an Administration token or a separate OCI Environment.
 
-Both image attestations and anonymous exact-digest pulls must pass before
-either draft is finalized. If GHCR creates a private package, anonymous
-pull fails and neither draft is finalized nor latest updated. There is no
-documented automatic visibility change used by this workflow. Each verified
-receipt is attested, attached, and digest-checked before GitHub seals its
-release. After both seals succeed, a fresh runner verifies again that the
-receipts and images match and that both versions remain the newest stable
-releases. Only then does it copy each exact registry digest to latest,
-without rebuilding. A stale or partially published pair cannot move either
-alias. The registry has no atomic two-package alias update: a network failure
-between two alias writes can leave a partially updated alias pair. Coolify
-and any redeploy consume immutable digest references and bypass this job.
+Each product must pass its own provenance verification and anonymous
+exact-digest pull before its draft is finalized. GHCR visibility or build
+failures hold only that product. The workflow has no automatic visibility
+change. A fresh runner verifies the released receipt and source tag, checks
+that the product version is still the newest stable release for that
+package, and promotes its public version and latest aliases without
+rebuilding. A conflicting version alias or replay stops before that
+product's alias updates.
+
+The service catalog gives its source path, package name, Dockerfile,
+health contract and TEST/PROD roles. Each service also owns the Release
+Please config and mutable version manifest under its own directory. A
+third catalog entry is covered by the routing test. A real new product
+still needs its payload packager and smoke checks; the catalog validation
+does not implement those product-specific adapters.
 
 Ordinary fork jobs, draft references, branch-only builds and repeated
 finished tags cannot publish. This candidate does not activate TEST,
@@ -125,6 +130,6 @@ and retains its original author. The read-only check runs on matching
 opened, synchronize, and reopened events when the trusted App is the
 sender. It requires the event's GitHub test merge to bind the exact base
 and head and verifies that the PR still points to both revisions. It
-reads repository metadata via the API without checking out the PR. A
-stale base requires a refreshed proposal. The protected merge continues
+reads repository metadata via the API without checking out the PR. An unrelated main update can coexist with the proposal. A change to
+that product's own manifest requires a refreshed proposal. The protected merge continues
 to trigger publication on the existing closed event.

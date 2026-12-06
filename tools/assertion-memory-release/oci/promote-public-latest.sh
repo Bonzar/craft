@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "$GITHUB_REPOSITORY" == Bonzar/craft && "$GITHUB_REF" == refs/heads/main ]]
-case "$GITHUB_EVENT_NAME" in
-  pull_request) ;;
-  push)
-    jq -e '.before == "752569b5015abb503ebae65be8fce1330fb12740"' "$GITHUB_EVENT_PATH" >/dev/null
-    [[ "$BASE_TAG" == assertion-memory-v9.1.32 && "$VISUAL_TAG" == assertion-memory-visual-v7.0.4 &&
-       "$BASE_SHA" == 6c5ec13193b4f9c0c514e359c7ff18268af42899 && "$VISUAL_SHA" == "$BASE_SHA" ]]
-    ;;
+[[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+case "$PRODUCT" in
+  base) package=assertion-memory ;;
+  visual) package=assertion-memory-visual ;;
   *) exit 1 ;;
 esac
-[[ -n "$BASE_IMAGE" && -n "$VISUAL_IMAGE" ]]
+[[ "$RELEASE_TAG" =~ ^$package-v[0-9]+\.[0-9]+\.[0-9]+$ &&
+   "$IMAGE" =~ ^ghcr[.]io/bonzar/$package@sha256:[a-f0-9]{64}$ &&
+   "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 umask 077
 temp=$(mktemp -d)
@@ -35,46 +34,25 @@ validate_release() {
     .repo == "Bonzar/craft" and .anonymous_pull == "PASS"' "$receipt" >/dev/null
   bash "$here/verify-final-release.sh" "$tag" "$sha" "$receipt"
   bash "$here/verify-public-release-image.sh" "$product" "$ref" "$sha" "$tag"
-  # Both product versions must still be the newest stable released versions.
+  # The product version must still be the newest stable release for this package.
   latest=$(gh api --paginate 'repos/Bonzar/craft/releases?per_page=100' --jq     '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
     awk -v prefix="${tag%-v*}-v" 'index($0,prefix)==1 && substr($0,length(prefix)+1) ~ /^[0-9]+\.[0-9]+\.[0-9]+$/' | sort -V | tail -1)
   [[ "$latest" == "$tag" ]]
 }
-validate_release base "$BASE_TAG" "$BASE_SHA" "$BASE_IMAGE"
-validate_release visual "$VISUAL_TAG" "$VISUAL_SHA" "$VISUAL_IMAGE"
+validate_release "$PRODUCT" "$RELEASE_TAG" "$SOURCE_SHA" "$IMAGE"
 printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-# Preflight both version names before making any registry change.
-images=("$BASE_IMAGE" "$VISUAL_IMAGE")
-versions=("${BASE_TAG##*-v}" "${VISUAL_TAG##*-v}")
-version_exists=()
-for i in 0 1; do
-  image=${images[i]}
-  version=${versions[i]}
-  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-  target="${image%@*}:$version"
-  if observed=$(docker buildx imagetools inspect "$target" --format '{{json .Manifest}}' 2>"$temp/inspect-error"); then
-    [[ "$(jq -er .digest <<< "$observed")" == "${image##*@}" ]]
-    version_exists+=(true)
-  else
-    grep -Eq '(: not found|manifest unknown)$' "$temp/inspect-error"
-    version_exists+=(false)
-  fi
-done
-
-for i in 0 1; do
-  image=${images[i]}
-  target="${image%@*}:${versions[i]}"
-  if [[ "${version_exists[i]}" == false ]]; then
-    docker buildx imagetools create --prefer-index=false --tag "$target" "$image"
-  fi
-  observed=$(docker buildx imagetools inspect "$target" --format '{{json .Manifest}}' | jq -er .digest)
-  [[ "$observed" == "${image##*@}" ]]
-done
-
-for image in "$BASE_IMAGE" "$VISUAL_IMAGE"; do
-  # A single exact sha256 source is copied as a registry alias, without a rebuild.
-  name=${image%@*}
-  docker buildx imagetools create --prefer-index=false --tag "$name:latest" "$image"
-  observed=$(docker buildx imagetools inspect "$name:latest" --format '{{json .Manifest}}' | jq -er .digest)
-  [[ "$image" == *"@$observed" ]]
-done
+name=${IMAGE%@*}
+digest=${IMAGE##*@}
+version=${RELEASE_TAG##*-v}
+target="$name:$version"
+if observed=$(docker buildx imagetools inspect "$target" --format '{{json .Manifest}}' 2>"$temp/inspect-error"); then
+  [[ "$(jq -er .digest <<< "$observed")" == "$digest" ]]
+else
+  grep -Eq '(: not found|manifest unknown)$' "$temp/inspect-error"
+  docker buildx imagetools create --prefer-index=false --tag "$target" "$IMAGE"
+fi
+observed=$(docker buildx imagetools inspect "$target" --format '{{json .Manifest}}' | jq -er .digest)
+[[ "$observed" == "$digest" ]]
+docker buildx imagetools create --prefer-index=false --tag "$name:latest" "$IMAGE"
+observed=$(docker buildx imagetools inspect "$name:latest" --format '{{json .Manifest}}' | jq -er .digest)
+[[ "$observed" == "$digest" ]]
