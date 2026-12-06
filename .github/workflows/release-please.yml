@@ -175,41 +175,20 @@ jobs:
             (.status | type == "string" and length > 0)' "$dir/body" >/dev/null
           echo "Synthetic TEST Service GET verified over HTTPS/mTLS; no release or deploy."
 
-  propose:
+  propose_release_pr:
     if: >-
       github.repository == 'Bonzar/craft' &&
       github.ref == 'refs/heads/main' &&
       github.ref_protected &&
       !inputs.redeploy_tag && !inputs.probe_coolify &&
       ((github.event_name == 'workflow_dispatch' && inputs.propose_release_prs) ||
-       github.event_name == 'push' ||
-       (github.event_name == 'pull_request' &&
-        github.event.pull_request.merged &&
-        github.event.pull_request.head.repo.full_name == 'Bonzar/craft' &&
-        github.event.pull_request.head.ref == 'release-please--branches--main' &&
-        github.sha == github.event.pull_request.merge_commit_sha &&
-        contains(github.event.pull_request.labels.*.name, 'autorelease: pending')))
+       github.event_name == 'push')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: configured-release-pr-proposal
-    outputs:
-      base_release_created: ${{ steps.release.outputs['prototypes/assertion_memory--release_created'] }}
-      base_tag: ${{ steps.release.outputs['prototypes/assertion_memory--tag_name'] }}
-      base_sha: ${{ steps.release.outputs['prototypes/assertion_memory--sha'] }}
-      base_draft_id: ${{ steps.release.outputs['prototypes/assertion_memory--id'] }}
-      base_draft: ${{ steps.release.outputs['prototypes/assertion_memory--draft'] }}
-      visual_release_created: ${{ steps.release.outputs['tools/assertion-memory-visual--release_created'] }}
-      visual_tag: ${{ steps.release.outputs['tools/assertion-memory-visual--tag_name'] }}
-      visual_sha: ${{ steps.release.outputs['tools/assertion-memory-visual--sha'] }}
-      visual_draft_id: ${{ steps.release.outputs['tools/assertion-memory-visual--id'] }}
-      visual_draft: ${{ steps.release.outputs['tools/assertion-memory-visual--draft'] }}
-    permissions:
-      contents: write
-      issues: write
-      pull-requests: write
+    permissions: {}
     steps:
       - name: Mint a repository-scoped token for proposing release PRs
-        if: github.event_name != 'pull_request'
         id: proposal-token
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
         with:
@@ -224,18 +203,94 @@ jobs:
         id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
-          token: ${{ github.event_name == 'pull_request' && github.token || steps.proposal-token.outputs.token }}
+          token: ${{ steps.proposal-token.outputs.token }}
           target-branch: main
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
-          skip-github-release: ${{ github.event_name != 'pull_request' }}
-          skip-github-pull-request: ${{ github.event_name == 'pull_request' }}
+          skip-github-release: true
+          skip-github-pull-request: false
+
+  propose:
+    if: >-
+      github.repository == 'Bonzar/craft' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      !inputs.redeploy_tag && !inputs.probe_coolify &&
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.merged &&
+        github.event.pull_request.head.repo.full_name == 'Bonzar/craft' &&
+        github.event.pull_request.head.ref == 'release-please--branches--main' &&
+        github.sha == github.event.pull_request.merge_commit_sha &&
+        contains(github.event.pull_request.labels.*.name, 'autorelease: pending')) ||
+       (github.event_name == 'push' &&
+        github.event.before == '6c5ec13193b4f9c0c514e359c7ff18268af42899'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      base_release_created: ${{ steps.release.outputs['prototypes/assertion_memory--release_created'] }}
+      base_tag: ${{ steps.release.outputs['prototypes/assertion_memory--tag_name'] }}
+      base_sha: ${{ steps.release.outputs['prototypes/assertion_memory--sha'] }}
+      base_draft_id: ${{ steps.release.outputs['prototypes/assertion_memory--id'] }}
+      base_draft: ${{ steps.release.outputs['prototypes/assertion_memory--draft'] }}
+      visual_release_created: ${{ steps.release.outputs['tools/assertion-memory-visual--release_created'] }}
+      visual_tag: ${{ steps.release.outputs['tools/assertion-memory-visual--tag_name'] }}
+      visual_sha: ${{ steps.release.outputs['tools/assertion-memory-visual--sha'] }}
+      visual_draft_id: ${{ steps.release.outputs['tools/assertion-memory-visual--id'] }}
+      visual_draft: ${{ steps.release.outputs['tools/assertion-memory-visual--draft'] }}
+    permissions:
+      actions: read
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      # Recover the already merged release whose closed event was rejected before
+      # the runner started. Only the immediate protected-main successor qualifies.
+      - name: Verify the accepted release PR for recovery
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACCEPTED_MERGE: ${{ github.event.before }}
+        run: |
+          gh api repos/Bonzar/craft/pulls/526 | jq -e --arg sha "$ACCEPTED_MERGE" '
+            .merged == true and .merge_commit_sha == $sha and
+            .base.repo.full_name == "Bonzar/craft" and .base.ref == "main" and
+            .head.repo.full_name == "Bonzar/craft" and
+            .head.ref == "release-please--branches--main" and
+            .head.sha == "db9aa403976f844a60a08ddbc4755ca7f8ca4225" and
+            any(.labels[]; .name == "autorelease: pending")
+          ' >/dev/null
+          gh api repos/Bonzar/craft/actions/runs/47691551018 --jq '
+            .conclusion == "success" and .head_sha == "db9aa403976f844a60a08ddbc4755ca7f8ca4225"
+          ' | grep -qx true
+      - name: Create draft releases from the accepted proposal
+        id: release
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ github.token }}
+          target-branch: main
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-release: false
+          skip-github-pull-request: true
+
+      - name: Verify the recovered release outputs
+        if: github.event_name == 'push'
+        env:
+          BASE_TAG: ${{ steps.release.outputs['prototypes/assertion_memory--tag_name'] }}
+          VISUAL_TAG: ${{ steps.release.outputs['tools/assertion-memory-visual--tag_name'] }}
+          BASE_SHA: ${{ steps.release.outputs['prototypes/assertion_memory--sha'] }}
+          VISUAL_SHA: ${{ steps.release.outputs['tools/assertion-memory-visual--sha'] }}
+        run: |
+          [[ "$BASE_TAG" == assertion-memory-v9.1.32 &&
+             "$VISUAL_TAG" == assertion-memory-visual-v7.0.4 &&
+             "$BASE_SHA" == "$VISUAL_SHA" &&
+             "$BASE_SHA" == '6c5ec13193b4f9c0c514e359c7ff18268af42899' ]]
 
   # Draft outputs from Release Please are the only entry to OCI publication.
 
   prepare_base:
     needs: propose
-    if: ${{ github.event_name == 'pull_request' && needs.propose.outputs.base_release_created == 'true' && needs.propose.outputs.base_draft == 'true' }}
+    if: ${{ needs.propose.outputs.base_release_created == 'true' && needs.propose.outputs.base_draft == 'true' }}
     permissions:
       contents: write
       packages: write
@@ -250,7 +305,7 @@ jobs:
 
   prepare_visual:
     needs: propose
-    if: ${{ github.event_name == 'pull_request' && needs.propose.outputs.visual_release_created == 'true' && needs.propose.outputs.visual_draft == 'true' }}
+    if: ${{ needs.propose.outputs.visual_release_created == 'true' && needs.propose.outputs.visual_draft == 'true' }}
     permissions:
       contents: write
       packages: write
@@ -487,7 +542,7 @@ jobs:
 
   verify_public_pair:
     needs: [propose, prepare_base, prepare_visual]
-    if: github.event_name == 'pull_request' && needs.prepare_base.result == 'success' && needs.prepare_visual.result == 'success'
+    if: needs.propose.result == 'success' && needs.prepare_base.result == 'success' && needs.prepare_visual.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -577,7 +632,7 @@ jobs:
 
   promote_public_latest:
     needs: [propose, prepare_base, prepare_visual, finalize_public_oci]
-    if: github.event_name == 'pull_request' && needs.finalize_public_oci.result == 'success'
+    if: needs.finalize_public_oci.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
