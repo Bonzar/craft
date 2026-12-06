@@ -22,6 +22,8 @@ cleanup() {
 trap cleanup EXIT
 cp "$here"/{compose.yaml,compose.import.yaml,compose.import.no-ports.yaml} .
 cp -r "$here/import" .
+# The bind-mounted launcher runs as www-data. It contains no credentials.
+chmod 0644 import/start-coolify.sh
 cat > source.no-ports.yaml <<'YAML'
 services:
   coolify:
@@ -64,7 +66,19 @@ test "$(stat -c %a restore.tar)" = 600
 # Remove source containers and their secrets before starting the receiver.
 "${src[@]}" --env-file platform.env down -v --timeout 5 >/dev/null 2>&1
 rm -f bundle/instance.dmp bundle/platform.env
-"${dst[@]}" up -d --wait --wait-timeout 180
+if ! "${dst[@]}" up -d --wait --wait-timeout 180; then
+  c=$("${dst[@]}" ps -aq coolify)
+  if test -n "$c"; then
+    docker inspect "$c" --format 'Recipient process exit={{.State.ExitCode}}'
+    docker logs --tail 100 "$c" 2>&1 | python3 -c '
+import sys
+s=sys.stdin.read().lower()
+for tag in ("permission denied", "no such file", "sqlstate", "connection refused", "could not open", "not found", "error"):
+    if tag in s: print("Recipient log category:", tag)
+' || :
+  fi
+  exit 1
+fi
 for container in $("${dst[@]}" ps -q); do test -z "$(docker port "$container")"; done
 c=$("${dst[@]}" ps -q coolify)
 ip=$(docker inspect "$c" --format '{{range $k,$v := .NetworkSettings.Networks}}{{if eq $k "coolify-smoke-target_front"}}{{$v.IPAddress}}{{end}}{{end}}')
