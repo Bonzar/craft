@@ -54,8 +54,10 @@ Authorization и не включает portable static mode. Нет Docker ports
   `{"key":"BASE_IMAGE","value":"ghcr.io/…@sha256:…"}`
   и соответствующим Visual. Сверить значения после обновления, пока сервис
   ещё не перезапущен. Если одно из обновлений не прошло, не запускать.
-- Для первоначального запуска или повторного применения образов выполнить
-  `POST /api/v1/services/{service_uuid}/start`. Положительный HTTP ответ
+- Для остановленного Service используйте
+  `POST /api/v1/services/{service_uuid}/start`. Для уже запущенного
+  Service предусмотрен `POST /api/v1/services/{service_uuid}/restart`
+  с JSON `{"latest":true}`. Положительный HTTP ответ
   означает приём операции. Для Service это не тот deployment UUID, который
   Coolify возвращает для Docker Image Application. Проверять статус через
   `GET /api/v1/services/{service_uuid}` и отдельные runtime smoke.
@@ -77,8 +79,8 @@ Authorization и не включает portable static mode. Нет Docker ports
 [actions-ingress.nginx.conf.example](actions-ingress.nginx.conf.example)
 mTLS требует выделенный client certificate protected TEST job, а
 Upstream отдельно требует Coolify bearer token с правами read/write/deploy
-только на одном Service. Разрешены четыре точных маршрута: status,
-две переменные образов и start. Рендер Compose, произвольный PATCH шаблона,
+только на одном Service. Разрешены пять точных маршрутов: status,
+две переменные образов, start и restart. Рендер Compose, произвольный PATCH шаблона,
 глобальный /deploy, административная UI и server setup недоступны.
 Для pre-start проверки значений нужен доверенный приватный наблюдатель
 либо отдельно утверждённый read-only маршрут с подходящим scope.
