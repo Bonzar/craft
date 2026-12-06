@@ -16,7 +16,9 @@
    SSH host pin. Оставьте панель на loopback и не включайте автопрокси.
 2. На Docker target положите `base-nginx.conf`, `visual-nginx.conf` и
    root-controlled runtime inputs по абсолютным путям. Используйте
-   `base.example.json` и `product.env.example` как схемы. Доступ к секретным
+   `base.example.json` и `product.env.example` как схемы. Файл Base JSON
+   должен принадлежать root или UID 10000, иметь одну ссылку и быть
+   недоступным на запись группе и другим пользователям. Доступ к секретным
    входам ограничьте сервисным UID 10000. `asset-token` содержит 64
    hex-символа. MCP token — отдельный приватный файл 0600, принадлежащий UID
    10000. Owner password используется для первого запуска чистого Base.
