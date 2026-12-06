@@ -1,0 +1,9 @@
+{
+  "stage": "test",
+  "state_directory": "/state",
+  "public_origin": "https://base-test.example.invalid",
+  "browser_port": 8891,
+  "private_port": 8893,
+  "private_token_file": "/state/mcp-token",
+  "service": {"provider": "none"}
+}

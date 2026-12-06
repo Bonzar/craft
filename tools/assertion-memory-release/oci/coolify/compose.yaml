@@ -1,0 +1,60 @@
+x-proxy: &proxy
+  image: docker.io/library/nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+  user: "101:101"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: [/tmp:mode=1777]
+  entrypoint: [nginx, -c, /etc/craft-nginx.conf, -g, "daemon off;"]
+
+services:
+  base:
+    image: "${BASE_IMAGE:?pin Base by OCI digest}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp:mode=1777]
+    environment:
+      ASSERTION_RUNTIME_CONFIG: /run/craft/base.json
+    volumes:
+      - base-state:/state
+      - ${BASE_CONFIG_FILE:?Base runtime config}:/run/craft/base.json:ro
+      - ${BASE_OWNER_FILE:?owner enrollment file}:/run/craft/owner-password:ro
+      - ${BASE_MCP_TOKEN_FILE:?private MCP token}:/state/mcp-token:ro
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        ASSERTION_RUNTIME_OWNER_PASSWORD=$$(cat /run/craft/owner-password)
+        export ASSERTION_RUNTIME_OWNER_PASSWORD
+        exec /usr/local/bin/python3 -B -m prototypes.assertion_memory.portable_runtime
+
+  base-sidecar:
+    <<: *proxy
+    network_mode: service:base
+    depends_on: [base]
+    volumes:
+      - ${BASE_PROXY_CONFIG:?use absolute path to base-nginx.conf}:/etc/craft-nginx.conf:ro
+
+  visual:
+    image: "${VISUAL_IMAGE:?pin Visual by OCI digest}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp:mode=1777]
+    environment:
+      MEMORY_VISUAL_STAGE: test
+      MEMORY_VISUAL_PORT: "8829"
+      CREDENTIALS_DIRECTORY: /run/craft-visual
+    volumes:
+      - ${VISUAL_CREDENTIALS_DIR:?Visual credentials directory}:/run/craft-visual:ro
+
+  visual-sidecar:
+    <<: *proxy
+    network_mode: service:visual
+    depends_on: [visual]
+    volumes:
+      - ${VISUAL_PROXY_CONFIG:?use absolute path to visual-nginx.conf}:/etc/craft-nginx.conf:ro
+
+volumes:
+  base-state:
