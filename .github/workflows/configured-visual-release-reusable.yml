@@ -132,6 +132,22 @@ jobs:
           oauth-client-id: ${{ vars.RELEASE_TAILNET_CLIENT_ID }}
           audience: ${{ vars.RELEASE_TAILNET_AUDIENCE }}
           tags: ${{ vars.RELEASE_TAILNET_RUNNER_TAG }}
+      - name: Announce runner IPv4 and wait for TEST ingress
+        if: ${{ inputs.transport_probe }}
+        run: |
+          trace=$(curl --ipv4 --noproxy '*' --proto '=https' --fail --silent --show-error --max-time 10 https://www.cloudflare.com/cdn-cgi/trace)
+          ip=$(printf '%s\n' "$trace" | python3 -c '
+          import ipaddress, sys
+          addresses = [line.removeprefix("ip=").strip() for line in sys.stdin if line.startswith("ip=")]
+          if len(addresses) != 1:
+              sys.exit("Could not determine the runner IPv4")
+          address = ipaddress.IPv4Address(addresses[0])
+          if not address.is_global:
+              sys.exit("Runner IPv4 is not public")
+          print(address)
+          ')
+          echo "::notice title=Visual TEST ingress::Runner IPv4 $ip/32. Allow TCP 22222 within 90 seconds."
+          sleep 90
       - name: Prove direct TEST SSH without activation
         if: ${{ inputs.transport_probe }}
         env:
