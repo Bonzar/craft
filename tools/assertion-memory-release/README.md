@@ -37,19 +37,3 @@ The reusable Phase A source remains uncalled. Live TEST receipt for the
 retained base release, live visual smoke, protected OIDC claims and PROD
 activation remain independent verifications. No enabling flags or deployment
 have been performed by this candidate.
-
-### Already installed base TEST
-
-Do not rerun the historical fresh provisioner to adopt the current TEST.
-Use the dedicated first-adoption helper's read-only `--check`: it matches
-the reviewed current receiver and forced wrapper, allowed existing UID/home,
-single lock, root-managed key/hook and valid current marker. Stage only an
-independently approved root-owned exact package of `receive.py`,
-`base_payload.py`, `release_core.py` and build manifest `SHA256SUMS`.
-Supply independently verified manifest and old wrapper digests.
-A later allowed `--apply` with a second verified admin session atomically
-publishes the shared source and then the TEST entrypoint, probes denials,
-and keeps the exact old installed entrypoint for rollback. It never edits
-SSH config/keys, the existing account, service units, state or ports. This
-first migration rejects a different preexisting shared package rather than
-replacing it in place.
