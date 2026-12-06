@@ -182,7 +182,8 @@ jobs:
       github.ref_protected &&
       !inputs.redeploy_tag && !inputs.probe_coolify &&
       ((github.event_name == 'workflow_dispatch' && inputs.propose_release_prs) ||
-       github.event_name == 'push')
+       (github.event_name == 'push' &&
+        github.event.before != '22c021570904b20148dc974f29a0b63ee6104dec'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: configured-release-pr-proposal
