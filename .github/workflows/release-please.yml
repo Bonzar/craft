@@ -94,6 +94,7 @@ jobs:
         contains(github.event.pull_request.labels.*.name, 'autorelease: pending')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: configured-release-pr-proposal
     outputs:
       base_release_created: ${{ steps.release.outputs['prototypes/assertion_memory--release_created'] }}
       base_tag: ${{ steps.release.outputs['prototypes/assertion_memory--tag_name'] }}
@@ -110,10 +111,23 @@ jobs:
       issues: write
       pull-requests: write
     steps:
+      - name: Mint a repository-scoped token for proposing release PRs
+        if: github.event_name != 'pull_request'
+        id: proposal-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ fromJSON(secrets.CRAFT_RELEASE_PR_APP || '{}').app_id }}
+          private-key: ${{ fromJSON(secrets.CRAFT_RELEASE_PR_APP || '{}').private_key }}
+          owner: Bonzar
+          repositories: craft
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
       - name: Propose Base and Visual release PRs
         id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
+          token: ${{ github.event_name == 'pull_request' && github.token || steps.proposal-token.outputs.token }}
           target-branch: main
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
