@@ -85,12 +85,11 @@ Provision `configured-release-pr-proposal` before merging the workflow change.
 Limit the environment to the protected `main` branch and apply no new
 per-run approval to this proposal environment. The bootstrap secret writer
 should accept one confidential input, `CRAFT_RELEASE_PR_APP`, and write it
-as the same-named environment secret. Its JSON fields are `app_id` (GitHub
-App ID as a string) and `private_key` (the PEM as a JSON string). Supply
-it directly from the approved secret store to GitHub's encrypted
-environment secret API. Keep the input out of Git, job output, and repository
-secrets. The App ID and repository selection are sufficient for the action
-to find the installation, so the input takes no separate installation ID.
+as the same-named environment secret. Paste the PEM as downloaded into the
+environment secret in GitHub, or stream it from the approved secret store
+using the helper below. The workflow fixes the public App ID (`6088266`)
+and repository (`Bonzar/craft`). Keep the PEM out of Git, job output, and
+repository-level secrets.
 
 Merging this workflow change to protected `main` triggers the existing
 Release Please push job. That job mints a short-lived token scoped to
@@ -106,11 +105,11 @@ bootstrap identity authorized to write repository Environments. In an
 authorized terminal, stream the existing protected PEM file into:
 
 ```bash
-tools/assertion-memory-release/oci/install-release-proposal-secret.sh "$APP_ID" < "$KEY_FILE"
+tools/assertion-memory-release/oci/install-release-proposal-secret.sh < "$KEY_FILE"
 ```
 
 The helper checks the branch policy and encryption-key endpoint before
-reading stdin, pipes the JSON into GitHub CLI for encryption, and reads
+reading stdin, pipes the original PEM bytes into GitHub CLI for encryption, and reads
 back only the secret name. Key retrieval and rotation belong to the
 approved secret storage and GitHub App administration.
 

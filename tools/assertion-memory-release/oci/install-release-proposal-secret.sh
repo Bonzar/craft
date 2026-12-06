@@ -3,8 +3,8 @@ set -euo pipefail
 set +x
 
 readonly repo=Bonzar/craft environment=configured-release-pr-proposal secret=CRAFT_RELEASE_PR_APP
-if [[ $# != 1 || ! "$1" =~ ^[0-9]+$ ]]; then
-  echo 'Usage: install-release-proposal-secret.sh APP_ID < protected-key.pem' >&2
+if [[ $# != 0 ]]; then
+  echo 'Usage: install-release-proposal-secret.sh < protected-key.pem' >&2
   exit 2
 fi
 
@@ -15,11 +15,13 @@ gh api "repos/$repo/environments/$environment/deployment-branch-policies" --pagi
   jq -es '[.[].branch_policies[] | [.type, .name]] == [["branch","main"]]' >/dev/null
 gh api "repos/$repo/environments/$environment/secrets/public-key" --jq '.key_id' >/dev/null
 
-jq -eRs --arg app_id "$1" '
+pem_with_sentinel=$(jq -eRjs '
   select(length <= 16384 and test("^-----BEGIN (RSA )?PRIVATE KEY-----\\r?\\n")
     and test("-----END (RSA )?PRIVATE KEY-----\\r?\\n?$"))
-  | {app_id: $app_id, private_key: .}
-' | GH_PROMPT_DISABLED=1 gh secret set "$secret" --repo "$repo" --env "$environment"
+  | . + "."
+')
+printf '%s' "${pem_with_sentinel%.}" |
+  GH_PROMPT_DISABLED=1 gh secret set "$secret" --repo "$repo" --env "$environment"
 
 gh api "repos/$repo/environments/$environment/secrets/$secret" --jq '.name' |
   grep -Fx "$secret"

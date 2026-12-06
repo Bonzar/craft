@@ -213,8 +213,8 @@ jobs:
         id: proposal-token
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
         with:
-          app-id: ${{ fromJSON(secrets.CRAFT_RELEASE_PR_APP || '{}').app_id }}
-          private-key: ${{ fromJSON(secrets.CRAFT_RELEASE_PR_APP || '{}').private_key }}
+          app-id: '6088266'
+          private-key: ${{ secrets.CRAFT_RELEASE_PR_APP }}
           owner: Bonzar
           repositories: craft
           permission-contents: write
