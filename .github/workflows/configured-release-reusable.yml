@@ -77,6 +77,27 @@ jobs:
           RELEASE_ENVIRONMENT_ID: ${{ vars.RELEASE_ENVIRONMENT_ID }}
           RELEASE_REVIEWER_ID: ${{ vars.RELEASE_REVIEWER_ID }}
         run: python3 -B tools/assertion-memory-release/experimental/configured_release_run.py verify test
+      - name: Require the approved private deployment target
+        env:
+          VM_ID: ${{ vars.RELEASE_VM_ID }}
+          APPROVED_VM_ID: ${{ vars.RELEASE_TAILNET_VM_ID }}
+          SSH_HOST: ${{ vars.RELEASE_SSH_HOST }}
+          APPROVED_HOST: ${{ vars.RELEASE_TAILNET_HOST }}
+        run: |
+          python3 - <<'PY_TARGET'
+          from ipaddress import ip_address, ip_network
+          import os
+          e = os.environ
+          assert e["VM_ID"] and e["VM_ID"] == e["APPROVED_VM_ID"]
+          assert e["SSH_HOST"] == e["APPROVED_HOST"]
+          assert ip_address(e["SSH_HOST"]) in ip_network("100.64.0.0/10")
+          PY_TARGET
+      - name: Join the release tailnet with federated identity
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
+        with:
+          oauth-client-id: ${{ vars.RELEASE_TAILNET_CLIENT_ID }}
+          audience: ${{ vars.RELEASE_TAILNET_AUDIENCE }}
+          tags: ${{ vars.RELEASE_TAILNET_RUNNER_TAG }}
       - name: Activate and smoke exact archive
         env:
           GH_TOKEN: ${{ github.token }}
