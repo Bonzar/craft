@@ -30,6 +30,9 @@ cleanup() {
       if (("${#containers[@]}" > 0)); then docker rm -f "${containers[@]}" >/dev/null || result=1; fi
     done
   fi
+  if test -f owns-coolify-network; then
+    docker network rm coolify >/dev/null || result=1
+  fi
   rm -rf -- "$temp"
   exit "$result"
 }
@@ -156,6 +159,13 @@ verify_target() {
   if test "${FIXTURE_WEBHOOK:-}" = 1; then verify_fixed_source; fi
 }
 if test "${FIXTURE_GIT_APP:-}" = 1; then
+  # A normal Coolify deployment target has this private Docker bridge.
+  # The disposable SSH target deliberately skipped the host installer.
+  if ! docker network inspect coolify >/dev/null 2>&1; then
+    docker network create coolify >/dev/null
+    touch owns-coolify-network
+    echo 'Prepared standard Coolify Docker network on the disposable runner'
+  fi
   verify_target start
   deployment=$(cat deployment.uuid)
   [[ "$deployment" =~ ^[a-z0-9]{20,32}$ ]]
@@ -171,7 +181,7 @@ if test "${FIXTURE_GIT_APP:-}" = 1; then
       -c "SELECT logs FROM application_deployment_queues WHERE deployment_uuid='$deployment'" |
       python3 -c 'import sys
 data = sys.stdin.read().lower()
-for category in ("network", "permission denied", "connection refused", "not found", "could not resolve", "failed", "artifacts", "fatal", "error", "no such file", "compose", "ssh"):
+for category in ("network coolify not found", "invalid reference format", "failed to resolve", "repository not found", "could not resolve host", "permission denied", "connection refused", "not our ref", "did not match any file", "no such file", "network", "not found", "failed", "compose", "ssh"):
     if category in data:
         print("Deployment diagnostic category:", category)'
     exit 1
