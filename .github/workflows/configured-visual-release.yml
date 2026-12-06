@@ -30,6 +30,8 @@ jobs:
     with:
       transport_probe: ${{ github.event_name == 'workflow_dispatch' && inputs.tag == 'transport-preflight' }}
     secrets:
+      RELEASE_DOCKER_TEST_SSH_HOST_PIN: ${{ secrets.RELEASE_DOCKER_TEST_SSH_HOST_PIN }}
+      RELEASE_DOCKER_TEST_SSH_KEY: ${{ secrets.RELEASE_DOCKER_TEST_SSH_KEY }}
       RELEASE_SSH_HOST_PIN: ${{ secrets.RELEASE_SSH_HOST_PIN }}
       RELEASE_SSH_KEY: ${{ secrets.RELEASE_SSH_KEY }}
       RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -19,21 +20,64 @@ TARGETS = {
 }
 
 
-def probe(profile, env, run=subprocess.run):
+class ProbeFailure(ValueError):
+    """Safe diagnostic category that contains no runner output or input."""
+
+
+def ssh_failure(stderr):
+    diagnostic = stderr.lower()
+    for needle, category in (
+        (b"host key verification failed", "ssh_host_pin_rejected"),
+        (b"remote host identification has changed", "ssh_host_pin_rejected"),
+        (b"permission denied", "ssh_identity_rejected"),
+        (b"error in libcrypto", "ssh_key_parse_failed"),
+        (b"invalid format", "ssh_key_parse_failed"),
+        (b"connection timed out", "ssh_connect_timeout"),
+        (b"connection refused", "ssh_connect_refused"),
+        (b"no route to host", "ssh_no_route"),
+    ):
+        if needle in diagnostic:
+            return category
+    return "ssh_gate_unreachable"
+
+
+def verify_tcp(host, connect):
+    try:
+        with connect((host, PORT), timeout=5):
+            pass
+    except TimeoutError:
+        raise ProbeFailure("tailnet_tcp_timeout") from None
+    except ConnectionRefusedError:
+        raise ProbeFailure("tailnet_tcp_refused") from None
+    except OSError:
+        raise ProbeFailure("tailnet_tcp_unavailable") from None
+
+
+def probe(profile, env, run=subprocess.run, connect=socket.create_connection):
     account, admitted, denied = TARGETS[profile]
+    for name, category in (("CANDIDATE_HOST", "candidate_host_missing"),
+                           ("CANDIDATE_HOST_PIN", "candidate_pin_missing"),
+                           ("CANDIDATE_KEY", "candidate_key_missing")):
+        if not env.get(name, "").strip():
+            raise ProbeFailure(category)
     host = env["CANDIDATE_HOST"]
-    if ipaddress.ip_address(host) not in TAILNET:
-        raise ValueError("candidate must be in the private tailnet")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        raise ProbeFailure("candidate_host_invalid") from None
+    if address not in TAILNET:
+        raise ProbeFailure("candidate_host_not_private")
     host_field = f"[{host}]:{PORT}"
     pin = env["CANDIDATE_HOST_PIN"].strip()
     if pin.startswith(host_field + " "):
         pin = pin[len(host_field) + 1:]
     if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]{60,120}", pin):
-        raise ValueError("invalid candidate host pin")
+        raise ProbeFailure("candidate_pin_invalid")
     key = env["CANDIDATE_KEY"].strip()
     if not (key.startswith("-----BEGIN OPENSSH PRIVATE KEY-----\n")
             and key.endswith("\n-----END OPENSSH PRIVATE KEY-----")):
-        raise ValueError("invalid candidate key")
+        raise ProbeFailure("candidate_key_envelope_invalid")
+    verify_tcp(host, connect)
     old = os.umask(0o077)
     try:
         with TemporaryDirectory(prefix="test-wif-ssh-") as folder:
@@ -51,10 +95,16 @@ def probe(profile, env, run=subprocess.run):
                                    (denied, "command_denied")):
                 result = run([*args, command], input=b"", capture_output=True, timeout=15,
                              env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+                if result.returncode == 255:
+                    raise ProbeFailure(ssh_failure(result.stderr))
                 if result.returncode != 1 or len(result.stdout) > 256:
-                    raise ValueError("SSH did not reach the expected fail-closed gate")
-                if json.loads(result.stdout) != {"status": "rejected", "error": error}:
-                    raise ValueError("unexpected TEST gate reply")
+                    raise ProbeFailure("unexpected_ssh_status")
+                try:
+                    response = json.loads(result.stdout)
+                except (UnicodeError, ValueError):
+                    raise ProbeFailure("unexpected_gate_reply") from None
+                if response != {"status": "rejected", "error": error}:
+                    raise ProbeFailure("unexpected_gate_reply")
     finally:
         os.umask(old)
 
@@ -63,6 +113,12 @@ if __name__ == "__main__":
     try:
         profile, = sys.argv[1:]
         probe(profile, os.environ)
+    except ProbeFailure as failure:
+        print(f"TEST transport probe failed: {failure}; no archive was sent", file=sys.stderr)
+        raise SystemExit(1)
+    except subprocess.TimeoutExpired:
+        print("TEST transport probe failed: ssh_process_timeout; no archive was sent", file=sys.stderr)
+        raise SystemExit(1)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError):
         print("TEST transport probe failed; no archive was sent", file=sys.stderr)
         raise SystemExit(1)
