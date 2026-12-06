@@ -460,7 +460,7 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
             self.assertIn(local['event']['id'], {b.get('event_id') for b in head.bases})
             self.assertNotIn('selection_context', head.metadata)
         if frozen:
-            from apps.graph_viewer.server.providers.canonical_thoughts import capture
+            from prototypes.assertion_memory.browser_api.providers.canonical_thoughts import capture
             edges = capture(Path(self.db), 'assertion-memory')['edges']
             if target_verdict == 'different':
                 self.assertEqual(edges, [])
@@ -722,7 +722,7 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
         self.assertEqual(formulate_capture_questions(model, source), questions)
 
     async def test_verified_exact_thought_basis_projects_one_derivation_edge(self):
-        from apps.graph_viewer.server.providers.canonical_thoughts import capture
+        from prototypes.assertion_memory.browser_api.providers.canonical_thoughts import capture
 
         from .queue import CaptureQueue
         from .thought_engine import ThoughtEngine

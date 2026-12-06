@@ -9,8 +9,8 @@ from unittest.mock import patch
 import time
 
 from starlette.testclient import TestClient
-from apps.graph_viewer.server import queue_dashboard
-from apps.graph_viewer.server.auth import COOKIE, OwnerStore
+from prototypes.assertion_memory.browser_api import queue_dashboard
+from prototypes.assertion_memory.browser_api.auth import COOKIE, OwnerStore
 from prototypes.assertion_memory import base_browser_surface as surface
 from prototypes.assertion_memory.capture_batch import authorized_machine_batch, capture
 from prototypes.assertion_memory.dashboard_projection import projection_path
@@ -86,19 +86,19 @@ class SingleDatabase(TestCase):
                     self.assertEqual(cap['owner_live_bootstrap'],1)
                     # Same plaintext endpoint/auth semantics in both deployments;
                     # each stream must publish only its own database epoch.
-                    from apps.graph_viewer.server.database_generation import database_generation, epoch_name
+                    from prototypes.assertion_memory.browser_api.database_generation import database_generation, epoch_name
                     epochs[key]=epoch_name(database_generation(Path(opts[key][1].db)))
                     token=opts[key][2]
                     c.cookies.clear()
                     self.assertEqual(c.head('/api/v1/events').status_code,401)
                     c.cookies.set(COOKIE,token)
-                    with patch('apps.graph_viewer.server.owner_snapshot_stream.LIVE_SECONDS',.10):
+                    with patch('prototypes.assertion_memory.browser_api.owner_snapshot_stream.LIVE_SECONDS',.10):
                         stream=c.get('/api/v1/events')
                     self.assertEqual(stream.status_code,200,stream.text)
                     self.assertIn('event: hello',stream.text)
                     self.assertIn(epochs[key],stream.text)
                     self.assertIn('event: reset',stream.text)
-                    with patch('apps.graph_viewer.server.owner_graph_stream.LIVE_SECONDS',.10):
+                    with patch('prototypes.assertion_memory.browser_api.owner_graph_stream.LIVE_SECONDS',.10):
                         stream=c.get('/api/v1/events?wire=graph-v1')
                     self.assertEqual(stream.status_code,200,stream.text)
                     self.assertIn('event: hello',stream.text)
@@ -221,16 +221,8 @@ class SingleDatabase(TestCase):
             with store.transaction() as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM memory_raw_events").fetchone()[0],0)
 
-    def test_base_packaged_standard_component_rejects_alternate_cli_selectors(self):
-        from apps.graph_viewer.server.__main__ import main
-        base=['viewer','--state-dir','/fixture-state','--browser-owner-api','--queue-status-stage','test']
-        for extra in (['--source',str(surface.LANES['prod'].base.db)],
-                      ['--public-origin',surface.LANES['prod'].origin]):
-            with (self.subTest(extra=extra),patch('sys.argv',base+extra),
-                  patch('apps.graph_viewer.server.__main__.validate_static_directory') as validate,
-                  patch('apps.graph_viewer.server.__main__.uvicorn.run') as start,
-                  patch('sys.stderr')):
-                with self.assertRaises(SystemExit) as result: main()
-                self.assertEqual(result.exception.code,2)
-                validate.assert_not_called()
-                start.assert_not_called()
+    def test_base_canonical_owner_rejects_other_lane_selectors(self):
+        for kwargs in (dict(source_hint=surface.LANES['prod'].base.db),
+                       dict(origin_hint=surface.LANES['prod'].origin)):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                surface.canonical_browser_owner('test', **kwargs)

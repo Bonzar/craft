@@ -12,7 +12,7 @@ Under `/etc/assertion-release/test`, provision:
 - `locked-requirements.txt`: root-owned, mode 0644, no symlink or hardlink.
   Each line is `name==version --hash=sha256:<64 lowercase hex>`; multiple
   hashes on the same line are allowed. No options, URLs or nested files.
-- `approved-requirements-mcp.txt` and `approved-requirements-graph-lexical.txt`:
+- `approved-requirements-mcp.txt` and `approved-requirements-browser-api.txt`:
   root-owned, mode 0644, the byte-exact corresponding dependency manifests
   from the verified Base artifact (not fetched at deploy time).
 

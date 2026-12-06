@@ -2,7 +2,6 @@
 import json
 from pathlib import Path
 import sys
-import time
 
 import httpx
 
@@ -21,21 +20,4 @@ with httpx.Client(base_url='http://localhost:8893', trust_env=False, timeout=3) 
     data=r.json()['result']
     assert not data.get('isError')
     assert 'ёж' in str(data.get('structuredContent') or json.loads(data['content'][0]['text']))
-with httpx.Client(base_url='http://localhost:8891', trust_env=False, timeout=3) as g:
-    assert g.get('/').status_code == 200
-    assert g.get('/api/v1/graph').status_code == 401
-    g.post('/api/v1/session',json={'password':(p/'graph-password').read_text().strip()}).raise_for_status()
-    deadline=time.monotonic()+15
-    while True:
-        r = g.get('/api/v1/graph')
-        if r.status_code!=202 or time.monotonic()>=deadline:
-            r.raise_for_status()
-            assert r.status_code==200
-            break
-        time.sleep(.2)
-    revision=r.json()['revision']
-    for name in ('nodes.bin','edges.bin'):
-        result=g.get(f'/api/v1/graph/{revision}/{name}')
-        result.raise_for_status()
-        assert result.content
-print('Authenticated synthetic MCP and graph passed; no real data or model calls.')
+print('Authenticated synthetic MCP passed; no real data or model calls.')

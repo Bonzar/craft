@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {versionableBundle} from './bundle.mjs';
 import {graphWireMethods} from './graph-owner-wire-overlay.mjs';
-import {extendOwnerGraphPositions,ownerGraphDeltaIds,preserveOwnerCamera} from '../../apps/graph_viewer/web/src/owner-graph-position.mjs';
+import {extendOwnerGraphPositions,ownerGraphDeltaIds,preserveOwnerCamera} from './frontend/web/src/owner-graph-position.mjs';
 
 const E='e'.repeat(64),E2='f'.repeat(64),R='a'.repeat(32),R2='b'.repeat(32);
 function input(revision,epoch,cursor,ids,edges=[]){

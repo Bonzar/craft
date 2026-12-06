@@ -10,7 +10,7 @@ mkdir -p -- "$root/releases"
 [[ ! -L "$root" && ! -L "$root/releases" && "$(stat -c %a "$root")" == 700 ]]
 exec 9>"$root/deploy.lock"
 flock -n 9 || { echo 'Another QA deployment is running.' >&2; exit 1; }
-units=(assertion-memory-ci-qa-graph.service assertion-memory-ci-qa-mcp.service)
+units=(assertion-memory-ci-qa-mcp.service)
 for u in "${units[@]}"; do
   [[ "$(systemctl --user show -P FragmentPath "$u")" == "$HOME/.config/systemd/user/$u" ]] || { echo "QA-only service not provisioned: $u" >&2; exit 1; }
 done
@@ -25,18 +25,18 @@ mkdir -m 700 -- "$release"
 python3 "$here/verify-unpack.py" "$1" "$release" "$2" "$3"
 python3 -m venv "$release/venv"
 python="$release/venv/bin/python"
-"$python" -m pip install --disable-pip-version-check --only-binary=:all: -r "$release/prototypes/assertion_memory/requirements-mcp.txt" -r "$release/requirements-graph-lexical.txt"
+"$python" -m pip install --disable-pip-version-check --only-binary=:all: -r "$release/prototypes/assertion_memory/requirements-mcp.txt" -r "$release/prototypes/assertion_memory/requirements-browser-api.txt"
 mkdir -m 700 "$release/private"
 (
   cd "$release"
   export PYTHONPATH="$release"
   "$python" "$here/synthetic_fixture.py" "$release/private/fictional.sqlite3"
-  "$python" "$here/smoke_local.py" "$release/private/fictional.sqlite3" "$release/apps/graph_viewer/web/dist"
+  "$python" "$here/smoke_local.py" "$release/private/fictional.sqlite3"
 )
 "$python" - "$release/private" <<'PY'
 import json, pathlib, secrets, sys
 d=pathlib.Path(sys.argv[1])
-for key in ('mcp-token','graph-password'):
+for key in ('mcp-token',):
     (d/key).write_text(secrets.token_urlsafe(40)+'\n')
 (d/'http.json').write_text(json.dumps({
   'service':{'db':str(d/'fictional.sqlite3'),'provider':'none','embedding_mode':'lexical','processing_session_ids':[]},

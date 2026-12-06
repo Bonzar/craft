@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
-from apps.graph_viewer.server.auth import COOKIE, OwnerStore
+from prototypes.assertion_memory.browser_api.auth import COOKIE, OwnerStore
 from prototypes.assertion_memory import base_browser_surface as surface
 from prototypes.assertion_memory import graph_node_removal as nodes, queue_item_removal as items
 from prototypes.assertion_memory.capture_batch import authorized_machine_batch, capture

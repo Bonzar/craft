@@ -35,7 +35,7 @@ class Settings:
 
     @classmethod
     def load(cls, environ):
-        from apps.graph_viewer.server.auth import validate_public_origin
+        from prototypes.assertion_memory.browser_api.auth import validate_public_origin
 
         path = Path(environ['ASSERTION_RUNTIME_CONFIG'])
         with os.fdopen(os.open(path, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC), 'rb') as stream:
@@ -116,8 +116,8 @@ def exclusive_instance(state):
 
 def main():
     import uvicorn
-    from apps.graph_viewer.server.app import create_app
-    from apps.graph_viewer.server.existing_owner_store import ExistingOwnerStore
+    from prototypes.assertion_memory.browser_api.app import create_app
+    from prototypes.assertion_memory.browser_api.existing_owner_store import ExistingOwnerStore
     from .browser_listener import browser_listener
     from .browser_owner_binding import NativeOwnerAuthority, base_owner_browser
     from .browser_surface import browser_surface

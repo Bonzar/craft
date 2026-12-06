@@ -76,7 +76,7 @@ write, cleanup, or restart is part of this change.
 The operator identified the active PROD Graph as
 `assertion-memory-prod-site-graph.service`, existing user/group
 `assertion-production-deploy` (live effective UID 986 at inspection), with
-the existing root-owned wrapper importing `apps.graph_viewer.server.app`
+the existing root-owned wrapper importing `prototypes.assertion_memory.browser_api.app`
 and `bridge_auth` normally. It opens the canonical production database, but
 the serving process had **no** active Base release path on `PYTHONPATH`
 and survived the most recent Base release. The layout was historically

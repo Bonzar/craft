@@ -26,13 +26,13 @@ prepare)
     [[ -d "$release/venv" && ! -L "$release/venv" ]]
     [[ "$(readlink -e -- "$release/venv")" == "$release/venv" ]]
   fi
-  [[ -f "$release/requirements-graph-lexical.txt" ]]
+  [[ -f "$release/prototypes/assertion_memory/requirements-browser-api.txt" ]]
   # TEST uses its own reviewed Linux/Python wheelhouse, not the PROD path or a remote index.
   deps=/etc/assertion-release/test
   wheels="$deps/wheels"
   lock="$deps/locked-requirements.txt"
   mcp="$deps/approved-requirements-mcp.txt"
-  graph="$deps/approved-requirements-graph-lexical.txt"
+  graph="$deps/approved-requirements-browser-api.txt"
   for dir in "$deps" "$wheels"; do
     [[ -d "$dir" && ! -L "$dir" && $(stat -c '%u:%a' -- "$dir") == 0:755 ]]
   done
@@ -42,7 +42,7 @@ prepare)
   invalid_wheel=$(find "$wheels" -mindepth 1 -maxdepth 1 \( ! -type f -o ! -user root -o -perm /022 -o ! -name '*.whl' -o -links +1 \) -print -quit)
   [[ -z "$invalid_wheel" ]]
   cmp -s -- "$mcp" "$release/prototypes/assertion_memory/requirements-mcp.txt"
-  cmp -s -- "$graph" "$release/requirements-graph-lexical.txt"
+  cmp -s -- "$graph" "$release/prototypes/assertion_memory/requirements-browser-api.txt"
   # --no-index alone does not exclude direct URL requirements; constrain the
   # reviewed lock to the same strictly hashed, local pins grammar as PROD.
   /usr/bin/python3 -I -B - "$lock" <<'PY_LOCK'

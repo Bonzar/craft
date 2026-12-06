@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
-from apps.graph_viewer.server import queue_dashboard
-from apps.graph_viewer.server.auth import COOKIE, OwnerStore
+from prototypes.assertion_memory.browser_api import queue_dashboard
+from prototypes.assertion_memory.browser_api.auth import COOKIE, OwnerStore
 from prototypes.assertion_memory import base_browser_surface as surface
 from prototypes.assertion_memory.dashboard_projection import projection_path
 from prototypes.assertion_memory.mcp_server import ServiceConfig

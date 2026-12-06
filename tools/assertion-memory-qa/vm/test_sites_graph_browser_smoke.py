@@ -5,8 +5,8 @@ import tempfile
 import unittest
 
 from starlette.testclient import TestClient
-from apps.graph_viewer.server.app import create_app
-from apps.graph_viewer.tests.backend.test_service import fixture
+from prototypes.assertion_memory.browser_api.app import create_app
+from prototypes.assertion_memory.browser_api.tests.backend.test_service import fixture
 
 def load(path):
     spec=importlib.util.spec_from_file_location('test_health_release',path)

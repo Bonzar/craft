@@ -8,7 +8,7 @@ def archive(extra=()):
     out=io.BytesIO()
     paths={'./REVISION':REV.encode()+b'\n','./QA_PROFILE':b'assertion-memory-synthetic-qa-v1\n',
            './prototypes/assertion_memory/http_server.py':b'ok',
-           './apps/graph_viewer/web/dist/index.html':b'ok'}
+           './prototypes/assertion_memory/browser_api/app.py':b'ok','prototypes/assertion_memory/requirements-browser-api.txt':b'fixture'}
     with tarfile.open(fileobj=out,mode='w:gz') as tar:
         root=tarfile.TarInfo('.');root.type=tarfile.DIRTYPE;tar.addfile(root)
         members=[*paths.items(),*extra]

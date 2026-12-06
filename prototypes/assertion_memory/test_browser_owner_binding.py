@@ -41,7 +41,7 @@ class OwnerTest(TestCase):
         import asyncio
         import json
         from unittest.mock import patch
-        from apps.graph_viewer.server.browser_owner_api import BrowserOwnerAPI
+        from prototypes.assertion_memory.browser_api.browser_owner_api import BrowserOwnerAPI
         fixture={'stage':'prod','processing_control':{'can_change':True}}
         @contextmanager
         def lease():
@@ -58,8 +58,8 @@ class OwnerTest(TestCase):
     def test_dashboard_channel_explicitly_unavailable_without_legacy_dashboard(self):
         import asyncio
         from starlette.datastructures import QueryParams
-        from apps.graph_viewer.server.app import events
-        from apps.graph_viewer.server.common import APIError
+        from prototypes.assertion_memory.browser_api.app import events
+        from prototypes.assertion_memory.browser_api.common import APIError
         request=SimpleNamespace(query_params=QueryParams('channel=dashboard'),
             app=SimpleNamespace(state=SimpleNamespace(manager=None,queue_dashboard=None)))
         with self.assertRaises(APIError) as error:

@@ -1,7 +1,7 @@
 import {patchGraphWire} from './graph-owner-wire-overlay.mjs';
 import {readFile} from 'node:fs/promises';
 import {hash} from './store.mjs';
-const [queueHtml, queueScript, queueCss, deviceHtml, deviceScript, ownerLoadingCss]=await Promise.all(['queue-dashboard.html','queue-dashboard.js','queue-dashboard.css','device-enrollment.html','device-enrollment.js','../../apps/graph_viewer/web/src/owner-startup-loading.css'].map(name=>readFile(new URL(name,import.meta.url),'utf8')));
+const [queueHtml, queueScript, queueCss, deviceHtml, deviceScript, ownerLoadingCss]=await Promise.all(['queue-dashboard.html','queue-dashboard.js','queue-dashboard.css','device-enrollment.html','device-enrollment.js','./frontend/web/src/owner-startup-loading.css'].map(name=>readFile(new URL(name,import.meta.url),'utf8')));
 // The pinned bundle still owns the Connections renderer and worker.
 const TAG = /^assertion-memory-visual-v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]{1,30})?$/;
 function once(input, from, to) {
@@ -32,8 +32,8 @@ export function patchVisual({html,script,css,releaseTag=null}) {
 // The release archive still uses a separate pinned renderer. Adapt only its
 // controller seams; do not replace its renderer, Worker, or Safari boot fixes.
 const LIVE_SEED='9a0cef2d67103909cd18a81d37aadeb62659622e2f21f56225b43d5fff0b791d';
-const liveDirect=await readFile(new URL('../../apps/graph_viewer/web/src/direct-stream.mjs',import.meta.url),'utf8');
-const liveController=await readFile(new URL('../../apps/graph_viewer/web/src/owner-live-controller.mjs',import.meta.url),'utf8');
+const liveDirect=await readFile(new URL('./frontend/web/src/direct-stream.mjs',import.meta.url),'utf8');
+const liveController=await readFile(new URL('./frontend/web/src/owner-live-controller.mjs',import.meta.url),'utf8');
 export function ownerLivePrelude(){
   const direct=once(once(once(liveDirect,'export function directStreamTarget(','function directStreamTarget('),'export async function readDirectStream(','async function readDirectStream('),'export async function readSameOriginOwnerStream(','async function readSameOriginOwnerStream(');
   const controller=once(once(once(liveController,"import {readDirectStream,readSameOriginOwnerStream} from './direct-stream.mjs';",''),'export function openOwnerLive(','function openOwnerLive('),'export function firstOwnerSnapshot(','function firstOwnerSnapshot(');

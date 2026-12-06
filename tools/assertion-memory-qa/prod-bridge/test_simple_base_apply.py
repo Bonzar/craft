@@ -20,7 +20,7 @@ import base_payload as receiver
 def artifact(name, revision, *, native=True):
     members={'BASE_RELEASE_TAG':b'assertion-memory-v9.0.0\n','REVISION':(revision+'\n').encode(),'QA_PROFILE':b'assertion-memory-synthetic-qa-v1\n',
              'prototypes/assertion_memory/http_server.py':b'# synthetic Base\n',
-             'apps/graph_viewer/web/dist/index.html':b'<title>fixture</title>',
+             'prototypes/assertion_memory/browser_api/app.py':b'<title>fixture</title>','prototypes/assertion_memory/requirements-browser-api.txt':b'fixture',
              'version':name.encode(),'only-'+name:name.encode()}
     if native:
         members['BASE_BROWSER_LISTENER_CONTRACT']=b'assertion-memory-base-browser-listener-v1\n'
