@@ -326,3 +326,16 @@ general filesystem or network access.
 
 Source-turn token accounting, issued reference semantics, retained resource guards, and offline test limits: [BUDGET_AND_REFERENCES.md](turn_source/BUDGET_AND_REFERENCES.md).
 
+
+### Verify a published Base container
+
+Download `craft-oci-receipt.json` from the corresponding stable GitHub
+Release. Read its `source_sha` for the source revision and pull the full
+digest reference from its `image` field:
+
+```bash
+docker pull "$(jq -er .image craft-oci-receipt.json)"
+```
+
+The reference should start with `ghcr.io/bonzar/assertion-memory@sha256:`.
+Use this reference to reproduce the release after `latest` advances.
