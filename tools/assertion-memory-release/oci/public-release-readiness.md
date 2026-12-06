@@ -114,12 +114,18 @@ reading stdin, pipes the JSON into GitHub CLI for encryption, and reads
 back only the secret name. Key retrieval and rotation belong to the
 approved secret storage and GitHub App administration.
 
-The proposal retains the existing Release Please configuration and branch
-name, so an existing release PR remains the update target. A genuine App
-push or PR update can trigger matching workflows. An unchanged proposal
-may emit no new event, and the App does not change the PR's author. On
-this base revision the only PR trigger in the checked-in workflows is
-`pull_request.closed`, so there is no opening or synchronization CI to
-expect on an existing proposal. A protected merge still provides the
-existing publication trigger. Check the PR number, head SHA, and actual
-workflow events separately in the first live run.
+Set the nonsecret repository variable `CRAFT_RELEASE_PR_APP_BOT_ID` to the
+GitHub numeric user ID of the installed App's bot account (GET
+`/users/<app-slug>[bot]`, URL-encoding the brackets). This is the bot user
+ID, distinct from the App ID. Verify the lookup returns the expected bot
+login and type before saving the variable.
+
+The proposal retains the existing Release Please branch and updates the
+existing PR where possible. An unchanged proposal may emit no new event
+and retains its original author. The read-only check runs on matching
+opened, synchronize, and reopened events when the trusted App is the
+sender. It requires the event's GitHub test merge to bind the exact base
+and head and verifies that the PR still points to both revisions. It
+reads repository metadata via the API without checking out the PR. A
+stale base requires a refreshed proposal. The protected merge continues
+to trigger publication on the existing closed event.
