@@ -34,6 +34,9 @@ on:
       payload_sha256:
         description: SHA256 of the existing product packager output
         value: ${{ jobs.pack.outputs.payload_sha256 }}
+      transfer_sha256:
+        description: Verified checksum of the compressed saved-image artifact
+        value: ${{ jobs.pack.outputs.transfer_sha256 }}
 
 permissions: {}
 concurrency:

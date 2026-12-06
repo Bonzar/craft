@@ -253,6 +253,7 @@ jobs:
             --signer-digest "$GITHUB_SHA" --source-ref refs/heads/main --deny-self-hosted-runners
           bash tools/assertion-memory-release/oci/verify-public-release-image.sh "$PRODUCT" "$IMAGE" "$SOURCE_SHA" "$RELEASE_TAG"
           [[ "$IMAGE" == *"@$IMAGE_DIGEST" && "$ATTESTATION_URL" == https://github.com/Bonzar/craft/attestations/* ]]
+          [[ "$PAYLOAD_SHA256" =~ ^[a-f0-9]{64}$ && "$TRANSFER_SHA256" =~ ^[a-f0-9]{64}$ ]]
           jq -n --arg repo "$GITHUB_REPOSITORY" --arg tag "$RELEASE_TAG" --arg prod "$PRODUCT" \
             --arg id "$DRAFT_RELEASE_ID" --arg sha "$SOURCE_SHA" --arg image "$IMAGE" --arg digest "$IMAGE_DIGEST" \
             --arg provenance "$ATTESTATION_URL" --arg payload "$PAYLOAD_SHA256" --arg transfer "$TRANSFER_SHA256" \
