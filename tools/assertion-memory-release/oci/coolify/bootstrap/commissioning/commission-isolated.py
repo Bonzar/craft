@@ -26,10 +26,14 @@ def request(path, token, payload=None, method=None):
         return error.code, None
 
 
+class ApiError(RuntimeError):
+    pass
+
+
 def api(path, token, payload=None):
     status, value = request(path, token, payload)
     if status not in (200, 201):
-        raise RuntimeError(f'{path.split("/")[0]} HTTP {status}')
+        raise ApiError(f'{path.split("/")[0]} HTTP {status}')
     return value
 
 
@@ -59,6 +63,7 @@ def nested_target(admin):
     fingerprint = base64.b64encode(hashlib.sha256(base64.b64decode(host_key.split()[1])).digest()).decode().rstrip("=")
     if observed["settings"]["ssh_host_key_fingerprints"] != [f"SHA256:{fingerprint} (ssh-ed25519)"]:
         raise ValueError("Nested target fingerprint drift")
+    print("Nested server pin verified, requesting validation", flush=True)
     api(path + "/validate", admin, {"install": False})
     return server
 
@@ -203,6 +208,8 @@ def main():
                 configure(admin)
             finally:
                 revoke(description, admin)
+        except ApiError as error:
+            raise SystemExit(f"Isolated commissioning failed in {phase}: {error}") from None
         except Exception as error:
             raise SystemExit(f"Isolated commissioning failed in {phase}: {type(error).__name__}") from None
 
