@@ -39,9 +39,19 @@ else:
         sys.stdin.read()
     if a[:3] == ["buildx", "imagetools", "create"]:
         with open(env["ALIAS_LOG"], "a") as out:
-            out.write(a[-1] + "\n")
+            out.write(a[-2] + " " + a[-1] + "\n")
     if a[:3] == ["buildx", "imagetools", "inspect"]:
-        prefix = a[3].rsplit(":", 1)[0]
+        target = a[3]
+        records = pathlib.Path(env["ALIAS_LOG"])
+        if target.endswith(":2.0.0") and not (
+            records.exists() and any(line.startswith(target + " ") for line in records.read_text().splitlines())
+        ):
+            if target == env.get("VERSION_COLLISION"):
+                print(json.dumps({"digest": "sha256:" + "f" * 64}))
+                sys.exit(0)
+            print("ERROR: " + target + ": not found", file=sys.stderr)
+            sys.exit(1)
+        prefix = target.rsplit(":", 1)[0]
         ref = next(ref for ref in json.loads(env["INSPECT"]) if ref.startswith(prefix + "@"))
         print(json.dumps({"digest": ref.split("@", 1)[1]}))
 '''
@@ -51,7 +61,7 @@ class LatestPromotion(unittest.TestCase):
     def test_alias_matrix(self):
         for case in ("complete", "missing-image", "partial-release", "old-tag",
                      "anonymous-denied", "wrong-label", "manual-replay",
-                     "wrong-source", "moved-tag", "bad-receipt"):
+                     "wrong-source", "moved-tag", "bad-receipt", "version-collision"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
                 self.check_case(case, Path(directory))
 
@@ -102,6 +112,8 @@ class LatestPromotion(unittest.TestCase):
             env["VISUAL_IMAGE"] = ""
         if case == "wrong-label":
             inspect[refs[1]][0]["Config"]["Labels"]["org.opencontainers.image.version"] = "wrong"
+        if case == "version-collision":
+            env["VERSION_COLLISION"] = refs[1].split("@")[0] + ":2.0.0"
         if case == "manual-replay":
             env["GITHUB_EVENT_NAME"] = "workflow_dispatch"
         responses["repos/Bonzar/craft/releases?per_page=100"] = "\n".join(tags)
@@ -109,7 +121,10 @@ class LatestPromotion(unittest.TestCase):
         result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
         if case == "complete":
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(alias.read_text().splitlines(), refs)
+            self.assertEqual(alias.read_text().splitlines(), [
+                f"{ref.split('@')[0]}:{tag} {ref}"
+                for tag in ("2.0.0", "latest") for ref in refs
+            ])
         else:
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(alias.exists())

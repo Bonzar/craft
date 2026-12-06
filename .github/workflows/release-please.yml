@@ -183,7 +183,8 @@ jobs:
       !inputs.redeploy_tag && !inputs.probe_coolify &&
       ((github.event_name == 'workflow_dispatch' && inputs.propose_release_prs) ||
        (github.event_name == 'push' &&
-        github.event.before != '22c021570904b20148dc974f29a0b63ee6104dec'))
+        github.event.before != '22c021570904b20148dc974f29a0b63ee6104dec' &&
+        github.event.before != '752569b5015abb503ebae65be8fce1330fb12740'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: configured-release-pr-proposal
@@ -224,7 +225,7 @@ jobs:
         github.sha == github.event.pull_request.merge_commit_sha &&
         contains(github.event.pull_request.labels.*.name, 'autorelease: pending')) ||
        (github.event_name == 'push' &&
-        github.event.before == '22c021570904b20148dc974f29a0b63ee6104dec'))
+        github.event.before == '752569b5015abb503ebae65be8fce1330fb12740'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
