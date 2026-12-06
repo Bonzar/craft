@@ -2,10 +2,11 @@
 set -euo pipefail
 umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
+test "${GITHUB_ACTIONS:-}" = true && test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 temp=$(mktemp -d)
 cd "$temp"
 src=(docker compose -p coolify-smoke-source -f compose.yaml -f source.no-ports.yaml)
-dst=(docker compose -p coolify-smoke-target -f compose.import.yaml -f compose.import.no-ports.yaml)
+dst=(docker compose -p coolify-smoke-target -f compose.import.yaml -f compose.import.no-ports.yaml -f compose.hosted-sidecar.yaml)
 cleanup() {
   result=$?
   trap - EXIT
@@ -16,11 +17,20 @@ cleanup() {
     echo "Synthetic cleanup incomplete" >&2
     result=1
   fi
+  if test -f deploy.uuid; then
+    uuid=$(cat deploy.uuid)
+    if [[ "$uuid" =~ ^[a-z0-9]{20,32}$ ]]; then
+      docker rm -f "proof-$uuid" >/dev/null 2>&1 || :
+      docker network rm "$uuid" >/dev/null 2>&1 || :
+    fi
+  fi
   rm -rf -- "$temp"
   exit "$result"
 }
 trap cleanup EXIT
-cp "$here"/{compose.yaml,compose.import.yaml,compose.import.no-ports.yaml} .
+cp "$here"/{compose.yaml,compose.import.yaml,compose.import.no-ports.yaml,compose.hosted-sidecar.yaml} .
+cp -r "$here/hosted-sidecar" .
+chmod 0644 hosted-sidecar/startup.sh
 cp -r "$here/import" .
 # The bind-mounted launcher runs as www-data. It contains no credentials.
 chmod 0644 import/start-coolify.sh
@@ -89,4 +99,7 @@ ip=$(docker inspect "$c" --format '{{range $k,$v := .NetworkSettings.Networks}}{
 test "$c" = "$("${dst[@]}" ps -q coolify)"
 echo "Repeated Compose start preserved the restored resource; no published ports"
 
-bash "$here/hosted-target.sh" "$here" "http://$ip:8080" "$ip"
+bash "$here/hosted-target.sh" "$here" "http://$ip:8080" "$c"
+"${dst[@]}" up -d --wait --wait-timeout 90
+bash "$here/hosted-target.sh" "$here" "http://$ip:8080" "$c"
+test "$c" = "$("${dst[@]}" ps -q coolify)"

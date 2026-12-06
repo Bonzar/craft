@@ -1,5 +1,6 @@
 """Ephemeral Coolify UI and HTTP client. Credentials stay in memory or scratch."""
 import base64
+import hashlib
 import json
 import os
 import re
@@ -93,6 +94,19 @@ def commission(deploy=False):
             assert re.fullmatch(r'\d+\|[A-Za-z0-9_-]+', token)
             return token
 
+        def revoke(description, credential):
+            go('/security/api-tokens')
+            row = page.locator('.data-table-row').filter(has_text=description)
+            row.get_by_role('button', name='Token actions').click()
+            row.get_by_text('Revoke', exact=True).click()
+            if page.get_by_role('button', name='Continue', exact=True).filter(visible=True).count():
+                page.get_by_role('button', name='Continue', exact=True).filter(visible=True).click()
+            dialog = page.get_by_role('button', name='Revoke token', exact=True).filter(visible=True)
+            page.locator('input[x-model="userConfirmationText"]:visible').fill(description)
+            dialog.click()
+            expect(row).to_have_count(0)
+            assert request('projects', credential)[0] == 401
+
         phase = 'login'
         try:
             go('/login')
@@ -105,31 +119,54 @@ def commission(deploy=False):
                 page.wait_for_url(lambda url: '/onboarding' not in url, wait_until='commit')
             if deploy:
                 phase = 'runner-target-registration'
-                credential = issue('Disposable runner commission')
+                description = 'Disposable sidecar commission'
+                credential = issue(description)
                 target = json.loads(Path('target.json').read_text())
-                key = api('security/keys', credential, {
-                    'name': 'Disposable runner key', 'description': 'Synthetic fixture only',
-                    'private_key': Path('ssh/client').read_text(),
-                })
-                server = api('servers', credential, {
-                    'name': 'Disposable runner Docker', 'ip': target['gateway'], 'port': 22225,
-                    'user': 'root', 'private_key_uuid': key['uuid'], 'server_role': 'both',
-                    'proxy_type': 'none', 'instant_validate': False,
-                    'ssh_host_key': ' '.join(Path('ssh/host.pub').read_text().split()[:2]),
-                })
+                receipt = Path('deploy.json')
+                host = Path('ssh/host.pub').read_text().split()[:2]
+                fingerprint = base64.b64encode(hashlib.sha256(base64.b64decode(host[1])).digest()).decode().rstrip('=')
+                servers = [x for x in api('servers', credential) if x['name']=='Disposable sidecar Docker']
+                services = [x for x in api('services', credential) if x['name']=='Hosted pinned digest fixture']
+                if receipt.exists():
+                    previous = json.loads(receipt.read_text())
+                    server, = servers
+                    service, = services
+                    assert (server['uuid'],service['uuid']) == (previous['server'],previous['service'])
+                else:
+                    assert not servers and not services
+                    key = api('security/keys', credential, {
+                        'name': 'Disposable sidecar key', 'description': 'Synthetic fixture only',
+                        'private_key': Path('ssh/client').read_text(),
+                    })
+                    server = api('servers', credential, {
+                        'name': 'Disposable sidecar Docker', 'ip': target['ip'], 'port': 22225,
+                        'user': 'root', 'private_key_uuid': key['uuid'], 'server_role': 'both',
+                        'proxy_type': 'none', 'instant_validate': False, 'ssh_host_key': ' '.join(host),
+                    })
                 path = 'servers/' + server['uuid']
+                config = api(path, credential)
+                assert config['ip'] == target['ip'] and int(config['port']) == 22225
+                assert config['settings']['ssh_host_key_fingerprints'] == [f'SHA256:{fingerprint} ({host[0]})']
+                if receipt.exists():
+                    revoke(description, credential)
+                    print('Repeat: exactly one sidecar target and one fixture Service; both UUIDs unchanged', flush=True)
+                    return
+                phase = 'sidecar-target-validation'
                 api(path + '/validate', credential, {'install': False})
-                for _ in range(35):
+                for _ in range(30):
                     info = api(path, credential).get('settings') or {}
                     if info.get('is_reachable') and info.get('is_usable'):
                         break
                     time.sleep(2)
                 else:
-                    raise RuntimeError('Runner target validation did not reach ready')
-                print('Pinned private runner target validated without Docker install', flush=True)
-                phase = 'runner-target-deploy'
+                    state = api(path, credential).get('settings') or {}
+                    print('Sidecar validation reached=' + str(bool(state.get('is_reachable'))) +
+                          ' usable=' + str(bool(state.get('is_usable'))), flush=True)
+                    raise RuntimeError('Sidecar validation did not reach ready')
+                print('Pinned sidecar target validated without Docker install', flush=True)
+                phase = 'sidecar-target-deploy'
                 project = api('projects', credential, {'name': 'Disposable Docker target proof'})
-                compose = 'services:\n  proof:\n    image: ' + target['image'] + '\n'
+                compose = 'services:\n  proof:\n    image: ' + target['image'] + '\nnetworks:\n  default:\n    internal: true\n'
                 service = api('services', credential, {
                     'name': 'Hosted pinned digest fixture', 'project_uuid': project['uuid'],
                     'environment_name': 'production', 'server_uuid': server['uuid'],
@@ -137,9 +174,11 @@ def commission(deploy=False):
                 })
                 uuid = service['uuid']
                 assert re.fullmatch(r'[a-z0-9]{20,32}', uuid)
+                receipt.write_text(json.dumps(dict(server=server['uuid'],service=uuid)))
                 Path('deploy.uuid').write_text(uuid)
                 api('services/' + uuid + '/start', credential, {})
-                print('Coolify accepted synthetic digest deployment', flush=True)
+                revoke(description, credential)
+                print('Coolify accepted one synthetic digest deployment; setup token revoked', flush=True)
                 return
             phase = 'enable-api'
             go('/settings/advanced')
@@ -166,17 +205,7 @@ def commission(deploy=False):
             result = dict(token=token, allowed=ids[0], denied=ids[1])
             verify(result)
             phase = 'revoke-synthetic-setup-token'
-            go('/security/api-tokens')
-            row = page.locator('.data-table-row').filter(has_text=description)
-            row.get_by_role('button', name='Token actions').click()
-            row.get_by_text('Revoke', exact=True).click()
-            if page.get_by_role('button', name='Continue', exact=True).filter(visible=True).count():
-                page.get_by_role('button', name='Continue', exact=True).filter(visible=True).click()
-            dialog = page.get_by_role('button', name='Revoke token', exact=True).filter(visible=True)
-            page.locator('input[x-model="userConfirmationText"]:visible').fill(description)
-            dialog.click()
-            expect(row).to_have_count(0)
-            assert request('projects', admin)[0] == 401
+            revoke(description, admin)
             Path('receipt.json').write_text(json.dumps(result))
             print('Source scoped credential proved; setup credential revoked', flush=True)
         except Exception as error:
