@@ -22,7 +22,7 @@ TURN = (
 )
 
 async def live(repo, work, timeout):
-    from apps.graph_viewer.server.providers.canonical_thoughts import capture
+    from prototypes.assertion_memory.browser_api.providers.canonical_thoughts import capture
     from prototypes.assertion_memory.capture_app_server_entry import configured_capture_cycle
     from prototypes.assertion_memory.mcp_server import ServiceConfig, _query_with_connection
     from prototypes.assertion_memory.query_jobs import QueryJobs

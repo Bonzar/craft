@@ -41,8 +41,8 @@ def canonical_browser_owner(stage, *, source_hint=None, origin_hint=None):
 
 def base_graph_component(stage, state, *, browser, dashboard, source_hint=None, origin_hint=None, **opts):
     """Existing Base-packaged browser component; no separately chosen source."""
-    from apps.graph_viewer.server.app import create_app
-    from apps.graph_viewer.server.browser_owner_api import BrowserOwnerAPI
+    from prototypes.assertion_memory.browser_api.app import create_app
+    from prototypes.assertion_memory.browser_api.browser_owner_api import BrowserOwnerAPI
     lane=canonical_browser_owner(stage,source_hint=source_hint,origin_hint=origin_hint)
     if (type(browser) is not BrowserOwnerAPI or browser.stage!=stage
             or (dashboard is not None and
@@ -54,8 +54,8 @@ def base_graph_component(stage, state, *, browser, dashboard, source_hint=None, 
 def base_browser_app(stage, *, config, private_port, verified_identity, release_lease,
                      interactive, machine_devices=None, test_dashboard=None, private_owner_queue=None):
     """Composition only; caller owns authorization, OS and listener custody."""
-    from apps.graph_viewer.server.queue_dashboard import HostedQueueDashboard
-    from apps.graph_viewer.server.owner_snapshot_release_policy import enabled
+    from prototypes.assertion_memory.browser_api.queue_dashboard import HostedQueueDashboard
+    from prototypes.assertion_memory.browser_api.owner_snapshot_release_policy import enabled
     from .browser_owner_binding import NativeOwnerAuthority, base_owner_browser
     from .browser_surface import browser_surface
 

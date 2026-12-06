@@ -39,7 +39,7 @@ class CompleteBridge(unittest.TestCase):
     def artifact(self, revision, run_id):
         path=self.root/(revision+'.tar.gz')
         entries={'prototypes/assertion_memory/http_server.py':b'# fixture module only\n',
-                 'apps/graph_viewer/web/dist/index.html':b'<html>fixture</html>',
+                 'prototypes/assertion_memory/browser_api/app.py':b'<html>fixture</html>','prototypes/assertion_memory/requirements-browser-api.txt':b'fixture',
                  'REVISION':revision.encode()+b'\n','QA_PROFILE':b'assertion-memory-synthetic-qa-v1\n'}
         entries['SHA256SUMS']=''.join(f'{hashlib.sha256(data).hexdigest()}  {name}\n' for name,data in entries.items()).encode()
         with tarfile.open(path,'w:gz') as tar:

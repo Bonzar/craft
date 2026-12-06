@@ -6,12 +6,12 @@ from unittest.mock import patch
 
 CASES = {
     'graph-node-removal': (
-        'apps.graph_viewer.tests.backend.test_graph_node_owner_api.BrowserNodeBoundaryTest.test_node_button_capability_and_real_owner_browser_commit',
-        'apps.graph_viewer.tests.backend.test_graph_node_test_startup.GraphNodeGuardIntegration.test_boot_composed_dashboard_guard_commit_and_provenance_conflict',
+        'prototypes.assertion_memory.browser_api.tests.backend.test_graph_node_owner_api.BrowserNodeBoundaryTest.test_node_button_capability_and_real_owner_browser_commit',
+        'prototypes.assertion_memory.browser_api.tests.backend.test_graph_node_test_startup.GraphNodeGuardIntegration.test_boot_composed_dashboard_guard_commit_and_provenance_conflict',
         'prototypes.assertion_memory.tests.test_graph_node_removal',
     ),
     'device-registry': (
-        'apps.graph_viewer.tests.backend.test_device_owner_http',
+        'prototypes.assertion_memory.browser_api.tests.backend.test_device_owner_http',
         'prototypes.assertion_memory.tests.test_machine_device_registry',
         'test_optional_machine_catalog',
     ),

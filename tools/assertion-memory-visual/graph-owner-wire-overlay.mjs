@@ -1,6 +1,6 @@
 
 import {readFile} from 'node:fs/promises';
-const root='../../apps/graph_viewer/web/src/';
+const root='./frontend/web/src/';
 const source=await Promise.all(['owner-graph-wire.mjs','owner-graph-cache.mjs','owner-graph-session.mjs','owner-graph-position.mjs']
   .map(name=>readFile(new URL(root+name,import.meta.url),'utf8')));
 const lineImports=/^import .* from ['"].*['"];\r?\n/gm;

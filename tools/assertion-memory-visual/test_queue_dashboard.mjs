@@ -135,7 +135,7 @@ function harness({stage='test',control=null,session={authenticated:true},prepare
 test('independent owner queue sits above canvas failure and below sign-in',async()=>{
   const [dashboard,graph,queueHtml]=await Promise.all([
     readFile(new URL('./queue-dashboard.css',import.meta.url),'utf8'),
-    readFile(new URL('../../apps/graph_viewer/web/src/style.css',import.meta.url),'utf8'),
+    readFile(new URL('./frontend/web/src/style.css',import.meta.url),'utf8'),
     readFile(new URL('./queue-dashboard.html',import.meta.url),'utf8'),
   ]);
   const rule=(css,selector)=>css.slice(css.indexOf(selector+'{')+selector.length+1).split('}')[0];
@@ -617,8 +617,8 @@ test('early packed queue loads owner REST without graph hello and does not open 
 
 test('packed and native Graph load a validated owner snapshot without waiting for Live registration',async()=>{
   const {ownerLiveMethods}=await import('./visual-overlay.mjs');
-  const {firstOwnerSnapshot}=await import('../../apps/graph_viewer/web/src/owner-live-controller.mjs');
-  const native=await readFile(new URL('../../apps/graph_viewer/web/src/main.ts',import.meta.url),'utf8');
+  const {firstOwnerSnapshot}=await import('./frontend/web/src/owner-live-controller.mjs');
+  const native=await readFile(new URL('./frontend/web/src/main.ts',import.meta.url),'utf8');
   for(const [source,first,next,ownerBoot,ownerStop,ownerScene,ownerOpen] of [
     [ownerLiveMethods,'bootstrapReleaseOwnerGraph(){','\nstopReleaseOwnerLive()', 'bootstrapReleaseOwnerGraph','stopReleaseOwnerLive','ensureReleaseScene','startReleaseOwnerLive'],
     [native,'private async bootstrapOwnerGraph():Promise<void>{','\n  private startDirectOwnerLive', 'bootstrapOwnerGraph','stopOwnerLive','ensureLiveScene','startDirectOwnerLive'],

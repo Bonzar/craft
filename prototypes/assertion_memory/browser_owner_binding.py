@@ -1,10 +1,10 @@
 """Source-only composition specimen; never loads settings or starts a server."""
 from dataclasses import dataclass
 from pathlib import Path
-from apps.graph_viewer.server.browser_owner_api import BrowserOwnerAPI
+from prototypes.assertion_memory.browser_api.browser_owner_api import BrowserOwnerAPI
 from prototypes.assertion_memory.queue_owner_domain import owner_operations
 from prototypes.assertion_memory.queue_rest import snapshot
-from apps.graph_viewer.server.graph_node_owner_api import native_node_writer
+from prototypes.assertion_memory.browser_api.graph_node_owner_api import native_node_writer
 from . import graph_node_removal as nodes, queue_item_removal as items
 from .processing_control import Conflict
 

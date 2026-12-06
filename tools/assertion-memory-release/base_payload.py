@@ -62,8 +62,12 @@ def validate(staged, revision, digest):
     app=staged if standard.is_file() else staged/'source'
     if not (app/'prototypes/assertion_memory/http_server.py').is_file():
         raise ValueError('source_layout')
-    if not (app/'apps/graph_viewer/web/dist/index.html').is_file():
-        raise ValueError('compiled_viewer_missing')
+    if not (app/'prototypes/assertion_memory/browser_api/app.py').is_file():
+        raise ValueError('browser_api_missing')
+    if not (app/'prototypes/assertion_memory/requirements-browser-api.txt').is_file():
+        raise ValueError('browser_api_requirements_missing')
+    if (app/'apps').exists() or (app/'tools/assertion-memory-visual').exists():
+        raise ValueError('base_frontend_not_allowed')
     if (staged/'REVISION').read_text().strip()!=revision:
         raise ValueError('revision_mismatch')
     if (staged/'QA_PROFILE').read_text().strip()!='assertion-memory-synthetic-qa-v1':

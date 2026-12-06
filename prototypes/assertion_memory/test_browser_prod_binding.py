@@ -49,7 +49,7 @@ class ProdBrowserBindingTest(TestCase):
               patch.object(surface,'exact_database'),
               patch.object(binding,'_identity'),
               patch.object(binding,'_require_legacy_graph_stopped',side_effect=ValueError('still running')),
-              patch('apps.graph_viewer.server.app.create_app') as graph):
+              patch('prototypes.assertion_memory.browser_api.app.create_app') as graph):
             open_browser=binding.configured_prod_browser_lifespan(cfg,private_port=8903,
                                                                   interactive_enabled=False)
             with self.assertRaises(ValueError):

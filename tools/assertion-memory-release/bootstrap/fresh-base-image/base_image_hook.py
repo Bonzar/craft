@@ -125,7 +125,7 @@ def run(spec, verb, supplied=None):
         protected(lock)
         for known,packaged in (
                 ('approved-requirements-mcp.txt','prototypes/assertion_memory/requirements-mcp.txt'),
-                ('approved-requirements-graph-lexical.txt','requirements-graph-lexical.txt')):
+                ('approved-requirements-browser-api.txt','prototypes/assertion_memory/requirements-browser-api.txt')):
             approved=config/known
             protected(approved)
             if approved.read_bytes()!=(release/packaged).read_bytes():
