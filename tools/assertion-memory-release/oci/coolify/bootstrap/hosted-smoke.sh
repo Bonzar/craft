@@ -20,7 +20,7 @@ cleanup() {
   if test -f deploy.uuid; then
     uuid=$(cat deploy.uuid)
     if [[ "$uuid" =~ ^[a-z0-9]{20,32}$ ]]; then
-      docker rm -f "proof-$uuid" >/dev/null 2>&1 || :
+      docker rm -f "proof-$uuid" "proof-base-$uuid" "proof-visual-$uuid" >/dev/null 2>&1 || :
       docker network rm "$uuid" >/dev/null 2>&1 || :
     fi
   fi
@@ -90,6 +90,10 @@ export HOSTED_CHROME
 HOSTED_CHROME=$(command -v google-chrome || command -v chromium)
 "${src[@]}" --env-file platform.env up -d --wait --wait-timeout 180
 for container in $("${src[@]}" --env-file platform.env ps -q); do test -z "$(docker port "$container")"; done
+if test "${FIXTURE_WEBHOOK:-}" = 1; then
+  cp "$here/hosted-webhook-release.json" release.json
+  chmod 0400 release.json
+fi
 export FIXTURE_IMAGE=docker.io/library/nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
 mkdir -m 700 ssh
 "${src[@]}" --env-file platform.env exec -T ssh-target cat /identity/host.pub > ssh/host.pub
@@ -125,13 +129,25 @@ for container in $("${dst[@]}" ps -q); do test -z "$(docker port "$container")";
 c=$("${dst[@]}" ps -q coolify)
 ip=$(docker inspect "$c" --format '{{range $k,$v := .NetworkSettings.Networks}}{{if eq $k "coolify-smoke-target_front"}}{{$v.IPAddress}}{{end}}{{end}}')
 [[ "$ip" =~ ^[0-9.]+$ ]]
+verify_fixed_source() {
+  local uuid expected observed
+  uuid=$(python3 -c 'import json;print(json.load(open("receipt.json"))["allowed"])')
+  [[ "$uuid" =~ ^[a-z0-9]{20,32}$ ]]
+  expected=$(python3 "$here/hosted-fixture.py" compose unused | sha256sum | cut -d ' ' -f1)
+  observed=$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify \
+    -c "SELECT encode(sha256(convert_to(docker_compose_raw, 'UTF8')), 'hex') FROM services WHERE uuid='$uuid'")
+  test "$expected" = "$observed"
+  echo "Stored Compose SHA256 matches the pinned release manifest"
+}
 verify_target() {
   local expected_server identity
   expected_server=$(python3 -c 'import json;print(json.load(open("receipt.json"))["server"])')
   identity=$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify     -c "SELECT uuid || '|' || ip FROM servers WHERE name='Portable synthetic sidecar'")
   test "$identity" = "$expected_server|ssh-target"
   test "$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify     -c 'SELECT count(*) FROM personal_access_tokens')" = 1
+  if test "${FIXTURE_WEBHOOK:-}" = 1; then verify_fixed_source; fi
   bash "$here/hosted-target.sh" "$here" "http://$ip:8080" "$c" "$1"
+  if test "${FIXTURE_WEBHOOK:-}" = 1; then verify_fixed_source; fi
 }
 verify_target start
 "${dst[@]}" up -d --wait --wait-timeout 90
