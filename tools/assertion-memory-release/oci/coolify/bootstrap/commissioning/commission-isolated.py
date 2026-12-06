@@ -240,6 +240,18 @@ def main():
                     if not any(item.get("deployment_uuid") for item in result["deployments"]):
                         raise ValueError("Nested deployment was not accepted")
                     print("Coolify accepted the synthetic Base TEST deployment", flush=True)
+                    for attempt in range(20):
+                        state = api("services/" + uuid, token).get("status", "")
+                        if state.split(":")[0] == "running":
+                            print("Coolify service status is running", flush=True)
+                            break
+                        time.sleep(2)
+                    else:
+                        label = state.split(":")[0]
+                        print("Coolify service polling ended in " + (
+                            label if label in {"starting", "exited", "degraded", "stopped", "failed", "running"} else "unknown"
+                        ), flush=True)
+
                 finally:
                     revoke(description, token)
 

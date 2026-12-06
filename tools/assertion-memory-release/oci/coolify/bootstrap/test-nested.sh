@@ -46,13 +46,31 @@ check_commission
 first=$("${compose[@]}" logs --no-log-prefix commission | grep '^resource ' | sort -u)
 test "$(wc -l <<< "$first")" -eq 4
 expected=$(jq -r .base commissioning/hosted-webhook-release.json)
-for iteration in {1..60}; do
-  if "${compose[@]}" exec -T engine docker ps --format '{{.Image}}' | grep -Fxq "$expected"; then
+inner() { "${compose[@]}" exec -T engine docker "$@"; }
+for iteration in {1..30}; do
+  container=$(inner ps -q --filter label=com.docker.compose.service=base)
+  if [[ -n "$container" ]]; then
     break
   fi
   sleep 2
 done
-"${compose[@]}" exec -T engine docker ps --format '{{.Image}}' | grep -Fx "$expected"
+if [[ -z "$container" ]]; then
+  echo 'No running synthetic Base container found on nested daemon'
+  inner ps -a --format '{{.Names}} {{.Status}} {{.Image}}'
+  exit 1
+fi
+expected_id=$(inner image inspect "$expected" --format '{{.Id}}')
+actual_id=$(inner inspect "$container" --format '{{.Image}}')
+test "$actual_id" = "$expected_id"
+if docker container inspect "$container" >/dev/null 2>&1 ||
+   [[ -n "$(docker ps -aq --filter label=com.docker.compose.service=base)" ]]; then
+  echo 'Unexpected synthetic application container on outer daemon'
+  exit 1
+fi
+ip=$(inner inspect "$container" --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+"${compose[@]}" exec -T engine wget -q -O /dev/null -T 5 "http://$ip/"
+echo "Nested Base TEST health HTTP 200, image $actual_id, absent from outer daemon"
+
 "${compose[@]}" up -d
 check_commission
 second=$("${compose[@]}" logs --no-log-prefix commission | grep '^resource ' | sort -u)
