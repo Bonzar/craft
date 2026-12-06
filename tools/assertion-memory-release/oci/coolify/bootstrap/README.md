@@ -160,3 +160,41 @@ Hosted smoke проверил восстановление на другом в�
    получить HTTP 200 по приватной сети. Повтор Compose должен сохранить
    идентичность цели и Service. Удалить временный Docker config и
    фикстуры. Проверка пока не проводилась.
+
+## Проверка приватности перед публикацией Base и Visual
+
+Кандидат `.github/workflows/prepare-craft-release-image.yml` проверяет
+существующие пакеты `assertion-memory` и `assertion-memory-visual`
+непосредственно перед соответствующим `docker push`. Ответ GitHub API с
+тем же токеном job должен подтвердить точное имя, тип `container`,
+`visibility=private` и `repository.full_name=Bonzar/craft`. HTTP 404,
+403, недоступный API, отсутствие ссылки в ответе и несовпадение цели
+блокируют публикацию. Наличие связи и успешное чтение метаданных не
+заменяют разрешение на запись, которое GHCR проверяет при push.
+
+В review job публикации явно выключен. Штатный caller сохранён с прежним
+pin и выключенными задачами публикации. После отдельного одобрения
+для подключения потребуется новый immutable pin и согласование
+соответствующего signer SHA. Синтетические проверки локально запускаются
+командой `python3 tools/assertion-memory-release/oci/coolify/bootstrap/test-publish-preflight.py`
+с установленными PyYAML и jq. Они исполняют YAML shell с заглушками
+GitHub и Docker и проверяют число вызовов push.
+
+На GitHub-hosted runner `GITHUB_TOKEN` живёт в пределах job. Пакет
+должен разрешать доступ репозиторию Actions. Для повторных pull на ВМ
+нужна отдельная учётная запись с доступом только на чтение нужных
+пакетов и отдельный ротируемый credential. Для Docker login вне Actions
+GitHub документирует PAT classic с `read:packages`. Его хранит
+защищённый secret store и получает только Docker-клиент, выполняющий
+pull. [Аутентификация GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry).
+
+Следующая проверка по отдельному разрешению: сначала read-only ответ
+метаданных обоих существующих пакетов с точной привязкой и
+`visibility=private` под идентичностью release job, затем проверка
+неизменяемого digest каждого одобренного артефакта. При изолированной
+выкладке проверить через Docker фактические image ID обоих запущенных
+контейнеров, их соответствие запрошенным digest и приватный health.
+Документация API для user-scoped GET описывает публичные пакеты, поэтому
+подтверждение полей именно для двух private пакетов остаётся обязательной
+живой проверкой. При неполном ответе job остановится.
+[GitHub REST Packages](https://docs.github.com/en/rest/packages/packages#get-a-package-for-a-user).

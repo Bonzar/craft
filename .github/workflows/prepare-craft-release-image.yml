@@ -1,0 +1,302 @@
+name: Prepare immutable Craft release image
+on:
+  workflow_call:
+    inputs:
+      product:
+        required: true
+        type: string
+      release_tag:
+        required: true
+        type: string
+      source_sha:
+        required: true
+        type: string
+      draft_release_id:
+        description: Numeric Release Please draft release ID; empty keeps published-only admission
+        required: false
+        default: ""
+        type: string
+    outputs:
+      image:
+        description: Immutable ghcr.io image reference
+        value: ${{ jobs.publish.outputs.image }}
+      image_digest:
+        description: Manifest digest from GHCR
+        value: ${{ jobs.publish.outputs.image_digest }}
+      attestation_url:
+        description: GitHub provenance attestation for this immutable image
+        value: ${{ jobs.publish.outputs.attestation_url }}
+      source_sha:
+        description: Verified commit of the released source
+        value: ${{ jobs.pack.outputs.source_sha }}
+      release_tag:
+        description: Verified GitHub release version
+        value: ${{ jobs.pack.outputs.release_tag }}
+      payload_sha256:
+        description: SHA256 of the existing product packager output
+        value: ${{ jobs.pack.outputs.payload_sha256 }}
+
+permissions: {}
+concurrency:
+  group: craft-oci-release-${{ inputs.product }}-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  pack:
+    if: github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      source_sha: ${{ steps.source.outputs.source_sha }}
+      release_tag: ${{ steps.source.outputs.release_tag }}
+      image_tag: ${{ steps.source.outputs.image_tag }}
+      payload_sha256: ${{ steps.pack.outputs.payload_sha256 }}
+      transfer_sha256: ${{ steps.pack.outputs.transfer_sha256 }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ inputs.product }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          DRAFT_RELEASE_ID: ${{ inputs.draft_release_id }}
+          ENABLE_DRAFT_IMAGE_ADMISSION: ${{ vars.CRAFT_ENABLE_DRAFT_IMAGE_ADMISSION }}
+        run: |
+          set -euo pipefail
+          case "$PRODUCT" in
+            base) prefix=assertion-memory-v; package=assertion-memory ;;
+            visual) prefix=assertion-memory-visual-v; package=assertion-memory-visual ;;
+            *) exit 1 ;;
+          esac
+          [[ "$RELEASE_TAG" =~ ^${prefix}[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
+          if [[ -z "$DRAFT_RELEASE_ID" ]]; then
+            [[ "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" == "$SOURCE_SHA" ]]
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq \
+              '.immutable == true and .draft == false and .prerelease == false and .published_at != null' | grep -Fx true
+          else
+            [[ "$ENABLE_DRAFT_IMAGE_ADMISSION" == true ]]
+            [[ "$DRAFT_RELEASE_ID" =~ ^[1-9][0-9]{0,15}$ ]]
+            # Release Please pins target_commitish to the exact commit when creating the draft.
+            # Do not resolve a branch name or attempt to infer draft status from the tag.
+            gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_RELEASE_ID" |
+              jq -e --arg id "$DRAFT_RELEASE_ID" --arg tag "$RELEASE_TAG" --arg sha "$SOURCE_SHA" '
+                (.id | tostring) == $id and .tag_name == $tag and .target_commitish == $sha and
+                .draft == true and .immutable == false and .prerelease == false and .published_at == null
+              ' >/dev/null
+            # ref may not exist before publication. If it already exists, never accept divergence.
+            tag_rc=0
+            git show-ref --verify --quiet "refs/tags/$RELEASE_TAG" || tag_rc=$?
+            case "$tag_rc" in
+              0) [[ "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" == "$SOURCE_SHA" ]] ;;
+              1) ;;
+              *) exit "$tag_rc" ;;
+            esac
+          fi
+          printf 'source_sha=%s\nrelease_tag=%s\nimage_tag=ghcr.io/bonzar/%s:%s-%s\n' \
+            "$SOURCE_SHA" "$RELEASE_TAG" "$package" "$RELEASE_TAG" "$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Package exact released source and build once
+        id: pack
+        shell: bash
+        env:
+          PRODUCT: ${{ inputs.product }}
+          RELEASE_TAG: ${{ steps.source.outputs.release_tag }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+          IMAGE_TAG: ${{ steps.source.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/craft-tag-source"
+          work="$RUNNER_TEMP/craft-image"
+          mkdir -p "$work/context/payload" "$work/output"
+          git worktree add --detach "$src" "$SOURCE_SHA"
+          (
+            cd "$src"
+            export GITHUB_EVENT_NAME=release GITHUB_REF_NAME="$RELEASE_TAG" GITHUB_REF="refs/tags/$RELEASE_TAG" GITHUB_SHA="$SOURCE_SHA"
+            case "$PRODUCT" in
+              base)
+                python -m pip install --disable-pip-version-check --only-binary=:all: \
+                  -r prototypes/assertion_memory/requirements-mcp.txt -r prototypes/assertion_memory/requirements-browser-api.txt
+                PYTHONPATH="$PWD" python tools/assertion-memory-qa/synthetic_fixture.py "$work/fictional.sqlite3"
+                PYTHONPATH="$PWD" python tools/assertion-memory-qa/smoke_local.py "$work/fictional.sqlite3"
+                tools/assertion-memory-qa/build-release.sh "$work/packaged"
+                archive="$work/packaged/assertion-memory-qa-$SOURCE_SHA.tar.gz"
+                tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$work/context/payload"
+                [[ "$(cat "$work/context/payload/BASE_RELEASE_TAG")" == "$RELEASE_TAG" ]]
+                [[ "$(cat "$work/context/payload/REVISION")" == "$SOURCE_SHA" ]]
+                ;;
+              visual)
+                npm --prefix tools/assertion-memory-visual/frontend ci --no-audit --no-fund
+                python3 -B tools/assertion-memory-visual/test_asset_origin.py
+                node --test tools/assertion-memory-visual/test_queue_dashboard.mjs
+                node tools/assertion-memory-visual/build-archive.mjs tools/assertion-memory-visual "$work/visual.tar" > "$work/receipt.json"
+                PYTHONPATH=tools/assertion-memory-release python3 -B tools/assertion-memory-visual/visual_assemble.py "$work/visual.tar" "$work/receipt.json"
+                release="$(jq -er '.release | select(test("^[a-f0-9]{64}$"))' "$work/receipt.json")"
+                mkdir -p "$work/context/payload/releases/$release"
+                tar --no-same-owner --no-same-permissions -xf "$work/visual.tar" -C "$work/context/payload/releases/$release"
+                ln -s "releases/$release" "$work/context/payload/current"
+                install -m 0644 tools/assertion-memory-visual/asset-origin.py "$work/context/payload/asset-origin.py"
+                archive="$work/visual.tar"
+                ;;
+            esac
+            sha256sum "$archive" | cut -d ' ' -f1 > "$work/payload.sha256"
+          )
+          build_args=()
+          case "$PRODUCT" in
+            base) recipe=Base; build_args=(--build-arg "RELEASE_TAG=$RELEASE_TAG" --build-arg "PAYLOAD_SHA256=$(cat "$work/payload.sha256")") ;;
+            visual) recipe=Visual ;;
+          esac
+          payload_sha256="$(cat "$work/payload.sha256")"
+          [[ "$payload_sha256" =~ ^[0-9a-f]{64}$ ]]
+          docker build --platform linux/amd64 --tag "$IMAGE_TAG" "${build_args[@]}" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --label "org.opencontainers.image.version=$RELEASE_TAG" \
+            --label "io.github.bonzar.craft.payload.sha256=$payload_sha256" \
+            --file "tools/assertion-memory-release/oci/$recipe.Dockerfile" "$work/context"
+          # No runtime secrets and no access to the host/network in image-entry checks.
+          case "$PRODUCT" in
+            base)
+              docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c \
+                'from prototypes.assertion_memory import portable_runtime; from prototypes.assertion_memory.browser_api import app'
+              ;;
+            visual)
+              docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c \
+                'from pathlib import Path; import runpy; p=runpy.run_path("asset-origin.py"); root=Path("/var/lib/assertion-memory-visual/test"); key=p["current_release"](root); assert p["manifest"](root,key)'
+              ;;
+          esac
+          if [[ "$PRODUCT" == visual ]]; then
+            docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c '
+          import json, runpy, threading, urllib.error, urllib.request
+          from pathlib import Path
+          implementation = runpy.run_path("asset-origin.py")
+          token = "a" * 64
+          root = Path("/var/lib/assertion-memory-visual/test")
+          with implementation["make_server"](root, token, 0) as server:
+              thread = threading.Thread(target=server.serve_forever)
+              thread.start()
+              try:
+                  endpoint = f"http://127.0.0.1:{server.server_port}/memory-visual-test-read"
+                  def call(auth=None):
+                      headers = {"Content-Type": "application/json"}
+                      if auth: headers["Authorization"] = "Bearer " + auth
+                      request = urllib.request.Request(endpoint, data=json.dumps({"op": "current"}).encode("ascii"), headers=headers)
+                      try:
+                          with urllib.request.urlopen(request, timeout=4) as response:
+                              return response.status, json.load(response)
+                      except urllib.error.HTTPError as error:
+                          return error.code, None
+                  assert call()[0] == 401 and call("b" * 64)[0] == 401
+                  assert call(token) == (200, {"digest": implementation["current_release"](root)})
+              finally:
+                  server.shutdown()
+                  thread.join()
+          '
+          fi
+          docker save "$IMAGE_TAG" | gzip -n > "$work/output/image.tar.gz"
+          transfer_sha256="$(sha256sum "$work/output/image.tar.gz" | cut -d ' ' -f1)"
+          printf 'payload_sha256=%s\ntransfer_sha256=%s\n' "$payload_sha256" "$transfer_sha256" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: craft-oci-${{ inputs.product }}-${{ steps.source.outputs.release_tag }}
+          path: ${{ runner.temp }}/craft-image/output/image.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    # Review only. Enable through the approved release workflow and a new immutable pin.
+    if: ${{ false }}
+    needs: pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      packages: write
+      attestations: write
+      id-token: write
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+      image_digest: ${{ steps.publish.outputs.image_digest }}
+      attestation_url: ${{ steps.attest.outputs.attestation-url }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.pack.outputs.artifact_id }}
+          path: ${{ runner.temp }}/craft-verified-image
+      - name: Publish only the already verified image
+        id: publish
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ inputs.product }}
+          IMAGE_TAG: ${{ needs.pack.outputs.image_tag }}
+          RELEASE_TAG: ${{ needs.pack.outputs.release_tag }}
+          SOURCE_SHA: ${{ needs.pack.outputs.source_sha }}
+          TRANSFER_SHA256: ${{ needs.pack.outputs.transfer_sha256 }}
+          PAYLOAD_SHA256: ${{ needs.pack.outputs.payload_sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/craft-verified-image"
+          [[ "$TRANSFER_SHA256" =~ ^[0-9a-f]{64}$ && "$PAYLOAD_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  image.tar.gz\n' "$TRANSFER_SHA256" | sha256sum -c -
+          docker load < image.tar.gz
+          [[ "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE_TAG")" == "$SOURCE_SHA" ]]
+          [[ "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$IMAGE_TAG")" == "$RELEASE_TAG" ]]
+          [[ "$(docker image inspect --format '{{ index .Config.Labels "io.github.bonzar.craft.payload.sha256" }}' "$IMAGE_TAG")" == "$PAYLOAD_SHA256" ]]
+          export DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/craft-docker-config.XXXXXXXX")"
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          # Check metadata with the same job identity used for the actual push.
+          case "$PRODUCT" in
+            base) package=assertion-memory ;;
+            visual) package=assertion-memory-visual ;;
+            *) echo "GHCR publication blocked: unknown product" >&2; exit 1 ;;
+          esac
+          expected_repo=Bonzar/craft
+          if [[ "$GITHUB_REPOSITORY" != "$expected_repo" ||
+                "$IMAGE_TAG" != "ghcr.io/bonzar/$package:$RELEASE_TAG" ]]; then
+            echo "GHCR publication blocked: repository or destination mismatch" >&2
+            exit 1
+          fi
+          if ! metadata="$(GH_TOKEN="$GHCR_TOKEN" gh api --hostname github.com \
+              "users/Bonzar/packages/container/$package" 2>/dev/null)"; then
+            echo "GHCR publication blocked: package metadata unavailable" >&2
+            exit 1
+          fi
+          if ! jq -es --arg package "$package" --arg repo "$expected_repo" '
+              length == 1 and (.[0] | type == "object" and .name == $package and
+                .package_type == "container" and .visibility == "private" and
+                (.repository.full_name | ascii_downcase) == ($repo | ascii_downcase))
+            ' <<< "$metadata" >/dev/null 2>&1; then
+            echo "GHCR publication blocked: private package and repository link unverified" >&2
+            exit 1
+          fi
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE_TAG"
+          image="${IMAGE_TAG%:*}"
+          verified="$(docker image inspect "$IMAGE_TAG" | jq -er --arg image "$image" \
+            '.[0].RepoDigests | map(select(startswith($image + "@sha256:"))) | if length == 1 then .[0] else error("expected exact registry digest") end')"
+          digest="${verified##*@}"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # Ask the registry to resolve this exact immutable reference.
+          docker buildx imagetools inspect "$verified" > /dev/null
+          printf 'image=%s\nimage_digest=%s\nimage_name=%s\n' "$verified" "$digest" "$image" >> "$GITHUB_OUTPUT"
+          jq -n --arg tag "$RELEASE_TAG" --arg revision "$SOURCE_SHA" --arg image "$verified" \
+            --arg payload "$PAYLOAD_SHA256" '{release_tag:$tag,source_sha:$revision,image:$image,payload_sha256:$payload}' >> "$GITHUB_STEP_SUMMARY"
+      - name: Attest the published immutable image through GitHub
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ steps.publish.outputs.image_name }}
+          subject-digest: ${{ steps.publish.outputs.image_digest }}
+          push-to-registry: false
