@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import traceback
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -69,14 +70,17 @@ def prepare():
                 write.check()
             else:
                 assert not write.is_checked()
-                for permission in ('root', 'deploy', 'delete', 'read-sensitive'):
-                    assert not form.locator(f"input[id^='permission-{permission}-']").is_checked()
+                selected = form.locator("input[type=checkbox]:checked").evaluate_all(
+                    "(checks) => checks.map(x => x.id).filter(id => id.startsWith('permission-'))")
+                assert len(selected) == 1 and re.fullmatch(r'permission-read-[a-z0-9]+', selected[0])
             form.locator('[x-ref="permissionsTrigger"]').click()
             if service is not None:
                 form.locator('[id="form.scopeMode-trigger"]').click()
                 form.get_by_role('option', name='Selected projects, environments, or resources').click()
                 form.locator('[id="form.selectedScopes-trigger"]').click()
-                form.get_by_role('option', name=re.compile('/ ' + re.escape(service) + '$')).click()
+                option = form.get_by_role('option').filter(has_text=re.compile(r'/\s*' + re.escape(service) + r'\s*$')).filter(visible=True)
+                expect(option).to_have_count(1)
+                option.click()
                 expect(form.get_by_role('button', name=re.compile('^Remove .*' + re.escape(service) + '$'))).to_be_visible()
                 assert form.get_by_role('button', name=re.compile('^Remove ')).count() == 1
             page.get_by_role('button', name='Create token', exact=True).filter(visible=True).click()
@@ -135,7 +139,10 @@ def prepare():
             Path('receipt.json').write_text(json.dumps(result))
             print('Source scoped credential proved; setup credential revoked', flush=True)
         except Exception as error:
-            raise SystemExit(f'Synthetic source commissioning failed in {phase}: {type(error).__name__}') from None
+            location = [frame.lineno for frame in traceback.extract_tb(error.__traceback__)
+                        if frame.filename == __file__][-1]
+            category = 'strict selector' if 'strict mode violation' in str(error) else type(error).__name__
+            raise SystemExit(f'Synthetic source commissioning failed in {phase} at fixture line {location}: {category}') from None
 
 
 if mode == 'prepare':
