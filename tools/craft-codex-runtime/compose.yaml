@@ -1,0 +1,59 @@
+name: craft-codex
+services:
+  codex:
+    platform: linux/amd64
+    build: {context: ./image, target: codex, secrets: [apt_ca]}
+    user: "10000:10000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    restart: unless-stopped
+    environment:
+      HTTPS_PROXY: http://172.31.249.2:18483
+    dns: [127.0.0.1]
+    volumes:
+      - {type: bind, source: "${CODEX_STATE_DIR:?private profile required}", target: /state, bind: {create_host_path: false}}
+      - {type: bind, source: "${CODEX_SOCKET_DIR:?private socket dir required}", target: /client, bind: {create_host_path: false}}
+    tmpfs: [/tmp:mode=1777, /work:uid=10000,gid=10000,mode=0700]
+    networks:
+      backplane: {ipv4_address: 172.31.249.3}
+    depends_on:
+      xray: {condition: service_healthy}
+    healthcheck:
+      test: [CMD-SHELL, test -S /client/app-server.sock]
+      interval: 10s
+      timeout: 3s
+      retries: 4
+  xray:
+    platform: linux/amd64
+    build: {context: ./image, target: xray, secrets: [apt_ca]}
+    user: "10000:10000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    restart: unless-stopped
+    volumes:
+      - {type: bind, source: "${XRAY_CONFIG:?private Xray file required}", target: /run/private/xray.json, read_only: true, bind: {create_host_path: false}}
+    networks:
+      backplane: {ipv4_address: 172.31.249.2}
+      egress: {gw_priority: 1}
+    healthcheck:
+      test: [CMD-SHELL, "ss -H -ltn 'sport = :18483' | grep -q '172.31.249.2:18483'"]
+      interval: 10s
+      timeout: 3s
+      retries: 4
+networks:
+  backplane:
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config: [{subnet: 172.31.249.0/28}]
+  egress:
+    enable_ipv6: false
+secrets:
+  apt_ca:
+    file: "${APT_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}"

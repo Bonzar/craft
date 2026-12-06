@@ -1,0 +1,7 @@
+*
+!vendor/
+!vendor/codex
+!vendor/xray
+!vendor.lock
+!launch.sh
+!validate-xray.py

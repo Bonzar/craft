@@ -1,0 +1,18 @@
+[Unit]
+Description=Craft isolated Codex App Server
+Wants=craft-vless.service
+After=craft-vless.service apparmor.service
+Requires=apparmor.service
+
+[Service]
+RuntimeDirectory=craft-codex-service
+RuntimeDirectoryMode=0711
+UMask=0077
+ExecStartPre=/usr/bin/install -d -m 0700 -o craft-operator -g craft-operator /run/craft-codex-service/client
+ExecStart=/usr/bin/python3 /opt/craft-codex/relay.py
+KillMode=control-group
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

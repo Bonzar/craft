@@ -1,0 +1,40 @@
+services:
+  probe:
+    image: ${MOCK_IMAGE:?}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: [/fixture]
+    dns: [127.0.0.1]
+    networks:
+      backplane: {ipv4_address: 172.31.249.3}
+  xray:
+    image: ${MOCK_IMAGE:?}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: [/usr/local/bin/xray, run, -config, /mock.json]
+    networks:
+      backplane: {ipv4_address: 172.31.249.2}
+      synthetic: {}
+  target:
+    image: ${MOCK_IMAGE:?}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: [/fixture, server]
+    networks:
+      synthetic: {ipv4_address: 172.31.250.4}
+networks:
+  backplane:
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config: [{subnet: 172.31.249.0/28}]
+  synthetic:
+    internal: true
+    enable_ipv6: false
+    ipam:
+      config: [{subnet: 172.31.250.0/28}]
