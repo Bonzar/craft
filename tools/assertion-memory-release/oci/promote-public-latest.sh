@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$GITHUB_REPOSITORY" == Bonzar/craft && "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == pull_request ]]
+[[ "$GITHUB_REPOSITORY" == Bonzar/craft && "$GITHUB_REF" == refs/heads/main ]]
+case "$GITHUB_EVENT_NAME" in
+  pull_request) ;;
+  push)
+    jq -e '.before == "752569b5015abb503ebae65be8fce1330fb12740"' "$GITHUB_EVENT_PATH" >/dev/null
+    [[ "$BASE_TAG" == assertion-memory-v9.1.32 && "$VISUAL_TAG" == assertion-memory-visual-v7.0.4 &&
+       "$BASE_SHA" == 6c5ec13193b4f9c0c514e359c7ff18268af42899 && "$VISUAL_SHA" == "$BASE_SHA" ]]
+    ;;
+  *) exit 1 ;;
+esac
 [[ -n "$BASE_IMAGE" && -n "$VISUAL_IMAGE" ]]
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 umask 077
@@ -34,6 +43,34 @@ validate_release() {
 validate_release base "$BASE_TAG" "$BASE_SHA" "$BASE_IMAGE"
 validate_release visual "$VISUAL_TAG" "$VISUAL_SHA" "$VISUAL_IMAGE"
 printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+# Preflight both version names before making any registry change.
+images=("$BASE_IMAGE" "$VISUAL_IMAGE")
+versions=("${BASE_TAG##*-v}" "${VISUAL_TAG##*-v}")
+version_exists=()
+for i in 0 1; do
+  image=${images[i]}
+  version=${versions[i]}
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+  target="${image%@*}:$version"
+  if observed=$(docker buildx imagetools inspect "$target" --format '{{json .Manifest}}' 2>"$temp/inspect-error"); then
+    [[ "$(jq -er .digest <<< "$observed")" == "${image##*@}" ]]
+    version_exists+=(true)
+  else
+    grep -Eq '(: not found|manifest unknown)$' "$temp/inspect-error"
+    version_exists+=(false)
+  fi
+done
+
+for i in 0 1; do
+  image=${images[i]}
+  target="${image%@*}:${versions[i]}"
+  if [[ "${version_exists[i]}" == false ]]; then
+    docker buildx imagetools create --prefer-index=false --tag "$target" "$image"
+  fi
+  observed=$(docker buildx imagetools inspect "$target" --format '{{json .Manifest}}' | jq -er .digest)
+  [[ "$observed" == "${image##*@}" ]]
+done
+
 for image in "$BASE_IMAGE" "$VISUAL_IMAGE"; do
   # A single exact sha256 source is copied as a registry alias, without a rebuild.
   name=${image%@*}
