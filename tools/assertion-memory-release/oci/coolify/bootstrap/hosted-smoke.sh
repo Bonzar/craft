@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+temp=$(mktemp -d)
+cd "$temp"
+src=(docker compose -p coolify-smoke-source -f compose.yaml -f source.no-ports.yaml)
+dst=(docker compose -p coolify-smoke-target -f compose.import.yaml -f compose.import.no-ports.yaml)
+cleanup() {
+  result=$?
+  trap - EXIT
+  if "${src[@]}" --env-file platform.env down -v --timeout 5 >/dev/null 2>&1 &&
+     "${dst[@]}" down -v --timeout 5 >/dev/null 2>&1; then
+    echo "Synthetic Compose projects cleaned up"
+  else
+    echo "Synthetic cleanup incomplete" >&2
+    result=1
+  fi
+  rm -rf -- "$temp"
+  exit "$result"
+}
+trap cleanup EXIT
+cp "$here"/{compose.yaml,compose.import.yaml,compose.import.no-ports.yaml} .
+cp -r "$here/import" .
+cat > source.no-ports.yaml <<'YAML'
+services:
+  coolify:
+    ports: !reset []
+    networks:
+      default:
+        ipv4_address: 172.29.210.10
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.29.210.0/24
+YAML
+python3 - <<'PY'
+from pathlib import Path
+import base64,secrets
+def value(): return secrets.token_hex(24)
+settings=dict(APP_ID=value(),APP_KEY='base64:'+base64.b64encode(secrets.token_bytes(32)).decode(),
+              DB_PASSWORD=value(),REDIS_PASSWORD=value(),PUSHER_APP_ID=value(),
+              PUSHER_APP_KEY=value(),PUSHER_APP_SECRET=value())
+def env(path, values):
+    path.write_text(''.join(f'{k}={v}\n' for k,v in values.items()))
+env(Path('platform.env'),settings|dict(APP_URL='http://172.29.210.10:8080',ROOT_USERNAME='Synthetic',
+    ROOT_USER_EMAIL='synthetic@example.invalid',ROOT_USER_PASSWORD='Aa1!'+value(),DB_HOST='postgres',
+    DB_USERNAME='coolify',DB_DATABASE='coolify',REDIS_HOST='redis'))
+bundle=Path('bundle'); bundle.mkdir(mode=0o700)
+env(bundle/'platform.env',settings|dict(APP_URL='http://127.0.0.1:18080',DB_PASSWORD=value(),REDIS_PASSWORD=value()))
+PY
+python3 -m venv "$temp/browser"
+"$temp/browser/bin/pip" -q --disable-pip-version-check install playwright==1.56.0
+export HOSTED_CHROME
+HOSTED_CHROME=$(command -v google-chrome || command -v chromium)
+"${src[@]}" --env-file platform.env up -d --wait --wait-timeout 180
+for container in $("${src[@]}" --env-file platform.env ps -q); do test -z "$(docker port "$container")"; done
+"$temp/browser/bin/python" "$here/hosted-fixture.py" prepare http://172.29.210.10:8080
+"${src[@]}" --env-file platform.env exec -T postgres pg_dump -Fc -U coolify -d coolify > bundle/instance.dmp
+test -s bundle/instance.dmp
+tar -C bundle -cf restore.tar instance.dmp platform.env
+test "$(stat -c %a restore.tar)" = 600
+# Remove source containers and their secrets before starting the receiver.
+"${src[@]}" --env-file platform.env down -v --timeout 5 >/dev/null 2>&1
+rm -f bundle/instance.dmp bundle/platform.env
+"${dst[@]}" up -d --wait --wait-timeout 180
+for container in $("${dst[@]}" ps -q); do test -z "$(docker port "$container")"; done
+c=$("${dst[@]}" ps -q coolify)
+ip=$(docker inspect "$c" --format '{{range $k,$v := .NetworkSettings.Networks}}{{if eq $k "coolify-smoke-target_front"}}{{$v.IPAddress}}{{end}}{{end}}')
+[[ "$ip" =~ ^[0-9.]+$ ]]
+"$temp/browser/bin/python" "$here/hosted-fixture.py" verify "http://$ip:8080"
+"${dst[@]}" up -d --wait --wait-timeout 90
+"$temp/browser/bin/python" "$here/hosted-fixture.py" verify "http://$ip:8080"
+test "$c" = "$("${dst[@]}" ps -q coolify)"
+echo "Repeated Compose start preserved the restored resource; no published ports"
