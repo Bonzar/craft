@@ -1,7 +1,13 @@
 name: Configured Visual Release (immutable runtime)
 on:
   workflow_call:
+    inputs:
+      transport_probe:
+        type: boolean
+        default: false
     secrets:
+      RELEASE_DOCKER_TEST_SSH_HOST_PIN: {required: false}
+      RELEASE_DOCKER_TEST_SSH_KEY: {required: false}
       RELEASE_SSH_HOST_PIN: {required: true}
       RELEASE_SSH_KEY: {required: true}
       RELEASE_SIGNING_KEY: {required: true}
@@ -9,6 +15,7 @@ on:
 permissions: {}
 jobs:
   build:
+    if: ${{ !inputs.transport_probe }}
     name: Build
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -40,12 +47,13 @@ jobs:
         run: python3 -B tools/assertion-memory-release/experimental/configured_release_run.py build
   test:
     name: TEST
+    if: ${{ !cancelled() && (inputs.transport_probe || needs.build.result == 'success') }}
     needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment: ${{ needs.build.outputs.test_environment }}
+    environment: ${{ inputs.transport_probe && 'configured-release-visual-test' || needs.build.outputs.test_environment }}
     concurrency:
-      group: ${{ needs.build.outputs.test_concurrency }}
+      group: ${{ inputs.transport_probe && 'configured-transport-probe-visual-test' || needs.build.outputs.test_concurrency }}
       cancel-in-progress: false
     permissions:
       actions: read
@@ -57,9 +65,10 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 761244dadbe24db613fe0da48ac8d51f319b32b0
+          ref: ${{ inputs.transport_probe && github.sha || '761244dadbe24db613fe0da48ac8d51f319b32b0' }}
           persist-credentials: false
       - id: packmode
+        if: ${{ !inputs.transport_probe }}
         name: Select protected Visual artifact format
         env:
           REQUEST_PACKED: ${{ vars.VISUAL_PACKAGED_RELEASE_REQUIRED }}
@@ -70,13 +79,14 @@ jobs:
             *) exit 1 ;;
           esac
           echo "active=$chosen" >>"$GITHUB_OUTPUT"
-      - if: steps.packmode.outputs.active == 'true'
+      - if: ${{ !inputs.transport_probe && (steps.packmode.outputs.active == 'true') }}
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: c3f9d3b8d9c237d78813454356da4e58c05cbf2b
           path: .visual-packed-controller
           persist-credentials: false
       - name: Verify exact artifact and stage approval
+        if: ${{ !inputs.transport_probe }}
         env:
           GH_TOKEN: ${{ github.token }}
           CONTROL_REF_PROTECTED: ${{ github.ref_protected }}
@@ -101,7 +111,32 @@ jobs:
           else
             python3 -B tools/assertion-memory-release/experimental/configured_release_run.py verify test
           fi
+      - name: Require the approved private TEST endpoint
+        env:
+          CANDIDATE_VM_ID: ${{ vars.RELEASE_TAILNET_VM_ID }}
+          CANDIDATE_HOST: ${{ vars.RELEASE_TAILNET_HOST }}
+        run: |
+          python3 - <<'PY_TARGET'
+          from ipaddress import ip_address, ip_network
+          import os, re
+          assert re.fullmatch(r"[a-z0-9][a-z0-9-]{2,63}", os.environ["CANDIDATE_VM_ID"])
+          assert ip_address(os.environ["CANDIDATE_HOST"]) in ip_network("100.64.0.0/10")
+          PY_TARGET
+      - name: Join the release tailnet with federated identity
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
+        with:
+          oauth-client-id: ${{ vars.RELEASE_TAILNET_CLIENT_ID }}
+          audience: ${{ vars.RELEASE_TAILNET_AUDIENCE }}
+          tags: ${{ vars.RELEASE_TAILNET_RUNNER_TAG }}
+      - name: Prove private TEST SSH without activation
+        if: ${{ inputs.transport_probe }}
+        env:
+          CANDIDATE_HOST: ${{ vars.RELEASE_TAILNET_HOST }}
+          CANDIDATE_HOST_PIN: ${{ secrets.RELEASE_DOCKER_TEST_SSH_HOST_PIN }}
+          CANDIDATE_KEY: ${{ secrets.RELEASE_DOCKER_TEST_SSH_KEY }}
+        run: python3 -B tools/assertion-memory-release/docker-adapter/probe_transport.py visual
       - name: Activate and smoke exact archive
+        if: ${{ !inputs.transport_probe }}
         env:
           GH_TOKEN: ${{ github.token }}
           CONTROL_REF_PROTECTED: ${{ github.ref_protected }}
@@ -119,13 +154,13 @@ jobs:
           RELEASE_ENABLE: ${{ vars.RELEASE_ENABLE }}
           RELEASE_ENVIRONMENT_ID: ${{ vars.RELEASE_ENVIRONMENT_ID }}
           RELEASE_REVIEWER_ID: ${{ vars.RELEASE_REVIEWER_ID }}
-          RELEASE_SSH_HOST: ${{ vars.RELEASE_SSH_HOST }}
-          RELEASE_SSH_PORT: ${{ vars.RELEASE_SSH_PORT }}
+          RELEASE_SSH_HOST: ${{ vars.RELEASE_TAILNET_HOST }}
+          RELEASE_SSH_PORT: "22222"
           RELEASE_GATEWAY_HOST: ${{ vars.RELEASE_GATEWAY_HOST }}
-          RELEASE_VM_ID: ${{ vars.RELEASE_VM_ID }}
+          RELEASE_VM_ID: ${{ vars.RELEASE_TAILNET_VM_ID }}
           RELEASE_ENV_NODE_ID: ${{ vars.RELEASE_ENV_NODE_ID }}
-          RELEASE_SSH_HOST_PIN: ${{ secrets.RELEASE_SSH_HOST_PIN }}
-          RELEASE_SSH_KEY: ${{ secrets.RELEASE_SSH_KEY }}
+          RELEASE_SSH_HOST_PIN: ${{ secrets.RELEASE_DOCKER_TEST_SSH_HOST_PIN }}
+          RELEASE_SSH_KEY: ${{ secrets.RELEASE_DOCKER_TEST_SSH_KEY }}
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           RELEASE_GATEWAY_TOKEN: ${{ secrets.RELEASE_GATEWAY_TOKEN }}
           VISUAL_TEST_RUNTIME_REQUIRED: ${{ vars.VISUAL_TEST_RUNTIME_REQUIRED }}
@@ -137,7 +172,7 @@ jobs:
             python3 -B tools/assertion-memory-release/experimental/configured_release_run.py deploy test
           fi
       - name: Normalize packed TEST receipt for protected output
-        if: steps.packmode.outputs.active == 'true'
+        if: ${{ !inputs.transport_probe && (steps.packmode.outputs.active == 'true') }}
         run: |
           python3 -B - <<'PY'
           import json
@@ -154,25 +189,27 @@ jobs:
           path.write_bytes(body)
           PY
       - name: Preserve TEST evidence
+        if: ${{ !inputs.transport_probe }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: configured-release-test-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/configured-release/configured-test-proof.json
           if-no-files-found: error
       - name: Preserve packed Visual TEST evidence
-        if: steps.packmode.outputs.active == 'true'
+        if: ${{ !inputs.transport_probe && (steps.packmode.outputs.active == 'true') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: visual-packed-test-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/configured-release/visual-packed-test-proof.json
           if-no-files-found: error
       - id: proof
+        if: ${{ !inputs.transport_probe }}
         name: Publish same-run TEST proof
         run: python3 -B tools/assertion-memory-release/experimental/configured_release_run.py proof
   prod:
     name: PROD
     needs: [build, test]
-    if: ${{ vars.PROJECT_RELEASE_PROD == 'true' }}
+    if: ${{ !inputs.transport_probe && vars.PROJECT_RELEASE_PROD == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: ${{ needs.build.outputs.prod_environment }}
