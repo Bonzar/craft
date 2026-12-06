@@ -50,17 +50,29 @@ ROLLBACK;
 SQL
 }
 up() {
-    if ! dc up -d --build --wait --wait-timeout 180 >start.log 2>&1; then
-        echo "FAIL: isolated commissioning"
+    if ! dc up -d --build >start.log 2>&1; then
+        echo "FAIL: isolated Compose start"
         dc ps -a --format 'table {{.Service}}\t{{.Status}}'
-        dc logs --no-color --tail 8 commission
         grep -Ei 'failed to|not permitted|denied|timed out|no space' start.log | tail -3 || true
         exit 1
     fi
+    local commission
+    commission=$(dc ps -aq commission)
+    dc logs --no-color --tail 15 commission
+    test -n "$commission"
+    if [ "$(timeout 160 docker wait "$commission")" != 0 ]; then
+        dc logs --no-color --tail 15 commission
+        exit 1
+    fi
+    dc logs --no-color --tail 8 commission
+
 }
 up
 snapshot > first
-test "$(wc -l < first)" = 2
+if [ "$(wc -l < first)" != 2 ]; then
+    printf 'Unexpected synthetic Service count: %s\n' "$(wc -l < first)"
+    exit 1
+fi
 grep -Eq '^craft-fixture-test[|]test[|]craft-fixture-test[|][a-z0-9]+[|]volumes$' first
 grep -Eq '^craft-fixture-prod[|]prod[|]craft-fixture-prod[|][a-z0-9]+[|]volumes$' first
 printf 'PASS: distinct TEST/PROD projects, environments, Services and volume declarations\n'
