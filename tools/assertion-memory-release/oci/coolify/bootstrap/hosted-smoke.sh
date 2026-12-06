@@ -88,3 +88,5 @@ ip=$(docker inspect "$c" --format '{{range $k,$v := .NetworkSettings.Networks}}{
 "$temp/browser/bin/python" "$here/hosted-fixture.py" verify "http://$ip:8080"
 test "$c" = "$("${dst[@]}" ps -q coolify)"
 echo "Repeated Compose start preserved the restored resource; no published ports"
+
+bash "$here/hosted-target.sh" "$here" "http://$ip:8080" "$ip"

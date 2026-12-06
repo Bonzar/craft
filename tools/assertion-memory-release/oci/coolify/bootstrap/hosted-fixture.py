@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import time
 import traceback
 from pathlib import Path
 from urllib.error import HTTPError
@@ -44,7 +45,7 @@ def verify(settings):
     print(f'Scoped Service GET {code}; sibling Service GET {excluded}; invalid bearer {unauth}', flush=True)
 
 
-def prepare():
+def commission(deploy=False):
     from playwright.sync_api import expect, sync_playwright
 
     env = dict(line.split('=', 1) for line in Path('platform.env').read_text().splitlines())
@@ -68,6 +69,8 @@ def prepare():
             write = form.locator("input[id^='permission-write-']")
             if service is None:
                 write.check()
+                if deploy:
+                    form.locator("input[id^='permission-deploy-']").check()
             else:
                 assert not write.is_checked()
                 selected = form.locator("input[type=checkbox]:checked").evaluate_all(
@@ -100,6 +103,44 @@ def prepare():
             if '/onboarding' in page.url:
                 page.get_by_role('button', name='Skip setup', exact=True).filter(visible=True).first.click()
                 page.wait_for_url(lambda url: '/onboarding' not in url, wait_until='commit')
+            if deploy:
+                phase = 'runner-target-registration'
+                credential = issue('Disposable runner commission')
+                target = json.loads(Path('target.json').read_text())
+                key = api('security/keys', credential, {
+                    'name': 'Disposable runner key', 'description': 'Synthetic fixture only',
+                    'private_key': Path('ssh/client').read_text(),
+                })
+                server = api('servers', credential, {
+                    'name': 'Disposable runner Docker', 'ip': target['gateway'], 'port': 22225,
+                    'user': 'root', 'private_key_uuid': key['uuid'], 'server_role': 'both',
+                    'proxy_type': 'none', 'instant_validate': False,
+                    'ssh_host_key': ' '.join(Path('ssh/host.pub').read_text().split()[:2]),
+                })
+                path = 'servers/' + server['uuid']
+                api(path + '/validate', credential, {'install': False})
+                for _ in range(35):
+                    info = api(path, credential).get('settings') or {}
+                    if info.get('is_reachable') and info.get('is_usable'):
+                        break
+                    time.sleep(2)
+                else:
+                    raise RuntimeError('Runner target validation did not reach ready')
+                print('Pinned private runner target validated without Docker install', flush=True)
+                phase = 'runner-target-deploy'
+                project = api('projects', credential, {'name': 'Disposable Docker target proof'})
+                compose = 'services:\n  proof:\n    image: ' + target['image'] + '\n'
+                service = api('services', credential, {
+                    'name': 'Hosted pinned digest fixture', 'project_uuid': project['uuid'],
+                    'environment_name': 'production', 'server_uuid': server['uuid'],
+                    'instant_deploy': False, 'docker_compose_raw': base64.b64encode(compose.encode()).decode(),
+                })
+                uuid = service['uuid']
+                assert re.fullmatch(r'[a-z0-9]{20,32}', uuid)
+                Path('deploy.uuid').write_text(uuid)
+                api('services/' + uuid + '/start', credential, {})
+                print('Coolify accepted synthetic digest deployment', flush=True)
+                return
             phase = 'enable-api'
             go('/settings/advanced')
             toggle = page.locator('[id="is_api_enabled-trigger"]')
@@ -146,7 +187,9 @@ def prepare():
 
 
 if mode == 'prepare':
-    prepare()
+    commission()
+elif mode == 'deploy':
+    commission(deploy=True)
 elif mode == 'verify':
     verify(json.loads(Path('receipt.json').read_text()))
 else:
