@@ -45,8 +45,11 @@ store. Штатный запуск из одного `platform.env` не вкл�
 ## Необязательный импорт конфигурации
 
 Используйте `compose.import.yaml` только для нового выделенного Compose
-проекта. Единственный внешний вход — файл `restore.tar` с правами 0600
-рядом с Compose. В корне обычного tar должны быть ровно два файла:
+проекта. Единственный конфиденциальный вход на получателе — файл
+`restore.tar` с правами 0600 рядом с Compose. YAML и скрипты из репозитория
+не содержат секретов. Отдельный `platform.env` рядом с Compose нужен
+только для другого режима, чистой установки. Для импорта он находится
+внутри архива вместе с дампом. В корне tar должны быть ровно два файла:
 
 - `instance.dmp` — полный доверенный custom-format дамп базы control
   plane Coolify 4.7.10, созданный `pg_dump -Fc`. Приложения, пользовательские
@@ -62,9 +65,21 @@ store. Штатный запуск из одного `platform.env` не вкл�
   в режиме restore не задаются.
 
 ```sh
-(umask 077; tar -cf restore.tar instance.dmp platform.env)
 docker compose -p coolify-import -f compose.import.yaml up -d --wait
 ```
+
+Для отдельной приёмки без публикации каких-либо портов используйте
+несекретный override. HTTP-проверки выполняются внутри Docker-сети
+проекта.
+
+```sh
+docker compose -p coolify-import -f compose.import.yaml \
+  -f compose.import.no-ports.yaml up -d --wait
+```
+
+Собирайте архив в закрытом каталоге подготовки (`umask 077`,
+`tar -cf restore.tar instance.dmp platform.env`). Из него на получателя
+переносится только `restore.tar`.
 
 Получатель использует отдельный том и PostgreSQL без опубликованного
 порта. После healthcheck PostgreSQL init читает архив штатным
