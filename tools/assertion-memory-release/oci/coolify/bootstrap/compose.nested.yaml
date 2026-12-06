@@ -1,0 +1,41 @@
+services:
+  coolify:
+    networks:
+      default: {}
+      deployment:
+        ipv4_address: 172.29.211.10
+  engine:
+    build: ./nested-engine
+    privileged: true
+    networks:
+      deployment:
+        ipv4_address: 172.29.211.12
+      registry-egress: {}
+    volumes:
+      - engine-data:/var/lib/docker
+      - engine-identity:/identity
+      - commission-key:/commission-key
+    healthcheck:
+      test: ["CMD", "docker", "info"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  commission:
+    environment:
+      CRAFT_NESTED_TARGET: "1"
+    depends_on:
+      engine:
+        condition: service_healthy
+    volumes:
+      - commission-key:/commission-key:ro
+networks:
+  deployment:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.211.0/24
+  registry-egress: {}
+volumes:
+  engine-data:
+  engine-identity:
+  commission-key:

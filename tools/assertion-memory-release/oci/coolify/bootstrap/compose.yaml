@@ -1,0 +1,54 @@
+services:
+  coolify:
+    image: ghcr.io/coollabsio/coolify@sha256:3fa2d560cb41a1761c1dc3ad2ef83f0171993041e3609a9369dda9bc381094f0
+    env_file: ./platform.env
+    environment:
+      APP_ENV: production
+      SCHEDULER_ENABLED: "false"
+    ports:
+      - "127.0.0.1:${COOLIFY_LOCAL_PORT:-18080}:8080"
+    volumes:
+      - coolify-storage:/var/www/html/storage/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://127.0.0.1:8080/api/health && curl -fsS -o /dev/null http://127.0.0.1:6001/up"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+
+  postgres:
+    image: postgres@sha256:71280c83ff4f237f613c69f706729310e1ab65f70f6c06824bc53ba6b7480875
+    environment:
+      POSTGRES_USER: "${DB_USERNAME:?required}"
+      POSTGRES_PASSWORD: "${DB_PASSWORD:?required}"
+      POSTGRES_DB: "${DB_DATABASE:?required}"
+    volumes:
+      - coolify-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?required}"
+    command: ["sh", "-ec", "exec redis-server --save 20 1 --loglevel warning --requirepass \"$$REDIS_PASSWORD\""]
+    volumes:
+      - coolify-redis:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -qx PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  coolify-storage:
+  coolify-db:
+  coolify-redis:
