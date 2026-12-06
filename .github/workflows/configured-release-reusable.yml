@@ -87,6 +87,7 @@ jobs:
           RELEASE_REVIEWER_ID: ${{ vars.RELEASE_REVIEWER_ID }}
         run: python3 -B tools/assertion-memory-release/experimental/configured_release_run.py verify test
       - name: Require the approved private TEST endpoint
+        if: ${{ inputs.transport_probe }}
         env:
           CANDIDATE_VM_ID: ${{ vars.RELEASE_TAILNET_VM_ID }}
           CANDIDATE_HOST: ${{ vars.RELEASE_TAILNET_HOST }}
@@ -98,6 +99,7 @@ jobs:
           assert ip_address(os.environ["CANDIDATE_HOST"]) in ip_network("100.64.0.0/10")
           PY_TARGET
       - name: Join the release tailnet with federated identity
+        if: ${{ inputs.transport_probe }}
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
         with:
           oauth-client-id: ${{ vars.RELEASE_TAILNET_CLIENT_ID }}
@@ -129,13 +131,13 @@ jobs:
           RELEASE_ENABLE: ${{ vars.RELEASE_ENABLE }}
           RELEASE_ENVIRONMENT_ID: ${{ vars.RELEASE_ENVIRONMENT_ID }}
           RELEASE_REVIEWER_ID: ${{ vars.RELEASE_REVIEWER_ID }}
-          RELEASE_SSH_HOST: ${{ vars.RELEASE_TAILNET_HOST }}
-          RELEASE_SSH_PORT: "22222"
+          RELEASE_SSH_HOST: ${{ vars.RELEASE_SSH_HOST }}
+          RELEASE_SSH_PORT: ${{ vars.RELEASE_SSH_PORT }}
           RELEASE_GATEWAY_HOST: ${{ vars.RELEASE_GATEWAY_HOST }}
-          RELEASE_VM_ID: ${{ vars.RELEASE_TAILNET_VM_ID }}
+          RELEASE_VM_ID: ${{ vars.RELEASE_VM_ID }}
           RELEASE_ENV_NODE_ID: ${{ vars.RELEASE_ENV_NODE_ID }}
-          RELEASE_SSH_HOST_PIN: ${{ secrets.RELEASE_DOCKER_TEST_SSH_HOST_PIN }}
-          RELEASE_SSH_KEY: ${{ secrets.RELEASE_DOCKER_TEST_SSH_KEY }}
+          RELEASE_SSH_HOST_PIN: ${{ secrets.RELEASE_SSH_HOST_PIN }}
+          RELEASE_SSH_KEY: ${{ secrets.RELEASE_SSH_KEY }}
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           RELEASE_GATEWAY_TOKEN: ${{ secrets.RELEASE_GATEWAY_TOKEN }}
           VISUAL_TEST_RUNTIME_REQUIRED: ${{ vars.VISUAL_TEST_RUNTIME_REQUIRED }}

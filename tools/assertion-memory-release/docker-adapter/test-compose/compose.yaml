@@ -1,0 +1,56 @@
+x-runtime: &runtime
+  image: craft-base-clean-stage:f78d517
+  pull_policy: never
+  user: "0:0"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: [/tmp:mode=1777]
+  environment:
+    LD_LIBRARY_PATH: /receiver-lib
+    PYTHONPATH: /kit/deps
+  volumes:
+    - .:/fixture:ro
+    - /lib/x86_64-linux-gnu:/receiver-lib:ro
+services:
+  prepare:
+    <<: *runtime
+    volumes:
+      - .:/fixture:ro
+      - /lib/x86_64-linux-gnu:/receiver-lib:ro
+      - /usr/bin/ssh-keygen:/usr/bin/ssh-keygen:ro
+      - ${TEST_BOOTSTRAP_BUNDLE:?provide owner-only TEST JSON}:/run/input.json:ro
+      - material:/material
+      - proof:/proof
+    entrypoint: [/usr/bin/python3, -B, /fixture/prepare_receiver.py]
+  receiver:
+    <<: *runtime
+    depends_on:
+      prepare: {condition: service_completed_successfully}
+    network_mode: none
+    cap_add: [SETUID, SETGID, SYS_CHROOT]
+    tmpfs: [/run:mode=0755, /tmp:mode=1777]
+    volumes:
+      - .:/fixture:ro
+      - /lib/x86_64-linux-gnu:/receiver-lib:ro
+      - /usr/sbin/sshd:/usr/sbin/sshd:ro
+      - ./passwd:/etc/passwd:ro
+      - ./group:/etc/group:ro
+      - ./shadow:/etc/shadow:ro
+      - material:/material:ro
+    entrypoint: [/bin/sh, -ec, 'mkdir -m 0755 /run/sshd; exec /usr/sbin/sshd -D -e -f /fixture/sshd_config']
+  verify:
+    <<: *runtime
+    profiles: [synthetic]
+    depends_on:
+      receiver: {condition: service_started}
+    network_mode: service:receiver
+    volumes:
+      - .:/fixture:ro
+      - /lib/x86_64-linux-gnu:/receiver-lib:ro
+      - /usr/bin/ssh:/usr/bin/ssh:ro
+      - proof:/proof:ro
+    entrypoint: [/usr/bin/python3, -B, /fixture/preflight.py]
+volumes:
+  material:
+  proof:

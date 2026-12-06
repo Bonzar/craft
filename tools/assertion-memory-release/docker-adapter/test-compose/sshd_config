@@ -1,0 +1,18 @@
+Port 22222
+AddressFamily inet
+ListenAddress 0.0.0.0
+HostKey /material/host
+PidFile /run/sshd.pid
+UsePAM no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+AuthorizedKeysFile /material/%u
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+AllowUsers assertion-cfg-base-test-deploy assertion-cfg-vis-test-deploy
+PermitTTY no
+PermitUserRC no
+PermitUserEnvironment no
+DisableForwarding yes
+ForceCommand /fixture/gate

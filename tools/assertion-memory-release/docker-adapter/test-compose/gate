@@ -1,0 +1,13 @@
+#!/usr/bin/python3 -I
+import os
+import pwd
+import re
+import sys
+
+user = pwd.getpwuid(os.getuid()).pw_name
+command = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+base = user == "assertion-cfg-base-test-deploy" and command == "configured-base-test"
+visual = user == "assertion-cfg-vis-test-deploy" and re.fullmatch(r"deploy-visual test [a-f0-9]{40} [a-f0-9]{64}", command)
+allow = sys.argv[1:] == ["-c", "/fixture/gate"] and (base or visual)
+print('{"status":"rejected","error":"'+("test_receiver_no_archive" if allow else "command_denied")+'"}')
+raise SystemExit(1)
