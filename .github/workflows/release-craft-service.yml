@@ -1,6 +1,9 @@
 name: Release one Craft service
 on:
   workflow_call:
+    secrets:
+      CRAFT_RELEASE_PR_APP:
+        required: true
     inputs:
       product:
         required: true

@@ -78,6 +78,8 @@ jobs:
       attestations: write
       id-token: write
     uses: ./.github/workflows/release-craft-service.yml
+    secrets:
+      CRAFT_RELEASE_PR_APP: ${{ secrets.CRAFT_RELEASE_PR_APP }}
     with:
       product: ${{ matrix.service.product }}
       component: ${{ matrix.service.component }}
