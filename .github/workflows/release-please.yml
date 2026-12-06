@@ -1,130 +1,58 @@
-name: Release Please
-on:
-  push:
-    branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened, closed]
-    branches: [main]
-  workflow_dispatch:
-    inputs:
-      probe_coolify:
-        description: Read-only HTTPS/mTLS check of one synthetic TEST Service
-        type: boolean
-        default: false
-        required: true
-      propose_release_prs:
-        description: Create or update release PRs only (no tags or deployments)
-        type: boolean
-        default: false
-        required: true
+name: Local Base OCI proof
+on: workflow_dispatch
 permissions: {}
-
 jobs:
-  validate_release_infrastructure:
-    if: >-
-      github.repository == 'Bonzar/craft' &&
-      github.event_name == 'pull_request' && github.event.action != 'closed' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !startsWith(github.event.pull_request.head.ref, 'release-please--')
+  local-base:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    timeout-minutes: 18
+    env:
+      SOURCE_SHA: cbb936d907957987322f765c6637ed7db635752e
+      RELEASE_TAG: assertion-memory-v0.0.0
+      IMAGE_TAG: craft-local-base-proof:local
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: cbb936d907957987322f765c6637ed7db635752e
           persist-credentials: false
-      - run: |
-          python3 tools/assertion-memory-release/oci/test-release-service-matrix.py
-          python3 tools/assertion-memory-release/oci/test-public-latest.py
-
-  discover:
-    if: >-
-      github.repository == 'Bonzar/craft' &&
-      (github.event_name != 'workflow_dispatch' || (inputs.propose_release_prs && !inputs.probe_coolify)) &&
-      (github.event_name != 'pull_request' ||
-        (github.event.pull_request.head.repo.full_name == github.repository &&
-         startsWith(github.event.pull_request.head.ref, 'release-please--branches--main--components--')))
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      matrix: ${{ steps.services.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87064
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
-          persist-credentials: false
-      - id: services
-        env:
-          RELEASE_HEAD: ${{ github.event.pull_request.head.ref }}
-          RELEASE_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          EVENT: ${{ github.event_name }}
-        run: python3 tools/assertion-memory-release/oci/release-service-matrix.py
-
-  service:
-    needs: discover
-    if: needs.discover.outputs.matrix != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        service: ${{ fromJSON(needs.discover.outputs.matrix) }}
-    permissions:
-      actions: read
-      contents: write
-      issues: write
-      pull-requests: write
-      packages: write
-      attestations: write
-      id-token: write
-    uses: ./.github/workflows/release-craft-service.yml
-    secrets:
-      CRAFT_RELEASE_PR_APP: ${{ secrets.CRAFT_RELEASE_PR_APP }}
-    with:
-      product: ${{ matrix.service.product }}
-      component: ${{ matrix.service.component }}
-      source_path: ${{ matrix.service.path }}
-
-  probe_coolify:
-    if: >-
-      github.repository == 'Bonzar/craft' &&
-      github.ref == 'refs/heads/main' &&
-      github.ref_protected &&
-      inputs.probe_coolify && !inputs.propose_release_prs
-    runs-on: ubuntu-latest
-    environment: configured-release-visual-test
-    permissions: {}
-    timeout-minutes: 2
-    steps:
-      - name: Verify the single authorized synthetic TEST GET
+          python-version: '3.12'
+      - name: Package and audit the exact candidate
         shell: bash
-        env:
-          ORIGIN: ${{ vars.COOLIFY_PROBE_ORIGIN }}
-          SERVICE_UUID: ${{ vars.COOLIFY_PROBE_SERVICE_UUID }}
-          TOKEN: ${{ secrets.COOLIFY_PROBE_READ_TOKEN }}
-          CERT: ${{ secrets.COOLIFY_PROBE_CLIENT_CERT }}
-          KEY: ${{ secrets.COOLIFY_PROBE_CLIENT_KEY }}
-          SERVER_CA: ${{ secrets.COOLIFY_PROBE_SERVER_CA }}
         run: |
           set -euo pipefail
-          [[ "$ORIGIN" =~ ^https://[a-zA-Z0-9.-]+$ && "$SERVICE_UUID" =~ ^[a-z0-9]{20,32}$ ]] ||
-            { echo "Expected the provisioned synthetic TEST origin and service ID" >&2; exit 1; }
-          [[ "$TOKEN" =~ ^[a-zA-Z0-9_.\|-]+$ && -n "$CERT" && -n "$KEY" && -n "$SERVER_CA" ]] ||
-            { echo "Read credential, mTLS client keypair and private server CA are required" >&2; exit 1; }
-          umask 077
-          dir="$(mktemp -d "$RUNNER_TEMP/craft-read-probe.XXXXXXXX")"
-          trap 'rm -rf -- "$dir"' EXIT
-          printf '%s\n' "$CERT" > "$dir/cert.pem"
-          printf '%s\n' "$KEY" > "$dir/key.pem"
-          printf 'Authorization: Bearer %s\n' "$TOKEN" > "$dir/header"
-          printf '%s\n' "$SERVER_CA" > "$dir/server-ca.pem"
-          unset TOKEN CERT KEY SERVER_CA
-          url="$ORIGIN/api/v1/services/$SERVICE_UUID"
-          status="$(curl --disable --proto '=https' --tlsv1.2 --request GET \
-            --silent --show-error --connect-timeout 5 --max-time 15 \
-            --cacert "$dir/server-ca.pem" --cert "$dir/cert.pem" --key "$dir/key.pem" --header @"$dir/header" \
-            --header 'Accept: application/json' --output "$dir/body" --write-out '%{http_code}' "$url")"
-          [[ "$status" == 200 ]] || { printf 'Synthetic TEST GET returned HTTP %s\n' "$status" >&2; exit 1; }
-          jq -e --arg uuid "$SERVICE_UUID" 'type == "object" and .uuid == $uuid and
-            (.status | type == "string" and length > 0)' "$dir/body" >/dev/null
-          echo "Synthetic TEST Service GET verified over HTTPS/mTLS; no release or deploy."
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git remote remove origin
+          git tag "$RELEASE_TAG" "$SOURCE_SHA"
+          export GITHUB_OUTPUT="$RUNNER_TEMP/pack-outputs"
+          recipe=$(jq -er '[.[]|select(.product=="base")]|select(length==1)|.[0].dockerfile' .github/release-services/catalog.json)
+          bash tools/assertion-memory-release/oci/pack-image.sh "$recipe" "$RUNNER_TEMP/local-base-proof" base
+          bash tools/assertion-memory-release/oci/audit-saved-image.sh "$RUNNER_TEMP/local-base-proof/output/image.tar.gz"
+          docker image inspect "$IMAGE_TAG" --format 'image={{.Id}} size_bytes={{.Size}} revision={{index .Config.Labels "org.opencontainers.image.revision"}}'
+          stat -c 'compressed_transfer_bytes=%s' "$RUNNER_TEMP/local-base-proof/output/image.tar.gz"
+      - name: Start exact Base in isolation with synthetic state
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=craft-local-base-proof
+          cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run -d --name "$name" --network none --entrypoint /bin/sh "$IMAGE_TAG" -ec '
+            umask 077
+            printf "%s\n" '\''{"stage":"test","state_directory":"/state","public_origin":"https://craft-local.example.invalid","browser_port":8891,"private_port":8893,"private_token_file":"/state/mcp-token","service":{"provider":"none"}}'\'' >/state/base.json
+            python -c "import secrets; print(secrets.token_hex(32))" >/state/mcp-token
+            ASSERTION_RUNTIME_OWNER_PASSWORD=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
+            export ASSERTION_RUNTIME_OWNER_PASSWORD ASSERTION_RUNTIME_CONFIG=/state/base.json
+            exec /opt/craft/start-base.sh
+          '
+          docker exec "$name" /usr/local/bin/xray version | head -1
+          docker exec "$name" /usr/local/bin/codex --version
+          for attempt in {1..30}; do
+            if docker exec "$name" python -c 'import urllib.request; print("Base health HTTP", urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8891/api/v1/health",headers={"Host":"craft-local.example.invalid"}),timeout=2).status)' 2>/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
