@@ -2,7 +2,7 @@
 set -euo pipefail
 # Called from a verified detached source tree. Recipes come from the workflow checkout.
 [[ $# == 3 ]]
-recipe_dir=$1
+dockerfile=$1
 work=$2
 product=$3
 [[ $(git rev-parse HEAD) == "$SOURCE_SHA" ]]
@@ -10,7 +10,6 @@ mkdir -p "$work/context/payload" "$work/output"
 export GITHUB_EVENT_NAME=release GITHUB_REF_NAME="$RELEASE_TAG" GITHUB_REF="refs/tags/$RELEASE_TAG" GITHUB_SHA="$SOURCE_SHA"
 case "$product" in
   base)
-    recipe=Base
     python3 -m pip install --disable-pip-version-check --only-binary=:all: \
       -r prototypes/assertion_memory/requirements-mcp.txt -r prototypes/assertion_memory/requirements-browser-api.txt
     PYTHONPATH="$PWD" python3 tools/assertion-memory-qa/synthetic_fixture.py "$work/fictional.sqlite3"
@@ -22,7 +21,6 @@ case "$product" in
     [[ $(cat "$work/context/payload/REVISION") == "$SOURCE_SHA" ]]
     ;;
   visual)
-    recipe=Visual
     npm --prefix tools/assertion-memory-visual/frontend ci --no-audit --no-fund
     python3 -B tools/assertion-memory-visual/test_asset_origin.py
     node --test tools/assertion-memory-visual/test_queue_dashboard.mjs
@@ -46,7 +44,7 @@ docker build --platform linux/amd64 --tag "$IMAGE_TAG" "${build_args[@]}" \
   --label "org.opencontainers.image.revision=$SOURCE_SHA" \
   --label "org.opencontainers.image.version=$RELEASE_TAG" \
   --label "io.github.bonzar.craft.payload.sha256=$payload_sha256" \
-  --file "$recipe_dir/$recipe.Dockerfile" "$work/context"
+  --file "$dockerfile" "$work/context"
 if [[ "$product" == base ]]; then
   docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c \
     'from prototypes.assertion_memory import portable_runtime; from prototypes.assertion_memory.browser_api import app'

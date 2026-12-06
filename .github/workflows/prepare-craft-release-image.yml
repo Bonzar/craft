@@ -95,13 +95,19 @@ jobs:
           set -euo pipefail
           src="$RUNNER_TEMP/craft-tag-source"
           recipes="$PWD/tools/assertion-memory-release/oci"
+          recipe=$(jq -er --arg product "$PRODUCT" '
+            [.[] | select(.product == $product)] |
+            select(length == 1) | .[0].dockerfile' .github/release-services/catalog.json)
+          [[ "$recipe" =~ ^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_.-]+)+$ && "$recipe" != *..* ]]
+          recipe="$PWD/$recipe"
+          [[ -f "$recipe" ]]
           git clone --local --no-checkout "$PWD" "$src"
           git -C "$src" checkout --detach "$SOURCE_SHA"
           # The packager requires a verified release tag. This ref exists only
           # in the isolated clone, after the exact GitHub draft was verified.
           git -C "$src" tag "$RELEASE_TAG" "$SOURCE_SHA"
           cd "$src"
-          bash "$recipes/pack-image.sh" "$recipes" "$RUNNER_TEMP/craft-image" "$PRODUCT"
+          bash "$recipes/pack-image.sh" "$recipe" "$RUNNER_TEMP/craft-image" "$PRODUCT"
       - name: Audit the exact saved image before artifact handoff
         shell: bash
         run: |
