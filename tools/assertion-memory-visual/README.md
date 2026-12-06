@@ -308,3 +308,16 @@ build, a scoped activation/rollback hook for the existing TEST Visual origin
 service, and an owner-authenticated browser check. No new listener, public
 Base endpoint, or Base release restart should be necessary for Visual-only
 changes after the internal Base read endpoint exists.
+
+### Verify a published Visual container
+
+Download `craft-oci-receipt.json` from the corresponding stable GitHub
+Release. Read its `source_sha` for the source revision and pull the full
+digest reference from its `image` field:
+
+```bash
+docker pull "$(jq -er .image craft-oci-receipt.json)"
+```
+
+The reference should start with `ghcr.io/bonzar/assertion-memory-visual@sha256:`.
+Use this reference to reproduce the release after `latest` advances.
