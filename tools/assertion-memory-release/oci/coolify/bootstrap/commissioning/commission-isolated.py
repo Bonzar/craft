@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -23,7 +24,16 @@ def request(path, token, payload=None, method=None):
         with opener.open(req, timeout=15) as response:
             return response.status, json.load(response)
     except HTTPError as error:
-        return error.code, None
+        try:
+            body = json.load(error)
+        except ValueError:
+            return error.code, None
+        errors = body.get("errors", {}) if isinstance(body, dict) else {}
+        fields = sorted(set(errors) & {
+            "name", "ip", "port", "user", "private_key_uuid", "server_role", "proxy_type",
+            "instant_validate", "ssh_host_key",
+        }) if isinstance(errors, dict) else []
+        return error.code, fields
 
 
 class ApiError(RuntimeError):
@@ -33,7 +43,7 @@ class ApiError(RuntimeError):
 def api(path, token, payload=None):
     status, value = request(path, token, payload)
     if status not in (200, 201):
-        raise ApiError(f'{path.split("/")[0]} HTTP {status}')
+        raise ApiError(f'{path.split("/")[0]} HTTP {status}; fields={value or []}')
     return value
 
 
@@ -52,7 +62,7 @@ def nested_target(admin):
     host_key = " ".join(Path("/commission-key/host.pub").read_text().split()[:2])
     settings = {
         "name": name, "ip": "172.29.211.12", "port": 22225,
-        "user": "root", "private_key_uuid": key["uuid"], "server_role": "deployment",
+        "user": "root", "private_key_uuid": key["uuid"], "server_role": "both",
         "proxy_type": "none", "instant_validate": False, "ssh_host_key": host_key,
     }
     server = ensure(api("servers", admin), name, lambda: api("servers", admin, settings))
@@ -65,7 +75,12 @@ def nested_target(admin):
         raise ValueError("Nested target fingerprint drift")
     print("Nested server pin verified, requesting validation", flush=True)
     api(path + "/validate", admin, {"install": False})
-    return server
+    for attempt in range(35):
+        state = api(path, admin)["settings"]
+        if state.get("is_reachable") and state.get("is_usable"):
+            return server
+        time.sleep(2)
+    raise RuntimeError("Nested target validation did not become ready")
 
 
 def configure(admin):
