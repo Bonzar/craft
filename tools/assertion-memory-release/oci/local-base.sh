@@ -27,7 +27,7 @@ PY
 docker_root=$(docker info --format '{{.DockerRootDir}}')
 test -n "$docker_root"
 # Account for the payload, saved image and fresh VFS copies before building locally.
-available=$(df -Pm "${TMPDIR:-/tmp}" | awk 'NR==2 {print $4}')
+available=$(df -Pm "${TMPDIR:-/tmp}" "$docker_root" | awk 'NR>1 && (!min || $4<min) {min=$4} END {print min+0}')
 [[ $available -ge 4096 ]] ||
   { printf 'Insufficient local scratch disk: %s MiB available; require 4096 MiB\n' "$available" >&2; exit 4; }
 work=$(mktemp -d)
@@ -38,9 +38,11 @@ export SOURCE_SHA="$source_sha"
 export RELEASE_TAG=assertion-memory-v0.0.0
 export IMAGE_TAG="$service:local"
 export GITHUB_OUTPUT="$work/outputs"
+container_id=
+volume_id=
 cleanup() {
-  docker container rm -f "$service" >/dev/null 2>&1 || true
-  docker volume rm "$service" >/dev/null 2>&1 || true
+  if [[ -n $container_id ]]; then docker container rm -f "$container_id" >/dev/null 2>&1 || true; fi
+  if [[ -n $volume_id ]]; then docker volume rm "$volume_id" >/dev/null 2>&1 || true; fi
   rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -55,7 +57,7 @@ recipe=$(jq -er '[.[] | select(.product=="base")] | select(length==1) | .[0].doc
 bash "$recipes/audit-saved-image.sh" "$work/pack/output/image.tar.gz"
 expected=$(docker image inspect "$IMAGE_TAG" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
 [[ $expected == "$SOURCE_SHA" ]]
-docker volume create "$service" >/dev/null
+volume_id=$(docker volume create "$service")
 docker run --rm --network none --user 0:0 -v "$service:/state" --entrypoint python "$IMAGE_TAG" -c '
 import json, os, pathlib, secrets
 root=pathlib.Path("/state")
@@ -69,14 +71,14 @@ for name, data in {"base.json":json.dumps(config),"owner-password":"A!a9"+secret
         os.fchmod(f.fileno(),0o600)
         os.fchown(f.fileno(),10000,10000)
 '
-docker run --detach --name "$service" --cap-drop ALL --security-opt no-new-privileges \
+container_id=$(docker run --detach --name "$service" --cap-drop ALL --security-opt no-new-privileges \
   -v "$service:/state" \
   --mount "type=bind,source=${approved[0]},target=/run/craft-private/xray.json,readonly" \
   --mount "type=bind,source=${approved[1]},target=/run/codex-home,readonly" \
-  -e CRAFT_BASE_VLESS=1 -e CODEX_HOME=/run/codex-home -e ASSERTION_RUNTIME_CONFIG=/state/base.json "$IMAGE_TAG" >/dev/null
+  -e CRAFT_BASE_VLESS=1 -e CODEX_HOME=/run/codex-home -e ASSERTION_RUNTIME_CONFIG=/state/base.json "$IMAGE_TAG")
 for attempt in {1..30}; do
-  if docker exec "$service" python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8891/api/v1/health",timeout=2)' 2>/dev/null; then break; fi
+  if docker exec "$service" python -c 'import urllib.request; urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8891/api/v1/health",headers={"Host":"craft-local.example.invalid"}),timeout=2)' 2>/dev/null; then break; fi
   sleep 1
 done
-docker exec "$service" python -c 'import urllib.request; r=urllib.request.urlopen("http://127.0.0.1:8891/api/v1/health",timeout=5); print("Base health",r.status)'
+docker exec "$service" python -c 'import urllib.request; r=urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8891/api/v1/health",headers={"Host":"craft-local.example.invalid"}),timeout=5); print("Base health",r.status)'
 docker exec -i "$service" python - < "$recipes/base-vless/local-live-smoke.py"
