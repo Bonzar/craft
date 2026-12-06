@@ -1,0 +1,18 @@
+# Synthetic control-plane commissioning. This overlay publishes no ports.
+services:
+  coolify:
+    ports: !reset []
+  commission:
+    build: ./commissioning
+    env_file: ./platform.env
+    depends_on:
+      coolify:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp, /root/.cache]
+    restart: "no"
+networks:
+  default:
+    internal: true
