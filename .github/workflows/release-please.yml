@@ -73,20 +73,51 @@ jobs:
             (.status | type == "string" and length > 0)' "$dir/body" >/dev/null
           echo "Synthetic TEST Service GET verified over HTTPS/mTLS; no release or deploy."
 
-  propose:
+  admit_public_oci:
     if: >-
+      github.repository == 'Bonzar/craft' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged &&
+      github.event.pull_request.head.repo.full_name == 'Bonzar/craft' &&
+      github.event.pull_request.head.ref == 'release-please--branches--main' &&
+      github.sha == github.event.pull_request.merge_commit_sha &&
+      contains(github.event.pull_request.labels.*.name, 'autorelease: pending') &&
+      vars.CRAFT_PUBLIC_OCI_RELEASE == 'enabled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    environment: configured-release-oci-public
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prove immutable releases and the trusted Base live verifier before creating drafts
+        shell: bash
+        env:
+          IMMUTABILITY_READ_TOKEN: ${{ secrets.CRAFT_IMMUTABILITY_READ_TOKEN }}
+          LIVE_SIGNER_SHA: ${{ vars.CRAFT_OCI_LIVE_SIGNER_SHA }}
+        run: |
+          set -euo pipefail
+          bash tools/assertion-memory-release/oci/check-release-immutability.sh
+          [[ "$LIVE_SIGNER_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git merge-base --is-ancestor "$LIVE_SIGNER_SHA" "$GITHUB_SHA"
+          git cat-file -e "$LIVE_SIGNER_SHA:.github/workflows/verify-craft-base-live.yml"
+
+  propose:
+    needs: admit_public_oci
+    if: >-
+      always() && !cancelled() &&
       github.repository == 'Bonzar/craft' &&
       github.ref == 'refs/heads/main' &&
       github.ref_protected &&
       !inputs.redeploy_tag && !inputs.probe_coolify &&
       ((github.event_name == 'workflow_dispatch' && inputs.propose_release_prs) ||
        github.event_name == 'push' ||
-       (github.event_name == 'pull_request' && github.event.pull_request.merged &&
-        github.event.pull_request.head.repo.full_name == 'Bonzar/craft' &&
-        github.event.pull_request.head.ref == 'release-please--branches--main' &&
-        github.sha == github.event.pull_request.merge_commit_sha &&
-        contains(github.event.pull_request.labels.*.name, 'autorelease: pending') &&
-        vars.CRAFT_PUBLIC_OCI_RELEASE == 'enabled'))
+       (github.event_name == 'pull_request' && needs.admit_public_oci.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:

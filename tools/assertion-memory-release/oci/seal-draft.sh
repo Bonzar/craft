@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# The workflow token does not have repository Administration read.
-: "${IMMUTABILITY_READ_TOKEN:?immutable releases cannot be verified}"
-GH_TOKEN="$IMMUTABILITY_READ_TOKEN" gh api repos/Bonzar/craft/immutable-releases --jq .enabled | grep -Fxq true
+bash "$(dirname "$0")/check-release-immutability.sh"
 unset IMMUTABILITY_READ_TOKEN
 receipt=$1
 bash "$(dirname "$0")/require-draft.sh" >/dev/null
