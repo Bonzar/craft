@@ -6,7 +6,7 @@
 TEST_BOOTSTRAP_BUNDLE=/absolute/path/test.json docker compose --profile live-test up -d --build
 ```
 
-Compose собирает инфраструктурный образ на основе Ubuntu с закреплённым
+Compose собирает инфраструктурный образ на основе Python и Docker CLI с закреплённым
 digest. OpenSSH, Python и Docker CLI находятся внутри образа. Требуются Docker
 Engine, Compose и доступ к источникам зависимостей. Сборки приложений Base и
 Visual поступают только из штатных релизов.
@@ -66,3 +66,27 @@ TEST_BOOTSTRAP_BUNDLE=/absolute/path/synthetic.json docker compose --profile syn
 
 Сервис `verify` завершится с кодом 0 после проверки обеих TEST identities и
 отказа посторонних команд. В этом профиле порт не публикуется.
+
+## Перенос на другую ВМ
+
+Нужны Linux x86-64, Docker/Compose, выделенный публичный адрес и HTTPS-доступ
+к GitHub, Docker Hub, Debian и PyPI для первой сборки. Входящее правило TCP
+22222 задаёт провайдер для TEST-приёмника. Никаких запросов к cloud metadata,
+Cloud Shell или Tailscale. Адрес берётся из JSON. Минимальный сетевой override
+при NAT — `TEST_BIND_ADDRESS=<IPv4 интерфейса>`; адрес в JSON остаётся
+публичным. `TEST_BIND_PORT` позволяет выделить другой локальный порт при
+изолированном smoke. Штатный внешний контракт использует 22222.
+
+| Вход | Источник |
+|---|---|
+| `github_app` | Владелец GitHub App, установленного только на целевом репозитории, передаёт client ID, installation ID и PEM. Нужен scoped Environments write. |
+| `receiver_host_key` и `ssh_host_pin` | Выделенная пара SSH приёмника. Закрытая часть остаётся в одном входном файле. Публичная часть закрепляется в TEST Environment. |
+| Два `ssh_key` | Отдельные Ed25519 identities для Base и Visual TEST. Bootstrap передаёт их непосредственно в TEST Environment Secrets. |
+| `visual_signing_public_key` | Публичная половина штатного TEST release signing key. Закрытая половина остаётся в TEST Environment. |
+| `environment_node_id`, `vm_id`, `ssh_host`, `public_origin` | Node ID защищённого Base TEST Environment, идентификатор выбранной ВМ, внешний адрес и разрешённый browser origin TEST. |
+| `owner_password` и `visual_read_token` | Новые отдельные TEST-значения для локального runtime. Не переиспользовать значения PROD. |
+
+В synthetic профиле SSH-ключи создаются автоматически. В live-test текущая
+версия принимает фиксированные ключи из входа, чтобы повторный запуск не
+менял host pin и identities. Перенос авторизации Codex в эту инфраструктурную
+команду не входит.
