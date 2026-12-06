@@ -126,13 +126,16 @@ def configure_target(admin, server_uuid, role, lane, image):
         "server_uuid": server_uuid, "instant_deploy": False,
         "docker_compose_raw": base64.b64encode(compose.encode()).decode(),
     }
-    resource = ensure(api("services", admin), name, lambda: api("services", admin, request))
+    services = api("services", admin)
+    fresh = not any(item["name"] == name for item in services)
+    resource = ensure(services, name, lambda: api("services", admin, request))
     assert api("services/" + resource["uuid"], admin)["uuid"] == resource["uuid"]
     if os.environ.get("CRAFT_NESTED_TARGET") == "1":
-        if role == "base" and lane == "test" and resource.get("status", "").split(":")[0] == "exited":
+        if role == "base" and lane == "test" and fresh:
             result = api("deploy", admin, {"uuid": resource["uuid"], "force": False})
             if not any(item.get("deployment_uuid") for item in result["deployments"]):
                 raise ValueError("Nested deployment was not accepted")
+            print("Coolify accepted the synthetic Base TEST deployment", flush=True)
         print(f"resource {name} {resource['uuid']}", flush=True)
     print(f"{role.upper()} {lane.upper()} fixture resource verified; separate volume declared", flush=True)
 
