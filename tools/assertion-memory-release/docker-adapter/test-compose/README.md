@@ -55,3 +55,25 @@ reusable workflow. PROD не участвует в приёмке.
 `3f9fc8dab79a61f105b0f7746bacca4925a852e5`. Сначала этот точный коммит
 нужно опубликовать и сделать доступным GitHub, затем применять wrapper и
 политику согласованно. Текущие рабочие параметры менять до этого нельзя.
+
+Пример полей root-owned политики штатного Base TEST receiver:
+
+```json
+{
+  "mode": "pinned_wrapper",
+  "reusable_sha": "3f9fc8dab79a61f105b0f7746bacca4925a852e5",
+  "repository_id": "1260097465",
+  "environment_node_id": "<configured-release-base-test environment node ID>",
+  "vm_id": "<TEST VM ID>"
+}
+```
+
+Pin указывает на коммит с прямым reusable workflow в этой же ветке. При
+объединении PR сохраните этот коммит в истории (обычный merge commit).
+Настоящий GitHub OIDC проверяется настроенной политикой штатного receiver.
+Изолированные испытания инициировали только синтетическую подпись и данные.
+
+На craft-access-test по SSH Compose → Unix broker → Docker проверены две
+синтетические активации Base TEST и две Visual TEST с readiness и receipts.
+Отдельный запуск того же Compose проверил регистрацию кандидатных
+`RELEASE_DIRECT_TEST_*` в GitHub без переключения действующей конфигурации.
