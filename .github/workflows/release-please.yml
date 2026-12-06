@@ -23,7 +23,10 @@ jobs:
   discover:
     if: >-
       github.repository == 'Bonzar/craft' &&
-      (github.event_name != 'workflow_dispatch' || (inputs.propose_release_prs && !inputs.probe_coolify))
+      (github.event_name != 'workflow_dispatch' || (inputs.propose_release_prs && !inputs.probe_coolify)) &&
+      (github.event_name != 'pull_request' ||
+        (github.event.pull_request.head.repo.full_name == github.repository &&
+         startsWith(github.event.pull_request.head.ref, 'release-please--branches--main--components--')))
     runs-on: ubuntu-latest
     permissions:
       contents: read
