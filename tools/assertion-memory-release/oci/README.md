@@ -2,7 +2,7 @@
  
 `prepare-craft-release-image.yml` is reusable only; it has no scheduled, push, or
 release trigger. No package is published until a trusted workflow calls it on
-protected main for a published immutable release. It verifies tag prefix,
+protected main. By default it accepts only a published immutable release. It verifies tag prefix,
 tag-to-commit binding, and ancestry. It stages the existing Base kit or verified
 Visual static archive; the narrow context excludes local state and repository
 credentials. Current deployment or pre-existing releases are not changed.
@@ -17,6 +17,26 @@ pack job has only `contents: read`; the isolated publisher is the only job with
 `packages: write`. It loads, validates and pushes the one exact image built on
 the prior runner, then creates official GitHub build provenance for that registry
 digest. No PAT is needed for publishing or attestation.
+
+### Staged draft admission (disabled by default)
+
+The orchestrator may eventually provide an optional numeric string
+`draft_release_id`. This path also requires the repository variable
+`CRAFT_ENABLE_DRAFT_IMAGE_ADMISSION` to equal `true`; leave it unset until
+the full acceptance pipeline is checked. The producer uses the official release
+API by numeric ID (not the published tag endpoint) and requires the precise
+product tag, draft and unpublished state, no prerelease, and
+`target_commitish` equal to the exact full SHA supplied by Release Please. That
+SHA must already be an ancestor of the protected main workflow commit. An
+existing Git tag must peel to the same SHA; absence is allowed for a draft.
+A branch name or mutable reference is never resolved as a substitute.
+
+After opt-in, this path can create the normal run-qualified candidate image and
+attestation. It neither creates/releases the draft nor marks any candidate
+accepted. The orchestrator must re-check the draft ID, tag and SHA before attaching
+the acceptance receipt and must only promote the digest recorded in the
+immutable published release. Redeployment reads that receipt, not a mutable
+registry tag or a second call to this image builder.
 
 | Output | Use |
 | --- | --- |
