@@ -236,9 +236,9 @@ def main():
                     revoke(description, None)
                 token = issue(description, service=name)
                 try:
-                    result = api("deploy", token, {"uuid": uuid, "force": False})
-                    if not any(item.get("deployment_uuid") for item in result["deployments"]):
-                        raise ValueError("Nested deployment was not accepted")
+                    result = api("services/" + uuid + "/start", token, {})
+                    if result.get("message") != "Service starting request queued.":
+                        raise ValueError("Nested service start was not accepted")
                     print("Coolify accepted the synthetic Base TEST deployment", flush=True)
                     for attempt in range(20):
                         state = api("services/" + uuid, token).get("status", "")
