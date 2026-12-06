@@ -90,6 +90,140 @@ jobs:
       source_sha: ${{ needs.propose.outputs.visual_sha }}
       draft_release_id: ${{ needs.propose.outputs.visual_draft_id }}
 
+  # Staging only. A trusted Docker-side observer is required before writes.
+  # Current cold-start candidate only accepts when both prepared outputs exist.
+  test_stack:
+    needs: [propose, prepare_base, prepare_visual]
+    if: ${{ false && needs.prepare_base.result == 'success' && needs.prepare_visual.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: TEST
+    concurrency:
+      group: coolify-test-${{ vars.COOLIFY_TEST_SERVICE_UUID }}
+      cancel-in-progress: false
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    outputs:
+      base_observed_digest: ${{ steps.deploy.outputs.base_observed_digest }}
+      visual_observed_digest: ${{ steps.deploy.outputs.visual_observed_digest }}
+      observation_id: ${{ steps.deploy.outputs.observation_id }}
+    steps:
+      - name: Validate, request and independently observe one TEST deployment
+        id: deploy
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_IMAGE: ${{ needs.prepare_base.outputs.image }}
+          VISUAL_IMAGE: ${{ needs.prepare_visual.outputs.image }}
+          BASE_SHA: ${{ needs.propose.outputs.base_sha }}
+          VISUAL_SHA: ${{ needs.propose.outputs.visual_sha }}
+          SIGNER_SHA: 63806d99cb294a5c03b1c0bc8c5beb9da8036967
+          API_ORIGIN: ${{ vars.COOLIFY_TEST_ORIGIN }}
+          OBSERVER_ORIGIN: ${{ vars.COOLIFY_TEST_OBSERVER_ORIGIN }}
+          SERVICE_UUID: ${{ vars.COOLIFY_TEST_SERVICE_UUID }}
+          BASE_ENV_UUID: ${{ vars.COOLIFY_TEST_BASE_ENV_UUID }}
+          VISUAL_ENV_UUID: ${{ vars.COOLIFY_TEST_VISUAL_ENV_UUID }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TEST_TOKEN }}
+          MTLS_CERT: ${{ secrets.COOLIFY_TEST_CLIENT_CERT }}
+          MTLS_KEY: ${{ secrets.COOLIFY_TEST_CLIENT_KEY }}
+        run: |
+          set -euo pipefail
+          for origin in "$API_ORIGIN" "$OBSERVER_ORIGIN"; do
+            [[ "$origin" =~ ^https://[a-zA-Z0-9.-]+$ ]] || { echo "Private TEST endpoints not configured" >&2; exit 1; }
+          done
+          for uuid in "$SERVICE_UUID" "$BASE_ENV_UUID" "$VISUAL_ENV_UUID"; do
+            [[ "$uuid" =~ ^[a-z0-9]{20,32}$ ]]
+          done
+          [[ "$BASE_ENV_UUID" != "$VISUAL_ENV_UUID" ]]
+          [[ "$BASE_IMAGE" =~ ^ghcr\.io/bonzar/assertion-memory@sha256:[a-f0-9]{64}$ ]]
+          [[ "$VISUAL_IMAGE" =~ ^ghcr\.io/bonzar/assertion-memory-visual@sha256:[a-f0-9]{64}$ ]]
+          [[ "$BASE_SHA" =~ ^[a-f0-9]{40}$ && "$VISUAL_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ -n "$COOLIFY_TOKEN" && -n "$MTLS_CERT" && -n "$MTLS_KEY" ]]
+          [[ "$COOLIFY_TOKEN" =~ ^[a-zA-Z0-9_.\|-]+$ ]]
+          gh_version="$(gh version | awk 'NR == 1 {print $3}')"
+          [[ "$gh_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf '2.102.0\n%s\n' "$gh_version" | sort -VC
+          umask 077
+          dir="$(mktemp -d "$RUNNER_TEMP/craft-test.XXXXXXXX")"
+          trap 'rm -rf -- "$dir"' EXIT
+          printf '%s\n' "$MTLS_CERT" > "$dir/cert.pem"
+          printf '%s\n' "$MTLS_KEY" > "$dir/key.pem"
+          printf 'Authorization: Bearer %s\n' "$COOLIFY_TOKEN" > "$dir/api-header"
+          unset COOLIFY_TOKEN MTLS_CERT MTLS_KEY
+          export DOCKER_CONFIG="$dir/docker"
+          mkdir "$DOCKER_CONFIG"
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          attest() {
+            gh attestation verify "oci://$1" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow Bonzar/craft/.github/workflows/prepare-craft-release-image.yml \
+              --signer-digest "$SIGNER_SHA" --source-ref refs/heads/main \
+              --source-digest "$2" --deny-self-hosted-runners
+          }
+          attest "$BASE_IMAGE" "$BASE_SHA"
+          attest "$VISUAL_IMAGE" "$VISUAL_SHA"
+          https() {
+            curl --disable --proto '=https' --tlsv1.2 --silent --show-error --fail \
+              --connect-timeout 5 --max-time 10 --cert "$dir/cert.pem" --key "$dir/key.pem" "$@"
+          }
+          observe() {
+            # Proposed private observer contract; do not send the Coolify bearer here.
+            https --get "$OBSERVER_ORIGIN/v1/craft-test/observe" \
+              --data-urlencode "service_uuid=$SERVICE_UUID" --data-urlencode "challenge=$challenge"
+          }
+          api() { https --header @"$dir/api-header" "$@"; }
+          endpoint="$API_ORIGIN/api/v1/services/$SERVICE_UUID"
+          challenge="$(openssl rand -hex 24)"
+          initial="$(observe)"
+          jq -e --arg uuid "$SERVICE_UUID" --arg challenge "$challenge" '
+            .service_uuid == $uuid and .challenge == $challenge and
+            .capabilities.control_env_readback == true and .capabilities.docker_observation == true and
+            (.generation|type == "string" and length > 0)
+          ' <<< "$initial" >/dev/null
+          previous="$(jq -er .generation <<< "$initial")"
+          status="$(api "$endpoint" | jq -er --arg uuid "$SERVICE_UUID" 'select(.uuid == $uuid) | .status')"
+          case "$status" in
+            exited|stopped|exited:*|stopped:*) operation=start ;;
+            running|running:*) operation='restart?latest=true' ;;
+            *) echo "Refusing to alter a TEST service in an unknown state" >&2; exit 1 ;;
+          esac
+          set_image() {
+            api --request PATCH --header 'Content-Type: application/json' \
+              --data "$(jq -nc --arg key "$2" --arg value "$3" '{key:$key,value:$value}')" \
+              "$endpoint/envs/$1" >/dev/null
+          }
+          set_image "$BASE_ENV_UUID" BASE_IMAGE "$BASE_IMAGE"
+          set_image "$VISUAL_ENV_UUID" VISUAL_IMAGE "$VISUAL_IMAGE"
+          jq -e --arg uuid "$SERVICE_UUID" --arg challenge "$challenge" --arg base "$BASE_IMAGE" --arg visual "$VISUAL_IMAGE" '
+            .service_uuid == $uuid and .challenge == $challenge and
+            .configured.base == $base and .configured.visual == $visual
+          ' <<< "$(observe)" >/dev/null
+          # Request once: an unknown result is not grounds to issue another start.
+          api --request POST "$endpoint/$operation" >/dev/null
+          deadline=$((SECONDS + 240))
+          while (( SECONDS < deadline )); do
+            status="$(api "$endpoint" | jq -er --arg uuid "$SERVICE_UUID" 'select(.uuid == $uuid) | .status')" || status=
+            result="$(observe)" || result=
+            if [[ "$status" == running || "$status" == running:* ]] && jq -e \
+              --arg uuid "$SERVICE_UUID" --arg challenge "$challenge" --arg previous "$previous" \
+              --arg base "$BASE_IMAGE" --arg visual "$VISUAL_IMAGE" '
+                .service_uuid == $uuid and .challenge == $challenge and
+                (.generation|type == "string" and test("^[a-zA-Z0-9_-]{1,128}$")) and
+                .generation != $previous and .runtime.base.image == $base and .runtime.visual.image == $visual and
+                .checks.base_health == 200 and .checks.base_unauthenticated == 401 and
+                .checks.visual_unauthenticated == 401 and .checks.visual_authenticated == 200 and
+                .checks.mcp_publication == false
+              ' <<< "$result" >/dev/null; then
+              printf 'base_observed_digest=%s\nvisual_observed_digest=%s\nobservation_id=%s\n' \
+                "${BASE_IMAGE##*@}" "${VISUAL_IMAGE##*@}" "$(jq -er .generation <<< "$result")" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "No independent proof of the requested TEST runtime; no receipt or publication" >&2
+          exit 1
+
   resolve_accepted_image:
     # Separate read-only mode; never calls either prepare job.
     if: ${{ false && github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' && github.ref_protected && !inputs.propose_release_prs && inputs.redeploy_tag != '' }}
