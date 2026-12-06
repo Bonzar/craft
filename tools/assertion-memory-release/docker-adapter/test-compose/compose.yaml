@@ -38,6 +38,10 @@ services:
       - ./group:/etc/group:ro
       - ./shadow:/etc/shadow:ro
       - material:/material:ro
+      - broker:/broker:ro
+      - ../broker.py:/adapter/broker.py:ro
+      - ../receiver_forward.py:/adapter/receiver_forward.py:ro
+      - ../../../assertion-memory-visual/visual_auth.py:/visual/visual_auth.py:ro
     entrypoint: [/bin/sh, -ec, 'mkdir -m 0755 /run/sshd; exec /usr/sbin/sshd -D -e -f /fixture/sshd_config']
   verify:
     <<: *runtime
@@ -54,3 +58,4 @@ services:
 volumes:
   material:
   proof:
+  broker:

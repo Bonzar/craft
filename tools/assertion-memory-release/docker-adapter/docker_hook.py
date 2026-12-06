@@ -140,6 +140,10 @@ class DockerHook:
                 if result.returncode == 0:
                     return
                 time.sleep(.2)
-            raise RuntimeError("Docker release health failed")
+            marker = result.stderr.strip()
+            stages = ("dispatch", "revision", "health", "browser_auth", "browser_session",
+                      "capabilities", "mcp_auth", "mcp_tools", "visual_current")
+            detail = marker if marker in {f"readiness_failed:{stage}" for stage in stages} else "no_probe_marker"
+            raise RuntimeError(f"Docker release health failed: {detail}")
         if action not in ("restart", "restore", "smoke"):
             raise ValueError("unknown release action")

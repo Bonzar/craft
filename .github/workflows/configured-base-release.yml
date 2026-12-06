@@ -27,7 +27,7 @@ jobs:
       actions: read
       contents: read
       id-token: write
-    uses: Bonzar/craft/.github/workflows/configured-release-reusable.yml@d643c549a6680bcbeade69f079058f058d8ca2ce
+    uses: Bonzar/craft/.github/workflows/configured-release-reusable.yml@3f9fc8dab79a61f105b0f7746bacca4925a852e5
     with:
       transport_probe: ${{ github.event_name == 'workflow_dispatch' && inputs.tag == 'transport-preflight' }}
     secrets:

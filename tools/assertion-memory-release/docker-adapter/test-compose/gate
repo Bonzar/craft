@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
 import os
+from pathlib import Path
 import pwd
 import re
 import sys
@@ -9,5 +10,14 @@ command = os.environ.get("SSH_ORIGINAL_COMMAND", "")
 base = user == "assertion-cfg-base-test-deploy" and command == "configured-base-test"
 visual = user == "assertion-cfg-vis-test-deploy" and re.fullmatch(r"deploy-visual test [a-f0-9]{40} [a-f0-9]{64}", command)
 allow = sys.argv[1:] == ["-c", "/fixture/gate"] and (base or visual)
+if allow:
+    product = "base-test" if base else "visual-test"
+    endpoint = Path("/broker") / f"{product}.sock"
+    if endpoint.is_socket():
+        os.execve(
+            "/usr/bin/python3",
+            ["/usr/bin/python3", "-B", "/adapter/receiver_forward.py", product, str(endpoint)],
+            {"PYTHONPATH": "/visual", "SSH_ORIGINAL_COMMAND": command},
+        )
 print('{"status":"rejected","error":"'+("test_receiver_no_archive" if allow else "command_denied")+'"}')
 raise SystemExit(1)
