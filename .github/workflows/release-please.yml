@@ -29,9 +29,13 @@ jobs:
       base_release_created: ${{ steps.release.outputs['prototypes/assertion_memory--release_created'] }}
       base_tag: ${{ steps.release.outputs['prototypes/assertion_memory--tag_name'] }}
       base_sha: ${{ steps.release.outputs['prototypes/assertion_memory--sha'] }}
+      base_draft_id: ${{ steps.release.outputs['prototypes/assertion_memory--id'] }}
+      base_draft: ${{ steps.release.outputs['prototypes/assertion_memory--draft'] }}
       visual_release_created: ${{ steps.release.outputs['tools/assertion-memory-visual--release_created'] }}
       visual_tag: ${{ steps.release.outputs['tools/assertion-memory-visual--tag_name'] }}
       visual_sha: ${{ steps.release.outputs['tools/assertion-memory-visual--sha'] }}
+      visual_draft_id: ${{ steps.release.outputs['tools/assertion-memory-visual--id'] }}
+      visual_draft: ${{ steps.release.outputs['tools/assertion-memory-visual--draft'] }}
     permissions:
       contents: write
       issues: write
@@ -46,8 +50,11 @@ jobs:
           manifest-file: .release-please-manifest.json
           # Bootstrap stage: never create tags or releases. No deploy job is wired.
           # The eventual publisher must consume path-scoped release_created,
-          # tag_name and sha outputs in this run; GITHUB_TOKEN releases do not
-          # trigger the old release: published workflows.
+          # id, draft, tag_name and sha outputs in this run; GITHUB_TOKEN
+          # releases do not trigger the old release: published workflows.
+          # Future publication: draft:true, force-tag:false, no release tag
+          # required before TEST passes. The pinned reusable draft admission
+          # also needs CRAFT_ENABLE_DRAFT_IMAGE_ADMISSION=true (unset).
           skip-github-release: true
 
   # Staging only. The literal false guards must not be lifted before the
@@ -55,31 +62,33 @@ jobs:
 
   prepare_base:
     needs: propose
-    if: ${{ false && needs.propose.outputs.base_release_created == 'true' }}
+    if: ${{ false && needs.propose.outputs.base_release_created == 'true' && needs.propose.outputs.base_draft == 'true' }}
     permissions:
       contents: read
       packages: write
       attestations: write
       id-token: write
-    uses: Bonzar/craft/.github/workflows/prepare-craft-release-image.yml@b3ed5706b975c11d71abf899723941ddcea0acc3
+    uses: Bonzar/craft/.github/workflows/prepare-craft-release-image.yml@63806d99cb294a5c03b1c0bc8c5beb9da8036967
     with:
       product: base
       release_tag: ${{ needs.propose.outputs.base_tag }}
       source_sha: ${{ needs.propose.outputs.base_sha }}
+      draft_release_id: ${{ needs.propose.outputs.base_draft_id }}
 
   prepare_visual:
     needs: propose
-    if: ${{ false && needs.propose.outputs.visual_release_created == 'true' }}
+    if: ${{ false && needs.propose.outputs.visual_release_created == 'true' && needs.propose.outputs.visual_draft == 'true' }}
     permissions:
       contents: read
       packages: write
       attestations: write
       id-token: write
-    uses: Bonzar/craft/.github/workflows/prepare-craft-release-image.yml@b3ed5706b975c11d71abf899723941ddcea0acc3
+    uses: Bonzar/craft/.github/workflows/prepare-craft-release-image.yml@63806d99cb294a5c03b1c0bc8c5beb9da8036967
     with:
       product: visual
       release_tag: ${{ needs.propose.outputs.visual_tag }}
       source_sha: ${{ needs.propose.outputs.visual_sha }}
+      draft_release_id: ${{ needs.propose.outputs.visual_draft_id }}
 
   resolve_accepted_image:
     # Separate read-only mode; never calls either prepare job.
@@ -102,12 +111,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - id: resolve
-        name: Resolve the write-once accepted version to an attested digest
+        name: Resolve the immutable release receipt to its exact attested digest
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.redeploy_tag }}
-          SIGNER_SHA: b3ed5706b975c11d71abf899723941ddcea0acc3
+          SIGNER_SHA: 63806d99cb294a5c03b1c0bc8c5beb9da8036967
         run: |
           set -euo pipefail
 
@@ -125,21 +134,40 @@ jobs:
           sha="$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
           git merge-base --is-ancestor "$sha" "$GITHUB_SHA"
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq \
-            '.immutable and (.draft | not) and (.prerelease | not) and .published_at != null' | grep -Fx true
-
           gh_version="$(gh version | awk 'NR == 1 {print $3}')"
           [[ "$gh_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           printf '2.102.0\n%s\n' "$gh_version" | sort -VC
           export DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/craft-redeploy.XXXXXXXX")"
           trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
-          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
-          # Only a single canonical version alias may be written, once and after TEST acceptance.
-          # Missing alias is expected until that release's publishing+TEST pipeline runs; never build here.
-          digest="$(docker buildx imagetools inspect "$repo:$RELEASE_TAG" --format '{{.Manifest.Digest}}')"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          receipt="$RUNNER_TEMP/craft-accepted-${product}.json"
+          release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")"
+          asset_id="$(jq -er --arg tag "$RELEASE_TAG" --arg name "${receipt##*/}" '
+            select(.tag_name == $tag and .immutable == true and .draft == false and
+                   .prerelease == false and .published_at != null)
+            | [.assets[] | select(.name == $name)]
+            | select(length == 1) | .[0] | select(.state == "uploaded")
+            | .id | select(type == "number" and . > 0)
+          ' <<< "$release")" || { echo "No unique immutable TEST receipt for this release" >&2; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" \
+            -H 'Accept: application/octet-stream' > "$receipt"
+          gh release verify-asset "$RELEASE_TAG" "$receipt" --repo "$GITHUB_REPOSITORY"
+
+          # The signed release asset, not a mutable GHCR tag, is the acceptance authority.
+          digest="$(jq -er --arg product "$product" --arg tag "$RELEASE_TAG" --arg sha "$sha" \
+            --arg repo "$repo" --arg release_id "$(jq -er .id <<< "$release")" '
+            select(.schema_version == 1 and .product == $product and .release_tag == $tag and
+              .source_sha == $sha and .release_id == ($release_id|tonumber) and
+              (.image_digest|test("^sha256:[0-9a-f]{64}$")) and
+              .image == ($repo + "@" + .image_digest) and
+              .test.environment == "TEST" and .test.result == "PASS" and
+              .test.observed_image_digest == .image_digest and
+              (.test.workflow_run_id|type == "number" and . > 0) and
+              (.test.deployment_id|type == "string" and length > 0))
+             | .image_digest
+          ' "$receipt")"
           image="$repo@$digest"
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           gh attestation verify "oci://$image" --repo "$GITHUB_REPOSITORY" \
             --signer-workflow Bonzar/craft/.github/workflows/prepare-craft-release-image.yml \
             --signer-digest "$SIGNER_SHA" --source-ref refs/heads/main --deny-self-hosted-runners
