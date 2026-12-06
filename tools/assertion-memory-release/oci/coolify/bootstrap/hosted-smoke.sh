@@ -179,11 +179,25 @@ if test "${FIXTURE_GIT_APP:-}" = 1; then
     printf 'Observed queue state and commit: %s\n' "$row"
     "${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify \
       -c "SELECT logs FROM application_deployment_queues WHERE deployment_uuid='$deployment'" |
-      python3 -c 'import sys
-data = sys.stdin.read().lower()
-for category in ("network coolify not found", "invalid reference format", "failed to resolve", "repository not found", "could not resolve host", "permission denied", "connection refused", "not our ref", "did not match any file", "no such file", "network", "not found", "failed", "compose", "ssh"):
-    if category in data:
-        print("Deployment diagnostic category:", category)'
+      python3 -c 'import json, re, sys
+raw = sys.stdin.read().strip()
+for entry in json.loads(raw):
+    text = str(entry.get("output", ""))
+    if not re.search(r"error|fail|not found|starting|pulling|cloning|importing", text, re.I):
+        continue
+    # Publish only approved diagnostic atoms, never free-form logs or commands.
+    for pattern in (
+        r"(?i)network [a-z0-9_.-]{1,50} not found",
+        r"(?i)(?:git|docker|docker-compose|bash|curl|openssl|tar|sudo|jq): (?:command )?not found",
+        r"(?i)no such (?:container|image|network|file or directory)",
+        r"(?i)fatal: (?:repository|reference|remote branch|not a git repository)",
+        r"(?i)compose file (?:not found|is missing)",
+        r"(?i)could not (?:resolve host|read username|find)",
+        r"(?i)(?:manifest unknown|permission denied|not a valid object name|does not exist|host key verification failed|invalid reference format|could not open a connection)",
+        r"(?i)(?:starting new application|starting deployment|preparing container|cloning repository|importing|pulling images|deployment failed|building docker image|docker compose)",
+    ):
+        for match in re.findall(pattern, text):
+            print("Deployment diagnostic:", match[:100])'
     exit 1
   fi
   echo "Coolify queue recorded successful exact Git revision $FIXTURE_GIT_SHA"
