@@ -17,8 +17,23 @@ mkdir -p ssh
 docker exec "$target" cat /identity/host.pub > ssh/host.pub
 docker exec "$target" cat /identity/client > ssh/client
 expected_pin=$(awk '{print $1,$2}' ssh/host.pub)
-observed_pin=$(docker exec "$coolify" ssh-keyscan -T 4 -p 22225 -t ed25519 "$ip" 2>/dev/null | awk '{print $2,$3}')
-test "$expected_pin" = "$observed_pin"
+source_ip=$(docker inspect "$coolify" --format '{{(index .NetworkSettings.Networks "coolify-smoke-target_fixture-target").IPAddress}}')
+target_ip=$(docker inspect "$target" --format '{{(index .NetworkSettings.Networks "coolify-smoke-target_fixture-target").IPAddress}}')
+test "$source_ip" = 172.29.211.10 && test "$target_ip" = "$ip"
+for attempt in 1 2 3; do
+  tcp=$(docker exec "$coolify" php -r '$s=@fsockopen("172.29.211.11",22225,$n,$e,3);echo $s?"connected":"failed:".$n;')
+  printf 'Sidecar TCP from Coolify %s (attempt %s)\n' "$tcp" "$attempt"
+  if test "$tcp" = connected; then
+    if docker exec "$coolify" ssh-keyscan -T 4 -p 22225 -t ed25519 "$ip" > ssh/observed 2> ssh/scan-status; then
+      observed_pin=$(awk '{print $2,$3}' ssh/observed)
+      if test "$expected_pin" != "$observed_pin"; then echo 'SSH pin mismatch' >&2; exit 1; fi
+      break
+    fi
+    echo 'TCP connected, SSH key scan failed' >&2
+  fi
+  if test "$attempt" -eq 3; then exit 1; fi
+  sleep 3
+done
 echo 'Private sidecar SSH host key matches; socket stays inside the runner'
 python3 - "$ip" "$image" <<'PY'
 import json,sys

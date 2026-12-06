@@ -94,11 +94,6 @@ c=$("${dst[@]}" ps -q coolify)
 ip=$(docker inspect "$c" --format '{{range $k,$v := .NetworkSettings.Networks}}{{if eq $k "coolify-smoke-target_front"}}{{$v.IPAddress}}{{end}}{{end}}')
 [[ "$ip" =~ ^[0-9.]+$ ]]
 "$temp/browser/bin/python" "$here/hosted-fixture.py" verify "http://$ip:8080"
-"${dst[@]}" up -d --wait --wait-timeout 90
-"$temp/browser/bin/python" "$here/hosted-fixture.py" verify "http://$ip:8080"
-test "$c" = "$("${dst[@]}" ps -q coolify)"
-echo "Repeated Compose start preserved the restored resource; no published ports"
-
 bash "$here/hosted-target.sh" "$here" "http://$ip:8080" "$c"
 "${dst[@]}" up -d --wait --wait-timeout 90
 bash "$here/hosted-target.sh" "$here" "http://$ip:8080" "$c"
