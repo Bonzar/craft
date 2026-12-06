@@ -7,6 +7,10 @@ on:
         type: boolean
         default: false
         required: true
+      redeploy_tag:
+        description: Re-use the accepted image for a published Base or Visual tag (staged, disabled)
+        type: string
+        required: false
 permissions: {}
 concurrency:
   group: release-please-main
@@ -18,9 +22,16 @@ jobs:
       github.repository == 'Bonzar/craft' &&
       github.ref == 'refs/heads/main' &&
       github.ref_protected &&
-      inputs.propose_release_prs
+      inputs.propose_release_prs && !inputs.redeploy_tag
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      base_release_created: ${{ steps.release.outputs['prototypes/assertion_memory--release_created'] }}
+      base_tag: ${{ steps.release.outputs['prototypes/assertion_memory--tag_name'] }}
+      base_sha: ${{ steps.release.outputs['prototypes/assertion_memory--sha'] }}
+      visual_release_created: ${{ steps.release.outputs['tools/assertion-memory-visual--release_created'] }}
+      visual_tag: ${{ steps.release.outputs['tools/assertion-memory-visual--tag_name'] }}
+      visual_sha: ${{ steps.release.outputs['tools/assertion-memory-visual--sha'] }}
     permissions:
       contents: write
       issues: write
@@ -38,3 +49,103 @@ jobs:
           # tag_name and sha outputs in this run; GITHUB_TOKEN releases do not
           # trigger the old release: published workflows.
           skip-github-release: true
+
+  # Staging only. The literal false guards must not be lifted before the
+  # release/publish/acceptance design is approved. No Coolify calls here.
+
+  prepare_base:
+    needs: propose
+    if: ${{ false && needs.propose.outputs.base_release_created == 'true' }}
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    uses: Bonzar/craft/.github/workflows/prepare-craft-release-image.yml@b3ed5706b975c11d71abf899723941ddcea0acc3
+    with:
+      product: base
+      release_tag: ${{ needs.propose.outputs.base_tag }}
+      source_sha: ${{ needs.propose.outputs.base_sha }}
+
+  prepare_visual:
+    needs: propose
+    if: ${{ false && needs.propose.outputs.visual_release_created == 'true' }}
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    uses: Bonzar/craft/.github/workflows/prepare-craft-release-image.yml@b3ed5706b975c11d71abf899723941ddcea0acc3
+    with:
+      product: visual
+      release_tag: ${{ needs.propose.outputs.visual_tag }}
+      source_sha: ${{ needs.propose.outputs.visual_sha }}
+
+  resolve_accepted_image:
+    # Separate read-only mode; never calls either prepare job.
+    if: ${{ false && github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' && github.ref_protected && !inputs.propose_release_prs && inputs.redeploy_tag != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    outputs:
+      product: ${{ steps.resolve.outputs.product }}
+      image: ${{ steps.resolve.outputs.image }}
+      image_digest: ${{ steps.resolve.outputs.image_digest }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: resolve
+        name: Resolve the write-once accepted version to an attested digest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.redeploy_tag }}
+          SIGNER_SHA: b3ed5706b975c11d71abf899723941ddcea0acc3
+        run: |
+          set -euo pipefail
+
+          if [[ "$RELEASE_TAG" =~ ^assertion-memory-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            product=base
+            repo=ghcr.io/bonzar/assertion-memory
+          elif [[ "$RELEASE_TAG" =~ ^assertion-memory-visual-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            product=visual
+            repo=ghcr.io/bonzar/assertion-memory-visual
+          else
+            echo "Unrecognized published version tag" >&2
+            exit 1
+          fi
+
+          sha="$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$sha" "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq \
+            '.immutable and (.draft | not) and (.prerelease | not) and .published_at != null' | grep -Fx true
+
+          gh_version="$(gh version | awk 'NR == 1 {print $3}')"
+          [[ "$gh_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf '2.102.0\n%s\n' "$gh_version" | sort -VC
+          export DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/craft-redeploy.XXXXXXXX")"
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+          # Only a single canonical version alias may be written, once and after TEST acceptance.
+          # Missing alias is expected until that release's publishing+TEST pipeline runs; never build here.
+          digest="$(docker buildx imagetools inspect "$repo:$RELEASE_TAG" --format '{{.Manifest.Digest}}')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          image="$repo@$digest"
+          gh attestation verify "oci://$image" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow Bonzar/craft/.github/workflows/prepare-craft-release-image.yml \
+            --signer-digest "$SIGNER_SHA" --source-ref refs/heads/main --deny-self-hosted-runners
+          docker buildx imagetools inspect "$image" --format '{{json .Image}}' | \
+            jq -e --arg revision "$sha" --arg version "$RELEASE_TAG" \
+              '.config.Labels["org.opencontainers.image.revision"] == $revision and
+               .config.Labels["org.opencontainers.image.version"] == $version' > /dev/null
+          printf 'product=%s\nimage=%s\nimage_digest=%s\nrelease_tag=%s\nsource_sha=%s\n' \
+            "$product" "$image" "$digest" "$RELEASE_TAG" "$sha" >> "$GITHUB_OUTPUT"
