@@ -49,7 +49,8 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install pinned Base requirements
-        run: python -m pip install --disable-pip-version-check --only-binary=:all: -r prototypes/assertion_memory/requirements-mcp.txt -r prototypes/assertion_memory/requirements-browser-api.txt
+        run: >-
+          python -m pip install --disable-pip-version-check --only-binary=:all: -r prototypes/assertion_memory/requirements-mcp.txt -r prototypes/assertion_memory/requirements-browser-api.txt
       - name: Test fictional database, headless browser API and authenticated MCP
         shell: bash
         run: |
