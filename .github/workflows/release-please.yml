@@ -1,28 +1,94 @@
-name: Coolify synthetic configuration restore
+name: Isolated private GHCR Coolify proof
 on:
   workflow_dispatch:
 permissions: {}
+concurrency:
+  group: private-ghcr-synthetic-fixture
+  cancel-in-progress: false
+env:
+  PACKAGE: craft-ghcr-private-smoke-cfbbc6c4bf33488e2f3b1ef2
 jobs:
-  smoke:
-    if: github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/codex/coolify-hosted-restore-smoke'
+  publish:
+    if: github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/codex/coolify-private-ghcr-smoke' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 6
+    permissions:
+      packages: write
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
     steps:
-      - name: Check hosted capacity and run the public synthetic fixture
+      - name: Publish first version and confirm private metadata
+        id: image
         shell: bash
         env:
-          FIXTURE_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          driver=$(docker info --format '{{.Driver}}')
-          root=$(docker info --format '{{.DockerRootDir}}')
-          available=$(df -PB1 "$root" | awk 'NR==2{print $4}')
-          printf 'Docker driver=%s free_bytes=%s\n' "$driver" "$available"
-          case "$driver" in overlay2|overlayfs) ;; *) exit 1 ;; esac
-          test "$available" -ge 8589934592
-          [[ "$FIXTURE_SHA" =~ ^[a-f0-9]{40}$ ]]
-          git init -q fixture
-          git -C fixture fetch -q --depth=1 https://github.com/Bonzar/craft.git "$FIXTURE_SHA"
-          git -C fixture checkout -q --detach FETCH_HEAD
-          test "$(git -C fixture rev-parse HEAD)" = "$FIXTURE_SHA"
-          bash fixture/tools/assertion-memory-release/oci/coolify/bootstrap/hosted-smoke.sh
+          umask 077
+          temp=$(mktemp -d)
+          trap 'rm -rf "$temp"' EXIT
+          export DOCKER_CONFIG="$temp/auth"
+          mkdir -p "$DOCKER_CONFIG" "$temp/build"
+          path="/users/Bonzar/packages/container/$PACKAGE"
+          status=$(curl -sS -o "$temp/lookup" -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com$path")
+          test "$status" = 404
+          jq -e '.message == "Package not found."' "$temp/lookup" >/dev/null
+          image="ghcr.io/bonzar/$PACKAGE:fixture"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          cat > "$temp/build/Dockerfile" <<'EOF'
+          FROM docker.io/library/nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+          LABEL org.opencontainers.image.source="https://github.com/Bonzar/craft"
+          RUN printf 'Private Coolify synthetic fixture\\n' > /usr/share/nginx/html/index.html
+          EOF
+          docker build --tag "$image" "$temp/build"
+          docker push "$image" | tee "$temp/push"
+          digest=$(sed -nE 's/^fixture: digest: (sha256:[0-9a-f]{64}) size:.*/\1/p' "$temp/push")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          for attempt in {1..10}; do
+            visibility=$(gh api "$path" --jq .visibility 2>/dev/null || :)
+            if test -n "$visibility"; then break; fi
+            sleep 2
+          done
+          printf 'New package visibility=%s digest=%s\n' "${visibility:-unavailable}" "$digest"
+          test "$visibility" = private
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+  verify:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    permissions:
+      packages: read
+    steps:
+      - name: Prove anonymous denial and deploy exact digest via Coolify
+        shell: bash
+        env:
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          GHCR_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          export FIXTURE_IMAGE="ghcr.io/bonzar/$PACKAGE@$DIGEST"
+          temp=$(mktemp -d)
+          trap 'rm -rf "$temp"' EXIT
+          mkdir "$temp/anonymous" "$temp/private"
+          if docker --config "$temp/anonymous" pull "$FIXTURE_IMAGE" >"$temp/anonymous.log" 2>&1; then
+            echo "Anonymous access unexpectedly succeeded" >&2
+            exit 1
+          fi
+          grep -Eiq '(denied|unauthorized|\b401\b|\b403\b)' "$temp/anonymous.log"
+          echo "Anonymous pull denied"
+          printf '%s' "$GHCR_READ_TOKEN" | docker --config "$temp/private" login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          unset GHCR_READ_TOKEN
+          docker --config "$temp/private" pull "$FIXTURE_IMAGE"
+          export FIXTURE_EXPECTED_ID
+          FIXTURE_EXPECTED_ID=$(docker image inspect "$FIXTURE_IMAGE" --format '{{.Id}}')
+          docker image rm "$FIXTURE_IMAGE"
+          export FIXTURE_REGISTRY_CONFIG="$temp/private"
+          git init -q "$temp/fixture"
+          git -C "$temp/fixture" fetch -q --depth=1 https://github.com/Bonzar/craft.git "$GITHUB_SHA"
+          git -C "$temp/fixture" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$temp/fixture" rev-parse HEAD)" = "$GITHUB_SHA"
+          bash "$temp/fixture/tools/assertion-memory-release/oci/coolify/bootstrap/hosted-smoke.sh"

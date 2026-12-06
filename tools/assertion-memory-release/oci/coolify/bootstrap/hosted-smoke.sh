@@ -90,7 +90,7 @@ export HOSTED_CHROME
 HOSTED_CHROME=$(command -v google-chrome || command -v chromium)
 "${src[@]}" --env-file platform.env up -d --wait --wait-timeout 180
 for container in $("${src[@]}" --env-file platform.env ps -q); do test -z "$(docker port "$container")"; done
-export FIXTURE_IMAGE=docker.io/library/nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+export FIXTURE_IMAGE="${FIXTURE_IMAGE:-docker.io/library/nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae}"
 mkdir -m 700 ssh
 "${src[@]}" --env-file platform.env exec -T ssh-target cat /identity/host.pub > ssh/host.pub
 "${src[@]}" --env-file platform.env exec -T ssh-target cat /identity/client > ssh/client
@@ -133,7 +133,20 @@ verify_target() {
   test "$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify     -c 'SELECT count(*) FROM personal_access_tokens')" = 1
   bash "$here/hosted-target.sh" "$here" "http://$ip:8080" "$c" "$1"
 }
+if test -n "${FIXTURE_REGISTRY_CONFIG:-}"; then
+  target=$("${dst[@]}" ps -q ssh-target)
+  test -n "$target"
+  docker exec "$target" sh -c 'umask 077; mkdir -p /root/.docker'
+  docker cp "$FIXTURE_REGISTRY_CONFIG/config.json" "$target:/root/.docker/config.json"
+  if docker image inspect "$FIXTURE_IMAGE" >/dev/null 2>&1; then
+    echo "Fixture was present before Coolify deployment" >&2
+    exit 1
+  fi
+fi
 verify_target start
+if test -n "${FIXTURE_REGISTRY_CONFIG:-}"; then
+  docker exec "$target" rm -f /root/.docker/config.json
+fi
 "${dst[@]}" up -d --wait --wait-timeout 90
 verify_target verify
 test "$c" = "$("${dst[@]}" ps -q coolify)"

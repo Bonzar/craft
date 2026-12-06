@@ -30,6 +30,10 @@ test "$(docker inspect "$container" --format '{{.State.Running}}')" = true
 actual=$(docker inspect "$container" --format '{{.Image}}')
 expected=$(docker image inspect "$image" --format '{{.Id}}')
 test "$actual" = "$expected"
+if test -n "${FIXTURE_EXPECTED_ID:-}"; then
+  test "$actual" = "$FIXTURE_EXPECTED_ID"
+  printf 'Independent running image ID matches authenticated pull: %s\n' "$actual"
+fi
 test "$(docker inspect "$container" --format '{{.Config.Image}}')" = "$image"
 test -z "$(docker port "$container")"
 if test "$mode" = start; then
