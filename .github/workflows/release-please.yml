@@ -1,0 +1,40 @@
+name: Release Please
+on:
+  workflow_dispatch:
+    inputs:
+      propose_release_prs:
+        description: Create or update release PRs only (no tags or deployments)
+        type: boolean
+        default: false
+        required: true
+permissions: {}
+concurrency:
+  group: release-please-main
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    if: >-
+      github.repository == 'Bonzar/craft' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      inputs.propose_release_prs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Propose Base and Visual release PRs
+        id: release
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          target-branch: main
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          # Bootstrap stage: never create tags or releases. No deploy job is wired.
+          # The eventual publisher must consume path-scoped release_created,
+          # tag_name and sha outputs in this run; GITHUB_TOKEN releases do not
+          # trigger the old release: published workflows.
+          skip-github-release: true
