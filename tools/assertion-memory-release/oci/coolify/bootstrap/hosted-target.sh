@@ -26,8 +26,7 @@ if test "${FIXTURE_WEBHOOK:-}" = 1; then
   test -z "$(docker ps -aq --filter "name=^/proof-base-$denied$" --filter "name=^/proof-visual-$denied$")"
   uuid=$(cat deploy.uuid)
   for name in base visual; do
-    if test "${FIXTURE_GIT_APP:-}" = 1; then exit; fi
-container="proof-$name-$uuid"
+    container="proof-$name-$uuid"
     ref=$(jq -er --arg name "$name" '.[$name]' release.json)
     for attempt in $(seq 1 45); do
       if test "$(docker inspect "$container" --format '{{.State.Running}}' 2>/dev/null || :)" = true; then break; fi
@@ -46,6 +45,7 @@ container="proof-$name-$uuid"
   done
   exit
 fi
+if test "${FIXTURE_GIT_APP:-}" = 1; then exit 0; fi
 container="proof-$(cat deploy.uuid)"
 for attempt in $(seq 1 45); do
   if [ "$(docker inspect "$container" --format '{{.State.Running}}' 2>/dev/null || :)" = true ]; then break; fi

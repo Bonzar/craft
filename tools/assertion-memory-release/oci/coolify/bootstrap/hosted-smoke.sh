@@ -24,6 +24,12 @@ cleanup() {
       docker network rm "$uuid" >/dev/null 2>&1 || :
     fi
   fi
+  if test "${FIXTURE_GIT_APP:-}" = 1; then
+    for component in base visual; do
+      mapfile -t containers < <(docker ps -aq --filter "label=com.docker.compose.service=craft-git-$component")
+      if (("${#containers[@]}" > 0)); then docker rm -f "${containers[@]}" >/dev/null || result=1; fi
+    done
+  fi
   rm -rf -- "$temp"
   exit "$result"
 }
@@ -156,10 +162,20 @@ if test "${FIXTURE_GIT_APP:-}" = 1; then
   for attempt in $(seq 1 75); do
     row=$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify \
       -c "SELECT status || '|' || commit FROM application_deployment_queues WHERE deployment_uuid='$deployment'")
-    case "$row" in finished\|*) break ;; failed\|*|cancelled\|*) echo "Coolify deployment terminal state: ${row%%|*}"; exit 1 ;; esac
+    case "$row" in finished\|*) break ;; failed\|*|cancelled\|*) echo "Coolify deployment terminal state: ${row%%|*}"; break ;; esac
     sleep 2
   done
-  test "$row" = "finished|$FIXTURE_GIT_SHA"
+  if test "$row" != "finished|$FIXTURE_GIT_SHA"; then
+    printf 'Observed queue state and commit: %s\n' "$row"
+    "${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify \
+      -c "SELECT logs FROM application_deployment_queues WHERE deployment_uuid='$deployment'" |
+      python3 -c 'import sys
+data = sys.stdin.read().lower()
+for category in ("network", "permission denied", "connection refused", "not found", "could not resolve", "failed", "artifacts", "fatal", "error", "no such file", "compose", "ssh"):
+    if category in data:
+        print("Deployment diagnostic category:", category)'
+    exit 1
+  fi
   echo "Coolify queue recorded successful exact Git revision $FIXTURE_GIT_SHA"
   bash "$here/hosted-git-observe.sh"
   exit

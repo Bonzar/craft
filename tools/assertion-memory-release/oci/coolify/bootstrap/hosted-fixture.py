@@ -88,7 +88,7 @@ def verify(settings):
     assert excluded in (403, 404)
     unauth, _ = request(resource_path() + permitted, 'unauthenticated-fixture')
     assert unauth == 401
-    print(f'Scoped Service GET {code}; sibling Service GET {excluded}; invalid bearer {unauth}', flush=True)
+    print(f'Scoped resource GET {code}; sibling resource GET {excluded}; invalid bearer {unauth}', flush=True)
 
 
 def commission():
