@@ -23,9 +23,10 @@ jobs:
           test "$available" -ge 8589934592
           [[ "$FIXTURE_SHA" =~ ^[a-f0-9]{40}$ ]]
           git init -q fixture
-          git -C fixture fetch -q --depth=2 https://github.com/Bonzar/craft.git "$FIXTURE_SHA"
+          git -C fixture fetch -q https://github.com/Bonzar/craft.git "$FIXTURE_SHA"
           git -C fixture checkout -q --detach FETCH_HEAD
           test "$(git -C fixture rev-parse HEAD)" = "$FIXTURE_SHA"
           export FIXTURE_GIT_SHA=ecc65abd2568c90acf0fec16d28ce42bd12c2afe
+          export FIXTURE_GIT_SHA_B=354f2ebf3a56baa85ddac9bfe650b325aeafa899
           test "$(git ls-remote https://github.com/Bonzar/craft.git refs/heads/codex/coolify-hosted-restore-smoke | cut -f1)" = "$FIXTURE_SHA"
           bash fixture/tools/assertion-memory-release/oci/coolify/bootstrap/hosted-smoke.sh

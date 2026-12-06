@@ -25,7 +25,7 @@ cleanup() {
     fi
   fi
   if test "${FIXTURE_GIT_APP:-}" = 1; then
-    for component in base visual; do
+    for component in base visual b-base b-visual; do
       mapfile -t containers < <(docker ps -aq --filter "label=com.docker.compose.service=craft-git-$component")
       if (("${#containers[@]}" > 0)); then docker rm -f "${containers[@]}" >/dev/null || result=1; fi
     done
@@ -109,7 +109,9 @@ mkdir -m 700 ssh
 "${src[@]}" --env-file platform.env exec -T ssh-target cat /identity/client > ssh/client
 "$temp/browser/bin/python" "$here/hosted-fixture.py" prepare http://172.29.210.10:8080
 rm -f ssh/client
-test "$("${src[@]}" --env-file platform.env exec -T postgres psql -X -At -U coolify -d coolify   -c 'SELECT count(*) FROM personal_access_tokens')" = 1
+expected_token_count=1
+if test "${FIXTURE_GIT_APP:-}" = 1; then expected_token_count=2; fi
+test "$("${src[@]}" --env-file platform.env exec -T postgres psql -X -At -U coolify -d coolify   -c 'SELECT count(*) FROM personal_access_tokens')" = "$expected_token_count"
 "${src[@]}" --env-file platform.env exec -T ssh-target cat /identity/host > bundle/target-host
 "${src[@]}" --env-file platform.env exec -T ssh-target cat /identity/client.pub > bundle/target-client.pub
 "${src[@]}" --env-file platform.env exec -T postgres pg_dump -Fc -U coolify -d coolify > bundle/instance.dmp
@@ -153,7 +155,7 @@ verify_target() {
   expected_server=$(python3 -c 'import json;print(json.load(open("receipt.json"))["server"])')
   identity=$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify     -c "SELECT uuid || '|' || ip FROM servers WHERE name='Portable synthetic sidecar'")
   test "$identity" = "$expected_server|ssh-target"
-  test "$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify     -c 'SELECT count(*) FROM personal_access_tokens')" = 1
+  test "$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify     -c 'SELECT count(*) FROM personal_access_tokens')" = "$expected_token_count"
   if test "${FIXTURE_WEBHOOK:-}" = 1; then verify_fixed_source; fi
   bash "$here/hosted-target.sh" "$here" "http://$ip:8080" "$c" "$1"
   if test "${FIXTURE_WEBHOOK:-}" = 1; then verify_fixed_source; fi
@@ -166,42 +168,85 @@ if test "${FIXTURE_GIT_APP:-}" = 1; then
     touch owns-coolify-network
     echo 'Prepared standard Coolify Docker network on the disposable runner'
   fi
-  verify_target start
-  deployment=$(cat deployment.uuid)
-  [[ "$deployment" =~ ^[a-z0-9]{20,32}$ ]]
-  for attempt in $(seq 1 75); do
-    row=$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify \
-      -c "SELECT status || '|' || commit FROM application_deployment_queues WHERE deployment_uuid='$deployment'")
-    case "$row" in finished\|*) break ;; failed\|*|cancelled\|*) echo "Coolify deployment terminal state: ${row%%|*}"; break ;; esac
-    sleep 2
-  done
-  if test "$row" != "finished|$FIXTURE_GIT_SHA"; then
-    printf 'Observed queue state and commit: %s\n' "$row"
-    "${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify \
-      -c "SELECT logs FROM application_deployment_queues WHERE deployment_uuid='$deployment'" |
-      python3 -c 'import json, re, sys
-raw = sys.stdin.read().strip()
-for entry in json.loads(raw):
-    text = str(entry.get("output", ""))
-    if not re.search(r"error|fail|not found|starting|pulling|cloning|importing", text, re.I):
-        continue
-    # Publish only approved diagnostic atoms, never free-form logs or commands.
-    for pattern in (
-        r"(?i)network [a-z0-9_.-]{1,50} not found",
-        r"(?i)(?:git|docker|docker-compose|bash|curl|openssl|tar|sudo|jq): (?:command )?not found",
-        r"(?i)no such (?:container|image|network|file or directory)",
-        r"(?i)fatal: (?:repository|reference|remote branch|not a git repository)",
-        r"(?i)compose file (?:not found|is missing)",
-        r"(?i)could not (?:resolve host|read username|find)",
-        r"(?i)(?:manifest unknown|permission denied|not a valid object name|does not exist|host key verification failed|invalid reference format|could not open a connection)",
-        r"(?i)(?:starting new application|starting deployment|preparing container|cloning repository|importing|pulling images|deployment failed|building docker image|docker compose)",
-    ):
-        for match in re.findall(pattern, text):
-            print("Deployment diagnostic:", match[:100])'
+  exec 9>release-lane.lock
+  flock -n 9
+  if flock -n release-lane.lock true; then
+    echo "Concurrent lane request unexpectedly acquired lock" >&2
     exit 1
   fi
-  echo "Coolify queue recorded successful exact Git revision $FIXTURE_GIT_SHA"
-  bash "$here/hosted-git-observe.sh"
+  echo "Concurrent real-fixture lane lock rejected"
+  python3 "$here/hosted-release-receipt.py" self-test
+  export FIXTURE_TAG FIXTURE_DEPLOY_REV FIXTURE_EXPECTED_IMAGES
+  for phase in accept-a accept-b replay-a; do
+    case "$phase" in
+      accept-a|replay-a)
+        FIXTURE_TAG=fixture-a
+        FIXTURE_DEPLOY_REV=$FIXTURE_GIT_SHA
+        ;;
+      accept-b)
+        FIXTURE_TAG=fixture-b
+        FIXTURE_DEPLOY_REV=$FIXTURE_GIT_SHA_B
+        ;;
+    esac
+    FIXTURE_EXPECTED_IMAGES="$PWD/$FIXTURE_TAG.images.json"
+    git -C "$here" show "$FIXTURE_DEPLOY_REV:tools/assertion-memory-release/oci/coolify/bootstrap/hosted-git-compose.yaml" |
+      awk '/image:/ {print $2}' | jq -Rn '[inputs] | {base:.[0],visual:.[1]}' > "$FIXTURE_EXPECTED_IMAGES"
+    if test "$phase" = replay-a; then
+      python3 "$here/hosted-release-receipt.py" verify "$FIXTURE_TAG" "$FIXTURE_DEPLOY_REV" "$FIXTURE_EXPECTED_IMAGES"
+    fi
+    uuid=$(python3 -c 'import json, os; r=json.load(open("receipt.json")); print(r["allowed" if os.environ["FIXTURE_TAG"] == "fixture-a" else "denied"])')
+    [[ "$uuid" =~ ^[a-z0-9]{20,32}$ ]]
+    configured=$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify \
+      -c "SELECT git_commit_sha FROM applications WHERE uuid='$uuid'")
+    test "$configured" = "$FIXTURE_DEPLOY_REV"
+    # The sidecar need only attach to the egress bridge once per recipient.
+    if test -f git-sidecar-attached; then
+      "$temp/browser/bin/python" "$here/hosted-fixture.py" start "http://$ip:8080"
+    else
+      verify_target start
+      touch git-sidecar-attached
+    fi
+    deployment=$(cat deployment.uuid)
+    [[ "$deployment" =~ ^[a-z0-9]{20,32}$ ]]
+    for attempt in $(seq 1 75); do
+      row=$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify \
+        -c "SELECT status || '|' || commit FROM application_deployment_queues WHERE deployment_uuid='$deployment'")
+      case "$row" in finished\|*) break ;; failed\|*|cancelled\|*) echo "Coolify deployment terminal state: ${row%%|*}"; break ;; esac
+      sleep 2
+    done
+    if test "$row" != "finished|$FIXTURE_DEPLOY_REV"; then
+      printf 'Observed queue state and commit: %s\n' "$row"
+      "${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify \
+        -c "SELECT logs FROM application_deployment_queues WHERE deployment_uuid='$deployment'" |
+        python3 -c 'import json, re, sys
+  raw = sys.stdin.read().strip()
+  for entry in json.loads(raw):
+      text = str(entry.get("output", ""))
+      if not re.search(r"error|fail|not found|starting|pulling|cloning|importing", text, re.I):
+          continue
+      # Publish only approved diagnostic atoms, never free-form logs or commands.
+      for pattern in (
+          r"(?i)network [a-z0-9_.-]{1,50} not found",
+          r"(?i)(?:git|docker|docker-compose|bash|curl|openssl|tar|sudo|jq): (?:command )?not found",
+          r"(?i)no such (?:container|image|network|file or directory)",
+          r"(?i)fatal: (?:repository|reference|remote branch|not a git repository)",
+          r"(?i)compose file (?:not found|is missing)",
+          r"(?i)could not (?:resolve host|read username|find)",
+          r"(?i)(?:manifest unknown|permission denied|not a valid object name|does not exist|host key verification failed|invalid reference format|could not open a connection)",
+          r"(?i)(?:starting new application|starting deployment|preparing container|cloning repository|importing|pulling images|deployment failed|building docker image|docker compose)",
+      ):
+          for match in re.findall(pattern, text):
+              print("Deployment diagnostic:", match[:100])'
+      exit 1
+    fi
+    echo "Coolify queue recorded successful exact Git revision $FIXTURE_DEPLOY_REV"
+    bash "$here/hosted-git-observe.sh"
+    if test "$phase" = replay-a; then
+      python3 "$here/hosted-release-receipt.py" verify-replay "$FIXTURE_TAG" "$FIXTURE_DEPLOY_REV" "$FIXTURE_EXPECTED_IMAGES"
+    else
+      python3 "$here/hosted-release-receipt.py" record "$FIXTURE_TAG" "$FIXTURE_DEPLOY_REV" "$FIXTURE_EXPECTED_IMAGES"
+    fi
+  done
   exit
 fi
 verify_target start

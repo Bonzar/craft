@@ -65,14 +65,15 @@ def create_git_apps(project, server, admin):
         "server_uuid": server["uuid"],
         "git_repository": "https://github.com/Bonzar/craft.git",
         "git_branch": "codex/coolify-hosted-restore-smoke",
-        "git_commit_sha": revision,
+        "git_commit_sha": revision if index == 0 else os.environ["FIXTURE_GIT_SHA_B"],
         "build_pack": "dockercompose",
         "docker_compose_location": "/tools/assertion-memory-release/oci/coolify/bootstrap/hosted-git-compose.yaml",
         "instant_deploy": False,
         "autogenerate_domain": False,
         "is_auto_deploy_enabled": False,
         "is_preview_deployments_enabled": False,
-    })["uuid"] for name in names]
+    })["uuid"] for index, name in enumerate(names)]
+
 
 
 def resource_path():
@@ -217,6 +218,8 @@ def commission():
             token = issue('Restore resource only', 'Pinned Git allowed' if GIT_APP else 'Restore allowed')
             result = dict(token=token, allowed=ids[0], denied=ids[1], server=server['uuid'],
                           pin='SHA256:'+fingerprint)
+            if GIT_APP:
+                result["token_b"] = issue("Second fixture only", "Pinned Git denied")
             verify(result)
             assert request('servers', token)[0] == 403
             phase = 'revoke-source-bootstrap-token'
@@ -242,6 +245,12 @@ elif mode == 'start':
     if GIT_APP:
         token = settings["token"]
         allowed, denied = settings["allowed"], settings["denied"]
+        if os.environ.get("FIXTURE_TAG") == "fixture-b":
+            allowed, denied, token = denied, allowed, settings["token_b"]
+        status, _ = request("applications/" + allowed, token,
+                            {"git_commit_sha": os.environ["FIXTURE_DEPLOY_REV"]}, "PATCH")
+        assert status in (403, 404)
+        print(f"Deploy credential pin PATCH denied HTTP {status}", flush=True)
         denied_status, _ = request("deploy", token, {"uuid": denied, "force": False})
         assert denied_status in (403, 404)
         print(f"Sibling Application webhook HTTP {denied_status}", flush=True)
@@ -277,7 +286,7 @@ elif mode == 'start':
         status, _ = request('services/'+settings['allowed']+'/start',settings['token'],{})
     if status != 200:
         raise SystemExit(f'Scoped pinned Service start HTTP {status}')
-    Path('deploy.uuid').write_text(settings['allowed'])
+    Path('deploy.uuid').write_text(allowed if GIT_APP else settings['allowed'])
     print('Receiver accepted one deployment using only the restored resource-scoped token',flush=True)
 elif mode == 'verify':
     settings = json.loads(Path('receipt.json').read_text())
