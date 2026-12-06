@@ -18,6 +18,9 @@ on:
       image_digest:
         description: Manifest digest from GHCR
         value: ${{ jobs.publish.outputs.image_digest }}
+      attestation_url:
+        description: GitHub provenance attestation for this immutable image
+        value: ${{ jobs.publish.outputs.attestation_url }}
       source_sha:
         description: Verified commit of the released source
         value: ${{ jobs.pack.outputs.source_sha }}
@@ -191,9 +194,12 @@ jobs:
     timeout-minutes: 15
     permissions:
       packages: write
+      attestations: write
+      id-token: write
     outputs:
       image: ${{ steps.publish.outputs.image }}
       image_digest: ${{ steps.publish.outputs.image_digest }}
+      attestation_url: ${{ steps.attest.outputs.attestation-url }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -229,6 +235,13 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           # Ask the registry to resolve this exact immutable reference.
           docker buildx imagetools inspect "$verified" > /dev/null
-          printf 'image=%s\nimage_digest=%s\n' "$verified" "$digest" >> "$GITHUB_OUTPUT"
+          printf 'image=%s\nimage_digest=%s\nimage_name=%s\n' "$verified" "$digest" "$image" >> "$GITHUB_OUTPUT"
           jq -n --arg tag "$RELEASE_TAG" --arg revision "$SOURCE_SHA" --arg image "$verified" \
             --arg payload "$PAYLOAD_SHA256" '{release_tag:$tag,source_sha:$revision,image:$image,payload_sha256:$payload}' >> "$GITHUB_STEP_SUMMARY"
+      - name: Attest the published immutable image through GitHub
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ steps.publish.outputs.image_name }}
+          subject-digest: ${{ steps.publish.outputs.image_digest }}
+          push-to-registry: false

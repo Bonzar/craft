@@ -11,15 +11,18 @@ For each Release Please component whose `release_created` output is true,
 pass `product` (`base` or `visual`), its precise `release_tag`, and `source_sha`.
 Release Please does not trigger a downstream release-event workflow when
 using the default `GITHUB_TOKEN`; call this workflow explicitly. The caller must
-allow `contents: read` and `packages: write` for this reusable job. The internal
+allow `contents: read`, `packages: write`, `attestations: write`, and `id-token: write`
+for this reusable job. The internal
 pack job has only `contents: read`; the isolated publisher is the only job with
 `packages: write`. It loads, validates and pushes the one exact image built on
-the prior runner. No PAT is needed for publishing.
+the prior runner, then creates official GitHub build provenance for that registry
+digest. No PAT is needed for publishing or attestation.
 
 | Output | Use |
 | --- | --- |
 | `image` | `ghcr.io/bonzar/assertion-memory[-visual]@sha256:…`; pass this exact string to TEST, then to PROD after smoke. |
 | `image_digest` | Exact verified registry manifest SHA256. |
+| `attestation_url` | GitHub build provenance URL for that registry digest. |
 | `source_sha`, `release_tag` | Immutable GitHub release identity. |
 | `payload_sha256` | SHA256 of the existing archive before OCI wrapping; not the OCI manifest digest. |
 
@@ -28,7 +31,21 @@ workflow run; the image reference by digest is the deployment contract. GitHub
 creates new container packages private by default; confirm these package
 names are private before allowing the first live run. Coolify needs a separate
 read-only registry credential on the VM. Never put its credential in an image.
-The compressed image handoff artifact is kept for one day.
+The compressed image handoff artifact is kept for one day. GitHub stores the
+attestation. Since the repository is public, GitHub uses public Sigstore
+transparency for workflow and image subject name/digest metadata. This does
+not change package visibility or publish its layers.
+
+After authenticating to GHCR with read-only package access, verify before rollout:
+```sh
+gh attestation verify "oci://$IMAGE" --repo Bonzar/craft \
+  --signer-workflow Bonzar/craft/.github/workflows/prepare-craft-release-image.yml \
+  --source-ref refs/heads/main
+```
+Also match the signed image's OCI revision/version labels to the publisher's
+outputs. GitHub's attestation source ref and commit identify the controller
+workflow on protected main; packaging uses the independently verified release
+tag commit, which also appears in the image label.
 
 Both images run as UID 10000 and are built for `linux/amd64`, matching the current
 VM. Base needs its existing runtime JSON, writable private `/state` volume,
