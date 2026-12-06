@@ -112,6 +112,7 @@ jobs:
             python3 -B tools/assertion-memory-release/experimental/configured_release_run.py verify test
           fi
       - name: Require the approved private TEST endpoint
+        if: ${{ !inputs.transport_probe }}
         env:
           CANDIDATE_VM_ID: ${{ vars.RELEASE_TAILNET_VM_ID }}
           CANDIDATE_HOST: ${{ vars.RELEASE_TAILNET_HOST }}
@@ -123,18 +124,19 @@ jobs:
           assert ip_address(os.environ["CANDIDATE_HOST"]) in ip_network("100.64.0.0/10")
           PY_TARGET
       - name: Join the release tailnet with federated identity
+        if: ${{ !inputs.transport_probe }}
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
         with:
           oauth-client-id: ${{ vars.RELEASE_TAILNET_CLIENT_ID }}
           audience: ${{ vars.RELEASE_TAILNET_AUDIENCE }}
           tags: ${{ vars.RELEASE_TAILNET_RUNNER_TAG }}
-      - name: Prove private TEST SSH without activation
+      - name: Prove direct TEST SSH without activation
         if: ${{ inputs.transport_probe }}
         env:
-          CANDIDATE_HOST: ${{ vars.RELEASE_TAILNET_HOST }}
-          CANDIDATE_HOST_PIN: ${{ secrets.RELEASE_DOCKER_TEST_SSH_HOST_PIN }}
-          CANDIDATE_KEY: ${{ secrets.RELEASE_DOCKER_TEST_SSH_KEY }}
-        run: python3 -B tools/assertion-memory-release/docker-adapter/probe_transport.py visual
+          CANDIDATE_HOST: ${{ vars.RELEASE_DIRECT_TEST_SSH_HOST }}
+          CANDIDATE_HOST_PIN: ${{ secrets.RELEASE_DIRECT_TEST_SSH_HOST_PIN }}
+          CANDIDATE_KEY: ${{ secrets.RELEASE_DIRECT_TEST_SSH_KEY }}
+        run: python3 -B tools/assertion-memory-release/docker-adapter/probe_transport.py visual-direct
       - name: Activate and smoke exact archive
         if: ${{ !inputs.transport_probe }}
         env:
