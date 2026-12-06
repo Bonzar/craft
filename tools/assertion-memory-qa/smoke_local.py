@@ -7,15 +7,11 @@ from tempfile import TemporaryDirectory
 import time
 from httpx import ASGITransport,AsyncClient
 from starlette.testclient import TestClient
-from apps.graph_viewer.server.app import create_app
+from prototypes.assertion_memory.browser_api.app import create_app
 from prototypes.assertion_memory.http_server import create_http_app
 from prototypes.assertion_memory.mcp_server import ServiceConfig
 
 HERE=Path(__file__).resolve().parent
-# In a release the PROD hook invokes this root-level script; in CI it is
-# invoked from the QA tools directory. Never fall back to the checkout from
-# an incomplete release, which would hide missing packaged assets.
-ROOT=HERE if (HERE/"REVISION").is_file() else HERE.parents[1]
 async def mcp(db):
     token=secrets.token_urlsafe(32)
     app=create_http_app(ServiceConfig(db=str(db),provider='none',processing_session_ids=[]),token,'memory.example')
@@ -41,13 +37,13 @@ async def mcp(db):
             assert (await tool('memory_process',{'limit':1}))['scheduled'] is False
             print('MCP: 401 without bearer; canonical tools; persisted history; Unicode span; model worker disabled')
 
-def graph(db,directory,static_dir):
+def browser_api(db,directory):
     password=secrets.token_urlsafe(24)
-    app=create_app(db,directory,password=password,synthetic_fixture=True,
-                   static_dir=static_dir)
+    app=create_app(db,directory,password=password,synthetic_fixture=True)
     with TestClient(app) as client:
         assert client.get('/api/v1/graph').status_code==401
-        assert client.get('/').status_code==200
+        assert client.get('/').status_code==404
+        assert client.get('/assets/index.js').status_code==404
         assert client.post('/api/v1/session',json={'password':password}).status_code==200
         until=time.monotonic()+15
         while time.monotonic()<until:
@@ -60,11 +56,10 @@ def graph(db,directory,static_dir):
         for name in ('nodes.bin','edges.bin'):
             binary=client.get('/api/v1/graph/'+graph_data['revision']+'/'+name)
             assert binary.status_code==200 and len(binary.content)>0
-        print('Graph: original index 200; owner login; protected revision and both binary buffers ready')
+        print('Base browser API: no frontend; owner login; protected revision and both binary buffers ready')
 if __name__=='__main__':
     import sys
     db=Path(sys.argv[1]).resolve()
-    static_dir=Path(sys.argv[2]).resolve() if len(sys.argv)>2 else ROOT/"apps/graph_viewer/web/dist"
     asyncio.run(mcp(db))
     with TemporaryDirectory(prefix='craft-vm-viewer-') as d:
-        graph(db,Path(d),static_dir)
+        browser_api(db,Path(d))

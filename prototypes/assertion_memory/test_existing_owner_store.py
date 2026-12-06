@@ -3,8 +3,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from apps.graph_viewer.server.auth import OwnerStore
-from apps.graph_viewer.server.existing_owner_store import ExistingOwnerStore
+from prototypes.assertion_memory.browser_api.auth import OwnerStore
+from prototypes.assertion_memory.browser_api.existing_owner_store import ExistingOwnerStore
 
 class NoInit(TestCase):
     def test_same_store_no_byte_or_metadata_changes_then_existing_auth(self):

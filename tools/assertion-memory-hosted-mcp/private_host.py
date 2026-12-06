@@ -304,7 +304,7 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
             fresh_mac_digest=personal_mac if config.auto_process_fresh_mac else None,machine_resolver=machine_resolver)
         handler = effect_lock(app,root,stage,effect,machine,machine_resolver=machine_resolver)
         if native_pause_config is not None:
-            from apps.graph_viewer.server.queue_dashboard import HostedQueueDashboard
+            from prototypes.assertion_memory.browser_api.queue_dashboard import HostedQueueDashboard
             from prototypes.assertion_memory.dashboard_projection import projection_path
             def active_pause_release():
                 live_identity()

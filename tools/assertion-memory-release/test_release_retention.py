@@ -44,7 +44,7 @@ def base_archive(value):
     return arc({'BASE_RELEASE_TAG':TAG,'REVISION':REV.encode()+b'\n',
          'QA_PROFILE':b'assertion-memory-synthetic-qa-v1\n',
          'prototypes/assertion_memory/http_server.py':b'fixture',
-         'apps/graph_viewer/web/dist/index.html':value},fmt='w:gz',manifest=True)
+         'prototypes/assertion_memory/browser_api/app.py':value,'prototypes/assertion_memory/requirements-browser-api.txt':b'fixture'},fmt='w:gz',manifest=True)
 
 
 def visual_archive(value):

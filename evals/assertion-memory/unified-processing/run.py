@@ -125,7 +125,7 @@ def verify_final_state(store, prior, first_event_id, last_event_id):
 
 
 def visible_lineage(path):
-    from apps.graph_viewer.server.providers.canonical_thoughts import capture
+    from prototypes.assertion_memory.browser_api.providers.canonical_thoughts import capture
 
     graph = capture(path, 'assertion-memory')
     return [edge for edge in graph['edges']
@@ -179,7 +179,7 @@ def verify_connected_graph_document(graph, expected):
 
 
 def verify_connected_graph(path, thought_store):
-    from apps.graph_viewer.server.providers.canonical_thoughts import capture
+    from prototypes.assertion_memory.browser_api.providers.canonical_thoughts import capture
 
     return verify_connected_graph_document(
         capture(path, 'assertion-memory'),

@@ -38,17 +38,18 @@ monium_operator_assets=(
 )
 hosted_release_files=("${hosted_runtime[@]}" "${monium_operator_assets[@]}")
 # Committed application modules, not the repository/test/web source trees.
-# Pin the two dependency lists explicitly and retain the legacy QA graph server.
+# Pin the Base runtime dependency lists explicitly.
 application_runtime=(
   prototypes/assertion_memory/requirements-mcp.txt
   prototypes/assertion_memory/requirements-runtime.txt
+  prototypes/assertion_memory/requirements-browser-api.txt
 )
 while IFS= read -r -d '' path; do
   case "$path" in
     */tests/*|*/test_*|*_test.py|*/experiments/*|*/offline_test_process.py) ;;
     *.py) application_runtime+=("$path") ;;
   esac
-done < <(git ls-tree -rz --name-only "$sha" -- prototypes/assertion_memory apps/graph_viewer/server)
+done < <(git ls-tree -rz --name-only "$sha" -- prototypes/assertion_memory)
 committed_runtime=("${application_runtime[@]}" "${hosted_release_files[@]}")
 git archive "$sha" -- "${committed_runtime[@]}" | tar -x -C "$stage"
 # Explicit marker from this committed tree, never a build flag or host marker.
@@ -63,10 +64,6 @@ prod_preflight=(synthetic_fixture.py smoke_local.py)
 for helper in "${prod_preflight[@]}"; do
   git show "$sha:tools/assertion-memory-qa/$helper" > "$stage/$helper"
 done
-git show "$sha:apps/graph_viewer/requirements.txt" | grep -v '^fastembed==' > "$stage/requirements-graph-lexical.txt"
-test -s "$root/apps/graph_viewer/web/dist/index.html"
-mkdir -p "$stage/apps/graph_viewer/web"
-cp -R "$root/apps/graph_viewer/web/dist" "$stage/apps/graph_viewer/web/"
 printf '%s\n' "$sha" > "$stage/REVISION"
 # Only the already-verified GitHub Releases job can attach a canonical tag;
 # PR/archive validation intentionally cannot produce an activatable HTTP identity.
@@ -108,11 +105,10 @@ def qualify(staged):
     expected = {PurePosixPath(name) for name in sys.argv[3:]}
     preflight = ("synthetic_fixture.py", "smoke_local.py")
     required = {PurePosixPath(name) for name in (
-        "REVISION", "QA_PROFILE", "mcp-tool-schema.json", "requirements-graph-lexical.txt", *preflight
+        "REVISION", "QA_PROFILE", "mcp-tool-schema.json", *preflight
     )}
     if (staged / "BASE_RELEASE_TAG").is_file():
         required.add(PurePosixPath("BASE_RELEASE_TAG"))
-    prefix = PurePosixPath("apps/graph_viewer/web/dist")
     manifest = read_manifest(staged)
     marked = subprocess.run(
         ["git", "cat-file", "-e", f"{revision}:tools/assertion-memory-qa/{NAME}"],
@@ -121,8 +117,7 @@ def qualify(staged):
     if qualified(staged, manifest, expected=marked):
         required.add(PurePosixPath(NAME))
     actual = set(manifest)
-    dist = {name for name in actual if prefix in name.parents and name.suffix != ".map"}
-    if len(expected) != len(sys.argv[3:]) or actual != expected | required | dist:
+    if len(expected) != len(sys.argv[3:]) or actual != expected | required:
         raise ValueError("base_runtime_membership")
     for name in expected:
         committed = subprocess.check_output(["git", "show", f"{revision}:{name}"])

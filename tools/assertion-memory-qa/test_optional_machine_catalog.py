@@ -8,10 +8,10 @@ from uuid import uuid4
 
 from httpx import ASGITransport, AsyncClient
 
-from apps.graph_viewer.server.browser_owner_api import BrowserOwnerAPI
-from apps.graph_viewer.tests.backend.test_device_owner_http import COOKIE, ORIGIN, PASSWORD
-from apps.graph_viewer.server.auth import OwnerStore
-from apps.graph_viewer.server.app import Boundary, make_routes
+from prototypes.assertion_memory.browser_api.browser_owner_api import BrowserOwnerAPI
+from prototypes.assertion_memory.browser_api.tests.backend.test_device_owner_http import COOKIE, ORIGIN, PASSWORD
+from prototypes.assertion_memory.browser_api.auth import OwnerStore
+from prototypes.assertion_memory.browser_api.app import Boundary, make_routes
 from prototypes.assertion_memory.machine_device_registry import MachineDeviceRegistry
 from prototypes.assertion_memory.release_catalog import export
 from starlette.applications import Starlette
