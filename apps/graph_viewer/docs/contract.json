@@ -32,12 +32,6 @@
       "apps/graph_viewer/tsconfig.json",
       "apps/graph_viewer/vite.config.ts"
     ],
-    "root_integration_qa": [
-      "apps/graph_viewer/README.md",
-      "apps/graph_viewer/tests/e2e/**",
-      "apps/graph_viewer/scripts/**",
-      "apps/graph_viewer/test-results/**"
-    ],
     "immutable_shared_contract": "This file is the initial shared contract; coordinate changes before editing another owner's interfaces. Copy to package docs by root."
   },
   "source_provider": {
