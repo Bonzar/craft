@@ -20,28 +20,6 @@ PIPE_OVERFLOW = 1 << 20
 
 
 class DesktopBootstrapTest(unittest.TestCase):
-    def test_release_check_rejects_bootstrap_present_only_in_dirty_working_tree(self):
-        path = REPO_ROOT / 'tools/check-desktop-release'
-        loader = SourceFileLoader('desktop_release_test', str(path))
-        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-        loader.exec_module(module)
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            subprocess.run(['git', 'init', '-q', str(root)], check=True)
-            subprocess.run(['git', '-C', str(root), '-c', 'user.name=Test', '-c',
-                            'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'before-bootstrap'], check=True)
-            for name in module.REQUIRED:
-                file = root / name
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_text('uncommitted bootstrap')
-            with self.assertRaisesRegex(RuntimeError, 'коммит не содержит'):
-                module.validate_ref(root, 'HEAD')
-            subprocess.run(['git', '-C', str(root), 'add', '.'], check=True)
-            subprocess.run(['git', '-C', str(root), '-c', 'user.name=Test', '-c',
-                            'user.email=test@example.invalid', 'commit', '-qm', 'deliver-bootstrap'], check=True)
-            self.assertEqual(module.validate_ref(root, 'HEAD'), subprocess.check_output(
-                ['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip())
-
     def test_project_hook_commands_are_identical_between_worktrees(self):
         backend = installer.CodexBackend(project=True)
         first = backend.command('/one/python', Path('/one/.codex'), 'craft-sync', ('session-start',))

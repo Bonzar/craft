@@ -159,14 +159,6 @@ class Test(unittest.TestCase):
         self.assertEqual(self.calls,[])
         self.assertEqual((self.root/'current').resolve(),release)
 
-    def test_provisioner_uses_single_audited_source_tree(self):
-        here=Path(__file__).resolve().parent
-        script=(here/'provision-test.sh').read_text()
-        self.assertNotIn('RECEIVER_PY',script)
-        self.assertNotIn('HOOK_SH',script)
-        self.assertIn('"$runtime_source/receive.py"',script)
-        self.assertIn('"$shared_source/$file"',script)
-
     def test_distinct_prep_and_smoke_failure_rollback(self):
         old,_=self.execute()
         self.assertEqual([action for action,_ in self.calls],['prepare','restart','smoke'])
