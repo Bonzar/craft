@@ -16,3 +16,7 @@ PermitUserRC no
 PermitUserEnvironment no
 DisableForwarding yes
 ForceCommand /fixture/gate
+LoginGraceTime 15
+MaxAuthTries 2
+MaxStartups 4:50:10
+PerSourceMaxStartups 3

@@ -1,33 +1,23 @@
-# Compose-приёмник TEST
+# Docker Compose TEST receiver
 
-Один запуск для изолированной приёмки:
+С доверенного GitHub checkout, из этого каталога:
 
 ```sh
-TEST_BOOTSTRAP_BUNDLE=/absolute/path/to/test.json docker compose --profile synthetic up -d
+TEST_BOOTSTRAP_BUNDLE=/absolute/path/test.json docker compose --profile live-test up -d --build
 ```
 
-Результат приёмки записывает сервис `verify`. Успех соответствует его exit 0.
+Compose собирает инфраструктурный образ на основе Ubuntu с закреплённым
+digest. OpenSSH, Python и Docker CLI находятся внутри образа. Требуются Docker
+Engine, Compose и доступ к источникам зависимостей. Сборки приложений Base и
+Visual поступают только из штатных релизов.
 
-Синтетический JSON содержит только локальные имена окружений:
+По умолчанию TEST-порт опубликован как `127.0.0.1:22222`. Для прямого
+маршрута установите `TEST_BIND_ADDRESS` в проверенный IPv4 интерфейса ВМ и
+убедитесь, что VPC разрешает только выделенный TCP 22222. OpenSSH ограничивает
+неаутентифицированные соединения через `MaxStartups` и
+`PerSourceMaxStartups`. Административный 22 здесь не публикуется.
 
-```json
-{"mode":"synthetic-test-only","environments":["configured-release-base-test","configured-release-visual-test"]}
-```
-
-Файл принадлежит root и имеет права 0600. На проверенной Ubuntu нужен локальный образ
-`craft-base-clean-stage:f78d517` (ID начинается с `9d87573e6dce`), штатный OpenSSH
-и Docker Compose. В синтетическом режиме ключи создаются в новых томах проекта,
-штатные команды Base и Visual распознаются и отклоняются на границе загрузки архива.
-Посторонняя команда отклоняется отдельно. Контейнер не публикует порт, не имеет
-Docker socket, GitHub и рабочие окружения не используются.
-
-Для кандидата регистрации уберите профиль `synthetic`. Во входном файле нужны
-`github_app` (client_id, installation_id и private_key_pem),
-`receiver_host_key` (закрытый Ed25519 ключ приёмника), а также `environments`
-с двумя объектами из примера ниже. Bootstrap проверяет соответствие host pin
-собственному ключу и размещает в томе приёмника только его собственный host key
-и публичные половины deploy keys. Оба объекта должны указывать на тот же
-порт 22222 и тот же host pin. Файл должен храниться вне репозитория.
+Закрытый файл принадлежит root, имеет права 0600 и хранится вне checkout:
 
 ```json
 {
@@ -36,44 +26,43 @@ Docker socket, GitHub и рабочие окружения не использу
   "environments":{
     "configured-release-base-test":{"vm_id":"TEST_VM_ID","ssh_host":"TEST_PUBLIC_IPV4","ssh_port":"22222","ssh_host_pin":"ED25519_PUBLIC_PIN","ssh_key":"BASE_TEST_OPENSSH_PRIVATE_KEY"},
     "configured-release-visual-test":{"vm_id":"TEST_VM_ID","ssh_host":"TEST_PUBLIC_IPV4","ssh_port":"22222","ssh_host_pin":"ED25519_PUBLIC_PIN","ssh_key":"VISUAL_TEST_OPENSSH_PRIVATE_KEY"}
+  },
+  "broker":{
+    "environment_node_id":"BASE_TEST_ENVIRONMENT_NODE_ID",
+    "visual_signing_public_key":"ssh-ed25519 VISUAL_TEST_SIGNING_PUBLIC_KEY",
+    "public_origin":"https://test.example",
+    "owner_password":"TEST_OWNER_PASSWORD",
+    "visual_read_token":"TEST_VISUAL_READ_TOKEN"
   }
 }
 ```
 
-Регистрация ограничена именами `RELEASE_DIRECT_TEST_*` двух TEST Environments.
-Это изолированный кандидат: внешний listener, полноценная активация сборки
-через Docker broker и переключение активных GitHub параметров вне этого запуска.
-Для работы обычного Base wrapper отдельно потребуется pin проверенной ревизии
-reusable workflow. PROD не участвует в приёмке.
+Bootstrap регистрирует только кандидатные `RELEASE_DIRECT_TEST_*` в двух
+TEST Environments. Перед включением рабочего релиза требуется согласованное
+переключение активных TEST-параметров. На старте проверяются соответствие host
+pin ключу приёмника и одинаковый TEST VM ID. Broker хранит nonce ledger и
+раздельное состояние Base/Visual в `/var/lib/craft-docker-release-test`, путь
+можно переопределить отдельным `TEST_STATE_ROOT`.
 
-Контейнер использует штатный `receiver_forward.py`, только когда доступен
-соответствующий Unix socket в томе `broker`: `base-test.sock` (UID 10000)
-или `visual-test.sock` (UID 10001). Без сокета команда останавливается до
-передачи тела. Docker socket остаётся у доверенного локального контроллера.
-Создавать Unix endpoints должен штатный брокер с отдельной политикой TEST.
-Для Base его `reusable_sha` должен совпасть с pin в wrapper, сейчас это
-`3f9fc8dab79a61f105b0f7746bacca4925a852e5`. Сначала этот точный коммит
-нужно опубликовать и сделать доступным GitHub, затем применять wrapper и
-политику согласованно. Текущие рабочие параметры менять до этого нельзя.
+Docker socket доступен только локальному broker. Он необходим для управления
+контейнерами проверенных артефактов. Сетевой контейнер видит только два
+ограниченных Unix socket. Base проверяет GitHub OIDC и pin
+`3f9fc8dab79a61f105b0f7746bacca4925a852e5`; Visual проверяет штатную подпись.
+Сохраняйте pinned commit обычным merge commit. Этот профиль принимает
+обычный Visual archive command. Упакованный совместный Visual Runtime требует
+отдельной проверки совместимости; неподдерживаемая команда отклоняется.
 
-Пример полей root-owned политики штатного Base TEST receiver:
+Для синтетической проверки, без broker, архивов или GitHub API:
 
-```json
-{
-  "mode": "pinned_wrapper",
-  "reusable_sha": "3f9fc8dab79a61f105b0f7746bacca4925a852e5",
-  "repository_id": "1260097465",
-  "environment_node_id": "<configured-release-base-test environment node ID>",
-  "vm_id": "<TEST VM ID>"
-}
+```sh
+TEST_BOOTSTRAP_BUNDLE=/absolute/path/synthetic.json docker compose --profile synthetic up -d --build
 ```
 
-Pin указывает на коммит с прямым reusable workflow в этой же ветке. При
-объединении PR сохраните этот коммит в истории (обычный merge commit).
-Настоящий GitHub OIDC проверяется настроенной политикой штатного receiver.
-Изолированные испытания инициировали только синтетическую подпись и данные.
+Содержимое синтетического файла:
 
-На craft-access-test по SSH Compose → Unix broker → Docker проверены две
-синтетические активации Base TEST и две Visual TEST с readiness и receipts.
-Отдельный запуск того же Compose проверил регистрацию кандидатных
-`RELEASE_DIRECT_TEST_*` в GitHub без переключения действующей конфигурации.
+```json
+{"mode":"synthetic-test-only","environments":["configured-release-base-test","configured-release-visual-test"]}
+```
+
+Сервис `verify` завершится с кодом 0 после проверки обеих TEST identities и
+отказа посторонних команд. В этом профиле порт не публикуется.

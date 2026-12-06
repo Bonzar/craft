@@ -45,6 +45,7 @@ if synthetic:
 else:
     from stage_test import prepare, stage
     host_key = config.pop("receiver_host_key")
+    config.pop("broker", None)
     host_path = material / "host"
     install(host_path, host_key.rstrip() + "\n", 0o600)
     public_host = subprocess.run(
