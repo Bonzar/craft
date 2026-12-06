@@ -1,35 +1,40 @@
-name: Coolify synthetic configuration restore
+name: OCI release candidate build only
 on:
   workflow_dispatch:
 permissions: {}
-concurrency:
-  group: coolify-synthetic-base-visual-fixture-lane
-  cancel-in-progress: false
 jobs:
-  smoke:
+  audit:
     if: github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/codex/coolify-hosted-restore-smoke'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        product: [base, visual]
     steps:
-      - name: Run synthetic pinned Git Compose Application
+      - name: Build and inspect exact candidate with no remote writes
         shell: bash
         env:
-          FIXTURE_SHA: ${{ github.sha }}
-          FIXTURE_GIT_APP: "1"
+          SOURCE_SHA: 9276af899ea59531c95f942fb72cdc149c347391
+          PRODUCT: ${{ matrix.product }}
         run: |
           set -euo pipefail
-          driver=$(docker info --format '{{.Driver}}')
-          root=$(docker info --format '{{.DockerRootDir}}')
-          available=$(df -PB1 "$root" | awk 'NR==2{print $4}')
-          printf 'Docker driver=%s free_bytes=%s\n' "$driver" "$available"
-          case "$driver" in overlay2|overlayfs) ;; *) exit 1 ;; esac
-          test "$available" -ge 8589934592
-          [[ "$FIXTURE_SHA" =~ ^[a-f0-9]{40}$ ]]
-          git init -q fixture
-          git -C fixture fetch -q https://github.com/Bonzar/craft.git "$FIXTURE_SHA"
-          git -C fixture checkout -q --detach FETCH_HEAD
-          test "$(git -C fixture rev-parse HEAD)" = "$FIXTURE_SHA"
-          export FIXTURE_GIT_SHA=ecc65abd2568c90acf0fec16d28ce42bd12c2afe
-          export FIXTURE_GIT_SHA_B=354f2ebf3a56baa85ddac9bfe650b325aeafa899
-          test "$(git ls-remote https://github.com/Bonzar/craft.git refs/heads/codex/coolify-hosted-restore-smoke | cut -f1)" = "$FIXTURE_SHA"
-          bash fixture/tools/assertion-memory-release/oci/coolify/bootstrap/hosted-smoke.sh
+          temp=$(mktemp -d)
+          trap 'rm -rf "$temp"' EXIT
+          git init -q "$temp/source"
+          git -C "$temp/source" fetch -q --depth=1 https://github.com/Bonzar/craft.git "$SOURCE_SHA"
+          git -C "$temp/source" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$temp/source" rev-parse HEAD)" = "$SOURCE_SHA"
+          case "$PRODUCT" in base) prefix=assertion-memory ;; visual) prefix=assertion-memory-visual ;; esac
+          export RELEASE_TAG="$prefix-v0.0.0" IMAGE_TAG="local-audit-$PRODUCT:exact"
+          # The marker is isolated to this temporary Git repository.
+          git -C "$temp/source" tag "$RELEASE_TAG" "$SOURCE_SHA"
+          cd "$temp/source"
+          p="$PWD/tools/assertion-memory-release/oci"
+          bash "$p/pack-image.sh" "$p" "$temp/build" "$PRODUCT"
+          echo "Context entries: $(find "$temp/build/context" -maxdepth 1 -mindepth 1 -printf '%f ')"
+          test "$(find "$temp/build/context" -maxdepth 1 -mindepth 1 -printf '%f')" = payload
+          base='docker.io/library/python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64'
+          export AUDIT_GNUTLS_HASH
+          AUDIT_GNUTLS_HASH=$(docker run --rm --network none --read-only --entrypoint sha256sum "$base" /usr/lib/x86_64-linux-gnu/libgnutls.so.30.34.3 | cut -d ' ' -f1)
+          python3 "$p/audit-local-image.py" "$temp/build/output/image.tar.gz"
