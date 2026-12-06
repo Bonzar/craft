@@ -8,10 +8,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Check hosted capacity and run the public synthetic fixture
+      - name: Run synthetic two-image native webhook fixture
         shell: bash
         env:
           FIXTURE_SHA: ${{ github.sha }}
+          FIXTURE_WEBHOOK: "1"
         run: |
           set -euo pipefail
           driver=$(docker info --format '{{.Driver}}')

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import subprocess
 import time
 import traceback
 from pathlib import Path
@@ -13,6 +14,24 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 mode, origin = sys.argv[1:]
 opener = build_opener(ProxyHandler({}))
+
+
+def release_compose(manifest):
+    canonical = Path(__file__).with_name("hosted-webhook-release.json")
+    pinned = subprocess.check_output(
+        ["git", "-C", str(canonical.parent), "show",
+         os.environ["FIXTURE_SHA"] + ":tools/assertion-memory-release/oci/coolify/bootstrap/" + canonical.name]
+    )
+    candidate = manifest.read_bytes()
+    if candidate != pinned:
+        raise ValueError("Synthetic release manifest differs from pinned commit")
+    images = json.loads(candidate)
+    assert set(images) == {"base", "visual"} and len(set(images.values())) == 2
+    assert all(re.fullmatch(r"docker\.io/library/nginx@sha256:[0-9a-f]{64}", ref)
+               for ref in images.values())
+    return "services:\n" + "".join(
+        f"  proof-{name}:\n    image: {ref}\n" for name, ref in images.items()
+    ) + "networks:\n  default:\n    internal: true\n"
 
 
 def request(path, token, payload=None, method=None):
@@ -156,6 +175,8 @@ def commission():
             ids = []
             image = os.environ['FIXTURE_IMAGE']
             compose = 'services:\n  proof:\n    image: ' + image + '\nnetworks:\n  default:\n    internal: true\n'
+            if os.environ.get("FIXTURE_WEBHOOK") == "1":
+                compose = release_compose(Path("release.json"))
             for name in ('Restore allowed', 'Restore denied'):
                 service = api('services', admin, {
                     'name': name, 'project_uuid': project['uuid'], 'environment_name': 'production',
@@ -181,18 +202,42 @@ def commission():
             raise SystemExit(f'Synthetic source commissioning failed in {phase} at fixture line {location}: {category}') from None
 
 
-if mode == 'prepare':
+if mode == "compose":
+    print(release_compose(Path("release.json")), end="")
+elif mode == 'prepare':
     commission()
 elif mode == 'start':
     settings = json.loads(Path('receipt.json').read_text())
     verify(settings)
     assert request('servers',settings['token'])[0] == 403
-    status, _ = request('services/'+settings['allowed']+'/start',settings['token'],{})
+    if os.environ.get("FIXTURE_WEBHOOK") == "1":
+        permitted, denied, token = settings["allowed"], settings["denied"], settings["token"]
+        changed = Path("release.json").read_text().replace("7fc0", "0fc0")
+        Path("release-wrong.json").write_text(changed)
+        try:
+            release_compose(Path("release-wrong.json"))
+        except ValueError:
+            print("Mismatched release digest rejected before webhook", flush=True)
+        else:
+            raise AssertionError("Wrong release digest accepted")
+        denied_status, denial = request("deploy", token, {"uuid": denied, "force": False})
+        print(f"Sibling resource webhook HTTP {denied_status}", flush=True)
+        if denied_status == 200:
+            messages = (denial or {}).get("deployments", [])
+            assert len(messages) == 1 and messages[0]["resource_uuid"] == denied
+            assert "Unauthorized" in messages[0]["message"] and not messages[0].get("deployment_uuid")
+        else:
+            assert denied_status in (403, 404)
+        status, _ = request("deploy", token, {"uuid": permitted, "force": False})
+    else:
+        status, _ = request('services/'+settings['allowed']+'/start',settings['token'],{})
     if status != 200:
         raise SystemExit(f'Scoped pinned Service start HTTP {status}')
     Path('deploy.uuid').write_text(settings['allowed'])
     print('Receiver accepted one deployment using only the restored resource-scoped token',flush=True)
 elif mode == 'verify':
-    verify(json.loads(Path('receipt.json').read_text()))
+    settings = json.loads(Path('receipt.json').read_text())
+    verify(settings)
+
 else:
     raise SystemExit('Unknown fixture phase')
