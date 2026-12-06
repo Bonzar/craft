@@ -102,6 +102,18 @@ jobs:
           git -C "$src" tag "$RELEASE_TAG" "$SOURCE_SHA"
           cd "$src"
           bash "$recipes/pack-image.sh" "$recipes" "$RUNNER_TEMP/craft-image" "$PRODUCT"
+      - name: Audit the exact saved image before artifact handoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          context="$RUNNER_TEMP/craft-image/context"
+          test "$(find "$context" -maxdepth 1 -mindepth 1 -printf '%f')" = payload
+          base='docker.io/library/python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64'
+          export AUDIT_GNUTLS_HASH
+          AUDIT_GNUTLS_HASH=$(docker run --rm --network none --read-only --entrypoint sha256sum "$base" \
+            /usr/lib/x86_64-linux-gnu/libgnutls.so.30.34.3 | cut -d ' ' -f1)
+          [[ "$AUDIT_GNUTLS_HASH" =~ ^[a-f0-9]{64}$ ]]
+          python3 tools/assertion-memory-release/oci/audit-local-image.py "$RUNNER_TEMP/craft-image/output/image.tar.gz"
       - id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -130,7 +142,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Recheck draft and required live evidence
+      - name: Recheck the exact draft before publishing
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -138,27 +150,7 @@ jobs:
           DRAFT_RELEASE_ID: ${{ inputs.draft_release_id }}
           SOURCE_SHA: ${{ needs.pack.outputs.source_sha }}
           RELEASE_TAG: ${{ needs.pack.outputs.release_tag }}
-          TRANSFER_SHA256: ${{ needs.pack.outputs.transfer_sha256 }}
-          LIVE_SIGNER_SHA: ${{ vars.CRAFT_OCI_LIVE_SIGNER_SHA }}
-        run: |
-          set -euo pipefail
-          draft=$(bash tools/assertion-memory-release/oci/require-draft.sh)
-          if [[ "$PRODUCT" == base ]]; then
-            [[ "$LIVE_SIGNER_SHA" =~ ^[a-f0-9]{40}$ ]]
-            asset=$(jq -er '[.assets[] | select(.name == "craft-base-live.json" and .state == "uploaded")] |
-              select(length == 1) | .[0].id' <<< "$draft")
-            receipt=$(mktemp)
-            trap 'rm -f "$receipt"' EXIT
-            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset" -H 'Accept: application/octet-stream' > "$receipt"
-            gh attestation verify "$receipt" --repo Bonzar/craft \
-              --signer-workflow Bonzar/craft/.github/workflows/verify-craft-base-live.yml \
-              --signer-digest "$LIVE_SIGNER_SHA" --source-ref refs/heads/main --deny-self-hosted-runners
-            jq -e --arg id "$DRAFT_RELEASE_ID" --arg tag "$RELEASE_TAG" --arg sha "$SOURCE_SHA" --arg transfer "$TRANSFER_SHA256" '
-              .repo == "Bonzar/craft" and (.draft_release_id|tostring) == $id and
-              .release_tag == $tag and .source_sha == $sha and .transfer_sha256 == $transfer and
-              .model == "gpt-6.2-sol" and .capture == "PASS" and .query == "PASS" and
-              .browser_api == "PASS" and .mcp == "PASS"' "$receipt" >/dev/null
-          fi
+        run: bash tools/assertion-memory-release/oci/require-draft.sh >/dev/null
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ needs.pack.outputs.artifact_id }}

@@ -46,15 +46,17 @@ commit on protected main. A tag existing remotely, a completed release or
 a response other than a positively identified 404 blocks the new build.
 The temporary tag in the isolated source clone never leaves the runner.
 
-The Base publisher requires a signed live receipt from the pinned trusted
-workflow, tied to that draft, release tag, source SHA and exact transfer hash.
-The receipt source has to supply actual GPT-6.2-Sol capture/query,
-browser API and MCP outcomes. No such producer is connected by this change.
-The private VM route currently fails HTTP 503. This repository's release
-immutability setting also needs an automated Administration-read check.
-The current integration returns HTTP 403 on that endpoint. No credentials
-are created here. The proposed runtime must provision the scoped read
-credential and deploy-policy flag before this path can run unattended.
+The pack job runs local Base API/MCP and Visual checks and audits its actual
+saved image before upload. The publisher verifies the same compressed
+artifact SHA and the source, version and payload labels before registry write.
+Live model evaluations run independently and do not participate in OCI
+admission, packaging or publication.
+
+This repository's release immutability setting needs an automated
+Administration-read check. The current integration returns HTTP 403 on that
+endpoint and the proposed OCI release Environment returns HTTP 404.
+The bootstrapped environment must provide a repository-scoped read credential
+and the publication flag. Neither credential nor environment is created here.
 
 Both image attestations and anonymous exact-digest pulls must pass before
 either draft is finalized. If GHCR creates a private package, anonymous

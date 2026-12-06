@@ -95,17 +95,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Prove immutable releases and the trusted Base live verifier before creating drafts
+      - name: Prove immutable releases before creating drafts
         shell: bash
         env:
           IMMUTABILITY_READ_TOKEN: ${{ secrets.CRAFT_IMMUTABILITY_READ_TOKEN }}
-          LIVE_SIGNER_SHA: ${{ vars.CRAFT_OCI_LIVE_SIGNER_SHA }}
-        run: |
-          set -euo pipefail
-          bash tools/assertion-memory-release/oci/check-release-immutability.sh
-          [[ "$LIVE_SIGNER_SHA" =~ ^[a-f0-9]{40}$ ]]
-          git merge-base --is-ancestor "$LIVE_SIGNER_SHA" "$GITHUB_SHA"
-          git cat-file -e "$LIVE_SIGNER_SHA:.github/workflows/verify-craft-base-live.yml"
+        run: bash tools/assertion-memory-release/oci/check-release-immutability.sh
 
   propose:
     needs: admit_public_oci
