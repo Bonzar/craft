@@ -46,7 +46,7 @@ def verify(settings):
     print(f'Scoped Service GET {code}; sibling Service GET {excluded}; invalid bearer {unauth}', flush=True)
 
 
-def commission(deploy=False):
+def commission():
     from playwright.sync_api import expect, sync_playwright
 
     env = dict(line.split('=', 1) for line in Path('platform.env').read_text().splitlines())
@@ -70,13 +70,12 @@ def commission(deploy=False):
             write = form.locator("input[id^='permission-write-']")
             if service is None:
                 write.check()
-                if deploy:
-                    form.locator("input[id^='permission-deploy-']").check()
             else:
                 assert not write.is_checked()
+                form.locator("input[id^='permission-deploy-']").check()
                 selected = form.locator("input[type=checkbox]:checked").evaluate_all(
                     "(checks) => checks.map(x => x.id).filter(id => id.startsWith('permission-'))")
-                assert len(selected) == 1 and re.fullmatch(r'permission-read-[a-z0-9]+', selected[0])
+                assert sorted(name.rsplit('-', 1)[0] for name in selected) == ['permission-deploy', 'permission-read']
             form.locator('[x-ref="permissionsTrigger"]').click()
             if service is not None:
                 form.locator('[id="form.scopeMode-trigger"]').click()
@@ -117,69 +116,6 @@ def commission(deploy=False):
             if '/onboarding' in page.url:
                 page.get_by_role('button', name='Skip setup', exact=True).filter(visible=True).first.click()
                 page.wait_for_url(lambda url: '/onboarding' not in url, wait_until='commit')
-            if deploy:
-                phase = 'runner-target-registration'
-                description = 'Disposable sidecar commission'
-                credential = issue(description)
-                target = json.loads(Path('target.json').read_text())
-                receipt = Path('deploy.json')
-                host = Path('ssh/host.pub').read_text().split()[:2]
-                fingerprint = base64.b64encode(hashlib.sha256(base64.b64decode(host[1])).digest()).decode().rstrip('=')
-                servers = [x for x in api('servers', credential) if x['name']=='Disposable sidecar Docker']
-                services = [x for x in api('services', credential) if x['name']=='Hosted pinned digest fixture']
-                if receipt.exists():
-                    previous = json.loads(receipt.read_text())
-                    server, = servers
-                    service, = services
-                    assert (server['uuid'],service['uuid']) == (previous['server'],previous['service'])
-                else:
-                    assert not servers and not services
-                    key = api('security/keys', credential, {
-                        'name': 'Disposable sidecar key', 'description': 'Synthetic fixture only',
-                        'private_key': Path('ssh/client').read_text(),
-                    })
-                    server = api('servers', credential, {
-                        'name': 'Disposable sidecar Docker', 'ip': target['ip'], 'port': 22225,
-                        'user': 'root', 'private_key_uuid': key['uuid'], 'server_role': 'both',
-                        'proxy_type': 'none', 'instant_validate': False, 'ssh_host_key': ' '.join(host),
-                    })
-                path = 'servers/' + server['uuid']
-                config = api(path, credential)
-                assert config['ip'] == target['ip'] and int(config['port']) == 22225
-                assert config['settings']['ssh_host_key_fingerprints'] == [f'SHA256:{fingerprint} ({host[0]})']
-                if receipt.exists():
-                    revoke(description, credential)
-                    print('Repeat: exactly one sidecar target and one fixture Service; both UUIDs unchanged', flush=True)
-                    return
-                phase = 'sidecar-target-validation'
-                api(path + '/validate', credential, {'install': False})
-                for _ in range(30):
-                    info = api(path, credential).get('settings') or {}
-                    if info.get('is_reachable') and info.get('is_usable'):
-                        break
-                    time.sleep(2)
-                else:
-                    state = api(path, credential).get('settings') or {}
-                    print('Sidecar validation reached=' + str(bool(state.get('is_reachable'))) +
-                          ' usable=' + str(bool(state.get('is_usable'))), flush=True)
-                    raise RuntimeError('Sidecar validation did not reach ready')
-                print('Pinned sidecar target validated without Docker install', flush=True)
-                phase = 'sidecar-target-deploy'
-                project = api('projects', credential, {'name': 'Disposable Docker target proof'})
-                compose = 'services:\n  proof:\n    image: ' + target['image'] + '\nnetworks:\n  default:\n    internal: true\n'
-                service = api('services', credential, {
-                    'name': 'Hosted pinned digest fixture', 'project_uuid': project['uuid'],
-                    'environment_name': 'production', 'server_uuid': server['uuid'],
-                    'instant_deploy': False, 'docker_compose_raw': base64.b64encode(compose.encode()).decode(),
-                })
-                uuid = service['uuid']
-                assert re.fullmatch(r'[a-z0-9]{20,32}', uuid)
-                receipt.write_text(json.dumps(dict(server=server['uuid'],service=uuid)))
-                Path('deploy.uuid').write_text(uuid)
-                api('services/' + uuid + '/start', credential, {})
-                revoke(description, credential)
-                print('Coolify accepted one synthetic digest deployment; setup token revoked', flush=True)
-                return
             phase = 'enable-api'
             go('/settings/advanced')
             toggle = page.locator('[id="is_api_enabled-trigger"]')
@@ -189,10 +125,37 @@ def commission(deploy=False):
             phase = 'create-synthetic-resources'
             description = 'Fixture setup only'
             admin = issue(description)
-            server, = api('servers', admin)
+            phase = 'register-source-target'
+            key = api('security/keys', admin, {
+                'name': 'Disposable portable sidecar', 'description': 'Synthetic fixture only',
+                'private_key': Path('ssh/client').read_text(),
+            })
+            host = Path('ssh/host.pub').read_text().split()[:2]
+            fingerprint = base64.b64encode(hashlib.sha256(base64.b64decode(host[1])).digest()).decode().rstrip('=')
+            server = api('servers', admin, {
+                'name': 'Portable synthetic sidecar', 'ip': 'ssh-target', 'port': 22225,
+                'user': 'root', 'private_key_uuid': key['uuid'], 'server_role': 'both',
+                'proxy_type': 'none', 'instant_validate': False, 'ssh_host_key': ' '.join(host),
+            })
+            path = 'servers/' + server['uuid']
+            config = api(path, admin)
+            assert config['ip'] == 'ssh-target' and int(config['port']) == 22225
+            assert config['settings']['ssh_host_key_fingerprints'] == [f'SHA256:{fingerprint} ({host[0]})']
+            print('Source stored the Compose DNS name and the exact ED25519 pin', flush=True)
+            phase = 'validate-source-target'
+            api(path + '/validate', admin, {'install': False})
+            for _ in range(35):
+                settings = api(path, admin)['settings']
+                if settings.get('is_reachable') and settings.get('is_usable'):
+                    break
+                time.sleep(2)
+            else:
+                raise RuntimeError('Source target validation did not reach ready')
+            phase = 'create-scoped-fixture-services'
             project = api('projects', admin, {'name': 'Restore fixture'})
             ids = []
-            compose = 'services:\n  placeholder:\n    image: docker.io/library/nginx:alpine\n'
+            image = os.environ['FIXTURE_IMAGE']
+            compose = 'services:\n  proof:\n    image: ' + image + '\nnetworks:\n  default:\n    internal: true\n'
             for name in ('Restore allowed', 'Restore denied'):
                 service = api('services', admin, {
                     'name': name, 'project_uuid': project['uuid'], 'environment_name': 'production',
@@ -201,13 +164,16 @@ def commission(deploy=False):
                 })
                 ids.append(service['uuid'])
             phase = 'scoped-token'
-            token = issue('Restore read only', 'Restore allowed')
-            result = dict(token=token, allowed=ids[0], denied=ids[1])
+            token = issue('Restore resource only', 'Restore allowed')
+            result = dict(token=token, allowed=ids[0], denied=ids[1], server=server['uuid'],
+                          pin='SHA256:'+fingerprint)
             verify(result)
-            phase = 'revoke-synthetic-setup-token'
+            assert request('servers', token)[0] == 403
+            phase = 'revoke-source-bootstrap-token'
             revoke(description, admin)
+            assert request(path, admin)[0] == 401
             Path('receipt.json').write_text(json.dumps(result))
-            print('Source scoped credential proved; setup credential revoked', flush=True)
+            print('Broad source credential revoked and returned 401; narrow credential cannot list servers', flush=True)
         except Exception as error:
             location = [frame.lineno for frame in traceback.extract_tb(error.__traceback__)
                         if frame.filename == __file__][-1]
@@ -217,8 +183,15 @@ def commission(deploy=False):
 
 if mode == 'prepare':
     commission()
-elif mode == 'deploy':
-    commission(deploy=True)
+elif mode == 'start':
+    settings = json.loads(Path('receipt.json').read_text())
+    verify(settings)
+    assert request('servers',settings['token'])[0] == 403
+    status, _ = request('services/'+settings['allowed']+'/start',settings['token'],{})
+    if status != 200:
+        raise SystemExit(f'Scoped pinned Service start HTTP {status}')
+    Path('deploy.uuid').write_text(settings['allowed'])
+    print('Receiver accepted one deployment using only the restored resource-scoped token',flush=True)
 elif mode == 'verify':
     verify(json.loads(Path('receipt.json').read_text()))
 else:

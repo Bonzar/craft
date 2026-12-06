@@ -10,7 +10,7 @@ dst=(docker compose -p coolify-smoke-target -f compose.import.yaml -f compose.im
 cleanup() {
   result=$?
   trap - EXIT
-  if "${src[@]}" --env-file platform.env down -v --timeout 5 >/dev/null 2>&1 &&
+  if { test -f source-stopped || "${src[@]}" --env-file platform.env down -v --timeout 5 >/dev/null 2>&1; } &&
      "${dst[@]}" down -v --timeout 5 >/dev/null 2>&1; then
     echo "Synthetic Compose projects cleaned up"
   else
@@ -41,11 +41,33 @@ services:
     networks:
       default:
         ipv4_address: 172.29.210.10
+      fixture-target:
+        ipv4_address: 172.29.211.10
+  ssh-target:
+    build: ./hosted-sidecar
+    networks:
+      fixture-target:
+        ipv4_address: 172.29.211.11
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - fixture-identity:/identity
+    healthcheck:
+      test: ["CMD-SHELL", "ssh-keyscan -T 2 -t ed25519 -p 22225 127.0.0.1 2>/dev/null | grep -q ssh-ed25519"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
 networks:
   default:
     ipam:
       config:
         - subnet: 172.29.210.0/24
+  fixture-target:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.211.0/24
+volumes:
+  fixture-identity:
 YAML
 python3 - <<'PY'
 from pathlib import Path
@@ -68,14 +90,24 @@ export HOSTED_CHROME
 HOSTED_CHROME=$(command -v google-chrome || command -v chromium)
 "${src[@]}" --env-file platform.env up -d --wait --wait-timeout 180
 for container in $("${src[@]}" --env-file platform.env ps -q); do test -z "$(docker port "$container")"; done
+export FIXTURE_IMAGE=docker.io/library/nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+mkdir -m 700 ssh
+"${src[@]}" --env-file platform.env exec -T ssh-target cat /identity/host.pub > ssh/host.pub
+"${src[@]}" --env-file platform.env exec -T ssh-target cat /identity/client > ssh/client
 "$temp/browser/bin/python" "$here/hosted-fixture.py" prepare http://172.29.210.10:8080
+rm -f ssh/client
+test "$("${src[@]}" --env-file platform.env exec -T postgres psql -X -At -U coolify -d coolify   -c 'SELECT count(*) FROM personal_access_tokens')" = 1
+"${src[@]}" --env-file platform.env exec -T ssh-target cat /identity/host > bundle/target-host
+"${src[@]}" --env-file platform.env exec -T ssh-target cat /identity/client.pub > bundle/target-client.pub
 "${src[@]}" --env-file platform.env exec -T postgres pg_dump -Fc -U coolify -d coolify > bundle/instance.dmp
 test -s bundle/instance.dmp
-tar -C bundle -cf restore.tar instance.dmp platform.env
+tar -C bundle -cf restore.tar instance.dmp platform.env target-client.pub target-host
 test "$(stat -c %a restore.tar)" = 600
-# Remove source containers and their secrets before starting the receiver.
 "${src[@]}" --env-file platform.env down -v --timeout 5 >/dev/null 2>&1
-rm -f bundle/instance.dmp bundle/platform.env
+rm -rf bundle
+# Keep an empty Compose input solely so cleanup never reuses the source credentials.
+touch source-stopped
+rm -f platform.env
 if ! "${dst[@]}" up -d --wait --wait-timeout 180; then
   c=$("${dst[@]}" ps -aq coolify)
   if test -n "$c"; then
@@ -93,8 +125,16 @@ for container in $("${dst[@]}" ps -q); do test -z "$(docker port "$container")";
 c=$("${dst[@]}" ps -q coolify)
 ip=$(docker inspect "$c" --format '{{range $k,$v := .NetworkSettings.Networks}}{{if eq $k "coolify-smoke-target_front"}}{{$v.IPAddress}}{{end}}{{end}}')
 [[ "$ip" =~ ^[0-9.]+$ ]]
-"$temp/browser/bin/python" "$here/hosted-fixture.py" verify "http://$ip:8080"
-bash "$here/hosted-target.sh" "$here" "http://$ip:8080" "$c"
+verify_target() {
+  local expected_server identity
+  expected_server=$(python3 -c 'import json;print(json.load(open("receipt.json"))["server"])')
+  identity=$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify     -c "SELECT uuid || '|' || ip FROM servers WHERE name='Portable synthetic sidecar'")
+  test "$identity" = "$expected_server|ssh-target"
+  test "$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify     -c 'SELECT count(*) FROM personal_access_tokens')" = 1
+  bash "$here/hosted-target.sh" "$here" "http://$ip:8080" "$c" "$1"
+}
+verify_target start
 "${dst[@]}" up -d --wait --wait-timeout 90
-bash "$here/hosted-target.sh" "$here" "http://$ip:8080" "$c"
+verify_target verify
 test "$c" = "$("${dst[@]}" ps -q coolify)"
+echo "Repeat kept the restored server UUID, DNS name and service UUID; no second deployment"

@@ -10,7 +10,12 @@ trap 'rm -rf "$stage"' EXIT
 cp "$bundle" "$stage/input.tar" 2>/dev/null || fail
 bundle=$stage/input.tar
 phase=members
-[ "$(tar -tf "$bundle" 2>/dev/null | LC_ALL=C sort)" = "$(printf '%s\n' instance.dmp platform.env)" ] || fail
+members=$(tar -tf "$bundle" 2>/dev/null) || fail
+expected=$(printf '%s\n' instance.dmp platform.env)
+if [ "${HOSTED_SIDECAR_BUNDLE:-}" = 1 ]; then
+    expected=$(printf '%s\n' instance.dmp platform.env target-client.pub target-host)
+fi
+[ "$(printf '%s\n' "$members" | LC_ALL=C sort)" = "$expected" ] || fail
 digest=$(sha256sum < "$bundle")
 digest=${digest%% *}
 if [ -f /stage/ready/digest ]; then
@@ -21,6 +26,11 @@ mkdir -m 0755 "$stage/runtime"
 tar -xOf "$bundle" platform.env > "$stage/runtime/settings" 2>/dev/null || fail
 tar -xOf "$bundle" instance.dmp > "$stage/instance.dmp" 2>/dev/null || fail
 [ -s "$stage/instance.dmp" ] || fail
+if [ "${HOSTED_SIDECAR_BUNDLE:-}" = 1 ]; then
+    tar -xOf "$bundle" target-host > "$stage/target-host" 2>/dev/null || fail
+    tar -xOf "$bundle" target-client.pub > "$stage/target-client.pub" 2>/dev/null || fail
+    [ -s "$stage/target-host" ] && [ -s "$stage/target-client.pub" ] || fail
+fi
 [ "$(wc -c < "$stage/runtime/settings")" -le 4096 ] || fail
 phase=settings
 LC_ALL=C awk -F= '
