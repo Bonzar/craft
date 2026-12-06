@@ -2,6 +2,11 @@ name: Release Please
 on:
   workflow_dispatch:
     inputs:
+      probe_coolify:
+        description: Read-only HTTPS/mTLS check of one synthetic TEST Service
+        type: boolean
+        default: false
+        required: true
       propose_release_prs:
         description: Create or update release PRs only (no tags or deployments)
         type: boolean
@@ -17,12 +22,54 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  probe_coolify:
+    if: >-
+      github.repository == 'Bonzar/craft' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      inputs.probe_coolify && !inputs.propose_release_prs && !inputs.redeploy_tag
+    runs-on: ubuntu-latest
+    environment: TEST
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Verify the single authorized synthetic TEST GET
+        shell: bash
+        env:
+          ORIGIN: ${{ vars.COOLIFY_PROBE_ORIGIN }}
+          SERVICE_UUID: ${{ vars.COOLIFY_PROBE_SERVICE_UUID }}
+          TOKEN: ${{ secrets.COOLIFY_PROBE_READ_TOKEN }}
+          CERT: ${{ secrets.COOLIFY_PROBE_CLIENT_CERT }}
+          KEY: ${{ secrets.COOLIFY_PROBE_CLIENT_KEY }}
+        run: |
+          set -euo pipefail
+          [[ "$ORIGIN" =~ ^https://[a-zA-Z0-9.-]+$ && "$SERVICE_UUID" =~ ^[a-z0-9]{20,32}$ ]] ||
+            { echo "Expected the provisioned synthetic TEST origin and service ID" >&2; exit 1; }
+          [[ "$TOKEN" =~ ^[a-zA-Z0-9_.\|-]+$ && -n "$CERT" && -n "$KEY" ]] ||
+            { echo "Read credential and mTLS client keypair are required" >&2; exit 1; }
+          umask 077
+          dir="$(mktemp -d "$RUNNER_TEMP/craft-read-probe.XXXXXXXX")"
+          trap 'rm -rf -- "$dir"' EXIT
+          printf '%s\n' "$CERT" > "$dir/cert.pem"
+          printf '%s\n' "$KEY" > "$dir/key.pem"
+          printf 'Authorization: Bearer %s\n' "$TOKEN" > "$dir/header"
+          unset TOKEN CERT KEY
+          url="$ORIGIN/api/v1/services/$SERVICE_UUID"
+          status="$(curl --disable --proto '=https' --tlsv1.2 --request GET \
+            --silent --show-error --connect-timeout 5 --max-time 15 \
+            --cert "$dir/cert.pem" --key "$dir/key.pem" --header @"$dir/header" \
+            --header 'Accept: application/json' --output "$dir/body" --write-out '%{http_code}' "$url")"
+          [[ "$status" == 200 ]] || { printf 'Synthetic TEST GET returned HTTP %s\n' "$status" >&2; exit 1; }
+          jq -e --arg uuid "$SERVICE_UUID" 'type == "object" and .uuid == $uuid and
+            (.status | type == "string" and length > 0)' "$dir/body" >/dev/null
+          echo "Synthetic TEST Service GET verified over HTTPS/mTLS; no release or deploy."
+
   propose:
     if: >-
       github.repository == 'Bonzar/craft' &&
       github.ref == 'refs/heads/main' &&
       github.ref_protected &&
-      inputs.propose_release_prs && !inputs.redeploy_tag
+      inputs.propose_release_prs && !inputs.redeploy_tag && !inputs.probe_coolify
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -226,7 +273,7 @@ jobs:
 
   resolve_accepted_image:
     # Separate read-only mode; never calls either prepare job.
-    if: ${{ false && github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' && github.ref_protected && !inputs.propose_release_prs && inputs.redeploy_tag != '' }}
+    if: ${{ false && github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' && github.ref_protected && !inputs.propose_release_prs && !inputs.probe_coolify && inputs.redeploy_tag != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
