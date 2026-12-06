@@ -1,0 +1,16 @@
+# Expect the approved TEST-only Coolify configuration in restore.tar.
+services:
+  validate-craft-test:
+    image: postgres@sha256:71280c83ff4f237f613c69f706729310e1ab65f70f6c06824bc53ba6b7480875
+    entrypoint: ["/bin/sh", "/validate-craft-test.sh"]
+    depends_on:
+      restore:
+        condition: service_completed_successfully
+    volumes:
+      - ./import/validate-craft-test.sh:/validate-craft-test.sh:ro
+      - import-stage:/stage:ro
+    networks: [database]
+  coolify:
+    depends_on:
+      validate-craft-test:
+        condition: service_completed_successfully

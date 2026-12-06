@@ -198,3 +198,33 @@ pull. [Аутентификация GHCR](https://docs.github.com/en/packages/wo
 подтверждение полей именно для двух private пакетов остаётся обязательной
 живой проверкой. При неполном ответе job остановится.
 [GitHub REST Packages](https://docs.github.com/en/rest/packages/packages#get-a-package-for-a-user).
+
+## Импорт отдельного Craft TEST
+
+Этот overlay ожидает один заранее подготовленный доверенный
+`restore.tar` (0600) с одним проектом и одним Compose Service
+`craft-base-visual-test` в окружении `test`. У сервиса должна быть
+заранее подготовленная штатная Docker-цель. Конфигурация должна
+содержать образ Base 9.1.32 и Visual 7.0.4 по digest из их GitHub
+release receipts. Ресурсы PROD, базы приложения и существующие тома
+Base в архив не входят.
+
+```sh
+docker compose -p craft-coolify-test-isolated -f compose.import.yaml \
+  -f compose.import.no-ports.yaml -f compose.import.craft-test.yaml \
+  up -d --wait --wait-timeout 180
+```
+
+В выделенном проекте штатный импорт восстанавливает метаданные
+ресурса в пустой PostgreSQL. Перед запуском Coolify дополнительная
+read-only проверка требует ровно один проект и один Service,
+отсутствие Application и присутствие строк обоих ожидаемых digest
+в сохранённом Compose. Это предпроверка метаданных, а не проверка
+структуры Compose или работающих контейнеров. Остальные Compose
+проекты и GitHub в команду не входят.
+
+Bootstrap импортирует уже настроенный ресурс из архива. Он не
+выпускает новый Coolify token, не меняет Docker target и не
+запускает публикацию или деплой приложений. Подготовленный архив
+этого TEST и штатный автоматический запуск его приложений ещё
+должны быть подтверждены отдельно.
