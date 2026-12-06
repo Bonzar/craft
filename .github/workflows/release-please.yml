@@ -1,5 +1,8 @@
 name: Release Please
 on:
+  pull_request:
+    types: [closed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       probe_coolify:
@@ -71,7 +74,14 @@ jobs:
       github.repository == 'Bonzar/craft' &&
       github.ref == 'refs/heads/main' &&
       github.ref_protected &&
-      inputs.propose_release_prs && !inputs.redeploy_tag && !inputs.probe_coolify
+      !inputs.redeploy_tag && !inputs.probe_coolify &&
+      ((github.event_name == 'workflow_dispatch' && inputs.propose_release_prs) ||
+       (github.event_name == 'pull_request' && github.event.pull_request.merged &&
+        github.event.pull_request.head.repo.full_name == 'Bonzar/craft' &&
+        github.event.pull_request.head.ref == 'release-please--branches--main' &&
+        github.sha == github.event.pull_request.merge_commit_sha &&
+        contains(github.event.pull_request.labels.*.name, 'autorelease: pending') &&
+        vars.CRAFT_PUBLIC_OCI_RELEASE == 'enabled'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -97,27 +107,20 @@ jobs:
           target-branch: main
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
-          # Bootstrap stage: never create tags or releases. No deploy job is wired.
-          # The eventual publisher must consume path-scoped release_created,
-          # id, draft, tag_name and sha outputs in this run; GITHUB_TOKEN
-          # releases do not trigger the old release: published workflows.
-          # Future publication: draft:true, force-tag:false, no release tag
-          # required before TEST passes. The pinned reusable draft admission
-          # also needs CRAFT_ENABLE_DRAFT_IMAGE_ADMISSION=true (unset).
-          skip-github-release: true
+          skip-github-release: ${{ github.event_name != 'pull_request' }}
+          skip-github-pull-request: ${{ github.event_name == 'pull_request' }}
 
-  # Staging only. The literal false guards must not be lifted before the
-  # release/publish/acceptance design is approved. No Coolify calls here.
+  # Draft outputs from Release Please are the only entry to OCI publication.
 
   prepare_base:
     needs: propose
-    if: ${{ false && needs.propose.outputs.base_release_created == 'true' && needs.propose.outputs.base_draft == 'true' }}
+    if: ${{ github.event_name == 'pull_request' && needs.propose.outputs.base_release_created == 'true' && needs.propose.outputs.base_draft == 'true' }}
     permissions:
-      contents: read
+      contents: write
       packages: write
       attestations: write
       id-token: write
-    uses: Bonzar/craft/.github/workflows/prepare-craft-release-image.yml@63806d99cb294a5c03b1c0bc8c5beb9da8036967
+    uses: ./.github/workflows/prepare-craft-release-image.yml
     with:
       product: base
       release_tag: ${{ needs.propose.outputs.base_tag }}
@@ -126,13 +129,13 @@ jobs:
 
   prepare_visual:
     needs: propose
-    if: ${{ false && needs.propose.outputs.visual_release_created == 'true' && needs.propose.outputs.visual_draft == 'true' }}
+    if: ${{ github.event_name == 'pull_request' && needs.propose.outputs.visual_release_created == 'true' && needs.propose.outputs.visual_draft == 'true' }}
     permissions:
-      contents: read
+      contents: write
       packages: write
       attestations: write
       id-token: write
-    uses: Bonzar/craft/.github/workflows/prepare-craft-release-image.yml@63806d99cb294a5c03b1c0bc8c5beb9da8036967
+    uses: ./.github/workflows/prepare-craft-release-image.yml
     with:
       product: visual
       release_tag: ${{ needs.propose.outputs.visual_tag }}
@@ -360,3 +363,28 @@ jobs:
                .config.Labels["org.opencontainers.image.version"] == $version' > /dev/null
           printf 'product=%s\nimage=%s\nimage_digest=%s\nrelease_tag=%s\nsource_sha=%s\n' \
             "$product" "$image" "$digest" "$RELEASE_TAG" "$sha" >> "$GITHUB_OUTPUT"
+
+
+  promote_public_latest:
+    needs: [propose, prepare_base, prepare_visual]
+    if: github.event_name == 'pull_request' && needs.prepare_base.result == 'success' && needs.prepare_visual.result == 'success'
+    runs-on: ubuntu-latest
+    environment: configured-release-oci-public
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Promote the two finalized public digests without rebuilding
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_TAG: ${{ needs.propose.outputs.base_tag }}
+          VISUAL_TAG: ${{ needs.propose.outputs.visual_tag }}
+          BASE_SHA: ${{ needs.propose.outputs.base_sha }}
+          VISUAL_SHA: ${{ needs.propose.outputs.visual_sha }}
+          BASE_IMAGE: ${{ needs.prepare_base.outputs.image }}
+          VISUAL_IMAGE: ${{ needs.prepare_visual.outputs.image }}
+        run: bash tools/assertion-memory-release/oci/promote-public-latest.sh

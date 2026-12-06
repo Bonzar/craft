@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$GITHUB_REPOSITORY" == Bonzar/craft && "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == pull_request ]]
+[[ -n "$BASE_IMAGE" && -n "$VISUAL_IMAGE" ]]
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+umask 077
+temp=$(mktemp -d)
+trap 'rm -rf -- "$temp"' EXIT
+export DOCKER_CONFIG="$temp/docker"
+mkdir "$DOCKER_CONFIG"
+validate_release() {
+  local product=$1 tag=$2 sha=$3 ref=$4 release asset latest digest
+  release=$(gh api "repos/Bonzar/craft/releases/tags/$tag")
+  asset=$(jq -er --arg tag "$tag" '
+    select(.immutable == true and .draft == false and .prerelease == false and .tag_name == $tag) |
+    [.assets[] | select(.name == "craft-oci-receipt.json" and .state == "uploaded")] |
+    select(length == 1) | .[0] | [.id,.digest] | @tsv' <<< "$release")
+  IFS=$'\t' read -r id digest <<< "$asset"
+  [[ "$id" =~ ^[1-9][0-9]*$ && "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+  gh api "repos/Bonzar/craft/releases/assets/$id" -H 'Accept: application/octet-stream' > "$temp/$product.json"
+  [[ "sha256:$(sha256sum "$temp/$product.json" | cut -d ' ' -f1)" == "$digest" ]]
+  jq -e --arg product "$product" --arg tag "$tag" --arg sha "$sha" --arg ref "$ref" '
+    .product == $product and .release_tag == $tag and .source_sha == $sha and .image == $ref and
+    .repo == "Bonzar/craft" and .anonymous_pull == "PASS"' "$temp/$product.json" >/dev/null
+  bash "$here/verify-public-release-image.sh" "$product" "$ref" "$sha" "$tag"
+  # Both product versions must still be the newest stable released versions.
+  latest=$(gh api --paginate 'repos/Bonzar/craft/releases?per_page=100' --jq     '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+    awk -v prefix="${tag%-v*}" 'index($0,prefix "-v")==1 {print}' |
+    awk '/-v[0-9]+\.[0-9]+\.[0-9]+$/' | sort -V | tail -1)
+  [[ "$latest" == "$tag" ]]
+}
+validate_release base "$BASE_TAG" "$BASE_SHA" "$BASE_IMAGE"
+validate_release visual "$VISUAL_TAG" "$VISUAL_SHA" "$VISUAL_IMAGE"
+printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+for image in "$BASE_IMAGE" "$VISUAL_IMAGE"; do
+  # A single exact sha256 source is copied as a registry alias, without a rebuild.
+  name=${image%@*}
+  docker buildx imagetools create --prefer-index=false --tag "$name:latest" "$image"
+  observed=$(docker buildx imagetools inspect "$name:latest" --format '{{json .Manifest}}' | jq -er .digest)
+  [[ "$image" == *"@$observed" ]]
+done
