@@ -34,10 +34,20 @@ Both images run as UID 10000 and are built for `linux/amd64`, matching the curre
 VM. Base needs its existing runtime JSON, writable private `/state` volume,
 owner enrollment and MCP credentials at runtime, plus the separately configured
 model transport. Its entry point sets the Base release identity from the admitted
-archive. Visual uses the existing portable-static origin on 8829 and requires
-`MEMORY_VISUAL_STAGE=test|prod` at runtime. Both applications currently bind to
-loopback by design. Expose only the intended browser routes through a same-network-
-namespace ingress/proxy (e.g. sidecar attached to each app), never publish Base's
-private MCP port to the internet. This image publisher does not provision ingress,
-Codex, Coolify, or runtime secrets. The merge gate should independently smoke those
-parts before real promotion.
+archive. Visual preserves the existing authenticated relay on 8829. Set
+`MEMORY_VISUAL_STAGE=test|prod` and `CREDENTIALS_DIRECTORY` to a read-only
+directory containing the lane's `asset-token` (64 lowercase hexadecimal
+characters). The relay checks the current pointer and manifest/asset digests;
+the existing Sites/standalone gateway must still present the expected owner
+authorization and route. Unauthenticated requests are not accepted. The optional
+`MEMORY_VISUAL_STATE_ROOT=/opt/craft/visual` switches to the existing public
+static mode: do not use that mode if the gateway has not independently enforced
+the private, authenticated owner route.
+
+Base browser and MCP bind loopback in `browser_listener.py` and
+`portable_runtime.py`; Visual binds loopback in `asset-origin.py`. No app exposes
+a bind-address override. Expose only intended routes through a same-network-
+namespace ingress/proxy (e.g. a standard sidecar attached to each app); never
+publish Base's private MCP port to the internet. This image publisher does not
+provision ingress, Codex, Coolify, owner authorization, or runtime secrets. The
+merge gate should independently smoke those parts before real promotion.

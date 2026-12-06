@@ -142,9 +142,37 @@ jobs:
               ;;
             visual)
               docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c \
-                'from pathlib import Path; import runpy; p=runpy.run_path("asset-origin.py"); root=Path.cwd(); key=p["current_release"](root); assert p["manifest"](root,key)'
+                'from pathlib import Path; import runpy; p=runpy.run_path("asset-origin.py"); root=Path("/var/lib/assertion-memory-visual/test"); key=p["current_release"](root); assert p["manifest"](root,key)'
               ;;
           esac
+          if [[ "$PRODUCT" == visual ]]; then
+            docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c '
+          import json, runpy, threading, urllib.error, urllib.request
+          from pathlib import Path
+          implementation = runpy.run_path("asset-origin.py")
+          token = "a" * 64
+          root = Path("/var/lib/assertion-memory-visual/test")
+          with implementation["make_server"](root, token, 0) as server:
+              thread = threading.Thread(target=server.serve_forever)
+              thread.start()
+              try:
+                  endpoint = f"http://127.0.0.1:{server.server_port}/memory-visual-test-read"
+                  def call(auth=None):
+                      headers = {"Content-Type": "application/json"}
+                      if auth: headers["Authorization"] = "Bearer " + auth
+                      request = urllib.request.Request(endpoint, data=json.dumps({"op": "current"}).encode("ascii"), headers=headers)
+                      try:
+                          with urllib.request.urlopen(request, timeout=4) as response:
+                              return response.status, json.load(response)
+                      except urllib.error.HTTPError as error:
+                          return error.code, None
+                  assert call()[0] == 401 and call("b" * 64)[0] == 401
+                  assert call(token) == (200, {"digest": implementation["current_release"](root)})
+              finally:
+                  server.shutdown()
+                  thread.join()
+          '
+          fi
           docker save "$IMAGE_TAG" | gzip -n > "$work/output/image.tar.gz"
           transfer_sha256="$(sha256sum "$work/output/image.tar.gz" | cut -d ' ' -f1)"
           printf 'payload_sha256=%s\ntransfer_sha256=%s\n' "$payload_sha256" "$transfer_sha256" >> "$GITHUB_OUTPUT"
