@@ -20,6 +20,24 @@ on:
 permissions: {}
 
 jobs:
+  validate_release_infrastructure:
+    if: >-
+      github.repository == 'Bonzar/craft' &&
+      github.event_name == 'pull_request' && github.event.action != 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !startsWith(github.event.pull_request.head.ref, 'release-please--')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - run: |
+          python3 tools/assertion-memory-release/oci/test-release-service-matrix.py
+          python3 tools/assertion-memory-release/oci/test-public-latest.py
+
   discover:
     if: >-
       github.repository == 'Bonzar/craft' &&
