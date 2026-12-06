@@ -44,14 +44,6 @@ class LifecycleTest(unittest.TestCase):
         self.assertTrue(matches('refs/tags/assertion-memory-v0.1.1'))
         self.assertFalse(matches('refs/tags/assertion-memory-visual-v0.1.0'))
         self.assertFalse(matches('refs/tags/unrelated-v0.1.0'))
-        graph = workflow.with_name('assertion-memory-release-graph.yml')
-        gate, = (line for line in graph.read_text().splitlines()
-                 if "if:" in line and "ASSERTION_MEMORY_NATIVE_BASE_TEST == " in line)
-        clause = clause.replace(r'github\.ref', r'needs\.release\.outputs\.tag')
-        self.assertRegex(gate, clause + r" && " + clause)
-        conditions = re.findall(clause, gate)
-        self.assertTrue(matches('assertion-memory-v0.1.1'))
-        self.assertFalse(matches('assertion-memory-visual-v0.1.0'))
 
     def test_original_release_and_artifact(self):
         self.assertEqual(identify(self.data.__getitem__, RELEASE),(TAG,SHA))

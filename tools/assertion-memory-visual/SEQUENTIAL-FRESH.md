@@ -5,11 +5,9 @@ with its own tested immutable artifact and protection. Verify the ordinary
 HTTPS owner experience after both TEST releases, before either PROD release.
 This is not an atomic cross-product transaction.
 
-Fresh provisioning supplies the fixed receiver configuration and services,
-not the application archives. Base's reference is
-`tools/assertion-memory-qa/vm/provision-test.sh` and the installed root-owned
-`service-hook.sh` used by `base_payload.deploy`; retain the corresponding
-approved PROD provisioning independently. Visual's reference is
+The host must provide fixed receiver configuration and services independently
+of application archives. For Base, the root-owned `service-hook.sh` used
+by `base_payload.deploy` remains the runtime contract. Visual's reference is
 `configured-host/PROVISION.md` and `runtime_host.HOST_SCOPE`. A trusted fresh
 host starts with the fixed Visual service stopped and neither current pointer,
 the receiver-owned lock and two prepared stores, and retention off until the
