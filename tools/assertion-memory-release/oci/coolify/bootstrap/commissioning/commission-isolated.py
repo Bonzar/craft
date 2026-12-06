@@ -97,16 +97,20 @@ def configure(admin):
     if selected:
         images = {selected: images[selected]}
     failures = []
+    deploy_target = None
     for role, image in images.items():
         if not re.fullmatch(r"docker[.]io/library/nginx@sha256:[0-9a-f]{64}", image):
             raise ValueError("unexpected synthetic image")
         for lane in ("test", "prod"):
             try:
-                configure_target(admin, server["uuid"], role, lane, image)
+                candidate = configure_target(admin, server["uuid"], role, lane, image)
+                if candidate is not None:
+                    deploy_target = candidate
             except Exception as error:
                 failures.append(f"{role}-{lane}: {type(error).__name__}")
     if failures:
         raise RuntimeError(", ".join(failures))
+    return deploy_target
 
 
 def configure_target(admin, server_uuid, role, lane, image):
@@ -131,13 +135,10 @@ def configure_target(admin, server_uuid, role, lane, image):
     resource = ensure(services, name, lambda: api("services", admin, request))
     assert api("services/" + resource["uuid"], admin)["uuid"] == resource["uuid"]
     if os.environ.get("CRAFT_NESTED_TARGET") == "1":
-        if role == "base" and lane == "test" and fresh:
-            result = api("deploy", admin, {"uuid": resource["uuid"], "force": False})
-            if not any(item.get("deployment_uuid") for item in result["deployments"]):
-                raise ValueError("Nested deployment was not accepted")
-            print("Coolify accepted the synthetic Base TEST deployment", flush=True)
         print(f"resource {name} {resource['uuid']}", flush=True)
     print(f"{role.upper()} {lane.upper()} fixture resource verified; separate volume declared", flush=True)
+    if os.environ.get("CRAFT_NESTED_TARGET") == "1" and role == "base" and lane == "test" and fresh:
+        return name, resource["uuid"]
 
 
 def main():
@@ -197,7 +198,7 @@ def main():
             page.locator('input[x-model="userConfirmationText"]:visible').fill(description)
             dialog.click()
             expect(row).to_have_count(0)
-            assert credential is None or request('projects', credential)[0] == 401
+            assert credential is None or request('services', credential)[0] == 401
 
         phase = 'login'
         try:
@@ -223,9 +224,25 @@ def main():
                 revoke(description, None)
             admin = issue(description)
             try:
-                configure(admin)
+                target = configure(admin)
             finally:
                 revoke(description, admin)
+            if target is not None:
+                phase = "deploy-synthetic-base-test"
+                name, uuid = target
+                description = "Craft isolated test deployment"
+                go('/security/api-tokens')
+                if page.locator(".data-table-row").filter(has_text=description).count():
+                    revoke(description, None)
+                token = issue(description, service=name)
+                try:
+                    result = api("deploy", token, {"uuid": uuid, "force": False})
+                    if not any(item.get("deployment_uuid") for item in result["deployments"]):
+                        raise ValueError("Nested deployment was not accepted")
+                    print("Coolify accepted the synthetic Base TEST deployment", flush=True)
+                finally:
+                    revoke(description, token)
+
         except ApiError as error:
             raise SystemExit(f"Isolated commissioning failed in {phase}: {error}") from None
         except Exception as error:
