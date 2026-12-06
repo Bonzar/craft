@@ -44,28 +44,44 @@ def configure(admin):
     if server.get("ip") not in {"localhost", "127.0.0.1", "host.docker.internal"}:
         raise ValueError("fresh local Coolify server required")
     images = json.loads(Path("hosted-webhook-release.json").read_text())
-    assert set(images) == {"base", "visual"}
-    assert all(re.fullmatch(r"docker[.]io/library/nginx@sha256:[0-9a-f]{64}", image)
-               for image in images.values())
-    for lane in ("test", "prod"):
-        name = "craft-fixture-" + lane
-        project = ensure(api("projects", admin), name, lambda: api("projects", admin, {"name": name}))
-        path = f"projects/{project['uuid']}/environments"
-        environment = ensure(api(path, admin), lane, lambda: api(path, admin, {"name": lane}))
-        services = ["services:"]
-        for role, image in images.items():
-            services += [f"  {role}:", f"    image: {image}",
-                         f"    volumes: [{lane}-{role}:/usr/share/nginx/html]"]
-        services += ["volumes:", *(f"  {lane}-{role}: {{}}" for role in images),
-                     "networks:", "  default:", "    internal: true"]
-        request = {
-            "name": name, "project_uuid": project["uuid"], "environment_name": lane,
-            "server_uuid": server["uuid"], "instant_deploy": False,
-            "docker_compose_raw": base64.b64encode(("\n".join(services) + "\n").encode()).decode(),
-        }
-        resource = ensure(api("services", admin), name, lambda: api("services", admin, request))
-        assert api("services/" + resource["uuid"], admin)["uuid"] == resource["uuid"]
-        print(f"{lane.upper()} fixture resource verified; volumes declared", flush=True)
+    if not images or not set(images) <= {"base", "visual"}:
+        raise ValueError("unknown fixture product")
+    selected = os.environ.get("CRAFT_FIXTURE_PRODUCT")
+    if selected:
+        images = {selected: images[selected]}
+    failures = []
+    for role, image in images.items():
+        if not re.fullmatch(r"docker[.]io/library/nginx@sha256:[0-9a-f]{64}", image):
+            raise ValueError("unexpected synthetic image")
+        for lane in ("test", "prod"):
+            try:
+                configure_target(admin, server["uuid"], role, lane, image)
+            except Exception as error:
+                failures.append(f"{role}-{lane}: {type(error).__name__}")
+    if failures:
+        raise RuntimeError(", ".join(failures))
+
+
+def configure_target(admin, server_uuid, role, lane, image):
+    name = f"craft-fixture-{role}-{lane}"
+    project = ensure(api("projects", admin), name, lambda: api("projects", admin, {"name": name}))
+    path = f"projects/{project['uuid']}/environments"
+    ensure(api(path, admin), lane, lambda: api(path, admin, {"name": lane}))
+    volume = f"{role}-{lane}-state"
+    compose = "\n".join([
+        "services:", f"  {role}:", f"    image: {image}",
+        f"    volumes: [{volume}:/usr/share/nginx/html]",
+        "volumes:", f"  {volume}: {{}}", "networks:", "  default:", "    internal: true",
+        "",
+    ])
+    request = {
+        "name": name, "project_uuid": project["uuid"], "environment_name": lane,
+        "server_uuid": server_uuid, "instant_deploy": False,
+        "docker_compose_raw": base64.b64encode(compose.encode()).decode(),
+    }
+    resource = ensure(api("services", admin), name, lambda: api("services", admin, request))
+    assert api("services/" + resource["uuid"], admin)["uuid"] == resource["uuid"]
+    print(f"{role.upper()} {lane.upper()} fixture resource verified; separate volume declared", flush=True)
 
 
 def main():

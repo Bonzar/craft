@@ -40,8 +40,10 @@ snapshot() {
     dc exec -T postgres psql -X -qAt -v ON_ERROR_STOP=1 -U coolify -d coolify <<'SQL'
 BEGIN READ ONLY;
 SELECT p.name, e.name, s.name, s.uuid,
-       CASE WHEN s.docker_compose_raw LIKE '%' || e.name || '-base%'
-                  AND s.docker_compose_raw LIKE '%' || e.name || '-visual%' THEN 'volumes' ELSE 'missing' END
+       CASE WHEN s.docker_compose_raw LIKE '%' || split_part(s.name, '-', 3) || '-' || e.name || '-state%'
+                  AND s.docker_compose_raw NOT LIKE '%' ||
+                    CASE split_part(s.name, '-', 3) WHEN 'base' THEN 'visual' ELSE 'base' END || '-' || e.name || '-state%'
+             THEN 'volumes' ELSE 'missing' END
 FROM services s JOIN environments e ON s.environment_id=e.id
 JOIN projects p ON e.project_id=p.id
 WHERE s.deleted_at IS NULL
@@ -69,13 +71,18 @@ up() {
 }
 up
 snapshot > first
-if [ "$(wc -l < first)" != 2 ]; then
+if [ "$(wc -l < first)" != 4 ]; then
     printf 'Unexpected synthetic Service count: %s\n' "$(wc -l < first)"
     exit 1
 fi
-grep -Eq '^craft-fixture-test[|]test[|]craft-fixture-test[|][a-z0-9]+[|]volumes$' first
-grep -Eq '^craft-fixture-prod[|]prod[|]craft-fixture-prod[|][a-z0-9]+[|]volumes$' first
-printf 'PASS: distinct TEST/PROD projects, environments, Services and volume declarations\n'
+for product in base visual; do
+    for lane in test prod; do
+        name="craft-fixture-$product-$lane"
+        grep -Eq "^$name[|]$lane[|]$name[|][a-z0-9]+[|]volumes$" first
+    done
+done
+printf 'PASS: four independent product/environment Services with separate volume declarations\n'
+
 up
 snapshot > second
 cmp first second
