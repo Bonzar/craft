@@ -61,7 +61,9 @@ class LatestPromotion(unittest.TestCase):
     def test_alias_matrix(self):
         for case in ("complete", "missing-image", "partial-release", "old-tag",
                      "anonymous-denied", "wrong-label", "manual-replay",
-                     "wrong-source", "moved-tag", "bad-receipt", "version-collision"):
+                     "wrong-source", "moved-tag", "bad-receipt", "version-collision",
+                     "base-only", "visual-only", "visual-fails-base-publishes",
+                     "base-fails-visual-publishes", "retry"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
                 self.check_case(case, Path(directory))
 
@@ -75,6 +77,7 @@ class LatestPromotion(unittest.TestCase):
             "PATH": f"{directory}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "Bonzar/craft",
             "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "pull_request",
             "GH_TOKEN": "fixture", "GITHUB_ACTOR": "fixture", "ALIAS_LOG": str(alias),
+            "GITHUB_RUN_ATTEMPT": "1",
             "FETCHED_REF": str(directory / "fetched-ref"),
         }
         responses, inspect, tags, refs = {}, {}, [], []
@@ -97,33 +100,46 @@ class LatestPromotion(unittest.TestCase):
                                  Config={"Labels": {"org.opencontainers.image.revision": sha,
                                                     "org.opencontainers.image.version": tag}})]
         if case == "wrong-source":
-            responses[f"repos/Bonzar/craft/releases/tags/{tags[1]}"]["target_commitish"] = "b" * 40
+            responses[f"repos/Bonzar/craft/releases/tags/{tags[0]}"]["target_commitish"] = "b" * 40
         if case == "moved-tag":
-            env["MOVED_TAG"] = tags[1]
+            env["MOVED_TAG"] = tags[0]
         if case == "bad-receipt":
-            responses["repos/Bonzar/craft/releases/assets/2"] += " "
+            responses["repos/Bonzar/craft/releases/assets/1"] += " "
         if case == "partial-release":
-            responses[f"repos/Bonzar/craft/releases/tags/{tags[1]}"]["draft"] = True
+            responses[f"repos/Bonzar/craft/releases/tags/{tags[0]}"]["draft"] = True
         if case == "old-tag":
             tags.extend(("assertion-memory-v3.0.0", "assertion-memory-visual-v3.0.0"))
         if case == "anonymous-denied":
-            env["DENIED_IMAGE"] = refs[1]
+            env["DENIED_IMAGE"] = refs[0]
         if case == "missing-image":
-            env["VISUAL_IMAGE"] = ""
+            env["BASE_IMAGE"] = ""
         if case == "wrong-label":
-            inspect[refs[1]][0]["Config"]["Labels"]["org.opencontainers.image.version"] = "wrong"
+            inspect[refs[0]][0]["Config"]["Labels"]["org.opencontainers.image.version"] = "wrong"
         if case == "version-collision":
-            env["VERSION_COLLISION"] = refs[1].split("@")[0] + ":2.0.0"
+            env["VERSION_COLLISION"] = refs[0].split("@")[0] + ":2.0.0"
         if case == "manual-replay":
             env["GITHUB_EVENT_NAME"] = "workflow_dispatch"
         responses["repos/Bonzar/craft/releases?per_page=100"] = "\n".join(tags)
         env.update(RESPONSES=json.dumps(responses), INSPECT=json.dumps(inspect))
+        product = "visual" if case in ("visual-only", "base-fails-visual-publishes") else "base"
+        other = 0 if product == "visual" else 1
+        result_image = env[product.upper() + "_IMAGE"]
+        if case.endswith("-only"):
+            responses.pop(f"repos/Bonzar/craft/releases/tags/{tags[other]}")
+            inspect.pop(refs[other])
+        if "-fails-" in case:
+            responses[f"repos/Bonzar/craft/releases/tags/{tags[other]}"] = None
+            inspect.pop(refs[other])
+        if case == "retry":
+            env["GITHUB_RUN_ATTEMPT"] = "2"
+        env.update(RESPONSES=json.dumps(responses), INSPECT=json.dumps(inspect),
+                   PRODUCT=product, IMAGE=result_image,
+                   RELEASE_TAG=env[product.upper()+"_TAG"], SOURCE_SHA=env[product.upper()+"_SHA"])
         result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
-        if case == "complete":
+        if case in ("complete", "base-only", "visual-only", "visual-fails-base-publishes", "base-fails-visual-publishes"):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(alias.read_text().splitlines(), [
-                f"{ref.split('@')[0]}:{tag} {ref}"
-                for tag in ("2.0.0", "latest") for ref in refs
+                f"{result_image.split('@')[0]}:{tag} {result_image}" for tag in ("2.0.0", "latest")
             ])
         else:
             self.assertNotEqual(result.returncode, 0)
