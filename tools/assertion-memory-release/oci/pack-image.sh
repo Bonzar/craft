@@ -19,6 +19,7 @@ case "$product" in
     tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$work/context/payload"
     [[ $(cat "$work/context/payload/BASE_RELEASE_TAG") == "$RELEASE_TAG" ]]
     [[ $(cat "$work/context/payload/REVISION") == "$SOURCE_SHA" ]]
+    sh tools/assertion-memory-release/oci/base-vless/stage-release-runtime.sh "$work/context/payload"
     ;;
   visual)
     npm --prefix tools/assertion-memory-visual/frontend ci --no-audit --no-fund

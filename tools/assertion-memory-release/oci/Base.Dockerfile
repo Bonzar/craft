@@ -13,6 +13,12 @@ ARG RELEASE_TAG
 ARG PAYLOAD_SHA256
 ENV ASSERTION_RUNTIME_RELEASE=$RELEASE_TAG ASSERTION_RUNTIME_GENERATION=$PAYLOAD_SHA256
 ENV HOME=/tmp PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# The release packager stages these nonsecret files after verifying the payload.
+COPY --chmod=0755 payload/craft-vless/vendor/codex payload/craft-vless/vendor/xray /usr/local/bin/
+COPY --chmod=0755 payload/craft-vless/start-base.sh payload/craft-vless/codex-via-vless.sh /opt/craft/
+COPY --chmod=0644 payload/craft-vless/validate-xray.py payload/craft-vless/vendor.lock /opt/craft/
+RUN . /opt/craft/vendor.lock && printf '%s  %s\n' \
+      "$CODEX_BINARY" /usr/local/bin/codex "$XRAY_BINARY" /usr/local/bin/xray | sha256sum -c
 USER 10000:10000
 EXPOSE 8891 8893
-ENTRYPOINT ["/usr/local/bin/python3", "-B", "-m", "prototypes.assertion_memory.portable_runtime"]
+ENTRYPOINT ["/opt/craft/start-base.sh"]
