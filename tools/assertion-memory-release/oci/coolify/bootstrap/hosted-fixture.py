@@ -65,14 +65,14 @@ def create_git_apps(project, server, admin):
         "server_uuid": server["uuid"],
         "git_repository": "https://github.com/Bonzar/craft.git",
         "git_branch": "codex/coolify-hosted-restore-smoke",
-        "git_commit_sha": revision if index == 0 else os.environ["FIXTURE_GIT_SHA_B"],
+        "git_commit_sha": revision,
         "build_pack": "dockercompose",
         "docker_compose_location": "/tools/assertion-memory-release/oci/coolify/bootstrap/hosted-git-compose.yaml",
         "instant_deploy": False,
         "autogenerate_domain": False,
         "is_auto_deploy_enabled": False,
         "is_preview_deployments_enabled": False,
-    })["uuid"] for index, name in enumerate(names)]
+    })["uuid"] for name in names]
 
 
 
@@ -105,7 +105,7 @@ def commission():
         def go(path):
             page.goto(origin + path, wait_until='domcontentloaded')
 
-        def issue(description, service=None):
+        def issue(description, service=None, pin_writer=False):
             go('/security/api-tokens')
             page.get_by_role('button', name='New token').click()
             form = page.locator('#api-token-create-form')
@@ -118,10 +118,14 @@ def commission():
                 write.check()
             else:
                 assert not write.is_checked()
-                form.locator("input[id^='permission-deploy-']").check()
+                if pin_writer:
+                    write.check()
+                else:
+                    form.locator("input[id^='permission-deploy-']").check()
                 selected = form.locator("input[type=checkbox]:checked").evaluate_all(
                     "(checks) => checks.map(x => x.id).filter(id => id.startsWith('permission-'))")
-                assert sorted(name.rsplit('-', 1)[0] for name in selected) == ['permission-deploy', 'permission-read']
+                expected = ["permission-read", "permission-write"] if pin_writer else ["permission-deploy", "permission-read"]
+                assert sorted(name.rsplit('-', 1)[0] for name in selected) == expected
             form.locator('[x-ref="permissionsTrigger"]').click()
             if service is not None:
                 form.locator('[id="form.scopeMode-trigger"]').click()
@@ -219,7 +223,7 @@ def commission():
             result = dict(token=token, allowed=ids[0], denied=ids[1], server=server['uuid'],
                           pin='SHA256:'+fingerprint)
             if GIT_APP:
-                result["token_b"] = issue("Second fixture only", "Pinned Git denied")
+                result["pin_token"] = issue("Private fixture pin writer", "Pinned Git allowed", pin_writer=True)
             verify(result)
             assert request('servers', token)[0] == 403
             phase = 'revoke-source-bootstrap-token'
@@ -236,6 +240,20 @@ def commission():
 
 if mode == "compose":
     print(release_compose(Path("release.json")), end="")
+elif mode == "pin":
+    settings = json.loads(Path("receipt.json").read_text())
+    allowed, denied, token = settings["allowed"], settings["denied"], settings["pin_token"]
+    revision = os.environ["FIXTURE_DEPLOY_REV"]
+    assert re.fullmatch(r"[a-f0-9]{40}", revision)
+    excluded, _ = request("applications/" + denied, token)
+    assert excluded == 404
+    payload = {"git_commit_sha": revision, "instant_deploy": False}
+    denied_patch, _ = request("applications/" + denied, token, payload, "PATCH")
+    assert denied_patch == 404
+    status, _ = request("applications/" + allowed, token, payload, "PATCH")
+    if status != 200:
+        raise SystemExit(f"Application-scoped private pin PATCH HTTP {status}")
+    print(f"Private pin PATCH HTTP {status}; sibling GET/PATCH HTTP 404", flush=True)
 elif mode == 'prepare':
     commission()
 elif mode == 'start':
@@ -245,8 +263,6 @@ elif mode == 'start':
     if GIT_APP:
         token = settings["token"]
         allowed, denied = settings["allowed"], settings["denied"]
-        if os.environ.get("FIXTURE_TAG") == "fixture-b":
-            allowed, denied, token = denied, allowed, settings["token_b"]
         status, _ = request("applications/" + allowed, token,
                             {"git_commit_sha": os.environ["FIXTURE_DEPLOY_REV"]}, "PATCH")
         assert status in (403, 404)

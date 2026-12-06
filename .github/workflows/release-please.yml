@@ -2,6 +2,9 @@ name: Coolify synthetic configuration restore
 on:
   workflow_dispatch:
 permissions: {}
+concurrency:
+  group: coolify-synthetic-base-visual-fixture-lane
+  cancel-in-progress: false
 jobs:
   smoke:
     if: github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/codex/coolify-hosted-restore-smoke'
