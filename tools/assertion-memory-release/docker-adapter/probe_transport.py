@@ -54,7 +54,8 @@ def verify_tcp(host, connect):
 
 
 def probe(profile, env, run=subprocess.run, connect=socket.create_connection):
-    account, admitted, denied = TARGETS[profile]
+    direct = profile == "visual-direct"
+    account, admitted, denied = TARGETS["visual" if direct else profile]
     for name, category in (("CANDIDATE_HOST", "candidate_host_missing"),
                            ("CANDIDATE_HOST_PIN", "candidate_pin_missing"),
                            ("CANDIDATE_KEY", "candidate_key_missing")):
@@ -65,7 +66,9 @@ def probe(profile, env, run=subprocess.run, connect=socket.create_connection):
         address = ipaddress.ip_address(host)
     except ValueError:
         raise ProbeFailure("candidate_host_invalid") from None
-    if address not in TAILNET:
+    if direct and (address.version != 4 or not address.is_global):
+        raise ProbeFailure("candidate_host_not_public_ipv4")
+    if not direct and address not in TAILNET:
         raise ProbeFailure("candidate_host_not_private")
     host_field = f"[{host}]:{PORT}"
     pin = env["CANDIDATE_HOST_PIN"].strip()
@@ -91,6 +94,18 @@ def probe(profile, env, run=subprocess.run, connect=socket.create_connection):
                     "-o", "ClearAllForwardings=yes", "-o", "GlobalKnownHostsFile=/dev/null",
                     "-o", f"UserKnownHostsFile={known_hosts}", "-o", "ConnectTimeout=10",
                     f"{account}@{host}"]
+            if direct:
+                for command, expected, code in (
+                    ("receiver-preflight", f"receiver-preflight TEST {account}", 0),
+                    ("invalid-command", "command_denied", 1),
+                ):
+                    result = run([*args, command], input=b"", capture_output=True, timeout=15,
+                                 env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+                    if result.returncode == 255:
+                        raise ProbeFailure(ssh_failure(result.stderr))
+                    if result.returncode != code or result.stdout.strip() != expected.encode("ascii"):
+                        raise ProbeFailure("unexpected_gate_reply")
+                return
             for command, error in ((admitted, "test_receiver_not_commissioned"),
                                    (denied, "command_denied")):
                 result = run([*args, command], input=b"", capture_output=True, timeout=15,
@@ -122,4 +137,4 @@ if __name__ == "__main__":
     except (ValueError, KeyError, OSError, subprocess.SubprocessError):
         print("TEST transport probe failed; no archive was sent", file=sys.stderr)
         raise SystemExit(1)
-    print("TEST WIF, strict host pin, scoped SSH key and deny-only forced command: PASS")
+    print("TEST strict host pin, scoped SSH key and deny-only forced command: PASS")
