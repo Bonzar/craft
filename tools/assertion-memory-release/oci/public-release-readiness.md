@@ -35,3 +35,41 @@ reference, source SHA and release tag. The script pulls anonymously by
 digest and verifies the digest, linux/amd64 platform, revision and version
 labels. Separately verify the pinned publisher's provenance. These are
 independent checks from deployment to any environment.
+
+## Automatic paired publication candidate
+
+On a protected main push with product changes, Release Please proposes a
+combined PR. Its same-repo merge is the only new publication trigger.
+Release Please creates drafts with no remote tag. The reusable builder
+admits only a fresh draft with an exact tag, numeric release ID and source
+commit on protected main. A tag existing remotely, a completed release or
+a response other than a positively identified 404 blocks the new build.
+The temporary tag in the isolated source clone never leaves the runner.
+
+The Base publisher requires a signed live receipt from the pinned trusted
+workflow, tied to that draft, release tag, source SHA and exact transfer hash.
+The receipt source has to supply actual GPT-6.2-Sol capture/query,
+browser API and MCP outcomes. No such producer is connected by this change.
+The private VM route currently fails HTTP 503. This repository's release
+immutability setting also needs an automated Administration-read check.
+The current integration returns HTTP 403 on that endpoint. No credentials
+are created here. The proposed runtime must provision the scoped read
+credential and deploy-policy flag before this path can run unattended.
+
+Both image attestations and anonymous exact-digest pulls must pass before
+either draft is finalized. If GHCR creates a private package, anonymous
+pull fails and neither draft is finalized nor latest updated. There is no
+documented automatic visibility change used by this workflow. Each verified
+receipt is attested, attached, and digest-checked before GitHub seals its
+release. After both seals succeed, a fresh runner verifies again that the
+receipts and images match and that both versions remain the newest stable
+releases. Only then does it copy each exact registry digest to latest,
+without rebuilding. A stale or partially published pair cannot move either
+alias. The registry has no atomic two-package alias update: a network failure
+between two alias writes can leave a partially updated alias pair. Coolify
+and any redeploy consume immutable digest references and bypass this job.
+
+Ordinary fork jobs, draft references, branch-only builds and repeated
+finished tags cannot publish. This candidate does not activate TEST,
+PROD or the previous transport. The hosted CI fixture has no write
+capability and runs on public, source-only inputs with synthetic local tags.

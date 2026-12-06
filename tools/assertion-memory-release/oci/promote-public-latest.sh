@@ -9,7 +9,7 @@ trap 'rm -rf -- "$temp"' EXIT
 export DOCKER_CONFIG="$temp/docker"
 mkdir "$DOCKER_CONFIG"
 validate_release() {
-  local product=$1 tag=$2 sha=$3 ref=$4 release asset latest digest
+  local product=$1 tag=$2 sha=$3 ref=$4 release asset latest digest id
   release=$(gh api "repos/Bonzar/craft/releases/tags/$tag")
   asset=$(jq -er --arg tag "$tag" '
     select(.immutable == true and .draft == false and .prerelease == false and .tag_name == $tag) |
@@ -25,8 +25,7 @@ validate_release() {
   bash "$here/verify-public-release-image.sh" "$product" "$ref" "$sha" "$tag"
   # Both product versions must still be the newest stable released versions.
   latest=$(gh api --paginate 'repos/Bonzar/craft/releases?per_page=100' --jq     '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
-    awk -v prefix="${tag%-v*}" 'index($0,prefix "-v")==1 {print}' |
-    awk '/-v[0-9]+\.[0-9]+\.[0-9]+$/' | sort -V | tail -1)
+    awk -v prefix="${tag%-v*}-v" 'index($0,prefix)==1 && substr($0,length(prefix)+1) ~ /^[0-9]+\.[0-9]+\.[0-9]+$/' | sort -V | tail -1)
   [[ "$latest" == "$tag" ]]
 }
 validate_release base "$BASE_TAG" "$BASE_SHA" "$BASE_IMAGE"

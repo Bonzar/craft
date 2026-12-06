@@ -1,0 +1,105 @@
+"""Exercise the promotion shell with fake GitHub and Docker commands."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).with_name("promote-public-latest.sh")
+FAKE = r'''#!/usr/bin/env python3
+import json, os, pathlib, sys
+a = sys.argv[1:]
+env = os.environ
+if pathlib.Path(sys.argv[0]).name == "gh":
+    path = next(s for s in a if s.startswith("repos/"))
+    response = json.loads(env["RESPONSES"])[path]
+    if response is None:
+        sys.exit(1)
+    if isinstance(response, str):
+        print(response)
+    else:
+        print(json.dumps(response))
+else:
+    if a[0] == "--config":
+        a = a[2:]
+    if a[0] == "pull":
+        sys.exit(1 if a[-1] == env.get("DENIED_IMAGE") else 0)
+    if a[0] == "image":
+        ref = a[-1]
+        print(json.dumps(json.loads(env["INSPECT"])[ref]))
+    if a[0] == "login":
+        sys.stdin.read()
+    if a[:3] == ["buildx", "imagetools", "create"]:
+        with open(env["ALIAS_LOG"], "a") as out:
+            out.write(a[-1] + "\n")
+    if a[:3] == ["buildx", "imagetools", "inspect"]:
+        prefix = a[3].rsplit(":", 1)[0]
+        ref = next(ref for ref in json.loads(env["INSPECT"]) if ref.startswith(prefix + "@"))
+        print(json.dumps({"digest": ref.split("@", 1)[1]}))
+'''
+
+
+class LatestPromotion(unittest.TestCase):
+    def test_alias_matrix(self):
+        for case in ("complete", "missing-image", "partial-release", "old-tag",
+                     "anonymous-denied", "wrong-label", "manual-replay"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                self.check_case(case, Path(directory))
+
+    def check_case(self, case, directory):
+        for command in ("docker", "gh"):
+            executable = directory / command
+            executable.write_text(FAKE)
+            executable.chmod(0o755)
+        alias = directory / "alias"
+        env = os.environ | {
+            "PATH": f"{directory}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "Bonzar/craft",
+            "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "pull_request",
+            "GH_TOKEN": "fixture", "GITHUB_ACTOR": "fixture", "ALIAS_LOG": str(alias),
+        }
+        responses, inspect, tags, refs = {}, {}, [], []
+        for ident, product, package in ((1, "base", "assertion-memory"), (2, "visual", "assertion-memory-visual")):
+            tag, sha = f"{package}-v2.0.0", "a" * 40
+            ref = f"ghcr.io/bonzar/{package}@sha256:" + str(ident) * 64
+            tags.append(tag)
+            refs.append(ref)
+            env.update({f"{product.upper()}_TAG": tag, f"{product.upper()}_SHA": sha,
+                        f"{product.upper()}_IMAGE": ref})
+            receipt = json.dumps(dict(product=product, release_tag=tag, source_sha=sha, image=ref,
+                                      repo="Bonzar/craft", anonymous_pull="PASS"))
+            responses[f"repos/Bonzar/craft/releases/assets/{ident}"] = receipt
+            responses[f"repos/Bonzar/craft/releases/tags/{tag}"] = dict(
+                immutable=True, draft=False, prerelease=False, tag_name=tag,
+                assets=[dict(name="craft-oci-receipt.json", state="uploaded", id=ident,
+                             digest="sha256:" + hashlib.sha256((receipt + "\n").encode()).hexdigest())],
+            )
+            inspect[ref] = [dict(Architecture="amd64", Os="linux", RepoDigests=[ref],
+                                 Config={"Labels": {"org.opencontainers.image.revision": sha,
+                                                    "org.opencontainers.image.version": tag}})]
+        if case == "partial-release":
+            responses[f"repos/Bonzar/craft/releases/tags/{tags[1]}"]["draft"] = True
+        if case == "old-tag":
+            tags.extend(("assertion-memory-v3.0.0", "assertion-memory-visual-v3.0.0"))
+        if case == "anonymous-denied":
+            env["DENIED_IMAGE"] = refs[1]
+        if case == "missing-image":
+            env["VISUAL_IMAGE"] = ""
+        if case == "wrong-label":
+            inspect[refs[1]][0]["Config"]["Labels"]["org.opencontainers.image.version"] = "wrong"
+        if case == "manual-replay":
+            env["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        responses["repos/Bonzar/craft/releases?per_page=100"] = "\n".join(tags)
+        env.update(RESPONSES=json.dumps(responses), INSPECT=json.dumps(inspect))
+        result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+        if case == "complete":
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(alias.read_text().splitlines(), refs)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(alias.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

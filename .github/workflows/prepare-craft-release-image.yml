@@ -18,7 +18,7 @@ on:
     outputs:
       image:
         description: Immutable ghcr.io image reference
-        value: ${{ jobs.finalize.outputs.image }}
+        value: ${{ jobs.publish.outputs.image }}
       image_digest:
         description: Manifest digest from GHCR
         value: ${{ jobs.publish.outputs.image_digest }}
@@ -211,58 +211,3 @@ jobs:
           subject-name: ${{ steps.publish.outputs.image_name }}
           subject-digest: ${{ steps.publish.outputs.image_digest }}
           push-to-registry: false
-
-  finalize:
-    needs: [pack, publish]
-    outputs:
-      image: ${{ needs.publish.outputs.image }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
-    environment: configured-release-oci-public
-    permissions:
-      contents: write
-      attestations: write
-      id-token: write
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Independently pull anonymously and prepare the release receipt
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PRODUCT: ${{ inputs.product }}
-          SOURCE_SHA: ${{ needs.pack.outputs.source_sha }}
-          RELEASE_TAG: ${{ needs.pack.outputs.release_tag }}
-          DRAFT_RELEASE_ID: ${{ inputs.draft_release_id }}
-          IMAGE: ${{ needs.publish.outputs.image }}
-          IMAGE_DIGEST: ${{ needs.publish.outputs.image_digest }}
-          ATTESTATION_URL: ${{ needs.publish.outputs.attestation_url }}
-          PAYLOAD_SHA256: ${{ needs.pack.outputs.payload_sha256 }}
-          TRANSFER_SHA256: ${{ needs.pack.outputs.transfer_sha256 }}
-        run: |
-          set -euo pipefail
-          bash tools/assertion-memory-release/oci/require-draft.sh >/dev/null
-          bash tools/assertion-memory-release/oci/verify-public-release-image.sh "$PRODUCT" "$IMAGE" "$SOURCE_SHA" "$RELEASE_TAG"
-          [[ "$IMAGE" == *"@$IMAGE_DIGEST" && "$ATTESTATION_URL" == https://github.com/Bonzar/craft/attestations/* ]]
-          jq -n --arg repo "$GITHUB_REPOSITORY" --arg tag "$RELEASE_TAG" --arg prod "$PRODUCT" \
-            --arg id "$DRAFT_RELEASE_ID" --arg sha "$SOURCE_SHA" --arg image "$IMAGE" --arg digest "$IMAGE_DIGEST" \
-            --arg provenance "$ATTESTATION_URL" --arg payload "$PAYLOAD_SHA256" --arg transfer "$TRANSFER_SHA256" \
-            '{schema_version:1,repo:$repo,product:$prod,draft_release_id:($id|tonumber),release_tag:$tag,
-              source_sha:$sha,image:$image,image_digest:$digest,provenance:$provenance,
-              payload_sha256:$payload,transfer_sha256:$transfer,anonymous_pull:"PASS"}' > "$RUNNER_TEMP/craft-oci-receipt.json"
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
-        with:
-          subject-path: ${{ runner.temp }}/craft-oci-receipt.json
-      - name: Attach and verify the receipt before sealing the draft
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PRODUCT: ${{ inputs.product }}
-          SOURCE_SHA: ${{ needs.pack.outputs.source_sha }}
-          RELEASE_TAG: ${{ needs.pack.outputs.release_tag }}
-          DRAFT_RELEASE_ID: ${{ inputs.draft_release_id }}
-          IMMUTABILITY_READ_TOKEN: ${{ secrets.CRAFT_IMMUTABILITY_READ_TOKEN }}
-        run: |
-          bash tools/assertion-memory-release/oci/seal-draft.sh "$RUNNER_TEMP/craft-oci-receipt.json"
