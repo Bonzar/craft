@@ -240,6 +240,17 @@ def commission():
 
 if mode == "compose":
     print(release_compose(Path("release.json")), end="")
+elif mode == "deployments":
+    settings = json.loads(Path("receipt.json").read_text())
+    status, result = request("deployments/applications/" + settings["allowed"] + "?take=10",
+                             settings["token"])
+    if status != 200:
+        raise SystemExit(f"Scoped deployment history HTTP {status}")
+    rows = result["deployments"]
+    if not isinstance(rows, list) or len(rows) >= 10:
+        raise SystemExit("Cannot reconcile an incomplete deployment history")
+    print(json.dumps([{key: row[key] for key in ("deployment_uuid", "commit", "status")}
+                      for row in rows], sort_keys=True))
 elif mode == "pin":
     settings = json.loads(Path("receipt.json").read_text())
     allowed, denied, token = settings["allowed"], settings["denied"], settings["pin_token"]

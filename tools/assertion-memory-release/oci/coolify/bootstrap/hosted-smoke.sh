@@ -189,6 +189,21 @@ if test "${FIXTURE_GIT_APP:-}" = 1; then
       return 1
     fi
   }
+  history() {
+    "$temp/browser/bin/python" "$here/hosted-fixture.py" deployments "http://$ip:8080"
+  }
+  history_ids() {
+    jq -ce 'map(.deployment_uuid) | sort'
+  }
+  claim_deployment() {
+    local candidate
+    candidate=$(history | jq -ce --argjson baseline "$1" --arg revision "$2" '
+      map(select(.deployment_uuid as $id | ($baseline | index($id)) == null))
+      | select(length == 1) | .[0]
+      | select(.commit == $revision and (.status | IN("queued", "in_progress", "finished")))
+    ') || { echo "Ambiguous webhook state: refusing another POST" >&2; return 1; }
+    printf '%s\n' "$candidate"
+  }
   expected_previous=$FIXTURE_GIT_SHA
   if compare_pin "$FIXTURE_GIT_SHA_B"; then exit 1; fi
   for phase in accept-a accept-b replay-a; do
@@ -209,11 +224,24 @@ if test "${FIXTURE_GIT_APP:-}" = 1; then
       python3 "$here/hosted-release-receipt.py" verify "$FIXTURE_TAG" "$FIXTURE_DEPLOY_REV" "$FIXTURE_EXPECTED_IMAGES"
     fi
     compare_pin "$expected_previous"
+    baseline=$(history | history_ids)
+    # An incomplete send may never be inferred solely from an empty queue.
+    if test "$phase" = accept-b; then
+      if claim_deployment "$baseline" "$FIXTURE_DEPLOY_REV"; then exit 1; fi
+    fi
     if test "$expected_previous" != "$FIXTURE_DEPLOY_REV"; then
       "$temp/browser/bin/python" "$here/hosted-fixture.py" pin "http://$ip:8080"
     fi
     test "$(read_pin)" = "$FIXTURE_DEPLOY_REV"
     echo "Application $uuid pinned to $FIXTURE_DEPLOY_REV before webhook"
+    if test "$phase" = accept-b; then
+      # Stop after the PATCH client exits. The runner still owns the lane lock
+      # and knows the webhook client has not been started.
+      test "$(history | history_ids)" = "$baseline"
+      FIXTURE_TAG=fixture-a FIXTURE_DEPLOY_REV="$FIXTURE_GIT_SHA" \
+        FIXTURE_EXPECTED_IMAGES="$PWD/fixture-a.images.json" bash "$here/hosted-git-observe.sh"
+      echo "After PATCH interruption: pin B, both runtime images still A; safe to send exactly once"
+    fi
     # The sidecar need only attach to the egress bridge once per recipient.
     if test -f git-sidecar-attached; then
       "$temp/browser/bin/python" "$here/hosted-fixture.py" start "http://$ip:8080"
@@ -222,7 +250,16 @@ if test "${FIXTURE_GIT_APP:-}" = 1; then
       touch git-sidecar-attached
     fi
     test "$(cat deploy.uuid)" = "$uuid"
-    deployment=$(cat deployment.uuid)
+    if test "$phase" = accept-b; then
+      # Discard the sender's confirmation; recovery may use only the history
+      # and the pre-send baseline held under this lane's exclusive lock.
+      rm deployment.uuid
+      recovered=$(claim_deployment "$baseline" "$FIXTURE_DEPLOY_REV")
+      deployment=$(jq -er .deployment_uuid <<< "$recovered")
+      printf 'Lost webhook confirmation: reclaimed same deployment with status=%s; no second POST\n' "$(jq -r .status <<< "$recovered")"
+    else
+      deployment=$(cat deployment.uuid)
+    fi
     [[ "$deployment" =~ ^[a-z0-9]{20,32}$ ]]
     for attempt in $(seq 1 75); do
       row=$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify \
@@ -259,10 +296,25 @@ for entry in json.loads(raw):
     bash "$here/hosted-git-observe.sh"
     test "$(read_pin)" = "$FIXTURE_DEPLOY_REV"
     expected_previous=$FIXTURE_DEPLOY_REV
+    if test "$phase" = accept-b; then
+      test ! -e fixture-b.accepted.json
+      # Resume after successful runtime observation but before receipt creation.
+      recovered=$(claim_deployment "$baseline" "$FIXTURE_DEPLOY_REV")
+      jq -e --arg id "$deployment" '.deployment_uuid == $id and .status == "finished"' <<< "$recovered" >/dev/null
+      bash "$here/hosted-git-observe.sh"
+      test "$(read_pin)" = "$FIXTURE_DEPLOY_REV"
+      receipt_history=$(history | history_ids)
+      test "$receipt_history" = "$(jq -c --arg id "$deployment" '. + [$id] | sort' <<< "$baseline")"
+      echo "Finished without receipt: matching revision, two live digests and health re-observed; receipt only"
+    fi
     if test "$phase" = replay-a; then
       python3 "$here/hosted-release-receipt.py" verify-replay "$FIXTURE_TAG" "$FIXTURE_DEPLOY_REV" "$FIXTURE_EXPECTED_IMAGES"
     else
       python3 "$here/hosted-release-receipt.py" record "$FIXTURE_TAG" "$FIXTURE_DEPLOY_REV" "$FIXTURE_EXPECTED_IMAGES"
+      if test "$phase" = accept-b; then
+        test "$(history | history_ids)" = "$receipt_history"
+        echo "B receipt saved; API history proves exactly one deployment added"
+      fi
     fi
   done
   exit
