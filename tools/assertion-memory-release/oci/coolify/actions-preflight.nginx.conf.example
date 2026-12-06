@@ -1,0 +1,25 @@
+# Temporary TEST-only status probe. Start on loopback before binding TCP 443.
+server {
+    listen 127.0.0.1:18443 ssl;
+    server_name release-api.example.invalid;
+    ssl_certificate /etc/nginx/certs/release-server.pem;
+    ssl_certificate_key /etc/nginx/certs/release-server.key;
+    ssl_client_certificate /etc/nginx/certs/test-actions-client-ca.pem;
+    ssl_verify_client on;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    if ($request_uri != $uri) { return 404; }
+    if ($host != release-api.example.invalid) { return 404; }
+
+    location = /api/v1/services/TEST_SERVICE_UUID {
+        if ($request_method != GET) { return 405; }
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Cookie "";
+        proxy_set_header X-HTTP-Method-Override "";
+        proxy_set_header Authorization $http_authorization;
+        proxy_pass http://127.0.0.1:18080;
+    }
+
+    location / { return 404; }
+}
