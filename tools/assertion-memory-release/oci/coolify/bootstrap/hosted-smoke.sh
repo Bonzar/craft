@@ -149,6 +149,21 @@ verify_target() {
   bash "$here/hosted-target.sh" "$here" "http://$ip:8080" "$c" "$1"
   if test "${FIXTURE_WEBHOOK:-}" = 1; then verify_fixed_source; fi
 }
+if test "${FIXTURE_GIT_APP:-}" = 1; then
+  verify_target start
+  deployment=$(cat deployment.uuid)
+  [[ "$deployment" =~ ^[a-z0-9]{20,32}$ ]]
+  for attempt in $(seq 1 75); do
+    row=$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify \
+      -c "SELECT status || '|' || commit FROM application_deployment_queues WHERE deployment_uuid='$deployment'")
+    case "$row" in finished\|*) break ;; failed\|*|cancelled\|*) echo "Coolify deployment terminal state: ${row%%|*}"; exit 1 ;; esac
+    sleep 2
+  done
+  test "$row" = "finished|$FIXTURE_GIT_SHA"
+  echo "Coolify queue recorded successful exact Git revision $FIXTURE_GIT_SHA"
+  bash "$here/hosted-git-observe.sh"
+  exit
+fi
 verify_target start
 "${dst[@]}" up -d --wait --wait-timeout 90
 verify_target verify

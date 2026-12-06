@@ -8,11 +8,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Run synthetic two-image native webhook fixture
+      - name: Run synthetic pinned Git Compose Application
         shell: bash
         env:
           FIXTURE_SHA: ${{ github.sha }}
-          FIXTURE_WEBHOOK: "1"
+          FIXTURE_GIT_APP: "1"
         run: |
           set -euo pipefail
           driver=$(docker info --format '{{.Driver}}')
@@ -23,7 +23,9 @@ jobs:
           test "$available" -ge 8589934592
           [[ "$FIXTURE_SHA" =~ ^[a-f0-9]{40}$ ]]
           git init -q fixture
-          git -C fixture fetch -q --depth=1 https://github.com/Bonzar/craft.git "$FIXTURE_SHA"
+          git -C fixture fetch -q --depth=2 https://github.com/Bonzar/craft.git "$FIXTURE_SHA"
           git -C fixture checkout -q --detach FETCH_HEAD
           test "$(git -C fixture rev-parse HEAD)" = "$FIXTURE_SHA"
+          export FIXTURE_GIT_SHA=$(git -C fixture rev-parse HEAD^)
+          test "$(git ls-remote https://github.com/Bonzar/craft.git refs/heads/codex/coolify-hosted-restore-smoke | cut -f1)" = "$FIXTURE_SHA"
           bash fixture/tools/assertion-memory-release/oci/coolify/bootstrap/hosted-smoke.sh

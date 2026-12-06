@@ -14,6 +14,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 mode, origin = sys.argv[1:]
 opener = build_opener(ProxyHandler({}))
+GIT_APP = os.environ.get("FIXTURE_GIT_APP") == "1"
 
 
 def release_compose(manifest):
@@ -53,14 +54,39 @@ def api(path, token, payload=None):
     return value
 
 
+def create_git_apps(project, server, admin):
+    revision = os.environ["FIXTURE_GIT_SHA"]
+    assert re.fullmatch(r"[a-f0-9]{40}", revision)
+    names = ("Pinned Git allowed", "Pinned Git denied")
+    return [api("applications/public", admin, {
+        "name": name,
+        "project_uuid": project["uuid"],
+        "environment_name": "production",
+        "server_uuid": server["uuid"],
+        "git_repository": "https://github.com/Bonzar/craft.git",
+        "git_branch": "codex/coolify-hosted-restore-smoke",
+        "git_commit_sha": revision,
+        "build_pack": "dockercompose",
+        "docker_compose_location": "/tools/assertion-memory-release/oci/coolify/bootstrap/hosted-git-compose.yaml",
+        "instant_deploy": False,
+        "autogenerate_domain": False,
+        "is_auto_deploy_enabled": False,
+        "is_preview_deployments_enabled": False,
+    })["uuid"] for name in names]
+
+
+def resource_path():
+    return "applications/" if GIT_APP else "services/"
+
+
 def verify(settings):
     token = settings['token']
     permitted, denied = settings['allowed'], settings['denied']
-    code, resource = request('services/' + permitted, token)
+    code, resource = request(resource_path() + permitted, token)
     assert code == 200 and resource['uuid'] == permitted
-    excluded, _ = request('services/' + denied, token)
+    excluded, _ = request(resource_path() + denied, token)
     assert excluded in (403, 404)
-    unauth, _ = request('services/' + permitted, 'unauthenticated-fixture')
+    unauth, _ = request(resource_path() + permitted, 'unauthenticated-fixture')
     assert unauth == 401
     print(f'Scoped Service GET {code}; sibling Service GET {excluded}; invalid bearer {unauth}', flush=True)
 
@@ -177,15 +203,18 @@ def commission():
             compose = 'services:\n  proof:\n    image: ' + image + '\nnetworks:\n  default:\n    internal: true\n'
             if os.environ.get("FIXTURE_WEBHOOK") == "1":
                 compose = release_compose(Path("release.json"))
-            for name in ('Restore allowed', 'Restore denied'):
+            for name in (() if GIT_APP else ('Restore allowed', 'Restore denied')):
                 service = api('services', admin, {
                     'name': name, 'project_uuid': project['uuid'], 'environment_name': 'production',
                     'server_uuid': server['uuid'], 'instant_deploy': False,
                     'docker_compose_raw': base64.b64encode(compose.encode()).decode(),
                 })
                 ids.append(service['uuid'])
+            if GIT_APP:
+                phase = "create-pinned-git-applications"
+                ids = create_git_apps(project, server, admin)
             phase = 'scoped-token'
-            token = issue('Restore resource only', 'Restore allowed')
+            token = issue('Restore resource only', 'Pinned Git allowed' if GIT_APP else 'Restore allowed')
             result = dict(token=token, allowed=ids[0], denied=ids[1], server=server['uuid'],
                           pin='SHA256:'+fingerprint)
             verify(result)
@@ -210,7 +239,22 @@ elif mode == 'start':
     settings = json.loads(Path('receipt.json').read_text())
     verify(settings)
     assert request('servers',settings['token'])[0] == 403
-    if os.environ.get("FIXTURE_WEBHOOK") == "1":
+    if GIT_APP:
+        token = settings["token"]
+        allowed, denied = settings["allowed"], settings["denied"]
+        denied_status, _ = request("deploy", token, {"uuid": denied, "force": False})
+        assert denied_status in (403, 404)
+        print(f"Sibling Application webhook HTTP {denied_status}", flush=True)
+        status, result = request("deploy", token, {"uuid": allowed, "force": False})
+        if status != 200:
+            raise SystemExit(f"Pinned Git Application webhook HTTP {status}")
+        deployments = result["deployments"]
+        assert len(deployments) == 1 and deployments[0]["resource_uuid"] == allowed
+        deployment_uuid = deployments[0]["deployment_uuid"]
+        assert re.fullmatch(r"[a-z0-9]{20,32}", deployment_uuid)
+        Path("deployment.uuid").write_text(deployment_uuid)
+        print("Pinned Git Application deployment queued", flush=True)
+    elif os.environ.get("FIXTURE_WEBHOOK") == "1":
         permitted, denied, token = settings["allowed"], settings["denied"], settings["token"]
         changed = Path("release.json").read_text().replace("7fc0", "0fc0")
         Path("release-wrong.json").write_text(changed)
