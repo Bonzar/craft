@@ -20,6 +20,11 @@ observed_pin=$(ssh-keygen -lf ssh/observed.pub -E sha256 | awk '{print $2}')
 expected_pin=$(python3 -c 'import json;print(json.load(open("receipt.json"))["pin"])')
 test "$expected_pin" = "$observed_pin"
 echo 'Receiver DNS resolves the relocated sidecar; fingerprint matches the source pin'
+if test "${FIXTURE_GIT_APP:-}" = 1; then
+  # The Git Compose loader also executes git over SSH on the target itself.
+  docker network connect coolify "$target"
+  echo "Disposable Git target attached to its egress bridge, no ports published"
+fi
 "$PWD/browser/bin/python" "$here/hosted-fixture.py" "$mode" "$origin"
 if test "${FIXTURE_WEBHOOK:-}" = 1; then
   denied=$(python3 -c 'import json;print(json.load(open("receipt.json"))["denied"])')
