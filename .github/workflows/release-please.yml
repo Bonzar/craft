@@ -9,7 +9,7 @@ on:
       - '.github/workflows/release-please.yml'
       - 'release-please-config.json'
   pull_request:
-    types: [closed]
+    types: [opened, synchronize, reopened, closed]
     branches: [main]
   workflow_dispatch:
     inputs:
@@ -34,6 +34,103 @@ concurrency:
   queue: max
 
 jobs:
+  validate_release_pr:
+    name: Validate generated release PR
+    if: >-
+      github.event_name == 'pull_request' && github.event.action != 'closed' &&
+      github.repository == 'Bonzar/craft' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.repo.full_name == 'Bonzar/craft' &&
+      github.event.pull_request.head.ref == 'release-please--branches--main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Verify release metadata against exact GitHub event commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_APP_BOT_ID: ${{ vars.CRAFT_RELEASE_PR_APP_BOT_ID }}
+        run: |
+          python3 - <<'PYCODE'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          def require(condition, reason):
+              if not condition:
+                  raise SystemExit(reason)
+
+          def api(path):
+              return json.loads(subprocess.check_output(
+                  ["gh", "api", f"repos/Bonzar/craft/{path}"], timeout=20
+              ))
+
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          pr = event["pull_request"]
+          bot = os.environ["RELEASE_APP_BOT_ID"]
+          sender = event["sender"]
+          require(re.fullmatch(r"[1-9][0-9]*", bot) and
+                  sender["type"] == "Bot" and str(sender["id"]) == bot and
+                  pr["user"]["type"] == "Bot" and
+                  str(pr["user"]["id"]) in {bot, "41898282"},
+                  "Release proposal actor or author is outside the policy.")
+
+          number = event["number"]
+          require(isinstance(number, int) and number > 0, "Invalid PR number.")
+          base, head = (pr[side]["sha"] for side in ("base", "head"))
+          merge = os.environ["GITHUB_SHA"]
+          require(all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head, merge)),
+                  "Invalid event revision.")
+          require([parent["sha"] for parent in api(f"commits/{merge}")["parents"]] == [base, head],
+                  "The GitHub check revision does not bind the event base and head.")
+
+          def check_current_pr():
+              current = api(f"pulls/{number}")
+              require(current["state"] == "open" and
+                      current["base"]["repo"]["full_name"] == "Bonzar/craft" and
+                      current["head"]["repo"]["full_name"] == "Bonzar/craft" and
+                      current["base"]["ref"] == "main" and
+                      current["head"]["ref"] == "release-please--branches--main" and
+                      current["base"]["sha"] == base and current["head"]["sha"] == head,
+                      "PR identity or revision changed.")
+
+          check_current_pr()
+          comparison = api(f"compare/{base}...{head}")
+          require(comparison["merge_base_commit"]["sha"] == base,
+                  "Refresh the release proposal against current main.")
+          files = {item["filename"]: item["status"] for item in comparison["files"]}
+          manifest = ".release-please-manifest.json"
+          products = ("prototypes/assertion_memory", "tools/assertion-memory-visual")
+          allowed = {f"{product}/CHANGELOG.md" for product in products}
+          require(files.get(manifest) == "modified" and
+                  set(files) <= allowed | {manifest} and
+                  all(status in {"added", "modified"} for status in files.values()),
+                  "Release PR contains changes outside generated metadata.")
+
+          def versions(sha):
+              import base64
+              result = api(f"contents/{manifest}?ref={sha}")
+              return json.loads(base64.b64decode(result["content"]))
+
+          def version(value):
+              require(isinstance(value, str) and re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value),
+                      "Release manifest must contain stable semantic versions.")
+              return tuple(map(int, value.split(".")))
+
+          before, after = versions(base), versions(head)
+          require(set(before) == set(after) == set(products), "Unexpected release manifest components.")
+          changed = {product for product in products if version(after[product]) > version(before[product])}
+          require(changed and all(version(after[p]) >= version(before[p]) for p in products) and
+                  set(files) == {manifest} | {f"{product}/CHANGELOG.md" for product in changed},
+                  "Manifest changes and changelogs must match increasing product versions.")
+          check_current_pr()
+          print(f"Verified metadata for PR #{number}, base {base}, head {head}.")
+          PYCODE
+
   probe_coolify:
     if: >-
       github.repository == 'Bonzar/craft' &&
@@ -94,6 +191,7 @@ jobs:
         contains(github.event.pull_request.labels.*.name, 'autorelease: pending')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: configured-release-pr-proposal
     outputs:
       base_release_created: ${{ steps.release.outputs['prototypes/assertion_memory--release_created'] }}
       base_tag: ${{ steps.release.outputs['prototypes/assertion_memory--tag_name'] }}
@@ -110,10 +208,23 @@ jobs:
       issues: write
       pull-requests: write
     steps:
+      - name: Mint a repository-scoped token for proposing release PRs
+        if: github.event_name != 'pull_request'
+        id: proposal-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: '6088266'
+          private-key: ${{ secrets.CRAFT_RELEASE_PR_APP }}
+          owner: Bonzar
+          repositories: craft
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
       - name: Propose Base and Visual release PRs
         id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
+          token: ${{ github.event_name == 'pull_request' && github.token || steps.proposal-token.outputs.token }}
           target-branch: main
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json

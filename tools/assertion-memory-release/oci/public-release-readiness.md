@@ -74,3 +74,57 @@ Ordinary fork jobs, draft references, branch-only builds and repeated
 finished tags cannot publish. This candidate does not activate TEST,
 PROD or the previous transport. The hosted CI fixture has no write
 capability and runs on public, source-only inputs with synthetic local tags.
+
+### One-time Release Please proposal credential
+
+Install a GitHub App on only `Bonzar/craft` with repository Contents, Pull
+requests, and Issues set to write. Keep the app outside branch protection
+bypass lists. Its installation token does not need Packages or Administration.
+
+Provision `configured-release-pr-proposal` before merging the workflow change.
+Limit the environment to the protected `main` branch and apply no new
+per-run approval to this proposal environment. The bootstrap secret writer
+should accept one confidential input, `CRAFT_RELEASE_PR_APP`, and write it
+as the same-named environment secret. Paste the PEM as downloaded into the
+environment secret in GitHub, or stream it from the approved secret store
+using the helper below. The workflow fixes the public App ID (`6088266`)
+and repository (`Bonzar/craft`). Keep the PEM out of Git, job output, and
+repository-level secrets.
+
+Merging this workflow change to protected `main` triggers the existing
+Release Please push job. That job mints a short-lived token scoped to
+`Bonzar/craft` and creates or updates the standard release PR. The existing
+protected merge of that PR triggers draft creation with `GITHUB_TOKEN`.
+Check the push run for a linked release PR. A failure to mint the proposal
+token stops the job. No manually dispatched run is required.
+
+Use a custom deployment branch policy with exactly one branch rule named
+`main` and no tag rules. Confirm the app installation lists only
+`Bonzar/craft` and the three write scopes before loading its key. Use a
+bootstrap identity authorized to write repository Environments. In an
+authorized terminal, stream the existing protected PEM file into:
+
+```bash
+tools/assertion-memory-release/oci/install-release-proposal-secret.sh < "$KEY_FILE"
+```
+
+The helper checks the branch policy and encryption-key endpoint before
+reading stdin, pipes the original PEM bytes into GitHub CLI for encryption, and reads
+back only the secret name. Key retrieval and rotation belong to the
+approved secret storage and GitHub App administration.
+
+Set the nonsecret repository variable `CRAFT_RELEASE_PR_APP_BOT_ID` to the
+GitHub numeric user ID of the installed App's bot account (GET
+`/users/<app-slug>[bot]`, URL-encoding the brackets). This is the bot user
+ID, distinct from the App ID. Verify the lookup returns the expected bot
+login and type before saving the variable.
+
+The proposal retains the existing Release Please branch and updates the
+existing PR where possible. An unchanged proposal may emit no new event
+and retains its original author. The read-only check runs on matching
+opened, synchronize, and reopened events when the trusted App is the
+sender. It requires the event's GitHub test merge to bind the exact base
+and head and verifies that the PR still points to both revisions. It
+reads repository metadata via the API without checking out the PR. A
+stale base requires a refreshed proposal. The protected merge continues
+to trigger publication on the existing closed event.
