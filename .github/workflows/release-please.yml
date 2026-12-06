@@ -1,56 +1,32 @@
-name: Isolated private GHCR Coolify proof
+name: Read-only product package metadata
 on:
   workflow_dispatch:
 permissions: {}
-concurrency:
-  group: private-ghcr-synthetic-fixture
-  cancel-in-progress: false
-env:
-  PACKAGE: craft-ghcr-private-smoke-cfbbc6c4bf33488e2f3b1ef2
 jobs:
-  verify:
+  metadata:
     if: github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/codex/coolify-private-ghcr-read-proof'
     runs-on: ubuntu-24.04
-    timeout-minutes: 16
+    timeout-minutes: 2
     permissions:
       packages: read
     steps:
-      - name: Prove anonymous denial and deploy exact digest via Coolify
+      - name: Check the two exact product package names
         shell: bash
         env:
-          DIGEST: sha256:a4364c45a13850f22b659f50b6c82bcf0a7c92659923219e81ff2c0ebda6b405
-          GHCR_READ_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           umask 077
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
-          export FIXTURE_IMAGE="ghcr.io/bonzar/$PACKAGE@$DIGEST"
-          temp=$(mktemp -d)
-          trap 'rm -rf "$temp"' EXIT
-          mkdir "$temp/anonymous" "$temp/private"
-          if docker --config "$temp/anonymous" pull "$FIXTURE_IMAGE" >"$temp/anonymous.log" 2>&1; then
-            echo "Anonymous access unexpectedly succeeded" >&2
-            exit 1
-          fi
-          grep -Eiq '(denied|unauthorized|\b401\b|\b403\b)' "$temp/anonymous.log"
-          echo "Anonymous pull denied"
-          printf '%s' "$GHCR_READ_TOKEN" | docker --config "$temp/private" login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          printf 'machine ghcr.io login %s password %s\n' "$GITHUB_ACTOR" "$GHCR_READ_TOKEN" > "$temp/registry.netrc"
-          unset GHCR_READ_TOKEN
-          if ! docker --config "$temp/private" pull "$FIXTURE_IMAGE"; then
-            status=$(curl -sS -o "$temp/token-response" -w '%{http_code}' --netrc-file "$temp/registry.netrc" "https://ghcr.io/token?service=ghcr.io&scope=repository:bonzar/$PACKAGE:pull") || status=transport-error
-            printf 'Authenticated registry token endpoint HTTP %s\n' "$status"
-            exit 1
-          fi
-          rm -f "$temp/registry.netrc"
-          export FIXTURE_EXPECTED_ID
-          FIXTURE_EXPECTED_ID=$(docker image inspect "$FIXTURE_IMAGE" --format '{{.Id}}')
-          docker image rm "$FIXTURE_IMAGE"
-          export FIXTURE_REGISTRY_CONFIG="$temp/private"
-          git init -q "$temp/fixture"
-          git -C "$temp/fixture" fetch -q --depth=1 https://github.com/Bonzar/craft.git "$GITHUB_SHA"
-          git -C "$temp/fixture" checkout -q --detach FETCH_HEAD
-          test "$(git -C "$temp/fixture" rev-parse HEAD)" = "$GITHUB_SHA"
-          bash "$temp/fixture/tools/assertion-memory-release/oci/coolify/bootstrap/hosted-smoke.sh"
+          body=$(mktemp)
+          trap 'rm -f "$body"' EXIT
+          for name in assertion-memory assertion-memory-visual; do
+            status=$(curl --disable --silent --show-error --max-time 10 \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header 'Accept: application/vnd.github+json' \
+              --output "$body" --write-out '%{http_code}' \
+              "https://api.github.com/users/Bonzar/packages/container/$name") || status=transport-error
+            printf 'owner=Bonzar name=%s HTTP=%s\n' "$name" "$status"
+            if [[ "$status" == 200 ]]; then
+              jq -c '{name, visibility, repository: (.repository.full_name // null)}' "$body"
+            fi
+          done
