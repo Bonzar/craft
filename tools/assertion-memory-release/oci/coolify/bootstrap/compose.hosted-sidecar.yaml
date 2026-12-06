@@ -1,0 +1,36 @@
+# Disposable GitHub-hosted runner only: the socket grants full Docker control.
+services:
+  stage:
+    environment:
+      HOSTED_SIDECAR_BUNDLE: "1"
+  coolify:
+    networks:
+      fixture-target:
+        ipv4_address: 172.29.211.10
+  ssh-target:
+    build: ./hosted-sidecar
+    environment:
+      RESTORED_SIDECAR: "1"
+    networks:
+      fixture-target:
+        ipv4_address: 172.29.211.12
+    depends_on:
+      stage:
+        condition: service_completed_successfully
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - import-stage:/bundle-stage:ro
+      - fixture-identity:/identity
+    healthcheck:
+      test: ["CMD-SHELL", "ssh-keyscan -T 2 -t ed25519 -p 22225 127.0.0.1 2>/dev/null | grep -q ssh-ed25519"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+networks:
+  fixture-target:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.211.0/24
+volumes:
+  fixture-identity:

@@ -1,0 +1,14 @@
+coolify running healthy
+postgres running healthy
+redis running healthy
+/api/health 200
+/api/v1/projects 401
+BEGIN
+production_api_enabled=false
+personal_access_token_count=0
+initial_owner_rows=1
+COMMIT
+8080/tcp -> 127.0.0.1:18482
+docker_socket_mount=absent
+repeat_up_container_ids=unchanged
+synthetic_project_containers_and_volumes=removed

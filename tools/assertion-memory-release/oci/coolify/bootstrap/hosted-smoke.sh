@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+test "${GITHUB_ACTIONS:-}" = true && test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+temp=$(mktemp -d)
+cd "$temp"
+src=(docker compose -p coolify-smoke-source -f compose.yaml -f source.no-ports.yaml)
+dst=(docker compose -p coolify-smoke-target -f compose.import.yaml -f compose.import.no-ports.yaml -f compose.hosted-sidecar.yaml)
+cleanup() {
+  result=$?
+  trap - EXIT
+  if { test -f source-stopped || "${src[@]}" --env-file platform.env down -v --timeout 5 >/dev/null 2>&1; } &&
+     "${dst[@]}" down -v --timeout 5 >/dev/null 2>&1; then
+    echo "Synthetic Compose projects cleaned up"
+  else
+    echo "Synthetic cleanup incomplete" >&2
+    result=1
+  fi
+  if test -f deploy.uuid; then
+    uuid=$(cat deploy.uuid)
+    if [[ "$uuid" =~ ^[a-z0-9]{20,32}$ ]]; then
+      docker rm -f "proof-$uuid" >/dev/null 2>&1 || :
+      docker network rm "$uuid" >/dev/null 2>&1 || :
+    fi
+  fi
+  rm -rf -- "$temp"
+  exit "$result"
+}
+trap cleanup EXIT
+cp "$here"/{compose.yaml,compose.import.yaml,compose.import.no-ports.yaml,compose.hosted-sidecar.yaml} .
+cp -r "$here/hosted-sidecar" .
+chmod 0644 hosted-sidecar/startup.sh
+cp -r "$here/import" .
+# The bind-mounted launcher runs as www-data. It contains no credentials.
+chmod 0644 import/start-coolify.sh
+cat > source.no-ports.yaml <<'YAML'
+services:
+  coolify:
+    ports: !reset []
+    networks:
+      default:
+        ipv4_address: 172.29.210.10
+      fixture-target:
+        ipv4_address: 172.29.211.10
+  ssh-target:
+    build: ./hosted-sidecar
+    networks:
+      fixture-target:
+        ipv4_address: 172.29.211.11
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - fixture-identity:/identity
+    healthcheck:
+      test: ["CMD-SHELL", "ssh-keyscan -T 2 -t ed25519 -p 22225 127.0.0.1 2>/dev/null | grep -q ssh-ed25519"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.29.210.0/24
+  fixture-target:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.211.0/24
+volumes:
+  fixture-identity:
+YAML
+python3 - <<'PY'
+from pathlib import Path
+import base64,secrets
+def value(): return secrets.token_hex(24)
+settings=dict(APP_ID=value(),APP_KEY='base64:'+base64.b64encode(secrets.token_bytes(32)).decode(),
+              DB_PASSWORD=value(),REDIS_PASSWORD=value(),PUSHER_APP_ID=value(),
+              PUSHER_APP_KEY=value(),PUSHER_APP_SECRET=value())
+def env(path, values):
+    path.write_text(''.join(f'{k}={v}\n' for k,v in values.items()))
+env(Path('platform.env'),settings|dict(APP_URL='http://172.29.210.10:8080',ROOT_USERNAME='Synthetic',
+    ROOT_USER_EMAIL='synthetic@example.invalid',ROOT_USER_PASSWORD='Aa1!'+value(),DB_HOST='postgres',
+    DB_USERNAME='coolify',DB_DATABASE='coolify',REDIS_HOST='redis'))
+bundle=Path('bundle'); bundle.mkdir(mode=0o700)
+env(bundle/'platform.env',settings|dict(APP_URL='http://127.0.0.1:18080',DB_PASSWORD=value(),REDIS_PASSWORD=value()))
+PY
+python3 -m venv "$temp/browser"
+"$temp/browser/bin/pip" -q --disable-pip-version-check install playwright==1.56.0
+export HOSTED_CHROME
+HOSTED_CHROME=$(command -v google-chrome || command -v chromium)
+"${src[@]}" --env-file platform.env up -d --wait --wait-timeout 180
+for container in $("${src[@]}" --env-file platform.env ps -q); do test -z "$(docker port "$container")"; done
+export FIXTURE_IMAGE=docker.io/library/nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+mkdir -m 700 ssh
+"${src[@]}" --env-file platform.env exec -T ssh-target cat /identity/host.pub > ssh/host.pub
+"${src[@]}" --env-file platform.env exec -T ssh-target cat /identity/client > ssh/client
+"$temp/browser/bin/python" "$here/hosted-fixture.py" prepare http://172.29.210.10:8080
+rm -f ssh/client
+test "$("${src[@]}" --env-file platform.env exec -T postgres psql -X -At -U coolify -d coolify   -c 'SELECT count(*) FROM personal_access_tokens')" = 1
+"${src[@]}" --env-file platform.env exec -T ssh-target cat /identity/host > bundle/target-host
+"${src[@]}" --env-file platform.env exec -T ssh-target cat /identity/client.pub > bundle/target-client.pub
+"${src[@]}" --env-file platform.env exec -T postgres pg_dump -Fc -U coolify -d coolify > bundle/instance.dmp
+test -s bundle/instance.dmp
+tar -C bundle -cf restore.tar instance.dmp platform.env target-client.pub target-host
+test "$(stat -c %a restore.tar)" = 600
+"${src[@]}" --env-file platform.env down -v --timeout 5 >/dev/null 2>&1
+rm -rf bundle
+# Keep an empty Compose input solely so cleanup never reuses the source credentials.
+touch source-stopped
+rm -f platform.env
+if ! "${dst[@]}" up -d --wait --wait-timeout 180; then
+  c=$("${dst[@]}" ps -aq coolify)
+  if test -n "$c"; then
+    docker inspect "$c" --format 'Recipient process exit={{.State.ExitCode}}'
+    docker logs --tail 100 "$c" 2>&1 | python3 -c '
+import sys
+s=sys.stdin.read().lower()
+for tag in ("permission denied", "no such file", "sqlstate", "connection refused", "could not open", "not found", "error"):
+    if tag in s: print("Recipient log category:", tag)
+' || :
+  fi
+  exit 1
+fi
+for container in $("${dst[@]}" ps -q); do test -z "$(docker port "$container")"; done
+c=$("${dst[@]}" ps -q coolify)
+ip=$(docker inspect "$c" --format '{{range $k,$v := .NetworkSettings.Networks}}{{if eq $k "coolify-smoke-target_front"}}{{$v.IPAddress}}{{end}}{{end}}')
+[[ "$ip" =~ ^[0-9.]+$ ]]
+verify_target() {
+  local expected_server identity
+  expected_server=$(python3 -c 'import json;print(json.load(open("receipt.json"))["server"])')
+  identity=$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify     -c "SELECT uuid || '|' || ip FROM servers WHERE name='Portable synthetic sidecar'")
+  test "$identity" = "$expected_server|ssh-target"
+  test "$("${dst[@]}" exec -T postgres psql -X -At -U coolify -d coolify     -c 'SELECT count(*) FROM personal_access_tokens')" = 1
+  bash "$here/hosted-target.sh" "$here" "http://$ip:8080" "$c" "$1"
+}
+verify_target start
+"${dst[@]}" up -d --wait --wait-timeout 90
+verify_target verify
+test "$c" = "$("${dst[@]}" ps -q coolify)"
+echo "Repeat kept the restored server UUID, DNS name and service UUID; no second deployment"
