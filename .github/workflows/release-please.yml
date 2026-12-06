@@ -29,7 +29,7 @@ jobs:
       github.ref_protected &&
       inputs.probe_coolify && !inputs.propose_release_prs && !inputs.redeploy_tag
     runs-on: ubuntu-latest
-    environment: TEST
+    environment: configured-release-visual-test
     permissions: {}
     timeout-minutes: 2
     steps:
@@ -41,23 +41,25 @@ jobs:
           TOKEN: ${{ secrets.COOLIFY_PROBE_READ_TOKEN }}
           CERT: ${{ secrets.COOLIFY_PROBE_CLIENT_CERT }}
           KEY: ${{ secrets.COOLIFY_PROBE_CLIENT_KEY }}
+          SERVER_CA: ${{ secrets.COOLIFY_PROBE_SERVER_CA }}
         run: |
           set -euo pipefail
           [[ "$ORIGIN" =~ ^https://[a-zA-Z0-9.-]+$ && "$SERVICE_UUID" =~ ^[a-z0-9]{20,32}$ ]] ||
             { echo "Expected the provisioned synthetic TEST origin and service ID" >&2; exit 1; }
-          [[ "$TOKEN" =~ ^[a-zA-Z0-9_.\|-]+$ && -n "$CERT" && -n "$KEY" ]] ||
-            { echo "Read credential and mTLS client keypair are required" >&2; exit 1; }
+          [[ "$TOKEN" =~ ^[a-zA-Z0-9_.\|-]+$ && -n "$CERT" && -n "$KEY" && -n "$SERVER_CA" ]] ||
+            { echo "Read credential, mTLS client keypair and private server CA are required" >&2; exit 1; }
           umask 077
           dir="$(mktemp -d "$RUNNER_TEMP/craft-read-probe.XXXXXXXX")"
           trap 'rm -rf -- "$dir"' EXIT
           printf '%s\n' "$CERT" > "$dir/cert.pem"
           printf '%s\n' "$KEY" > "$dir/key.pem"
           printf 'Authorization: Bearer %s\n' "$TOKEN" > "$dir/header"
-          unset TOKEN CERT KEY
+          printf '%s\n' "$SERVER_CA" > "$dir/server-ca.pem"
+          unset TOKEN CERT KEY SERVER_CA
           url="$ORIGIN/api/v1/services/$SERVICE_UUID"
           status="$(curl --disable --proto '=https' --tlsv1.2 --request GET \
             --silent --show-error --connect-timeout 5 --max-time 15 \
-            --cert "$dir/cert.pem" --key "$dir/key.pem" --header @"$dir/header" \
+            --cacert "$dir/server-ca.pem" --cert "$dir/cert.pem" --key "$dir/key.pem" --header @"$dir/header" \
             --header 'Accept: application/json' --output "$dir/body" --write-out '%{http_code}' "$url")"
           [[ "$status" == 200 ]] || { printf 'Synthetic TEST GET returned HTTP %s\n' "$status" >&2; exit 1; }
           jq -e --arg uuid "$SERVICE_UUID" 'type == "object" and .uuid == $uuid and
