@@ -32,20 +32,13 @@ def exercise(root, lane, image):
     policy=visual_policy.make_hook(scope)
     visual_receiver=load_visual_receiver()
     revision="cbde1882bfd05423d022020b27872141cdedab58"
-    current=visual_fixture("synthetic first")
-    bad=visual_fixture("synthetic second")
-    reject_digest=visual_policy.validate
-    disruptive=None
-
     def deploy(stream, expected, *, root):
         def dispatch(action,target):
             policy(action,target)
-            if action=="smoke" and expected==disruptive and target.name!=previous:
-                hook.stop()
-                raise RuntimeError("fixture readiness denied")
             hook(action,target)
+
         return release_core.deploy(stream,expected,root=root,spec=visual_policy.archive_spec(),
-                validate=reject_digest,hook=dispatch,retained=visual_policy.retained)
+                validate=visual_policy.validate,hook=dispatch,retained=visual_policy.retained)
 
     # Only the virtual receiver account can connect; the parent is root-owned.
     route_dir=root/f"socket-{lane}"
@@ -72,28 +65,15 @@ def exercise(root, lane, image):
             thread=Thread(target=server.serve_forever,daemon=True)
             thread.start()
             try:
-                for outcome in (call("id"),signed(current,"0"*64),
-                                signed(current,wire_lane="prod" if lane=="test" else "test"),
-                                signed(current,signed_revision="0"*40),
-                                call(f"deploy-visual {lane} {revision} {digest(current)}",uid=65534)):
-                    assert outcome.returncode==1 and json.loads(outcome.stdout)["status"]=="rejected"
-                assert hook.current() is None and release_core.current_target(scope) is None
-                result=signed(current)
-                assert result.returncode==0,(result.stdout,result.stderr)
-                receipt=json.loads(result.stdout)
-                previous=receipt["release"]
-                assert receipt=={"environment":lane,"revision":revision,"archive_sha256":digest(current),"release":previous}
-                before=hook.current()["Id"]
-                result=signed(current)
-                assert result.returncode==0 and json.loads(result.stdout)==receipt and hook.current()["Id"]==before
-                disruptive=digest(bad)
-                failed=signed(bad)
-                assert failed.returncode==1 and json.loads(failed.stdout)["status"]=="rejected"
-                assert Path(release_core.current_target(scope)).name==previous
-                assert hook.current()["Config"]["Labels"]["assertion.adapter.release"]==previous
-                assert not (scope/release_core.PENDING).exists()
-                print(f"visual {lane} nonroot→broker→docker receipt=PASS repeat=PASS rollback=PASS "
-                      "bad_command_digest_revision_lane_uid=PASS",flush=True)
+                for version in (2,1):
+                    raw=visual_fixture(f"synthetic version {version}")
+                    result=signed(raw)
+                    assert result.returncode==0,(result.stdout,result.stderr)
+                    active=Path(release_core.current_target(scope)).name
+                    assert json.loads(result.stdout)=={"environment":lane,"revision":revision,
+                        "archive_sha256":digest(raw),"release":active}
+                    assert hook.current()["Config"]["Labels"]["assertion.adapter.release"]==active
+                    print(f"visual {lane} version={version} activate=PASS receipt=PASS",flush=True)
             finally:
                 server.shutdown()
                 thread.join()

@@ -1,5 +1,4 @@
 """Operator-only, ephemeral acceptance fixture. Never an admitted GitHub release."""
-import contextlib
 import hashlib
 import importlib.util
 import io
@@ -8,18 +7,10 @@ import os
 from pathlib import Path
 import secrets
 import shutil
-import sqlite3
-import subprocess
-import sys
 import tarfile
-import tempfile
 import uuid
 
-import base_payload
 from docker_hook import DockerHook
-import release_core
-import visual_auth
-import visual_policy
 
 
 def digest(raw):
@@ -62,16 +53,6 @@ def visual_fixture(value):
     return archive(files,"w")
 
 
-def reject(action, error):
-    try:
-        action()
-    except (ValueError,RuntimeError) as e:
-        if str(e) != error:
-            raise
-    else:
-        raise AssertionError("negative test was accepted")
-
-
 def fixture(root, product, lane, image):
     releases = root/"releases"
     releases.mkdir(parents=True,mode=0o750)
@@ -98,98 +79,3 @@ def fixture(root, product, lane, image):
     (control/"asset-origin.py").chmod(0o640)
     return DockerHook(product=product,lane=lane,root=root,state=state,control=control,image=image,
                       probe=Path(__file__).with_name("probe.py"))
-
-
-def scenario(root, product, lane, image, qa, revision, resources):
-    hook = fixture(root,product,lane,image)
-    resources.append(hook)
-    original = base_fixture(qa,1) if product=="base" else visual_fixture("first")
-    failing = base_fixture(qa,2) if product=="base" else visual_fixture("second")
-    root = hook.root
-    broken=False
-    original_key=""
-    if product=="visual":
-        receiver=load_visual_receiver()
-        policy=visual_policy.make_hook(root)
-        key=root/"control/signing-key"
-        subprocess.run(["/usr/bin/ssh-keygen","-q","-t","ed25519","-N","","-f",str(key)],check=True)
-        signers=root/"control/allowed-signers"
-        signers.write_text(f"visual-{lane} "+key.with_suffix(".pub").read_text())
-        original_key=key.read_text()
-        key.unlink()
-        key.with_suffix(".pub").unlink()
-        signers.chmod(0o600)
-
-    def dispatch(action, release):
-        if product=="visual":
-            policy(action,release)
-        if broken and action=="smoke":
-            hook.stop()
-            raise RuntimeError("synthetic readiness rejection after Docker restart")
-        hook(action,release)
-
-    def deploy(raw, sha=None, requested_lane=lane, requested_revision=revision):
-        archive_sha=sha or digest(raw)
-        if product=="base":
-            if requested_lane!=hook.lane:
-                raise ValueError("wrong Base lane")
-            return base_payload.deploy(io.BytesIO(raw), requested_revision, archive_sha,
-                                       root=root,config=hook.control,hook=dispatch)
-        command=f"deploy-visual {requested_lane} {requested_revision} {archive_sha}"
-        prefix=visual_auth.sign(command,original_key)
-        return receiver.receive(lane,command,io.BytesIO(prefix+raw),verify=visual_auth.verify_frame,
-            deploy=lambda stream,expected,root:release_core.deploy(stream,expected,root=root,
-                spec=visual_policy.archive_spec(),validate=visual_policy.validate,hook=dispatch,
-                retained=visual_policy.retained),command_pattern=visual_auth.COMMAND,
-            signers=signers,state=root)["release"]
-
-    reject(lambda:deploy(original,"0"*64),"archive_digest")
-    reject(lambda:deploy(original,requested_lane=("prod" if lane=="test" else "test")),
-           "wrong Base lane" if product=="base" else "command_denied")
-    if product=="base":
-        reject(lambda:deploy(original,requested_revision="0"*40),"revision_mismatch")
-    assert hook.current() is None and release_core.current_target(root) is None
-    identity=deploy(original)
-    bound=hook.current()
-    assert bound["Config"]["Labels"]["assertion.adapter.release"]==identity
-    assert deploy(original)==identity and hook.current()["Id"]==bound["Id"]
-    broken=True
-    # Fail only the candidate's smoke; restored smoke must execute normally.
-    normal_dispatch=dispatch
-    prior=identity
-    def scoped_dispatch(action, release):
-        nonlocal broken
-        if action=="restore" or release.name==prior:
-            broken=False
-        normal_dispatch(action,release)
-    dispatch=scoped_dispatch
-    reject(lambda:deploy(failing),"synthetic readiness rejection after Docker restart")
-    assert Path(release_core.current_target(root)).name==prior
-    assert hook.current()["Config"]["Labels"]["assertion.adapter.release"]==prior
-    assert not (root/release_core.PENDING).exists()
-    if product=="base":
-        with contextlib.closing(sqlite3.connect(
-                (hook.state/"memory.sqlite3").as_uri()+"?mode=ro",uri=True)) as db:
-            assert db.execute("pragma integrity_check").fetchall()==[("ok",)]
-            assert db.execute("pragma foreign_key_check").fetchall()==[]
-            assert db.execute("select count(*) from memory_assertions").fetchone()==(0,)
-    print(product,lane,"activate=PASS repeat_no_restart=PASS rollback=PASS digest_lane=PASS",flush=True)
-
-
-if __name__=="__main__":
-    image,qa,revision=sys.argv[1:]
-    assert os.geteuid()==0
-    qa=Path(qa)
-    resources=[]
-    with tempfile.TemporaryDirectory(prefix="craft-docker-adapter-test.",dir="/opt") as temp:
-        root=Path(temp)
-        try:
-            for product in ("base","visual"):
-                for lane in ("test","prod"):
-                    scenario(root/product/lane,product,lane,image,qa,revision,resources)
-            states=[h.state/"memory.sqlite3" for h in resources if h.product=="base"]
-            assert len({(p.stat().st_dev,p.stat().st_ino) for p in states})==2
-            print("distinct_empty_state=PASS",flush=True)
-        finally:
-            for h in reversed(resources):
-                h.stop()

@@ -16,32 +16,15 @@ pinned local image ID, no socket inside containers, no published port, no
 network, nonroot UID, all capabilities dropped, read-only rootfs and separate
 state per lane.
 
-`smoke.py` is a root-run isolated acceptance fixture, not a production install:
+Operators use the configured GitHub **Base Release** or **Visual Release**
+workflow on main and select a published `tag`. Use the same workflow and the
+same environment gates for an earlier tag. The release resolver verifies the
+published tag and locates its original immutable build. If readiness fails,
+the existing transaction retains or restores the previous ready release.
 
-```sh
-export PYTHONPATH="$PWD/tools/assertion-memory-release:$PWD/tools/assertion-memory-visual"
-sudo --preserve-env=PYTHONPATH python3 tools/assertion-memory-release/docker-adapter/smoke.py \
-  'sha256:<validated-local-base-runtime-image-id>' \
-  /path/to/exact-main-qa.tar.gz cbde1882bfd05423d022020b27872141cdedab58
-```
-
-Run this only from a trusted root-owned staging tree. The image must already
-provide Docker-ready Python 3.12 and the verified Base dependencies at
-`/kit/deps`. The manifest is checked by the original receiver code. The fixture
-adds clearly synthetic Base tags, generates ephemeral Visual signing keys, and
-releases the temporary containers on exit. No production records or profiles
-are mounted. Base uses provider none. The test proves local Base session,
-queue capability, MCP auth and Visual origin auth/current. The Visual smoke
-uses the configured signature check with a fixture key. Real GitHub OIDC and
-approvals are not simulated as live admission.
-
-To commission, review a fixed root broker linked to the existing nonroot
-receiver without granting Docker CLI/socket or arbitrary path/argv access. Bind
-both canonical scopes, permissions, and the existing PROD forward/pending
-witness without weakening it. The fixture does not exercise the live forward
-authorization, Visual runtime companion deployment, Sites/Gateway ingress,
-worker network, persistent service recovery across host restart, or canonical
-receiver installation. Release automation and public refs remain unchanged.
+The isolated acceptance programs take a pinned fixture image with Base
+dependencies at `/kit/deps`. Run them from a trusted root-owned staging tree.
+They create synthetic archives and use disposable signing keys and state.
 
 ## Privilege-boundary fixture
 
@@ -57,19 +40,9 @@ transaction. No authentication result supplied by the nonroot process
 authorizes deployment. The fixture uses a locally generated signing issuer,
 and never changes the configured live issuer.
 
-`broker_smoke.py` tests both Visual scopes. `base_broker_smoke.py` tests
-Base TEST. Base PROD has an isolated fixture and remains uncommissioned. Its separate forward-only and one-use PROD approval broker must be
-integrated and tested before enabling any production deployment. Do not add
-this dispatcher to authorized_keys, sudoers, or a persistent service based
-solely on the fixture.
-
-### Base PROD fixture
-
-`base_prod_broker_smoke.py` uses the fixed `configured-prod-receive` frontend
-as a non-root fixture user, the stock pinned-wrapper PROD gate with a disposable
-RSA issuer and SQLite ledger, and the stock authorized writer with the Docker
-hook. It checks authorization, denial, replay, idempotent activation with fresh
-authorization, readiness failure and rollback, and the original receipt schema.
-Its authorizer runs over an isolated socketpair with the fixture root as peer.
-This does not attest GitHub approval, real issuer trust, SSH forced-command
-installation, or the separate forward-only production recovery path.
+`base_broker_smoke.py` installs two Base fixture tags in descending order
+through the same configured TEST gate and validates each receipt and active
+digest. `broker_smoke.py` exercises two signed Visual archive versions across
+each isolated lane. `base_prod_broker_smoke.py` exercises one separately
+authorized PROD fixture install and validates its receipt. These runs do not
+attest live GitHub approval, federation, SSH commissioning, or Sites ingress.

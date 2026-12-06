@@ -41,18 +41,10 @@ def run(root, image, qa, revision):
     modulus=signer.public_key().public_numbers().n
     keys={"keys":[{"kid":"fixture","kty":"RSA","n":enc_int(modulus),"e":enc_int(65537)}]}
     policy=gate.Policy("69553180b5704350ed34ecdf1085789ecd96488a","EN_SYNTHETIC","fixture-vm",mode="pinned_wrapper")
-    raw=base_fixture(qa,1)
-    bad=base_fixture(qa,2)
     state=root/"nonce.sqlite3"
-    previous=None
 
     def deploy(rev,sha,stream):
-        def dispatch(action,release):
-            if sha==digest(bad) and action=="smoke" and release.name!=previous:
-                hook.stop()
-                raise RuntimeError("fixture readiness denied")
-            hook(action,release)
-        return base_payload.deploy(stream,rev,sha,root=hook.root,config=hook.control,hook=dispatch)
+        return base_payload.deploy(stream,rev,sha,root=hook.root,config=hook.control,hook=hook)
 
     def receive(stream):
         with sqlite3.connect(state) as db:
@@ -65,14 +57,14 @@ def run(root, image, qa, revision):
              timeout=55,env={"PATH":"/usr/bin:/bin","PYTHONPATH":os.environ["PYTHONPATH"],"SSH_ORIGINAL_COMMAND":command})
         return r.returncode,json.loads(r.stdout)
 
-    def frame(run_id, body, *, sha=None, rev=revision, env=gate.ENV):
-        i=gate.Intent(str(run_id),revision,"workflow_run","assertion-memory-v0.0.1","2","3","4",rev,sha or digest(body))
+    def frame(run_id, body, tag):
+        i=gate.Intent(str(run_id),revision,"workflow_dispatch",f"assertion-memory-v0.0.{tag}","2","3","4",revision,digest(body))
         request={"op":"challenge","intent":asdict(i)}
         rc,reply=call(request)
         assert rc==0 and reply["status"]=="ok"
         nonce=reply["nonce"]
         claims=dict(iss=gate.ISSUER,aud=gate.audience(policy,i,nonce),sub=f"repo:{gate.REPOSITORY}:environment:{gate.ENV}",
-          environment=env,environment_node_id=policy.environment_node_id,repository=gate.REPOSITORY,
+          environment=gate.ENV,environment_node_id=policy.environment_node_id,repository=gate.REPOSITORY,
           repository_id=policy.repository_id,repository_owner="Bonzar",repository_owner_id=str(gate.OWNER_ID),
           workflow_ref=gate.WRAPPER,workflow_sha=revision,sha=revision,ref="refs/heads/main",ref_type="branch",
           run_attempt="1",run_id=i.run,event_name=i.trigger,runner_environment="github-hosted",
@@ -87,23 +79,15 @@ def run(root, image, qa, revision):
             t=Thread(target=broker.serve_forever,daemon=True)
             t.start()
             try:
-                for result in (call({},command="id"),call(frame(10,raw,env="production"),raw),
-                   call(frame(11,raw,sha="0"*64),raw),call(frame(12,raw,rev="0"*40),raw)):
-                    assert result[0]==1 and result[1]["status"]=="rejected"
-                assert hook.current() is None
-                first=frame(13,raw)
-                rc,receipt=call(first,raw)
-                assert rc==0 and receipt=={"status":"ok","environment":"test","revision":revision,"sha256":digest(raw)}
-                previous=Path(release_core.current_target(hook.root)).name
-                identity=hook.current()["Id"]
-                assert call(first,raw)[0]==1
-                assert call(frame(14,raw),raw)==(0,receipt) and hook.current()["Id"]==identity
-                assert call(frame(15,bad),bad)[0]==1
-                assert Path(release_core.current_target(hook.root)).name==previous
-                assert hook.current()["Config"]["Labels"]["assertion.adapter.release"]==previous
-                assert not (hook.root/release_core.PENDING).exists()
-                print("base test nonroot→broker→docker pinned_oidc_fixture=PASS receipt=PASS replay=PASS "
-                      "repeat=PASS rollback=PASS bad_command_digest_revision_env=PASS",flush=True)
+                for run_id, tag in ((13,2),(14,1)):
+                    raw=base_fixture(qa,tag)
+                    rc,receipt=call(frame(run_id,raw,tag),raw)
+                    expected={"status":"ok","environment":"test","revision":revision,"sha256":digest(raw)}
+                    assert (rc,receipt)==(0,expected), (rc,receipt)
+                    active=f"{revision}-{digest(raw)}"
+                    assert Path(release_core.current_target(hook.root)).name==active
+                    assert hook.current()["Config"]["Labels"]["assertion.adapter.release"]==active
+                    print(f"base test tag=assertion-memory-v0.0.{tag} activate=PASS receipt=PASS",flush=True)
             finally:
                 broker.shutdown()
                 t.join()

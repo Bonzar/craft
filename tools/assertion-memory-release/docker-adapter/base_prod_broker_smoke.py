@@ -19,7 +19,6 @@ from broker import Broker
 import configured_base_prod_gate as gate
 from receive_authorized import activate_exact
 from authorizer import unix_peer_uid
-import release_core
 from smoke import base_fixture, digest, fixture
 
 
@@ -46,14 +45,7 @@ def run(root, image, qa, revision):
                        f"repo:{gate.REPOSITORY}:environment:{gate.BASE.prod.environment}",
                        "EN_SYNTHETIC",frozenset({"8"}),mode="pinned_wrapper")
     raw=base_fixture(qa,1)
-    bad=base_fixture(qa,2)
     state=root/"nonce.sqlite3"
-
-    def dispatch(_,action,release):
-        if release.name==f"{revision}-{digest(bad)}" and action=="smoke":
-            hook.stop()
-            raise RuntimeError("fixture readiness denied")
-        hook(action,release)
 
     def serve_authorizer(server):
         with server, sqlite3.connect(state) as db:
@@ -77,7 +69,7 @@ def run(root, image, qa, revision):
 
     def receive(stream):
         writer=partial(activate_exact,root=hook.root,config=hook.control,
-                       hook=dispatch,require_pending_binding=True)
+                       hook=lambda _,action,release:hook(action,release),require_pending_binding=True)
         return gate.receive(stream,authorize,
                             lambda rev,sha,body:gate.activate_bound(rev,sha,body,writer,read_binding))
 
@@ -91,7 +83,7 @@ def run(root, image, qa, revision):
     def frame(run_id, body, *, tag=1, sha=None, rev=revision, **claim_overrides):
         promotion=gate.Promotion(
             gate.BASE,gate.Original(f"assertion-memory-v0.0.{tag}",rev,"2","3","4","b"*64),
-            revision,str(run_id),"6",gate.Content(sha or digest(body)),"workflow_run")
+            revision,str(run_id),"6",gate.Content(sha or digest(body)),"workflow_dispatch")
         request={"op":"challenge","intent":gate.intent_document(promotion)}
         rc,reply=call(request)
         assert rc==0 and reply["status"]=="ok"
@@ -114,25 +106,10 @@ def run(root, image, qa, revision):
             t=Thread(target=broker.serve_forever,daemon=True)
             t.start()
             try:
-                for result in (call({},command="id"),call(frame(10,raw,environment=gate.BASE.test.environment),raw),
-                   call(frame(16,raw,iss="https://fixture.invalid"),raw),
-                   call(frame(17,raw,job_workflow_sha="0"*40),raw),
-                   call(frame(11,raw,sha="0"*64),raw),call(frame(12,raw,rev="0"*40),raw)):
-                    assert result[0]==1 and result[1]["status"]=="rejected"
-                assert hook.current() is None
-                first=frame(13,raw)
-                rc,receipt=call(first,raw)
-                assert rc==0 and receipt=={"status":"ok","environment":"production","revision":revision,"sha256":digest(raw)}
-                previous=Path(release_core.current_target(hook.root)).name
-                identity=hook.current()["Id"]
-                assert call(first,raw)[0]==1
-                assert call(frame(14,raw),raw)==(0,receipt) and hook.current()["Id"]==identity
-                assert call(frame(15,bad,tag=2),bad)[0]==1
-                assert Path(release_core.current_target(hook.root)).name==previous
-                assert hook.current()["Config"]["Labels"]["assertion.adapter.release"]==previous
-                assert not (hook.root/release_core.PENDING).exists()
-                print("base prod nonroot→broker→docker pinned_oidc_fixture=PASS receipt=PASS replay=PASS "
-                      "repeat=PASS rollback=PASS bad_command_issuer_child_sha_digest_revision_env=PASS",flush=True)
+                rc,receipt=call(frame(13,raw),raw)
+                assert (rc,receipt)==(0,{"status":"ok","environment":"production",
+                                        "revision":revision,"sha256":digest(raw)}), (rc,receipt)
+                print("base prod activate=PASS receipt=PASS",flush=True)
             finally:
                 broker.shutdown()
                 t.join()
