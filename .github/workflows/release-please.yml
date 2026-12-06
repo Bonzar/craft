@@ -182,7 +182,8 @@ jobs:
       github.ref_protected &&
       !inputs.redeploy_tag && !inputs.probe_coolify &&
       ((github.event_name == 'workflow_dispatch' && inputs.propose_release_prs) ||
-       github.event_name == 'push')
+       (github.event_name == 'push' &&
+        github.event.before != '22c021570904b20148dc974f29a0b63ee6104dec'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: configured-release-pr-proposal
@@ -223,46 +224,57 @@ jobs:
         github.sha == github.event.pull_request.merge_commit_sha &&
         contains(github.event.pull_request.labels.*.name, 'autorelease: pending')) ||
        (github.event_name == 'push' &&
-        github.event.before == '6c5ec13193b4f9c0c514e359c7ff18268af42899'))
+        github.event.before == '22c021570904b20148dc974f29a0b63ee6104dec'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      base_release_created: ${{ steps.release.outputs['prototypes/assertion_memory--release_created'] }}
-      base_tag: ${{ steps.release.outputs['prototypes/assertion_memory--tag_name'] }}
-      base_sha: ${{ steps.release.outputs['prototypes/assertion_memory--sha'] }}
-      base_draft_id: ${{ steps.release.outputs['prototypes/assertion_memory--id'] }}
-      base_draft: ${{ steps.release.outputs['prototypes/assertion_memory--draft'] }}
-      visual_release_created: ${{ steps.release.outputs['tools/assertion-memory-visual--release_created'] }}
-      visual_tag: ${{ steps.release.outputs['tools/assertion-memory-visual--tag_name'] }}
-      visual_sha: ${{ steps.release.outputs['tools/assertion-memory-visual--sha'] }}
-      visual_draft_id: ${{ steps.release.outputs['tools/assertion-memory-visual--id'] }}
-      visual_draft: ${{ steps.release.outputs['tools/assertion-memory-visual--draft'] }}
+      base_release_created: ${{ steps.release.outputs['prototypes/assertion_memory--release_created'] || steps.resume.outputs.base_release_created }}
+      base_tag: ${{ steps.release.outputs['prototypes/assertion_memory--tag_name'] || steps.resume.outputs.base_tag }}
+      base_sha: ${{ steps.release.outputs['prototypes/assertion_memory--sha'] || steps.resume.outputs.base_sha }}
+      base_draft_id: ${{ steps.release.outputs['prototypes/assertion_memory--id'] || steps.resume.outputs.base_draft_id }}
+      base_draft: ${{ steps.release.outputs['prototypes/assertion_memory--draft'] || steps.resume.outputs.base_draft }}
+      visual_release_created: ${{ steps.release.outputs['tools/assertion-memory-visual--release_created'] || steps.resume.outputs.visual_release_created }}
+      visual_tag: ${{ steps.release.outputs['tools/assertion-memory-visual--tag_name'] || steps.resume.outputs.visual_tag }}
+      visual_sha: ${{ steps.release.outputs['tools/assertion-memory-visual--sha'] || steps.resume.outputs.visual_sha }}
+      visual_draft_id: ${{ steps.release.outputs['tools/assertion-memory-visual--id'] || steps.resume.outputs.visual_draft_id }}
+      visual_draft: ${{ steps.release.outputs['tools/assertion-memory-visual--draft'] || steps.resume.outputs.visual_draft }}
     permissions:
       actions: read
       contents: write
       issues: write
       pull-requests: write
     steps:
-      # Recover the already merged release whose closed event was rejected before
-      # the runner started. Only the immediate protected-main successor qualifies.
-      - name: Verify the accepted release PR for recovery
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: github.event_name == 'push'
+        with:
+          persist-credentials: false
+      - name: Resume the two verified unpublished drafts
+        id: resume
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
-          ACCEPTED_MERGE: ${{ github.event.before }}
+          SOURCE_SHA: 6c5ec13193b4f9c0c514e359c7ff18268af42899
         run: |
-          gh api repos/Bonzar/craft/pulls/526 | jq -e --arg sha "$ACCEPTED_MERGE" '
+          gh api repos/Bonzar/craft/pulls/526 | jq -e --arg sha "$SOURCE_SHA" '
             .merged == true and .merge_commit_sha == $sha and
             .base.repo.full_name == "Bonzar/craft" and .base.ref == "main" and
             .head.repo.full_name == "Bonzar/craft" and
             .head.ref == "release-please--branches--main" and
             .head.sha == "db9aa403976f844a60a08ddbc4755ca7f8ca4225" and
-            any(.labels[]; .name == "autorelease: pending")
+            any(.labels[]; .name == "autorelease: tagged")
           ' >/dev/null
           gh api repos/Bonzar/craft/actions/runs/47691551018 --jq '
             .conclusion == "success" and .head_sha == "db9aa403976f844a60a08ddbc4755ca7f8ca4225"
           ' | grep -qx true
+          for spec in base:471473455:assertion-memory-v9.1.32 visual:471473459:assertion-memory-visual-v7.0.4; do
+            IFS=: read -r product id tag <<< "$spec"
+            PRODUCT="$product" DRAFT_RELEASE_ID="$id" RELEASE_TAG="$tag" \
+              bash tools/assertion-memory-release/oci/require-draft.sh >/dev/null
+            printf '%s_release_created=true\n%s_draft=true\n%s_tag=%s\n%s_sha=%s\n%s_draft_id=%s\n' \
+              "$product" "$product" "$product" "$tag" "$product" "$SOURCE_SHA" "$product" "$id" >> "$GITHUB_OUTPUT"
+          done
       - name: Create draft releases from the accepted proposal
+        if: github.event_name == 'pull_request'
         id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
@@ -272,19 +284,6 @@ jobs:
           manifest-file: .release-please-manifest.json
           skip-github-release: false
           skip-github-pull-request: true
-
-      - name: Verify the recovered release outputs
-        if: github.event_name == 'push'
-        env:
-          BASE_TAG: ${{ steps.release.outputs['prototypes/assertion_memory--tag_name'] }}
-          VISUAL_TAG: ${{ steps.release.outputs['tools/assertion-memory-visual--tag_name'] }}
-          BASE_SHA: ${{ steps.release.outputs['prototypes/assertion_memory--sha'] }}
-          VISUAL_SHA: ${{ steps.release.outputs['tools/assertion-memory-visual--sha'] }}
-        run: |
-          [[ "$BASE_TAG" == assertion-memory-v9.1.32 &&
-             "$VISUAL_TAG" == assertion-memory-visual-v7.0.4 &&
-             "$BASE_SHA" == "$VISUAL_SHA" &&
-             "$BASE_SHA" == '6c5ec13193b4f9c0c514e359c7ff18268af42899' ]]
 
   # Draft outputs from Release Please are the only entry to OCI publication.
 
