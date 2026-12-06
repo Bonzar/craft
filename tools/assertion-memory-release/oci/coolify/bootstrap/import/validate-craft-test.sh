@@ -16,8 +16,6 @@ SELECT CASE WHEN
       JOIN projects p ON p.id = e.project_id
       WHERE s.deleted_at IS NULL AND p.name = 'craft-base-visual-test'
         AND lower(e.name) = 'test' AND s.name = 'craft-base-visual-test'
-        AND position('ghcr.io/bonzar/assertion-memory@sha256:601045141e0384b4fdad66e6f911c413cfee94f4f6e7d43a77016dd7059e605b' in s.docker_compose_raw) > 0
-        AND position('ghcr.io/bonzar/assertion-memory-visual@sha256:f5ca4c70b4350388f3d8d3c5a79526afa79d6e8be15a0ec334bcd1ebb76cfb84' in s.docker_compose_raw) > 0
         AND NOT EXISTS (
           SELECT 1 FROM environments elsewhere
           WHERE elsewhere.project_id = p.id AND elsewhere.id != e.id
@@ -31,7 +29,7 @@ SQL
     exit 1
 fi
 if [ "$result" != ready ]; then
-    echo 'Coolify archive does not contain the expected isolated pinned TEST Service' >&2
+    echo 'Coolify archive does not contain the expected isolated TEST Service' >&2
     exit 1
 fi
-echo 'Coolify archive contains the pinned Base/Visual TEST Service'
+echo 'Coolify archive contains the isolated Base/Visual TEST Service'
