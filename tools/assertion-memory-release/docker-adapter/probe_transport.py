@@ -11,7 +11,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, sleep
 
 
 PORT = 22222
@@ -52,15 +52,37 @@ def last_ssh_stage(stderr):
     for marker, stage in (
         (b"debug1: Sending command:", "command_sent"),
         (b"Authenticated to ", "authenticated"),
+        (b"Authenticated using ", "auth_in_progress"),
+        (b"debug1: Authentication succeeded", "authenticated"),
+        (b"debug1: Server accepts key:", "auth_in_progress"),
+        (b"debug1: Offering public key:", "auth_in_progress"),
+        (b"debug1: Authentications that can continue:", "auth_in_progress"),
+        (b"debug1: SSH2_MSG_SERVICE_ACCEPT received", "auth_in_progress"),
         (b"debug1: Host ", "host_key_verified"),
         (b"debug1: Remote protocol version ", "banner_received"),
         (b"debug1: Connection established.", "tcp_connected"),
+        (b"debug1: Connecting to ", "tcp_connecting"),
     ):
         if any(line.startswith(marker) and
                (stage != "host_key_verified" or line.endswith(b"is known and matches the ED25519 host key."))
                for line in lines):
             return stage
     return "unconfirmed"
+
+
+def run_admitted_probe(run, args, *, pause=sleep):
+    for attempt in range(1, 4):
+        result = run(args, input=b"", capture_output=True, timeout=15,
+                     env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        if (attempt == 3 or result.returncode != 255
+                or ssh_failure(result.stderr) != "ssh_connect_timeout"
+                or last_ssh_stage(result.stderr) not in (
+                    "tcp_connecting", "tcp_connected", "banner_received", "host_key_verified",
+                )):
+            return result
+        print(f"TEST direct SSH pre-auth connection timed out (attempt {attempt}/3); retrying",
+              flush=True)
+        pause(attempt)
 
 
 def verify_tcp(host, connect):
@@ -189,8 +211,11 @@ def probe(profile, env, run=subprocess.run, connect=socket.create_connection, re
                         session_args = [*args[:-1], *options, args[-1]]
                     started = monotonic()
                     try:
-                        result = run([*session_args, command], input=b"", capture_output=True, timeout=15,
-                                     env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+                        if profile == "base-direct" and stage == "admitted_readback":
+                            result = run_admitted_probe(run, [*session_args, command])
+                        else:
+                            result = run([*session_args, command], input=b"", capture_output=True, timeout=15,
+                                         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
                     except subprocess.TimeoutExpired as failure:
                         if profile != "base-direct":
                             raise
