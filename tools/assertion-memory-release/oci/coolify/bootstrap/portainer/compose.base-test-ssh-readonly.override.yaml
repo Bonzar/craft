@@ -1,0 +1,28 @@
+services:
+  base-test-ssh-readonly:
+    image: python:3.13-alpine@sha256:d76f585fb0d5107dd47143da5e61554fd9cae656a30f3470f815cb8475769b6a
+    pull_policy: never
+    entrypoint: ["/usr/sbin/sshd", "-D", "-e", "-f", "/fixture/sshd_config"]
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/run"]
+    networks: [readiness-loopback]
+    ports:
+      - target: 22222
+        published: "22222"
+        host_ip: "127.0.0.1"
+        protocol: tcp
+    volumes:
+      - /usr/sbin/sshd:/usr/sbin/sshd:ro
+      - /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2:/lib64/ld-linux-x86-64.so.2:ro
+      - ${PORTAINER_TEST_SSH_LIB_DIR:?Path to approved SSH runtime libraries}:/lib/x86_64-linux-gnu:ro
+      - /run/sshd:/run/sshd:ro
+      - ${PORTAINER_TEST_SSH_HOST_KEY_FILE:?Path to existing MATCH A host key}:/fixture/host:ro
+      - ${PORTAINER_TEST_SSH_AUTHORIZED_KEY_FILE:?Path to existing restricted MATCH A Base key}:/fixture/base.pub:ro
+      - ./portainer/match-a/gate:/fixture/gate:ro
+      - ./portainer/match-a/sshd_config:/fixture/sshd_config:ro
+      - ./portainer/match-a/portainer-health-ca.pem:/fixture/portainer-health-ca.pem:ro
+      - ./portainer/match-a/passwd:/etc/passwd:ro
+      - ./portainer/match-a/group:/etc/group:ro
+      - ./portainer/match-a/shadow:/etc/shadow:ro

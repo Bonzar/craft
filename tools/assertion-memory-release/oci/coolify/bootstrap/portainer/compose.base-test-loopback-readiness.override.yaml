@@ -1,0 +1,38 @@
+services:
+  gitops-readiness:
+    image: nginx:stable-alpine@sha256:0616b208d25086f7a903e993626c56193787307fec4423bf7d3ce77194d2b1c5
+    pull_policy: never
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    restart: unless-stopped
+    depends_on:
+      provision:
+        condition: service_completed_successfully
+    security_opt: ["no-new-privileges:true"]
+    networks: [readiness-loopback]
+    ports:
+      - target: 9443
+        published: "19443"
+        host_ip: "127.0.0.1"
+        protocol: tcp
+    volumes:
+      - type: bind
+        source: ./portainer/base-test-readiness.nginx.conf
+        target: /etc/nginx/conf.d/default.conf
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PORTAINER_TEST_TLS_DIR:?Path of the existing Base TEST TLS material}/tls.crt
+        target: /run/craft/tls.crt
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PORTAINER_TEST_TLS_DIR}/tls.key
+        target: /run/craft/tls.key
+        read_only: true
+        bind: {create_host_path: false}
+
+networks:
+  readiness-loopback:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"

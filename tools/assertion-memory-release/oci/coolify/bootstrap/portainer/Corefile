@@ -1,0 +1,10 @@
+github.com:53 {
+    bind 10.241.193.3
+    forward . /etc/resolv.conf
+}
+.:53 {
+    bind 10.241.193.3
+    template IN ANY {
+        rcode REFUSED
+    }
+}

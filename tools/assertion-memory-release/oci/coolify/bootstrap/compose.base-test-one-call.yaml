@@ -1,0 +1,7 @@
+name: craft-portainer-base-test
+include:
+  - path:
+      - compose.portainer-base-test.yaml
+      - portainer/compose.gitops-squid-test.override.yaml
+      - portainer/compose.base-test-loopback-readiness.override.yaml
+      - portainer/compose.base-test-ssh-readonly.override.yaml
