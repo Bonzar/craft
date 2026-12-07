@@ -12,6 +12,10 @@ WORKFLOW = REPOSITORY + "/.github/workflows/configured-base-release.yml@refs/hea
 SUBJECT = f"repo:{REPOSITORY}:environment:{ENVIRONMENT}"
 
 
+class VerifierUnavailable(RuntimeError):
+    pass
+
+
 def audience(descriptor_bytes):
     if not isinstance(descriptor_bytes, bytes) or not 0 < len(descriptor_bytes) <= 768:
         raise ValueError("invalid_descriptor_length")
@@ -48,6 +52,8 @@ def verify_identity(token, descriptor_bytes, *, revision, direct_job_claims, key
             options={"require": [*expected, "iss", "aud", "sub", "exp", "iat", "nbf", "jti"],
                      "strict_aud": True},
         )
+    except jwt.PyJWKClientConnectionError:
+        raise VerifierUnavailable from None
     except jwt.PyJWTError:
         raise ValueError("unverified_identity") from None
     if direct_job_claims == "absent" and any(

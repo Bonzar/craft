@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from probe_transport import PORT, direct_base_address, dispatch_environment, matched_base_host_pin
+from probe_transport import PORT, direct_base_address, dispatch_environment, matched_base_host_pin, ssh_failure
 import socket
 
 COMMAND = "configured-base-test-oidc"
@@ -61,15 +61,27 @@ def probe(env, run=subprocess.run, get_token=identity_token):
                 "-o", "ConnectTimeout=10", f"assertion-cfg-base-test-deploy@{host}", COMMAND]
         payload = json.dumps({"descriptor": base64.b64encode(DESCRIPTOR).decode("ascii"),
                               "identity": get_token(env)}).encode("ascii")
-        result = run(args, input=payload, capture_output=True, timeout=35,
-                     env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
-    return result.returncode == 0 and result.stdout == b"base_test_oidc_verified\n"
+        try:
+            result = run(args, input=payload, capture_output=True, timeout=90,
+                         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        except subprocess.TimeoutExpired:
+            return "base_test_oidc_ssh_deadline"
+    if result.returncode == 255:
+        return "base_test_oidc_" + ssh_failure(result.stderr)
+    if result.returncode == 0 and result.stdout == b"base_test_oidc_verified\n":
+        return "base_test_oidc_verified"
+    if result.returncode == 1 and result.stdout in (
+        b"base_test_oidc_denied\n", b"base_test_oidc_verifier_unavailable\n",
+        b"base_test_oidc_release_proof_failed\n", b"base_test_oidc_receiver_deadline\n",
+    ):
+        return result.stdout.decode("ascii").strip()
+    return "base_test_oidc_unexpected_reply"
 
 
 if __name__ == "__main__":
     try:
-        accepted = probe(os.environ)
+        status = probe(os.environ)
     except Exception:
-        accepted = False
-    print("base_test_oidc_verified" if accepted else "base_test_oidc_failed")
-    raise SystemExit(0 if accepted else 1)
+        status = "base_test_oidc_runner_or_token_failed"
+    print(status)
+    raise SystemExit(0 if status == "base_test_oidc_verified" else 1)
