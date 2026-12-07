@@ -163,7 +163,7 @@ def probe(profile, env, run=subprocess.run, connect=socket.create_connection, re
                     "-o", f"UserKnownHostsFile={known_hosts}", "-o", "ConnectTimeout=10",
                     f"{account}@{host}"]
             if profile == "base-direct":
-                args.insert(1, "-v")
+                args[1:1] = ["-v", "-S", str(Path(folder) / "control")]
             if profile == "visual-direct":
                 for command, expected, code in (
                     ("receiver-preflight", f"receiver-preflight TEST {account}", 0),
@@ -176,33 +176,48 @@ def probe(profile, env, run=subprocess.run, connect=socket.create_connection, re
                     if result.returncode != code or result.stdout.strip() != expected.encode("ascii"):
                         raise ProbeFailure("unexpected_gate_reply")
                 return
-            for stage, command, error in (
-                ("admitted_readback", admitted, "test_receiver_not_commissioned"),
-                ("denied_command", denied, "command_denied"),
-            ):
-                started = monotonic()
-                try:
-                    result = run([*args, command], input=b"", capture_output=True, timeout=15,
-                                 env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
-                except subprocess.TimeoutExpired as failure:
-                    if profile != "base-direct":
-                        raise
-                    raise ProbeFailure(
-                        f"ssh_{stage}_timeout after {last_ssh_stage(failure.stderr)} "
-                        f"({monotonic() - started:.3f}s)"
-                    ) from None
-                if result.returncode == 255:
-                    raise ProbeFailure(ssh_failure(result.stderr))
-                if result.returncode != 1 or len(result.stdout) > 256:
-                    raise ProbeFailure("unexpected_ssh_status")
-                try:
-                    response = json.loads(result.stdout)
-                except (UnicodeError, ValueError):
-                    raise ProbeFailure("unexpected_gate_reply") from None
-                if response != {"status": "rejected", "error": error}:
-                    raise ProbeFailure("unexpected_gate_reply")
+            try:
+                for stage, command, error in (
+                    ("admitted_readback", admitted, "test_receiver_not_commissioned"),
+                    ("denied_command", denied, "command_denied"),
+                ):
+                    session_args = args
+                    if profile == "base-direct":
+                        options = (["-o", "ControlMaster=auto", "-o", "ControlPersist=20s"]
+                                   if stage == "admitted_readback"
+                                   else ["-o", "ProxyCommand=/usr/bin/false"])
+                        session_args = [*args[:-1], *options, args[-1]]
+                    started = monotonic()
+                    try:
+                        result = run([*session_args, command], input=b"", capture_output=True, timeout=15,
+                                     env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+                    except subprocess.TimeoutExpired as failure:
+                        if profile != "base-direct":
+                            raise
+                        raise ProbeFailure(
+                            f"ssh_{stage}_timeout after {last_ssh_stage(failure.stderr)} "
+                            f"({monotonic() - started:.3f}s)"
+                        ) from None
+                    if result.returncode == 255:
+                        raise ProbeFailure(ssh_failure(result.stderr))
+                    if result.returncode != 1 or len(result.stdout) > 256:
+                        raise ProbeFailure("unexpected_ssh_status")
+                    try:
+                        response = json.loads(result.stdout)
+                    except (UnicodeError, ValueError):
+                        raise ProbeFailure("unexpected_gate_reply") from None
+                    if response != {"status": "rejected", "error": error}:
+                        raise ProbeFailure("unexpected_gate_reply")
+                    if profile == "base-direct":
+                        print(f"TEST direct SSH {stage}: passed ({monotonic() - started:.3f}s)", flush=True)
+            finally:
                 if profile == "base-direct":
-                    print(f"TEST direct SSH {stage}: passed ({monotonic() - started:.3f}s)", flush=True)
+                    try:
+                        run([*args[:-1], "-O", "exit", args[-1]], input=b"",
+                            capture_output=True, timeout=3,
+                            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+                    except subprocess.TimeoutExpired:
+                        pass  # ControlPersist bounds the remaining idle lifetime.
     finally:
         os.umask(old)
 
