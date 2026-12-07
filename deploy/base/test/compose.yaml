@@ -1,0 +1,45 @@
+services:
+  base:
+    image: "ghcr.io/bonzar/assertion-memory@sha256:601045141e0384b4fdad66e6f911c413cfee94f4f6e7d43a77016dd7059e605b"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:mode=1777"]
+    environment:
+      ASSERTION_RUNTIME_CONFIG: /run/craft/base.json
+    volumes:
+      - base-state:/state
+      - type: bind
+        source: ${BASE_CONFIG_FILE:?Set the private runtime configuration path}
+        target: /run/craft/base.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${BASE_OWNER_FILE:?Set the private owner enrollment path}
+        target: /run/craft/owner-password
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${BASE_MCP_TOKEN_FILE:?Set the private MCP token path}
+        target: /state/mcp-token
+        read_only: true
+        bind: {create_host_path: false}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        ASSERTION_RUNTIME_OWNER_PASSWORD=$$(cat /run/craft/owner-password)
+        export ASSERTION_RUNTIME_OWNER_PASSWORD
+        exec /usr/local/bin/python3 -B -m prototypes.assertion_memory.portable_runtime
+    healthcheck:
+      test:
+        - CMD
+        - /usr/local/bin/python3
+        - -c
+        - "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:8891/api/v1/health', timeout=3).status == 200"
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+volumes:
+  base-state:

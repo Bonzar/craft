@@ -1,0 +1,53 @@
+services:
+  portainer:
+    environment:
+      HTTPS_PROXY: http://10.241.193.2:3128
+      NO_PROXY: ""
+    dns:
+      - 10.241.193.3
+    networks:
+      gitops-client:
+        ipv4_address: 10.241.193.4
+
+  gitops-squid:
+    image: ubuntu/squid:6.6-24.04_edge@sha256:d588976774988e439af518940316004280dec80772c19af1cc33ae39afa5d2eb
+    pull_policy: never
+    entrypoint: ["/usr/sbin/squid", "-N", "-f", "/etc/squid/gitops.conf"]
+    restart: unless-stopped
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./portainer/squid.conf:/etc/squid/gitops.conf:ro
+    networks:
+      gitops-client:
+        ipv4_address: 10.241.193.2
+      gitops-outbound: {}
+
+  gitops-dns:
+    image: coredns/coredns:1.14.2@sha256:fd5079792b93909db3adefa91e41c3995455013394f0197c7346786ae19079fc
+    pull_policy: never
+    command: ["-conf", "/Corefile"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./portainer/Corefile:/Corefile:ro
+    networks:
+      gitops-client:
+        ipv4_address: 10.241.193.3
+      gitops-outbound: {}
+
+networks:
+  gitops-client:
+    internal: true
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config:
+        - subnet: 10.241.193.0/29
+  gitops-outbound:
+    driver: bridge

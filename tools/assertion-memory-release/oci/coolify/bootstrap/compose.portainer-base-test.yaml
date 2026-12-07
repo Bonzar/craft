@@ -1,0 +1,108 @@
+name: craft-portainer-${PORTAINER_TEST_PRODUCT:-base}-test
+
+x-helper: &helper
+  image: python:3.13-alpine@sha256:d76f585fb0d5107dd47143da5e61554fd9cae656a30f3470f815cb8475769b6a
+  pull_policy: never
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: "no"
+  environment:
+    CRAFT_PORTAINER_PRODUCT: ${PORTAINER_TEST_PRODUCT:-base}
+  entrypoint: ["python3", "-B", "/opt/craft/bootstrap.py"]
+
+x-input: &input
+  type: bind
+  source: ${PORTAINER_TEST_INPUT:?absolute path to the protected input JSON}
+  target: /run/craft/input.json
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-code: &code
+  type: bind
+  source: ./portainer/bootstrap.py
+  target: /opt/craft/bootstrap.py
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  prepare:
+    <<: *helper
+    network_mode: none
+    command: ["prepare"]
+    volumes:
+      - *input
+      - *code
+      - engine-data:/check-engine
+      - portainer-bootstrap:/run/craft/bootstrap
+
+  engine:
+    image: docker:28.5.2-dind@sha256:9a06753d2401cd049b34cd27dbbc3e0db717d4c1db7bc7f2efad1c187e00bf5a
+    pull_policy: never
+    # Official nested daemon only; no host network, devices, binds or socket.
+    privileged: true
+    entrypoint: ["dockerd"]
+    command: ["--host=unix:///private/docker.sock", "--storage-driver=overlay2"]
+    restart: unless-stopped
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    networks: [registry-egress]
+    volumes:
+      - engine-data:/var/lib/docker
+      - engine-socket:/private
+    healthcheck:
+      test: ["CMD", "docker", "--host=unix:///private/docker.sock", "info"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+
+  portainer:
+    image: portainer/portainer-ce:2.45.4@sha256:0896b627101b651102f4890968a39f6c245f05bf64f028f4723258cc831e2b3e
+    pull_policy: never
+    command:
+      - -H
+      - unix:///var/run/docker.sock
+      - --http-disabled
+      - --admin-password-file=/run/craft/bootstrap/admin
+      - --sslcert=/run/craft/bootstrap/tls.crt
+      - --sslkey=/run/craft/bootstrap/tls.key
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    depends_on:
+      engine:
+        condition: service_healthy
+    networks:
+      control:
+        aliases: ["portainer-${PORTAINER_TEST_PRODUCT:-base}-test"]
+    volumes:
+      - portainer-data:/data
+      - engine-socket:/var/run:ro
+      - portainer-bootstrap:/run/craft/bootstrap:ro
+
+  provision:
+    <<: *helper
+    command: ["provision"]
+    depends_on: [portainer]
+    networks: [control]
+    volumes:
+      - *input
+      - *code
+
+networks:
+  control:
+    internal: true
+  registry-egress: {}
+
+volumes:
+  engine-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PORTAINER_TEST_ENGINE_DIR:?existing dedicated product engine filesystem}
+  engine-socket:
+  portainer-data:
+  portainer-bootstrap:

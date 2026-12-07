@@ -1,0 +1,53 @@
+#!/usr/local/bin/python3 -I
+"""Read-only Base TEST health preflight for the existing Actions SSH wire command."""
+from contextlib import closing
+import http.client
+import os
+from pathlib import Path
+import pwd
+import socket
+import ssl
+import sys
+
+ACCOUNT = "assertion-cfg-base-test-deploy"
+WIRE_COMMAND = "configured-base-test"
+SNI = "portainer-base-test"
+CA_FILE = Path("/fixture/portainer-health-ca.pem")
+COMMAND_DENIED = '{"status":"rejected","error":"command_denied"}'
+HEALTH_UNAVAILABLE = '{"status":"rejected","error":"test_loopback_health_unavailable"}'
+# The existing protected reusable workflow expects this deny-only receipt.
+# No activation, payload reading or other local command is permitted.
+PROBE_OK = '{"status":"rejected","error":"test_receiver_not_commissioned"}'
+
+
+class HealthConnection(http.client.HTTPSConnection):
+    def connect(self):
+        raw = socket.create_connection(("gitops-readiness", 9443), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=SNI)
+        except BaseException:
+            raw.close()
+            raise
+
+
+def healthy():
+    context = ssl.create_default_context(cafile=str(CA_FILE))
+    with closing(HealthConnection(SNI, 9443, context=context, timeout=4)) as connection:
+        connection.request("GET", "/healthz")
+        return connection.getresponse().status == 204
+
+
+def reply(argv, env, uid, euid):
+    if (argv[1:] != ["-c", argv[0]] or not uid or uid != euid
+            or env.get("SSH_ORIGINAL_COMMAND") != WIRE_COMMAND
+            or pwd.getpwuid(uid).pw_name != ACCOUNT):
+        return COMMAND_DENIED
+    try:
+        return PROBE_OK if healthy() else HEALTH_UNAVAILABLE
+    except (OSError, http.client.HTTPException):
+        return HEALTH_UNAVAILABLE
+
+
+if __name__ == "__main__":
+    print(reply(sys.argv, os.environ, os.getuid(), os.geteuid()))
+    sys.exit(1)

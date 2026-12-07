@@ -1,0 +1,6 @@
+{
+  "release_tag": "assertion-memory-v9.1.32",
+  "source_sha": "6c5ec13193b4f9c0c514e359c7ff18268af42899",
+  "image": "ghcr.io/bonzar/assertion-memory@sha256:601045141e0384b4fdad66e6f911c413cfee94f4f6e7d43a77016dd7059e605b",
+  "release_id": 471473455
+}
