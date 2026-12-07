@@ -61,7 +61,7 @@ def direct_base_address(host, resolve):
     try:
         addresses = {ipaddress.IPv4Address(host)}
     except ValueError:
-        if (len(host) > 253 or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", p)
+        if (re.fullmatch(r"[0-9.]+", host) or len(host) > 253 or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", p)
                                         for p in host.split(".")) or "." not in host):
             raise ProbeFailure("candidate_host_invalid") from None
         try:
@@ -171,10 +171,22 @@ def probe(profile, env, run=subprocess.run, connect=socket.create_connection, re
         os.umask(old)
 
 
+def dispatch_environment(env):
+    # Read the one-time dispatch value without echoing it in the job's env
+    # header. The regular protected environment variable remains the default.
+    event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+    inputs = event.get("inputs") or {}
+    require_host = inputs.get("direct_host", "")
+    if not isinstance(require_host, str):
+        raise ProbeFailure("candidate_host_invalid")
+    return {**env, "CANDIDATE_HOST": require_host} if require_host else env
+
+
 if __name__ == "__main__":
     try:
         profile, = sys.argv[1:]
-        probe(profile, os.environ)
+        env = dispatch_environment(os.environ) if profile == "base-direct" else os.environ
+        probe(profile, env)
     except ProbeFailure as failure:
         print(f"TEST transport probe failed: {failure}; no archive was sent", file=sys.stderr)
         raise SystemExit(1)
