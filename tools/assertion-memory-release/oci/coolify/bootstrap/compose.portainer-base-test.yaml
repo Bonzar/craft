@@ -46,7 +46,11 @@ services:
     # Official nested daemon only; no host network, devices, binds or socket.
     privileged: true
     entrypoint: ["dockerd"]
-    command: ["--host=unix:///private/docker.sock", "--storage-driver=overlay2"]
+    command:
+      - --host=unix:///private/docker.sock
+      - --storage-driver=overlay2
+      - --pidfile=/run/base-test-engine/docker.pid
+    tmpfs: ["/run/base-test-engine"]
     restart: unless-stopped
     depends_on:
       prepare:
