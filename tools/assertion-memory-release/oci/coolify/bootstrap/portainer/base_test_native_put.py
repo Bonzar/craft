@@ -20,7 +20,7 @@ def apply(cmd,raw,c,verify,read,healthy,reserve,put):
  if hashlib.sha256(t.encode()).hexdigest()!=c['hash'] or t.count(MARK)!=1 or re.findall(r'(?m)^\s*image:\s*(.*?)\s*$',t)!=['"'+MARK+'"']:
   raise ValueError('template')
  sid,eid=c['stack'],c['endpoint']
- if read(sid)!=(sid,eid,'r1260097465-base-test','standalone-string',c['env']): raise ValueError('stack')
+ if read(sid)!=(sid,eid,c['stack_name'],'standalone-string',c['env']): raise ValueError('stack')
  if healthy(d['image']):return 'already_healthy'
  if not reserve(sid,d): raise ValueError('unresolved_or_duplicate')
  put(f'/api/stacks/{sid}?endpointId={eid}',dict(StackFileContent=t.replace(MARK,d['image']),Env=c['env'],Prune=False,PullImage=True))
@@ -28,6 +28,8 @@ def apply(cmd,raw,c,verify,read,healthy,reserve,put):
 
 from pathlib import Path
 import os
+import fcntl
+from contextlib import contextmanager
 import subprocess
 from urllib.parse import quote, urlencode
 
@@ -63,27 +65,71 @@ def verify_artifact(descriptor, *, gh_path, gh_sha256, signer_sha, image_bundle,
         raise ValueError("signed_release_mapping_mismatch")
 
 
-def reserve_pending(directory, stack, descriptor):
-    path=Path(directory)/f"stack-{int(stack)}.pending"
+@contextmanager
+def journal_lock(directory, stack):
+    fd = os.open(Path(directory) / f"stack-{int(stack)}.lock",
+                 os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-    except FileExistsError:
-        return False
-    with os.fdopen(fd,"w") as receipt:
-        json.dump(descriptor,receipt,sort_keys=True)
-        receipt.flush()
-        os.fsync(receipt.fileno())
-    fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
-    return True
 
 
-def observe_native(get, endpoint, expected):
+def completed_receipt(directory, stack, descriptor):
+    return Path(directory) / f"stack-{int(stack)}-release-{int(descriptor['release_id'])}.done"
+
+
+def reserve_pending(directory, stack, descriptor):
+    path = Path(directory) / f"stack-{int(stack)}.pending"
+    with journal_lock(directory, stack):
+        if os.path.lexists(completed_receipt(directory, stack, descriptor)):
+            return False
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            return False
+        with os.fdopen(fd, "w") as receipt:
+            json.dump(descriptor, receipt, sort_keys=True)
+            receipt.flush()
+            os.fsync(receipt.fileno())
+        sync_directory(directory)
+        return True
+
+
+def reconcile_pending(directory, stack, descriptor, observe):
+    """Clear pending only after exact positive readback; preserve the completed ID."""
+    pending = Path(directory) / f"stack-{int(stack)}.pending"
+    stopped = completed_receipt(directory, stack, descriptor)
+    with journal_lock(directory, stack):
+        try:
+            fd = os.open(pending, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return False
+        with os.fdopen(fd) as receipt:
+            if json.load(receipt) != descriptor or observe(descriptor["image"]) is not True:
+                return False
+        try:
+            os.link(pending, stopped, follow_symlinks=False)
+        except FileExistsError:
+            if not os.path.samestat(pending.stat(), stopped.lstat()):
+                return False
+        sync_directory(directory)
+        pending.unlink()
+        sync_directory(directory)
+        return True
+
+
+def observe_native(get, endpoint, expected, *, stack):
     base=f"/api/endpoints/{int(endpoint)}/docker"
-    stack="r1260097465-base-test"
     labels=[f"com.docker.compose.project={stack}","com.docker.compose.service=base"]
     query=urlencode({"filters":json.dumps({"label":labels})})
     rows=get(f"{base}/containers/json?{query}")

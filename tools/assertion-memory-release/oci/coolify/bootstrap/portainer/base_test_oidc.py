@@ -18,7 +18,7 @@ def audience(descriptor_bytes):
     return "craft:base:test:deployment:sha256:" + sha256(descriptor_bytes).hexdigest()
 
 
-def verify_identity(token, descriptor_bytes, *, revision, key_client=None):
+def verify_identity(token, descriptor_bytes, *, revision, direct_job_claims, key_client=None):
     if not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise ValueError("invalid_trusted_revision")
     if not isinstance(token, str) or not 0 < len(token) <= 16384:
@@ -35,6 +35,10 @@ def verify_identity(token, descriptor_bytes, *, revision, key_client=None):
         "run_attempt": "1",
         "event_name": "workflow_dispatch",
     }
+    if direct_job_claims == "self":
+        expected.update(job_workflow_ref=WORKFLOW, job_workflow_sha=revision)
+    elif direct_job_claims != "absent":
+        raise ValueError("unverified_direct_claim_profile")
     client = key_client if key_client is not None else jwt.PyJWKClient(JWKS, timeout=5)
     try:
         key = client.get_signing_key_from_jwt(token)
@@ -46,7 +50,8 @@ def verify_identity(token, descriptor_bytes, *, revision, key_client=None):
         )
     except jwt.PyJWTError:
         raise ValueError("unverified_identity") from None
-    if any(name in claims for name in ("job_workflow_ref", "job_workflow_sha")):
+    if direct_job_claims == "absent" and any(
+            name in claims for name in ("job_workflow_ref", "job_workflow_sha")):
         raise ValueError("unexpected_reusable_workflow")
     if any(claims.get(name) != value for name, value in expected.items()):
         raise ValueError("unexpected_workflow_identity")
@@ -55,12 +60,12 @@ def verify_identity(token, descriptor_bytes, *, revision, key_client=None):
     return (REPOSITORY, WORKFLOW, revision, ENVIRONMENT)
 
 
-def apply_verified(command, descriptor_bytes, token, *, trusted_revision, config,
+def apply_verified(command, descriptor_bytes, token, *, trusted_revision, direct_job_claims, config,
                    verify_artifact, read_stack, observe, reserve, put):
     """Bridge the protected SSH request to the inactive native PUT adapter."""
     from base_test_native_put import apply
 
-    caller = verify_identity(token, descriptor_bytes, revision=trusted_revision)
+    caller = verify_identity(token, descriptor_bytes, revision=trusted_revision, direct_job_claims=direct_job_claims)
     if caller != config["caller"]:
         raise ValueError("unexpected_receiver_caller")
 
@@ -69,3 +74,18 @@ def apply_verified(command, descriptor_bytes, token, *, trusted_revision, config
         return descriptor, caller
 
     return apply(command, descriptor_bytes, config, verified, read_stack, observe, reserve, put)
+
+
+def verify_deploy_workflow_blob(workflow_revision, *, reviewed_blob, fetch_tree_blob):
+    """Deployment design: one reviewed workflow blob may span many releases.
+
+    Call with the signed workflow_sha after OIDC verification. The lookup
+    must use the fixed repository and path at this immutable commit, with
+    authenticated GitHub API provenance. No caller-provided blob is accepted.
+    """
+    if not all(re.fullmatch(r"[a-f0-9]{40}", value)
+               for value in (workflow_revision, reviewed_blob)):
+        raise ValueError("invalid_workflow_revision")
+    path = ".github/workflows/configured-base-release.yml"
+    if fetch_tree_blob(REPOSITORY, workflow_revision, path) != reviewed_blob:
+        raise ValueError("unreviewed_workflow_content")

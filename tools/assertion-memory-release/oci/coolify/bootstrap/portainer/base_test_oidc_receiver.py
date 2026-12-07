@@ -25,7 +25,8 @@ def verify_payload(raw, policy, identity, artifact):
     descriptor_bytes = base64.b64decode(request["descriptor"], validate=True)
     if descriptor_bytes != policy["descriptor"].encode("ascii"):
         raise ValueError("unexpected_descriptor")
-    identity(request["identity"], descriptor_bytes, revision=policy["revision"])
+    identity(request["identity"], descriptor_bytes, revision=policy["revision"],
+             direct_job_claims=policy["direct_job_claims"])
     artifact(json.loads(descriptor_bytes))
 
 
