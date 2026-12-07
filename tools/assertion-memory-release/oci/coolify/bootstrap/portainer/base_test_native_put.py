@@ -105,8 +105,8 @@ def reserve_pending(directory, stack, descriptor):
         return True
 
 
-def reconcile_pending(directory, stack, descriptor, observe):
-    """Clear pending only after exact positive readback; preserve the completed ID."""
+def reconcile_pending(directory, stack, descriptor, verify_applied):
+    """Require verified operation acceptance and exact healthy runtime readback."""
     pending = Path(directory) / f"stack-{int(stack)}.pending"
     stopped = completed_receipt(directory, stack, descriptor)
     with journal_lock(directory, stack):
@@ -115,7 +115,7 @@ def reconcile_pending(directory, stack, descriptor, observe):
         except FileNotFoundError:
             return False
         with os.fdopen(fd) as receipt:
-            if json.load(receipt) != descriptor or observe(descriptor["image"]) is not True:
+            if json.load(receipt) != descriptor or verify_applied(stack, descriptor) is not True:
                 return False
         try:
             os.link(pending, stopped, follow_symlinks=False)
