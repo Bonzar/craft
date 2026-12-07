@@ -1,0 +1,53 @@
+"""Inactive GitHub Actions identity policy for the Base TEST receiver."""
+from hashlib import sha256
+import re
+
+import jwt
+
+ISSUER = "https://token.actions.githubusercontent.com"
+JWKS = ISSUER + "/.well-known/jwks"
+REPOSITORY = "Bonzar/craft"
+ENVIRONMENT = "configured-release-base-test"
+WORKFLOW = REPOSITORY + "/.github/workflows/configured-base-release.yml@refs/heads/main"
+SUBJECT = f"repo:{REPOSITORY}:environment:{ENVIRONMENT}"
+
+
+def audience(descriptor_bytes):
+    if not isinstance(descriptor_bytes, bytes) or not 0 < len(descriptor_bytes) <= 768:
+        raise ValueError("invalid_descriptor_length")
+    return "craft:base:test:deployment:sha256:" + sha256(descriptor_bytes).hexdigest()
+
+
+def verify_identity(token, descriptor_bytes, *, revision, key_client=None):
+    if not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError("invalid_trusted_revision")
+    if not isinstance(token, str) or not 0 < len(token) <= 16384:
+        raise ValueError("invalid_identity")
+    expected = {
+        "repository": REPOSITORY,
+        "repository_id": "1260097465",
+        "environment": ENVIRONMENT,
+        "ref": "refs/heads/main",
+        "workflow_ref": WORKFLOW,
+        "workflow_sha": revision,
+        "sha": revision,
+        "runner_environment": "github-hosted",
+        "run_attempt": "1",
+        "event_name": "workflow_dispatch",
+    }
+    client = key_client if key_client is not None else jwt.PyJWKClient(JWKS, timeout=5)
+    try:
+        key = client.get_signing_key_from_jwt(token)
+        claims = jwt.decode(
+            token, key.key, algorithms=["RS256"], issuer=ISSUER,
+            audience=audience(descriptor_bytes), subject=SUBJECT,
+            options={"require": [*expected, "iss", "aud", "sub", "exp", "iat", "nbf", "jti"],
+                     "strict_aud": True},
+        )
+    except jwt.PyJWTError:
+        raise ValueError("unverified_identity") from None
+    if any(claims.get(name) != value for name, value in expected.items()):
+        raise ValueError("unexpected_workflow_identity")
+    if claims["exp"] - claims["iat"] > 600:
+        raise ValueError("excessive_identity_lifetime")
+    return (REPOSITORY, WORKFLOW, revision, ENVIRONMENT)
