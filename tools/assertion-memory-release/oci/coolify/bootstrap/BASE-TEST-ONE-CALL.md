@@ -29,15 +29,17 @@ and checking existing named-volume and image bindings.
 
 The one-call kit assembles the private backend, the restricted Squid/DNS
 egress, the read-only HTTPS listener and the MATCH A read-only SSH receiver.
-It does not create a Portainer workload stack or enable a webhook write
-route. Those remain stages of the existing accepted release workflow. 
+The Portainer API stage only authenticates and reads back the pinned registry
+descriptor, dedicated endpoint, existing release account and stack visibility.
+It requires the precommissioned non-admin Base TEST account and its sole
+endpoint policy. Fresh Portainer state without that account fails closed.
+An absent stack with the expected account and scope is reported as pending
+release. This does not verify image layers, workload health or stack write
+authority. The deployment route is inactive.
 
-A cold install requires an empty dedicated engine directory. Preflight
-creates a root-owned mode-0600 project marker. Repeat runs require the same
-marker. A nonempty legacy directory requires separately verified migration.
-The Docker endpoint checks the pinned registry descriptor before access
-policy updates. A missing workload is reported as pending release.
-The existing release workflow performs image-layer pulls and stack acceptance.
+A cold engine store requires an empty dedicated directory. Preflight creates a
+root-owned mode-0600 project marker. Repeat runs require the same marker.
+A nonempty legacy directory requires separately verified migration.
 
 ## Direct SSH from protected GitHub Actions
 
@@ -50,7 +52,6 @@ The existing release workflow performs image-layer pulls and stack acceptance.
   private.
 - The cloud security group is provider-specific. Apply the approved TCP
   22222 rule only to the target VM. The Compose project does not change
-  provider ingress. Once provisioned, the existing protected release
-  workflow handles each release without per-release setup.
+  provider ingress.
 - Require a successful pinned read-only preflight before enabling deployment,
   then verify the running image digest and application health in Actions.

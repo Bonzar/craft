@@ -7,6 +7,8 @@ services:
     tmpfs: ["/tmp:mode=1777"]
     environment:
       ASSERTION_RUNTIME_CONFIG: /run/craft/base.json
+      ASSERTION_RUNTIME_RELEASE: assertion-memory-v9.1.32
+      ASSERTION_RUNTIME_GENERATION: 601045141e0384b4fdad66e6f911c413cfee94f4f6e7d43a77016dd7059e605b
     volumes:
       - base-state:/state
       - type: bind

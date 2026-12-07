@@ -92,6 +92,8 @@ class Api:
         )
 
     def call(self, path, *, method="GET", data=None, token=None):
+        require((method == "GET" and data is None) or (method == "POST" and path == "/auth"),
+                "Base TEST bootstrap permits only authentication and readback")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if token:
             headers["Authorization"] = "Bearer " + token
@@ -142,25 +144,18 @@ def provision(api, value, image, product="base"):
             "Unexpected account on the dedicated Base TEST Portainer")
     existing = [item for item in users if item["Username"] == release_user]
     policies = endpoints[0].get("UserAccessPolicies") or {}
-    account_ids = {str(user["Id"]) for user in existing}
-    require(not (endpoints[0].get("TeamAccessPolicies") or {}) and set(policies) <= account_ids,
-            "Unexpected access policy on the dedicated Base TEST endpoint")
-    if not existing:
-        require(not stacks, "An existing Base TEST stack needs its original scoped account")
-        created = api.call("/users", method="POST", token=admin,
-                           data={"Username": release_user, "Password": value["release_password"], "Role": 2})
-        existing = [created]
-    require(len(existing) == 1 and existing[0]["Role"] == 2, "Unexpected Base TEST release account role")
+    require(len(existing) == 1 and existing[0]["Role"] == 2,
+            "Expected the commissioned non-admin Base TEST release account")
     user_id = str(existing[0]["Id"])
-    if not policies:
-        api.call(f"/endpoints/{endpoint}", method="PUT", token=admin,
-                 data={"UserAccessPolicies": {user_id: {"RoleId": 0}}})
+    require(not (endpoints[0].get("TeamAccessPolicies") or {}) and policies == {user_id: {"RoleId": 0}},
+            "Expected only the commissioned Base TEST endpoint access policy")
     release = api.login(release_user, value["release_password"])
     visible = api.call("/endpoints", token=release)
     require([item["Id"] for item in visible] == [endpoint], "Release account escaped the Base TEST endpoint")
     listed = api.call("/stacks", token=release)
-    require(len(listed) == len(stacks) and all(item["Name"] == stack_name and item["EndpointId"] == endpoint
-                                             for item in listed), "Unexpected Base TEST stack visibility")
+    require([(item["Id"], item["Name"], item["EndpointId"]) for item in listed]
+            == [(item["Id"], item["Name"], item["EndpointId"]) for item in stacks],
+            "Unexpected Base TEST stack visibility")
     return {f"{product}_test_backend": "verified", "registry_manifest": "verified",
             "stack": "visible" if listed else "pending_release",
             "endpoint_id": endpoint, "stack_name": stack_name,
