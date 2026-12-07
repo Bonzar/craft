@@ -48,16 +48,19 @@ def inputs():
 
 def verify_engine_store(store, product):
     marker = store / ".craft-portainer-test-product"
-    if os.path.lexists(marker):
-        require(marker.is_file() and not marker.is_symlink()
-                and marker.read_text() == product, "Engine store belongs to another product")
-    elif any(store.iterdir()):
-        # The initial Base install predates the marker. A new Visual install
-        # must never adopt any nonempty, unmarked store.
-        require(product == "base", "Visual TEST requires an empty dedicated engine store")
-    else:
-        with marker.open("x") as output:
-            output.write(product)
+    owner = f"craft-portainer-{product}-test/engine-data:v1\n"
+    if not os.path.lexists(marker):
+        require(not any(store.iterdir()), "Nonempty unowned TEST engine store requires explicit migration")
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as output:
+            output.write(owner)
+        return
+    fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd) as source:
+        info = os.fstat(source.fileno())
+        require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+                and info.st_uid == os.geteuid() and source.read(len(owner) + 1) == owner,
+                "Invalid TEST engine ownership marker")
 
 
 def stage(value, product):
@@ -105,7 +108,16 @@ class Api:
         return self.call("/auth", method="POST", data={"Username": username, "Password": password})["jwt"]
 
 
-def provision(api, value, product="base"):
+def verify_registry_manifest(api, endpoint, token, image):
+    require(re.fullmatch(r"ghcr\.io/bonzar/assertion-memory@sha256:[0-9a-f]{64}", image),
+            "Expected a pinned Base release manifest")
+    descriptor = api.call(f"/endpoints/{endpoint}/docker/distribution/{image}/json",
+                          token=token)["Descriptor"]
+    require(descriptor["digest"] == image.split("@", 1)[1],
+            "Registry descriptor does not match the Base TEST manifest")
+
+
+def provision(api, value, image, product="base"):
     require(product in PRODUCTS, "Unsupported Portainer TEST product")
     stack_name = f"r1260097465-{product}-test"
     release_user = f"craft-{product}-test-release"
@@ -121,6 +133,7 @@ def provision(api, value, product="base"):
     require(len(endpoints) == 1 and endpoints[0]["URL"] == "unix:///var/run/docker.sock",
             "Expected one dedicated Base TEST Docker endpoint")
     endpoint = endpoints[0]["Id"]
+    verify_registry_manifest(api, endpoint, admin, image)
     stacks = api.call("/stacks", token=admin)
     require(len(stacks) <= 1 and all(item["Name"] == stack_name and item["EndpointId"] == endpoint
                                     for item in stacks), "Unexpected workload on the dedicated Base TEST endpoint")
@@ -148,7 +161,9 @@ def provision(api, value, product="base"):
     listed = api.call("/stacks", token=release)
     require(len(listed) == len(stacks) and all(item["Name"] == stack_name and item["EndpointId"] == endpoint
                                              for item in listed), "Unexpected Base TEST stack visibility")
-    return {f"{product}_test": "ready", "endpoint_id": endpoint, "stack_name": stack_name,
+    return {f"{product}_test_backend": "verified", "registry_manifest": "verified",
+            "stack": "visible" if listed else "pending_release",
+            "endpoint_id": endpoint, "stack_name": stack_name,
             "stack_id": listed[0]["Id"] if listed else None}
 
 
@@ -159,7 +174,8 @@ if __name__ == "__main__":
         if sys.argv[1:] == ["prepare"]:
             stage(value, product)
         elif sys.argv[1:] == ["provision"]:
-            print(json.dumps(provision(Api(value["server_ca"], product), value, product)))
+            image = json.loads(Path("/opt/craft/release.json").read_text())["image"]
+            print(json.dumps(provision(Api(value["server_ca"], product), value, image, product)))
         else:
             raise SetupError("Unsupported Base TEST bootstrap stage")
     except SetupError as error:

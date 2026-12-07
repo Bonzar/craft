@@ -4,6 +4,9 @@ services:
     pull_policy: never
     entrypoint: ["nginx", "-g", "daemon off;"]
     restart: unless-stopped
+    depends_on:
+      provision:
+        condition: service_completed_successfully
     security_opt: ["no-new-privileges:true"]
     networks: [readiness-loopback]
     ports:

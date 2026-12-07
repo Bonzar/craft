@@ -31,3 +31,10 @@ egress, the read-only HTTPS listener and the MATCH A read-only SSH receiver.
 It does not create a Portainer workload stack or enable a webhook write
 route. Those remain stages of the existing accepted release workflow. Do
 not invoke up merely to diagnose the current federation rejection.
+
+A cold install requires an empty dedicated engine directory. Preflight
+creates a root-owned mode-0600 project marker. Repeat runs require the same
+marker. A nonempty legacy directory requires separately verified migration.
+The Docker endpoint checks the pinned registry descriptor before access
+policy updates. A missing workload is reported as pending release.
+The existing release workflow performs image-layer pulls and stack acceptance.
