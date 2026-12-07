@@ -1,0 +1,86 @@
+"""Inactive Base TEST scoped native Portainer PUT contract."""
+import json,re,hashlib
+IMAGE=r'ghcr\.io/bonzar/assertion-memory@sha256:[a-f0-9]{64}'
+MARK='__BASE_TEST_IMAGE_DIGEST__'
+def unique(pairs):
+ d=dict(pairs)
+ if len(d)!=len(pairs): raise ValueError('duplicate')
+ return d
+def apply(cmd,raw,c,verify,read,healthy,reserve,put):
+ if cmd!='configured-base-test-deploy' or not 0<len(raw)<=768: raise ValueError('command_or_size')
+ d=json.loads(raw,object_pairs_hook=unique)
+ if (type(d) is not dict or set(d)!={'service','environment','tag','source','release_id','image'}
+     or (d['service'],d['environment'])!=('base','test') or type(d['release_id']) is not int or d['release_id']<=0):
+  raise ValueError('target')
+ for k,p in [('tag',r'assertion-memory-v[0-9]+\.[0-9]+\.[0-9]+'),('source','[a-f0-9]{40}'),('image',IMAGE)]:
+  if type(d[k]) is not str or not re.fullmatch(p,d[k]): raise ValueError('descriptor')
+ if verify(d)!=(d,c['caller']): raise ValueError('proof')
+ t=c['template']
+ if hashlib.sha256(t.encode()).hexdigest()!=c['hash'] or t.count(MARK)!=1 or re.findall(r'(?m)^\s*image:\s*(.*?)\s*$',t)!=['"'+MARK+'"']:
+  raise ValueError('template')
+ sid,eid=c['stack'],c['endpoint']
+ if read(sid)!=(sid,eid,'r1260097465-base-test','standalone-string',c['env']): raise ValueError('stack')
+ if healthy(d['image']):return 'already_healthy'
+ if not reserve(sid,d): raise ValueError('unresolved_or_duplicate')
+ put(f'/api/stacks/{sid}?endpointId={eid}',dict(StackFileContent=t.replace(MARK,d['image']),Env=c['env'],Prune=False,PullImage=True))
+ return 'awaiting_independent_readback'
+
+from pathlib import Path
+import os
+import subprocess
+from urllib.parse import quote, urlencode
+
+
+def verify_artifact(descriptor, *, gh_path, gh_sha256, signer_workflow, signer_sha,
+                    bundle, run=subprocess.run):
+    if (not re.fullmatch(HEX, signer_sha) or
+            hashlib.sha256(Path(gh_path).read_bytes()).hexdigest() != gh_sha256):
+        raise ValueError("untrusted_verifier")
+    run([str(gh_path), "attestation", "verify", "oci://"+descriptor["image"],
+         "--repo", "Bonzar/craft", "--signer-workflow", signer_workflow,
+         "--signer-digest", signer_sha, "--source-digest", descriptor["source"],
+         "--source-ref", "refs/tags/"+descriptor["tag"],
+         "--predicate-type", "https://slsa.dev/provenance/v1",
+         "--deny-self-hosted-runners", "--bundle", str(bundle)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, timeout=30, check=True)
+
+
+def reserve_pending(directory, stack, descriptor):
+    path=Path(directory)/f"stack-{int(stack)}.pending"
+    try:
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd,"w") as receipt:
+        json.dump(descriptor,receipt,sort_keys=True)
+        receipt.flush()
+        os.fsync(receipt.fileno())
+    fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return True
+
+
+def observe_native(get, endpoint, expected):
+    base=f"/api/endpoints/{int(endpoint)}/docker"
+    stack="r1260097465-base-test"
+    labels=[f"com.docker.compose.project={stack}","com.docker.compose.service=base"]
+    query=urlencode({"filters":json.dumps({"label":labels})})
+    rows=get(f"{base}/containers/json?{query}")
+    if len(rows)!=1 or not re.fullmatch(r"[a-f0-9]{64}",rows[0]["Id"]):
+        return False
+    container=get(f"{base}/containers/{rows[0]['Id']}/json")
+    configured=container["Config"]
+    if (not all(configured.get("Labels",{}).get(k)==v for k,v in
+                (("com.docker.compose.project",stack),("com.docker.compose.service","base")))
+            or configured.get("Image")!=expected
+            or container["State"].get("Running") is not True
+            or container["State"].get("Health",{}).get("Status")!="healthy"
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}",container["Image"])):
+        return False
+    image=get(f"{base}/images/{quote(container['Image'],safe=':')}/json")
+    return image.get("Id")==container["Image"] and expected in (image.get("RepoDigests") or [])
+
