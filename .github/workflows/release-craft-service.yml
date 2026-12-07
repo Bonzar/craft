@@ -297,3 +297,40 @@ jobs:
           SOURCE_SHA: ${{ needs.draft.outputs.sha }}
           IMAGE: ${{ needs.prepare.outputs.image }}
         run: bash tools/assertion-memory-release/oci/promote-public-latest.sh
+
+  deliver_test_git:
+    needs: [draft, prepare, promote]
+    if: >-
+      needs.promote.result == 'success' &&
+      github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' &&
+      github.ref_protected && github.run_attempt == '1' &&
+      github.event_name == 'pull_request' && github.event.action == 'closed' &&
+      github.event.pull_request.merged &&
+      github.sha == github.event.pull_request.merge_commit_sha &&
+      github.event.pull_request.head.repo.full_name == 'Bonzar/craft' &&
+      github.event.pull_request.head.ref == format('release-please--branches--main--components--{0}', inputs.component) &&
+      vars.PORTAINER_TEST_GITOPS_READY == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Advance only the verified product TEST GitOps ref
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ inputs.product }}
+          SOURCE_SHA: ${{ needs.draft.outputs.sha }}
+          RELEASE_TAG: ${{ needs.draft.outputs.tag }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
+            python3 -B tools/assertion-memory-release/oci/portainer-gitops/advance.py "$PRODUCT" "$RELEASE_TAG" "$SOURCE_SHA" "$IMAGE"
