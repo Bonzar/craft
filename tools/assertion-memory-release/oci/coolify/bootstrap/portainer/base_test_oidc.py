@@ -46,6 +46,8 @@ def verify_identity(token, descriptor_bytes, *, revision, key_client=None):
         )
     except jwt.PyJWTError:
         raise ValueError("unverified_identity") from None
+    if any(name in claims for name in ("job_workflow_ref", "job_workflow_sha")):
+        raise ValueError("unexpected_reusable_workflow")
     if any(claims.get(name) != value for name, value in expected.items()):
         raise ValueError("unexpected_workflow_identity")
     if claims["exp"] - claims["iat"] > 600:
