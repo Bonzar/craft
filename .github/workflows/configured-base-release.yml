@@ -14,6 +14,7 @@ jobs:
       github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main'
       && github.ref_protected && github.run_attempt == '1'
       && vars.PROJECT_RELEASE_BASE_ENTRY == 'true'
+      && !(github.event_name == 'workflow_dispatch' && inputs.tag == 'identity-preflight')
       && (github.event_name == 'workflow_dispatch'
           || (vars.PROJECT_RELEASE_AUTO == 'true'
               && github.event.workflow_run.event == 'release'
@@ -37,3 +38,26 @@ jobs:
       RELEASE_SSH_KEY: ${{ secrets.RELEASE_SSH_KEY }}
       RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
       RELEASE_GATEWAY_TOKEN: ${{ secrets.RELEASE_GATEWAY_TOKEN }}
+
+  identity_preflight:
+    name: Base TEST SSH identity classification
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.tag == 'identity-preflight' &&
+      github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' &&
+      github.ref_protected && github.run_attempt == '1'
+    environment: configured-release-base-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Match the existing Base TEST SSH key and host pin
+        env:
+          CANDIDATE_HOST: ${{ vars.RELEASE_TAILNET_HOST }}
+          CANDIDATE_HOST_PIN: ${{ secrets.RELEASE_DOCKER_TEST_SSH_HOST_PIN }}
+          CANDIDATE_KEY: ${{ secrets.RELEASE_DOCKER_TEST_SSH_KEY }}
+        run: python3 -B tools/assertion-memory-release/docker-adapter/match_base_test_ssh_identity.py
