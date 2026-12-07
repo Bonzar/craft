@@ -1,4 +1,7 @@
 """Probe only the commissioned deny-only TEST SSH gate. Sends no archive."""
+import base64
+import binascii
+import hashlib
 import ipaddress
 import json
 import os
@@ -12,6 +15,7 @@ from tempfile import TemporaryDirectory
 
 PORT = 22222
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
+BASE_TEST_HOST_FINGERPRINT = "HazVqFSOHnaJmzl4H1z9qP2yhjrx/fi7wCtrMbksj3I"
 TARGETS = {
     "base": ("assertion-cfg-base-test-deploy", "configured-base-test",
              "configured-prod-receive"),
@@ -53,15 +57,56 @@ def verify_tcp(host, connect):
         raise ProbeFailure("tailnet_tcp_unavailable") from None
 
 
-def probe(profile, env, run=subprocess.run, connect=socket.create_connection):
-    direct = profile == "visual-direct"
-    account, admitted, denied = TARGETS["visual" if direct else profile]
+def direct_base_address(host, resolve):
+    try:
+        addresses = {ipaddress.IPv4Address(host)}
+    except ValueError:
+        if (len(host) > 253 or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", p)
+                                        for p in host.split(".")) or "." not in host):
+            raise ProbeFailure("candidate_host_invalid") from None
+        try:
+            addresses = {ipaddress.IPv4Address(item[4][0]) for item in
+                         resolve(host, PORT, socket.AF_INET, socket.SOCK_STREAM)}
+        except OSError:
+            raise ProbeFailure("candidate_dns_unavailable") from None
+    if len(addresses) != 1 or not all(address.is_global for address in addresses):
+        raise ProbeFailure("candidate_host_not_single_public_ipv4")
+    return str(next(iter(addresses)))
+
+
+def matched_base_host_pin(pin):
+    previous = re.fullmatch(r"\[([0-9.]+)\]:22222 (ssh-ed25519 [A-Za-z0-9+/=]{60,120})", pin)
+    if previous:
+        try:
+            previous_host = ipaddress.IPv4Address(previous[1])
+        except ValueError:
+            raise ProbeFailure("candidate_pin_invalid") from None
+        if previous_host not in TAILNET:
+            raise ProbeFailure("candidate_pin_invalid")
+        pin = previous[2]
+    if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]{60,120}", pin):
+        raise ProbeFailure("candidate_pin_invalid")
+    try:
+        wire = base64.b64decode(pin.split()[1], validate=True)
+    except binascii.Error:
+        raise ProbeFailure("candidate_pin_invalid") from None
+    fingerprint = base64.b64encode(hashlib.sha256(wire).digest()).decode().rstrip("=")
+    if fingerprint != BASE_TEST_HOST_FINGERPRINT:
+        raise ProbeFailure("candidate_pin_not_match_a")
+    return pin
+
+
+def probe(profile, env, run=subprocess.run, connect=socket.create_connection, resolve=socket.getaddrinfo):
+    direct = profile in ("visual-direct", "base-direct")
+    account, admitted, denied = TARGETS[profile.removesuffix("-direct")]
     for name, category in (("CANDIDATE_HOST", "candidate_host_missing"),
                            ("CANDIDATE_HOST_PIN", "candidate_pin_missing"),
                            ("CANDIDATE_KEY", "candidate_key_missing")):
         if not env.get(name, "").strip():
             raise ProbeFailure(category)
     host = env["CANDIDATE_HOST"]
+    if profile == "base-direct":
+        host = direct_base_address(host, resolve)
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
@@ -72,6 +117,8 @@ def probe(profile, env, run=subprocess.run, connect=socket.create_connection):
         raise ProbeFailure("candidate_host_not_private")
     host_field = f"[{host}]:{PORT}"
     pin = env["CANDIDATE_HOST_PIN"].strip()
+    if profile == "base-direct":
+        pin = matched_base_host_pin(pin)
     if pin.startswith(host_field + " "):
         pin = pin[len(host_field) + 1:]
     if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]{60,120}", pin):
@@ -94,7 +141,7 @@ def probe(profile, env, run=subprocess.run, connect=socket.create_connection):
                     "-o", "ClearAllForwardings=yes", "-o", "GlobalKnownHostsFile=/dev/null",
                     "-o", f"UserKnownHostsFile={known_hosts}", "-o", "ConnectTimeout=10",
                     f"{account}@{host}"]
-            if direct:
+            if profile == "visual-direct":
                 for command, expected, code in (
                     ("receiver-preflight", f"receiver-preflight TEST {account}", 0),
                     ("invalid-command", "command_denied", 1),

@@ -15,6 +15,7 @@ jobs:
       && github.ref_protected && github.run_attempt == '1'
       && vars.PROJECT_RELEASE_BASE_ENTRY == 'true'
       && !(github.event_name == 'workflow_dispatch' && inputs.tag == 'identity-preflight')
+      && !(github.event_name == 'workflow_dispatch' && inputs.tag == 'direct-transport-preflight')
       && (github.event_name == 'workflow_dispatch'
           || (vars.PROJECT_RELEASE_AUTO == 'true'
               && github.event.workflow_run.event == 'release'
@@ -61,3 +62,27 @@ jobs:
           CANDIDATE_HOST_PIN: ${{ secrets.RELEASE_DOCKER_TEST_SSH_HOST_PIN }}
           CANDIDATE_KEY: ${{ secrets.RELEASE_DOCKER_TEST_SSH_KEY }}
         run: python3 -B tools/assertion-memory-release/docker-adapter/match_base_test_ssh_identity.py
+
+  direct_transport_preflight:
+    name: Base TEST direct SSH preflight
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.tag == 'direct-transport-preflight' &&
+      github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' &&
+      github.ref_protected && github.run_attempt == '1' &&
+      vars.BASE_TEST_DIRECT_PREFLIGHT_ENABLE == 'true'
+    environment: configured-release-base-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prove direct Base TEST SSH without activation
+        env:
+          CANDIDATE_HOST: ${{ vars.BASE_TEST_DIRECT_HOST }}
+          CANDIDATE_HOST_PIN: ${{ secrets.RELEASE_DOCKER_TEST_SSH_HOST_PIN }}
+          CANDIDATE_KEY: ${{ secrets.RELEASE_DOCKER_TEST_SSH_KEY }}
+        run: python3 -B tools/assertion-memory-release/docker-adapter/probe_transport.py base-direct
