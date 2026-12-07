@@ -51,3 +51,20 @@ def verify_identity(token, descriptor_bytes, *, revision, key_client=None):
     if claims["exp"] - claims["iat"] > 600:
         raise ValueError("excessive_identity_lifetime")
     return (REPOSITORY, WORKFLOW, revision, ENVIRONMENT)
+
+
+def apply_verified(command, descriptor_bytes, token, *, trusted_revision, config,
+                   verify_artifact, read_stack, observe, reserve, put):
+    """Bridge the protected SSH request to the inactive native PUT adapter."""
+    from base_test_native_put import apply, parse
+
+    parse(command, descriptor_bytes)
+    caller = verify_identity(token, descriptor_bytes, revision=trusted_revision)
+    if caller != config["caller"]:
+        raise ValueError("unexpected_receiver_caller")
+
+    def verified(descriptor):
+        verify_artifact(descriptor)
+        return descriptor, caller
+
+    return apply(command, descriptor_bytes, config, verified, read_stack, observe, reserve, put)
