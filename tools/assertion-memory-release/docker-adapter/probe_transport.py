@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 
 PORT = 22222
@@ -43,6 +44,23 @@ def ssh_failure(stderr):
         if needle in diagnostic:
             return category
     return "ssh_gate_unreachable"
+
+
+def last_ssh_stage(stderr):
+    # OpenSSH diagnostics stay in memory. Only fixed stage labels reach Actions.
+    lines = (stderr or b"").splitlines()
+    for marker, stage in (
+        (b"debug1: Sending command:", "command_sent"),
+        (b"Authenticated to ", "authenticated"),
+        (b"debug1: Host ", "host_key_verified"),
+        (b"debug1: Remote protocol version ", "banner_received"),
+        (b"debug1: Connection established.", "tcp_connected"),
+    ):
+        if any(line.startswith(marker) and
+               (stage != "host_key_verified" or line.endswith(b"is known and matches the ED25519 host key."))
+               for line in lines):
+            return stage
+    return "unconfirmed"
 
 
 def verify_tcp(host, connect):
@@ -127,7 +145,10 @@ def probe(profile, env, run=subprocess.run, connect=socket.create_connection, re
     if not (key.startswith("-----BEGIN OPENSSH PRIVATE KEY-----\n")
             and key.endswith("\n-----END OPENSSH PRIVATE KEY-----")):
         raise ProbeFailure("candidate_key_envelope_invalid")
+    started = monotonic()
     verify_tcp(host, connect)
+    if profile == "base-direct":
+        print(f"TEST direct TCP precheck: passed ({monotonic() - started:.3f}s)", flush=True)
     old = os.umask(0o077)
     try:
         with TemporaryDirectory(prefix="test-wif-ssh-") as folder:
@@ -141,6 +162,8 @@ def probe(profile, env, run=subprocess.run, connect=socket.create_connection, re
                     "-o", "ClearAllForwardings=yes", "-o", "GlobalKnownHostsFile=/dev/null",
                     "-o", f"UserKnownHostsFile={known_hosts}", "-o", "ConnectTimeout=10",
                     f"{account}@{host}"]
+            if profile == "base-direct":
+                args.insert(1, "-v")
             if profile == "visual-direct":
                 for command, expected, code in (
                     ("receiver-preflight", f"receiver-preflight TEST {account}", 0),
@@ -153,10 +176,21 @@ def probe(profile, env, run=subprocess.run, connect=socket.create_connection, re
                     if result.returncode != code or result.stdout.strip() != expected.encode("ascii"):
                         raise ProbeFailure("unexpected_gate_reply")
                 return
-            for command, error in ((admitted, "test_receiver_not_commissioned"),
-                                   (denied, "command_denied")):
-                result = run([*args, command], input=b"", capture_output=True, timeout=15,
-                             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+            for stage, command, error in (
+                ("admitted_readback", admitted, "test_receiver_not_commissioned"),
+                ("denied_command", denied, "command_denied"),
+            ):
+                started = monotonic()
+                try:
+                    result = run([*args, command], input=b"", capture_output=True, timeout=15,
+                                 env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+                except subprocess.TimeoutExpired as failure:
+                    if profile != "base-direct":
+                        raise
+                    raise ProbeFailure(
+                        f"ssh_{stage}_timeout after {last_ssh_stage(failure.stderr)} "
+                        f"({monotonic() - started:.3f}s)"
+                    ) from None
                 if result.returncode == 255:
                     raise ProbeFailure(ssh_failure(result.stderr))
                 if result.returncode != 1 or len(result.stdout) > 256:
@@ -167,6 +201,8 @@ def probe(profile, env, run=subprocess.run, connect=socket.create_connection, re
                     raise ProbeFailure("unexpected_gate_reply") from None
                 if response != {"status": "rejected", "error": error}:
                     raise ProbeFailure("unexpected_gate_reply")
+                if profile == "base-direct":
+                    print(f"TEST direct SSH {stage}: passed ({monotonic() - started:.3f}s)", flush=True)
     finally:
         os.umask(old)
 
