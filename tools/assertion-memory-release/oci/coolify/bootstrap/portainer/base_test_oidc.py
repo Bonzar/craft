@@ -56,9 +56,8 @@ def verify_identity(token, descriptor_bytes, *, revision, key_client=None):
 def apply_verified(command, descriptor_bytes, token, *, trusted_revision, config,
                    verify_artifact, read_stack, observe, reserve, put):
     """Bridge the protected SSH request to the inactive native PUT adapter."""
-    from base_test_native_put import apply, parse
+    from base_test_native_put import apply
 
-    parse(command, descriptor_bytes)
     caller = verify_identity(token, descriptor_bytes, revision=trusted_revision)
     if caller != config["caller"]:
         raise ValueError("unexpected_receiver_caller")
