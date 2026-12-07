@@ -15,7 +15,7 @@ ACCOUNT = "assertion-cfg-base-test-deploy"
 
 
 def verify_payload(raw, policy, identity, artifact):
-    from base_test_native_put import unique
+    from base_test_release_proof import unique
 
     if not 0 < len(raw) <= 18000:
         raise ValueError("request_size")
@@ -42,7 +42,7 @@ def main():
         signal.alarm(30)
         sys.path[:0] = [str(ROOT / "code"), str(ROOT / "deps")]
         from base_test_oidc import verify_identity
-        from base_test_native_put import verify_artifact
+        from base_test_release_proof import verify_artifact
 
         policy = json.loads((ROOT / "policy.json").read_text())
 

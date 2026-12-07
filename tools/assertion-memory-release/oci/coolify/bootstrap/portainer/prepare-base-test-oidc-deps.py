@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import sys
 
-GH_SHA256 = "d7c84653fee9e492ca7da25ba8619635e9d7b6d7ce3f1f0e0dea67bb61675c"
+GH_SHA256 = "d7c84653fee9e492ca7da25ba8619635e9d7b6d6d7ce3f1f0e0dea67bb61675c"
 
 
 def prepare(gh, wheelhouse, lock, output):
