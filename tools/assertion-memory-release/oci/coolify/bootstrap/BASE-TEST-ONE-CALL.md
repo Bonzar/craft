@@ -14,8 +14,9 @@ An unset selector defaults to base; any explicit value other than base is
 rejected by Compose while loading the project, before a service can start.
 A future product uses a separate catalog entry and Compose project.
 
-The same Compose entry point accepts up -d --no-build --pull never after the
-approved Tailscale identity and existing read-only observer path are proven.
+The same Compose entry point accepts up -d --no-build --pull never
+after deployment acceptance. The Base TEST release transport is direct SSH
+from the protected GitHub Actions environment to the dedicated VM receiver.
 It uses the existing input JSON, engine data directory and protected TLS
 directory through PORTAINER_TEST_INPUT, PORTAINER_TEST_ENGINE_DIR and
 PORTAINER_TEST_TLS_DIR. The archived MATCH A key and runtime files remain in
@@ -29,8 +30,7 @@ and checking existing named-volume and image bindings.
 The one-call kit assembles the private backend, the restricted Squid/DNS
 egress, the read-only HTTPS listener and the MATCH A read-only SSH receiver.
 It does not create a Portainer workload stack or enable a webhook write
-route. Those remain stages of the existing accepted release workflow. Do
-not invoke up merely to diagnose the current federation rejection.
+route. Those remain stages of the existing accepted release workflow. 
 
 A cold install requires an empty dedicated engine directory. Preflight
 creates a root-owned mode-0600 project marker. Repeat runs require the same
@@ -38,3 +38,19 @@ marker. A nonempty legacy directory requires separately verified migration.
 The Docker endpoint checks the pinned registry descriptor before access
 policy updates. A missing workload is reported as pending release.
 The existing release workflow performs image-layer pulls and stack acceptance.
+
+## Direct SSH from protected GitHub Actions
+
+- Set the installation DNS name in the protected Base TEST configuration.
+  Keep the approved Ed25519 host pin and Base TEST-only client key in that
+  environment. Never derive trust from an unverified network scan.
+- The dedicated receiver uses TCP 22222. Its forced command restricts
+  requests to Base TEST and disables shell, PTY, forwarding and passwords.
+  The Compose kit validates listener and backend settings. Portainer stays
+  private.
+- The cloud security group is provider-specific. Apply the approved TCP
+  22222 rule only to the target VM. The Compose project does not change
+  provider ingress. Once provisioned, the existing protected release
+  workflow handles each release without per-release setup.
+- Require a successful pinned read-only preflight before enabling deployment,
+  then verify the running image digest and application health in Actions.
