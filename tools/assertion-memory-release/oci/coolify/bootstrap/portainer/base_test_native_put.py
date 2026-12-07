@@ -1,6 +1,7 @@
 """Inactive Base TEST scoped native Portainer PUT contract."""
 import json,re,hashlib
 IMAGE=r'ghcr\.io/bonzar/assertion-memory@sha256:[a-f0-9]{64}'
+HEX=r"[a-f0-9]{40}"
 MARK='__BASE_TEST_IMAGE_DIGEST__'
 def unique(pairs):
  d=dict(pairs)
