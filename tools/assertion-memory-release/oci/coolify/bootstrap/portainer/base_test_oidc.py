@@ -37,7 +37,7 @@ class SnapshotKeys:
         return selected[0]
 
 
-def verify_identity(token, descriptor_bytes, *, revision, direct_job_claims, key_client=None):
+def verified_claims(token, descriptor_bytes, *, revision, key_client=None):
     if not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise ValueError("invalid_trusted_revision")
     if not isinstance(token, str) or not 0 < len(token) <= 16384:
@@ -54,10 +54,6 @@ def verify_identity(token, descriptor_bytes, *, revision, direct_job_claims, key
         "run_attempt": "1",
         "event_name": "workflow_dispatch",
     }
-    if direct_job_claims == "self":
-        expected.update(job_workflow_ref=WORKFLOW, job_workflow_sha=revision)
-    elif direct_job_claims != "absent":
-        raise ValueError("unverified_direct_claim_profile")
     client = key_client if key_client is not None else jwt.PyJWKClient(JWKS, timeout=5)
     try:
         key = client.get_signing_key_from_jwt(token)
@@ -71,13 +67,29 @@ def verify_identity(token, descriptor_bytes, *, revision, direct_job_claims, key
         raise VerifierUnavailable from None
     except jwt.PyJWTError:
         raise ValueError("unverified_identity") from None
-    if direct_job_claims == "absent" and any(
-            name in claims for name in ("job_workflow_ref", "job_workflow_sha")):
-        raise ValueError("unexpected_reusable_workflow")
     if any(claims.get(name) != value for name, value in expected.items()):
         raise ValueError("unexpected_workflow_identity")
     if claims["exp"] - claims["iat"] > 600:
         raise ValueError("excessive_identity_lifetime")
+    return claims
+
+
+def classify_direct(token, descriptor_bytes, *, revision, key_client=None):
+    claims = verified_claims(token, descriptor_bytes, revision=revision, key_client=key_client)
+    names = ("job_workflow_ref", "job_workflow_sha")
+    if all(name not in claims for name in names):
+        return "absent"
+    if tuple(claims.get(name) for name in names) == (WORKFLOW, revision):
+        return "self"
+    return "mismatch"
+
+
+def verify_identity(token, descriptor_bytes, *, revision, direct_job_claims, key_client=None):
+    if direct_job_claims not in ("self", "absent"):
+        raise ValueError("unverified_direct_claim_profile")
+    observed = classify_direct(token, descriptor_bytes, revision=revision, key_client=key_client)
+    if observed != direct_job_claims:
+        raise ValueError("unexpected_direct_claim_profile")
     return (REPOSITORY, WORKFLOW, revision, ENVIRONMENT)
 
 

@@ -20,7 +20,7 @@ jobs:
       && vars.PROJECT_RELEASE_BASE_ENTRY == 'true'
       && !(github.event_name == 'workflow_dispatch' && inputs.tag == 'identity-preflight')
       && !(github.event_name == 'workflow_dispatch'
-          && ((inputs.tag == 'direct-transport-preflight' || inputs.tag == 'direct-oidc-preflight') || inputs.direct_host != ''))
+          && ((inputs.tag == 'direct-transport-preflight' || (inputs.tag == 'direct-oidc-preflight' || inputs.tag == 'direct-oidc-profile')) || inputs.direct_host != ''))
       && (github.event_name == 'workflow_dispatch'
           || (vars.PROJECT_RELEASE_AUTO == 'true'
               && github.event.workflow_run.event == 'release'
@@ -95,12 +95,13 @@ jobs:
   direct_oidc_preflight:
     name: Base TEST direct read-only OIDC preflight
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.tag == 'direct-oidc-preflight' &&
+      github.event_name == 'workflow_dispatch' &&
+      (inputs.tag == 'direct-oidc-profile' || inputs.tag == 'direct-oidc-preflight') &&
       github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' &&
       github.ref_protected && github.run_attempt == '1' &&
-      (inputs.direct_host != '' || vars.BASE_TEST_DIRECT_HOST != '')
+      (inputs.tag == 'direct-oidc-profile' || inputs.direct_host != '' || vars.BASE_TEST_DIRECT_HOST != '')
     environment: configured-release-base-test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
       contents: read
@@ -110,7 +111,20 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Classify direct GitHub OIDC claims without SSH
+        if: inputs.tag == 'direct-oidc-profile'
+        run: |
+          venv="$RUNNER_TEMP/base-oidc-profile"
+          if ! /usr/bin/python3 -m venv "$venv" >/dev/null 2>&1 ||
+             ! "$venv/bin/python" -m pip --isolated --disable-pip-version-check install \
+               --index-url https://pypi.org/simple --only-binary=:all: --require-hashes \
+               -r tools/assertion-memory-release/docker-adapter/base-test-oidc-manylinux.lock >/dev/null 2>&1; then
+            echo mismatch
+            exit 1
+          fi
+          "$venv/bin/python" -B tools/assertion-memory-release/docker-adapter/classify_oidc_profile.py
       - name: Verify Base TEST identity and known release without activation
+        if: inputs.tag == 'direct-oidc-preflight'
         env:
           CANDIDATE_HOST: ${{ vars.BASE_TEST_DIRECT_HOST }}
           CANDIDATE_HOST_PIN: ${{ secrets.RELEASE_DOCKER_TEST_SSH_HOST_PIN }}

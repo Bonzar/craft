@@ -59,3 +59,28 @@ digest-bound audience. Missing or unexpected reusable claims must fail.
 Verify authoritative GitHub run data and reviewed workflow blobs before
 authorizing the fixed action. Keep this path inert until its own fixture
 and review, never reuse the manual receipt as deployment authorization.
+
+## Classify the direct job before opening the receiver window
+
+Dispatch the existing Base Release workflow on protected main with
+tag=direct-oidc-profile. Do not supply a destination. This branch runs in the
+same job and TEST environment as direct-oidc-preflight, never receives the
+SSH key, and prints only self, absent or mismatch. A missing token, failed
+signature, incorrect binding, partial job identity or missing common claim
+fails. Classification authorizes no SSH command and no deployment.
+
+After review, merge only the reviewed PR head. Independently compare the
+files for this lane on the resulting protected main commit with the reviewed
+head and confirm the classifier run head SHA equals that main commit.
+Pin policy.revision to the resulting protected main SHA, not the pre-merge
+PR SHA. Cancel if main or any reviewed lane file drifts between these steps
+and the one-time SSH dispatch.
+
+After a signed self or absent result, set policy.direct_job_claims to that
+exact enum. Fetch fresh official JWKS and TUF-verified Sigstore roots via
+the installer, and checksum the six fixed proof files into the trusted
+policy. The signed OCI and release proof must match the fixed descriptor.
+Set the snapshot expiry at most one hour from acquisition, with enough
+time remaining for one probe and restoration. Stage the root-owned policy
+and artifacts outside live mounts. A mismatch receipt, absent proof or
+expired snapshot leaves the existing receiver untouched.
