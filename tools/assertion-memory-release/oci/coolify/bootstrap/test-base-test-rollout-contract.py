@@ -28,7 +28,7 @@ class Contract(TestCase):
                 return {'image': self.live, 'source_sha': SOURCE, 'release_tag': TAG}
 
             def read_control(self):
-                return observer.ControlProof(SERVICE, ENV, self.configured, True, True)
+                return observer.ControlProof(SERVICE, ENV, self.configured, True, True, ('base',), 'running', 'visual-stable')
 
             def endpoint(self, url):
                 parts = urlsplit(url)
