@@ -18,7 +18,8 @@ class Fixture:
         self.row = {'service_uuid': SERVICE, 'lane': 'test', 'product': 'base',
                     'env_uuid': ENV, 'capabilities': {'base_only_service': True,
                     'control_env_readback': True, 'docker_observation': True, 'key_bound_mutations': True},
-                    'configured': {'base': OLD}, 'generation': 'old',
+                    'configured': {'base': OLD}, 'generation': 'old', 'observation': 'healthy',
+                    'visual_generation': 'separate-visual-old',
                     'runtime': {'base': {'image': OLD, 'source_sha': 'b' * 40,
                                          'release_tag': 'assertion-memory-v1.2.2'}},
                     'checks': {'base_health': 200, 'base_unauthenticated': 401,
@@ -28,6 +29,11 @@ class Fixture:
         self.bad_readback = False
         self.never_observe = False
         self.healthy = True
+        self.api_state = 'running'
+        self.async_start = False
+        self.posted = False
+        self.warm_samples = 0
+        self.change_visual_after_post = False
 
     def observer(self, path):
         target = urlsplit(path)
@@ -35,15 +41,30 @@ class Fixture:
         self.events.append(('observe',))
         if self.never_observe:
             raise TimeoutError('no observer')
+        if self.posted and self.async_start:
+            self.warm_samples += 1
+            if self.warm_samples == 1:
+                return dict(deepcopy(self.row), observation='transient', challenge=parse_qs(target.query)['challenge'][0])
+            self.api_state = 'running'
+            self.row.update(generation='new', observation='healthy',
+                            runtime={'base': dict(image=IMAGE, source_sha=SRC, release_tag=TAG)},
+                            checks={'base_health': 200, 'base_unauthenticated': 401,
+                                    'base_authenticated': 200, 'mcp_publication': False})
         return dict(deepcopy(self.row), challenge=parse_qs(target.query)['challenge'][0])
 
     def api(self, verb, path, body=None):
         self.events.append((verb, path, body))
         if verb == 'GET':
-            return {'uuid': self.api_uuid, 'status': 'running'}
+            return {'uuid': self.api_uuid, 'status': self.api_state}
         if verb == 'PATCH' and not self.bad_readback:
             self.row['configured']['base'] = body['value']
         if verb == 'POST':
+            self.posted = True
+            if self.change_visual_after_post:
+                self.row['visual_generation'] = 'visual-mutated'
+            if self.async_start:
+                self.api_state = 'queued'
+                return
             if self.fail_post:
                 raise TimeoutError('unknown result')
             if self.healthy:
@@ -115,6 +136,24 @@ class DeployTest(TestCase):
         with self.assertRaisesRegex(d.Refused, 'unresolved'):
             f.run()
         self.assertEqual(self.writes(f), [])
+
+    def test_stopped_start_queues_then_warms_up_then_reports_new_health(self):
+        f = Fixture()
+        f.api_state = 'stopped'
+        f.async_start = True
+        f.row.update(observation='stopped', generation=None, runtime={'base':None}, checks=None)
+        self.assertEqual(f.run(), 'new')
+        self.assertEqual(f.warm_samples, 2)
+        self.assertEqual([x[:2] for x in self.writes(f)], [
+            ('PATCH', '/api/v1/services/' + SERVICE + '/envs'),
+            ('POST', '/api/v1/services/' + SERVICE + '/start')])
+
+    def test_visual_change_cannot_be_accepted_or_restarted(self):
+        f = Fixture()
+        f.change_visual_after_post = True
+        with self.assertRaisesRegex(d.Refused, 'Visual changed'):
+            f.run()
+        self.assertEqual([x[0] for x in self.writes(f)], ['PATCH','POST'])
 
     def test_same_exact_live_image_does_not_restart(self):
         f = Fixture()
