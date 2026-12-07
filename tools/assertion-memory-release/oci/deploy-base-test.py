@@ -80,14 +80,32 @@ def deploy(api, observer, *, service, env_uuid, image, source, tag,
                 and response['capabilities']['control_env_readback'] is True
                 and response['capabilities']['docker_observation'] is True
                 and response['capabilities']['key_bound_mutations'] is True
-                and matches(GEN, response['generation']), 'TEST observer did not admit target')
+                and matches(GEN, response['visual_generation']), 'TEST observer did not admit target')
+        phase = response['observation']
+        require(phase in ('healthy', 'stopped', 'transient')
+                and matches(IMAGE, response['configured']['base']), 'invalid TEST observer state')
+        actual = response['runtime']['base']
+        if phase == 'healthy':
+            require(matches(GEN, response['generation']) and matches(IMAGE, actual['image'])
+                    and matches(r'[a-f0-9]{40}', actual['source_sha']) and matches(TAG, actual['release_tag'])
+                    and response['checks']['base_health'] == 200
+                    and response['checks']['base_unauthenticated'] == 401
+                    and response['checks']['base_authenticated'] == 200
+                    and response['checks']['mcp_publication'] is False,
+                    'invalid healthy TEST observation')
+        else:
+            require(response['generation'] is None and actual is None and response['checks'] is None,
+                    'invalid incomplete TEST observation')
         return response
 
-    def status():
+    def status(*, after_dispatch=False):
         metadata = api('GET', endpoint)
         require(metadata['uuid'] == service, 'Coolify target identity mismatch')
         value = metadata['status'].split(':', 1)[0]
-        require(value in ('running', 'exited', 'stopped'), 'unexpected TEST service state')
+        allowed = ('running', 'exited', 'stopped')
+        if after_dispatch:
+            allowed += ('queued', 'starting', 'restarting')
+        require(value in allowed, 'unexpected TEST service state')
         return value
 
     def healthy(observed):
@@ -100,8 +118,10 @@ def deploy(api, observer, *, service, env_uuid, image, source, tag,
     initial = observe()
     state = status()
     generation = initial['generation']
+    visual = initial['visual_generation']
     previous = initial['configured']['base']
-    require(matches(IMAGE, previous), 'TEST target is not bound to a verified Base image')
+    expected_initial = 'healthy' if state == 'running' else 'stopped'
+    require(initial['observation'] == expected_initial, 'TEST is already transitioning or inconsistent')
     if state == 'running':
         require(initial['runtime']['base']['image'] == previous,
                 'previous TEST rollout has an unresolved configured/runtime mismatch')
@@ -111,7 +131,8 @@ def deploy(api, observer, *, service, env_uuid, image, source, tag,
     if previous != image:
         api('PATCH', endpoint + '/envs', {'key': 'BASE_IMAGE', 'value': image})
     configured = observe()
-    require(configured['generation'] == generation and configured['configured']['base'] == image
+    require(configured['observation'] == expected_initial and configured['generation'] == generation
+            and configured['visual_generation'] == visual and configured['configured']['base'] == image
             and status() == state, 'TEST image readback or generation changed before stop/start')
     route = '/restart?latest=true' if state == 'running' else '/start'
     # Never retry this request, and never retry a PATCH with unknown outcome.
@@ -119,9 +140,12 @@ def deploy(api, observer, *, service, env_uuid, image, source, tag,
     deadline = now() + 180
     while now() < deadline:
         observed = observe()
-        if (observed['generation'] != generation and observed['configured']['base'] == image
-                and status() == 'running' and healthy(observed)):
-            return observed['generation']
+        require(observed['visual_generation'] == visual and observed['configured']['base'] == image,
+                'TEST configuration or separate Visual changed after dispatch')
+        if observed['observation'] == 'healthy' and observed['generation'] != generation:
+            require(healthy(observed), 'new TEST generation has the wrong release identity')
+            if status(after_dispatch=True) == 'running':
+                return observed['generation']
         delay(3)
     raise Refused('TEST runtime readiness deadline expired')
 
