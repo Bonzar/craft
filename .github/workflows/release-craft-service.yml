@@ -297,3 +297,62 @@ jobs:
           SOURCE_SHA: ${{ needs.draft.outputs.sha }}
           IMAGE: ${{ needs.prepare.outputs.image }}
         run: bash tools/assertion-memory-release/oci/promote-public-latest.sh
+
+  deploy_base_test:
+    name: Deploy Base TEST
+    needs: [draft, prepare, finalize]
+    if: inputs.product == 'base' && needs.finalize.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment: TEST
+    # In a reusable workflow the primary loop is already serialized per product.
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify the immutable Base release receipt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.draft.outputs.tag }}
+          SOURCE_SHA: ${{ needs.draft.outputs.sha }}
+          RELEASE_ID: ${{ needs.draft.outputs.id }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^assertion-memory-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ && "$IMAGE" == "ghcr.io/bonzar/assertion-memory@$IMAGE_DIGEST" ]]
+          gh api "repos/Bonzar/craft/releases/$RELEASE_ID" | jq -e --arg tag "$RELEASE_TAG" --arg sha "$SOURCE_SHA" '
+            .immutable == true and .draft == false and .prerelease == false and
+            .tag_name == $tag and .target_commitish == $sha and .published_at != null' >/dev/null
+          dir="$(mktemp -d "$RUNNER_TEMP/base-test-receipt.XXXXXXXX")"
+          trap 'rm -rf -- "$dir"' EXIT
+          gh release download "$RELEASE_TAG" --repo Bonzar/craft --pattern craft-oci-receipt.json --dir "$dir"
+          receipt="$dir/craft-oci-receipt.json"
+          bash tools/assertion-memory-release/oci/verify-final-release.sh "$RELEASE_TAG" "$SOURCE_SHA" "$receipt" "$RELEASE_ID"
+          gh attestation verify "$receipt" --repo Bonzar/craft \
+            --signer-workflow Bonzar/craft/.github/workflows/release-craft-service.yml \
+            --signer-digest "$GITHUB_SHA" --source-ref refs/heads/main --deny-self-hosted-runners >/dev/null
+          jq -e --arg tag "$RELEASE_TAG" --arg sha "$SOURCE_SHA" --arg image "$IMAGE" --arg digest "$IMAGE_DIGEST" '
+            .schema_version == 1 and .repo == "Bonzar/craft" and .product == "base" and
+            .release_tag == $tag and .source_sha == $sha and .image == $image and
+            .image_digest == $digest and .anonymous_pull == "PASS"' "$receipt" >/dev/null
+      - name: Update only the bound Base TEST service and verify live health
+        env:
+          RELEASE_TAG: ${{ needs.draft.outputs.tag }}
+          SOURCE_SHA: ${{ needs.draft.outputs.sha }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          COOLIFY_TEST_ORIGIN: ${{ vars.COOLIFY_TEST_ORIGIN }}
+          COOLIFY_TEST_SERVICE_UUID: ${{ vars.COOLIFY_TEST_SERVICE_UUID }}
+          COOLIFY_TEST_BASE_ENV_UUID: ${{ vars.COOLIFY_TEST_BASE_ENV_UUID }}
+          COOLIFY_TEST_OBSERVER_ORIGIN: ${{ vars.COOLIFY_TEST_OBSERVER_ORIGIN }}
+          COOLIFY_TEST_TOKEN: ${{ secrets.COOLIFY_TEST_TOKEN }}
+          COOLIFY_TEST_SERVER_CA: ${{ secrets.COOLIFY_TEST_SERVER_CA }}
+          COOLIFY_TEST_CLIENT_CERT: ${{ secrets.COOLIFY_TEST_CLIENT_CERT }}
+          COOLIFY_TEST_CLIENT_KEY: ${{ secrets.COOLIFY_TEST_CLIENT_KEY }}
+        run: python3 -B tools/assertion-memory-release/oci/deploy-base-test.py
