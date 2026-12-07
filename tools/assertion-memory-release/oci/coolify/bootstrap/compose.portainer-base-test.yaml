@@ -1,4 +1,6 @@
-name: craft-portainer-${PORTAINER_TEST_PRODUCT:-base}-test
+name: craft-portainer-base-test
+include:
+  - portainer/product-selection/base-only-${PORTAINER_TEST_PRODUCT-base}.yaml
 
 x-helper: &helper
   image: python:3.13-alpine@sha256:d76f585fb0d5107dd47143da5e61554fd9cae656a30f3470f815cb8475769b6a
@@ -8,7 +10,7 @@ x-helper: &helper
   security_opt: ["no-new-privileges:true"]
   restart: "no"
   environment:
-    CRAFT_PORTAINER_PRODUCT: ${PORTAINER_TEST_PRODUCT:-base}
+    CRAFT_PORTAINER_PRODUCT: base
   entrypoint: ["python3", "-B", "/opt/craft/bootstrap.py"]
 
 x-input: &input
@@ -76,7 +78,7 @@ services:
         condition: service_healthy
     networks:
       control:
-        aliases: ["portainer-${PORTAINER_TEST_PRODUCT:-base}-test"]
+        aliases: ["portainer-base-test"]
     volumes:
       - portainer-data:/data
       - engine-socket:/var/run:ro

@@ -9,6 +9,11 @@ For static validation use the existing protected input paths with:
 
     PORTAINER_TEST_PRODUCT=base docker compose -f compose.base-test-one-call.yaml config --quiet
 
+The kit fixes the project, service aliases and provisioning product to Base.
+An unset selector defaults to base; any explicit value other than base is
+rejected by Compose while loading the project, before a service can start.
+A future product uses a separate catalog entry and Compose project.
+
 The same Compose entry point accepts up -d --no-build --pull never after the
 approved Tailscale identity and existing read-only observer path are proven.
 It uses the existing input JSON, engine data directory and protected TLS
