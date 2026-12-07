@@ -41,6 +41,9 @@ class ControlProof:
     configured_image: str
     isolated_base_test: bool
     key_bound_mutations: bool
+    members: tuple[str, ...]
+    state: str
+    visual_generation: str
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,10 @@ class Container:
     image_id: str
     running: bool
     started_at: str
+
+
+class RuntimePending(Exception):
+    """The trusted health provider reports a classified warm-up outcome only."""
 
 
 class LocalDockerInspect:
@@ -79,6 +86,15 @@ class LocalDockerInspect:
 
     def container(self, name):
         require(matches(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}', name), 'invalid provisioned container name')
+        listed = self._run(
+            [*self._command, 'container', 'ls', '--all', '--filter', 'name=^/'+name+'$',
+             '--format', '{{json .Names}}'], capture_output=True, check=True, timeout=3,
+            text=True, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+        require(len(listed.stdout) <= 1024, 'Docker name projection too large')
+        names = [json.loads(line) for line in listed.stdout.splitlines()]
+        if not names:
+            return None
+        require(names == [name], 'provisioned container is ambiguous')
         rows = self._inspect('container',
             '{{json .Id}}\n{{json .Image}}\n{{json .State.Running}}\n{{json .State.StartedAt}}', name)
         require(len(rows) == 4, 'incomplete container provenance')
@@ -112,24 +128,44 @@ def observe(binding, *, requested_uuid, challenge, docker, control, health):
     first = control()
     require(first.service_uuid == binding.service_uuid and first.env_uuid == binding.env_uuid
             and first.isolated_base_test is True and first.key_bound_mutations is True
+            and first.members == ('base',)
+            and first.state in ('stopped', 'running', 'replacing')
+            and matches(r'[a-zA-Z0-9_-]{1,128}', first.visual_generation)
             and matches(BASE_IMAGE, first.configured_image), 'control state not independently admitted')
     live = docker.container(binding.container_name)
-    require(live.running and live.started_at, 'Base TEST container is not running')
-    image = docker.image(live.image_id)
-    checks = health()
-    require(type(checks.base_health) is int and checks.base_health == 200
-            and type(checks.base_unauthenticated) is int and checks.base_unauthenticated == 401
-            and type(checks.base_authenticated) is int and checks.base_authenticated == 200
-            and checks.mcp_publication is False, 'Base TEST health is not confirmed')
-    require(docker.container(binding.container_name) == live and control() == first,
-            'Base TEST changed during observation')
+    status, image, checks, generation = 'transient', None, None, None
+    if live is None or not live.running:
+        if first.state == 'stopped':
+            status = 'stopped'
+    else:
+        require(first.state != 'stopped' and bool(live.started_at), 'inconsistent running observation')
+        image = docker.image(live.image_id)
+        try:
+            proof = health()
+        except RuntimePending:
+            if first.state not in ('running', 'replacing'):
+                raise Unavailable('unexpected readiness transition') from None
+            image = None
+        else:
+            require(type(proof.base_health) is int and proof.base_health == 200
+                    and type(proof.base_unauthenticated) is int and proof.base_unauthenticated == 401
+                    and type(proof.base_authenticated) is int and proof.base_authenticated == 200
+                    and proof.mcp_publication is False, 'Base TEST health is not confirmed')
+            status = 'healthy'
+            generation = hashlib.sha256((live.id + ':' + live.started_at).encode()).hexdigest()
+            checks = {'base_health': proof.base_health, 'base_unauthenticated': proof.base_unauthenticated,
+                      'base_authenticated': proof.base_authenticated, 'mcp_publication': proof.mcp_publication}
+    last = docker.container(binding.container_name)
+    require(control() == first, 'Base TEST changed during observation')
+    if last != live:
+        require(first.state == 'replacing', 'Base TEST changed during observation')
+        status, image, checks, generation = 'transient', None, None, None
     return {
         'service_uuid': binding.service_uuid, 'env_uuid': binding.env_uuid, 'lane': 'test', 'product': 'base',
-        'challenge': challenge,
-        'generation': hashlib.sha256((live.id + ':' + live.started_at).encode()).hexdigest(),
+        'challenge': challenge, 'observation': status, 'generation': generation,
+        'visual_generation': first.visual_generation,
         'capabilities': {'base_only_service': True, 'key_bound_mutations': True,
                          'control_env_readback': True, 'docker_observation': True},
         'configured': {'base': first.configured_image}, 'runtime': {'base': image},
-        'checks': {'base_health': checks.base_health, 'base_unauthenticated': checks.base_unauthenticated,
-                   'base_authenticated': checks.base_authenticated, 'mcp_publication': checks.mcp_publication},
+        'checks': checks,
     }
