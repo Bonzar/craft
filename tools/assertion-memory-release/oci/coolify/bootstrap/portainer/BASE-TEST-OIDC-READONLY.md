@@ -3,19 +3,25 @@
 Use the dedicated Base TEST receiver on craft-access-test. Before changing
 it, verify the exact reviewed main commit, running receiver config hash,
 effective sshd options, bind, image and scoped public key/host pin custody.
-Confirm the approved HTTPS path to GitHub JWKS, Sigstore and GHCR by a
-read-only check inside an isolated equivalent container. Stop if unavailable.
+Keep the receiver egress closed. The installer fetches public JWKS, Sigstore
+and OCI proof inputs through its existing approved HTTPS path, with TLS and
+without following unexpected redirects.
 
 Stage the reviewed receiver script as executable receiver, the byte-exact
 original gate as executable gate-original, and trust/{code,deps,gh,policy.json}
 using the pinned installer and hash-locked wheelhouse. The trust directory
-also carries the exact public image and receipt bundles and signed release
-receipt. It contains no Portainer token/socket and no native PUT module.
+also carries public-jwks.json, the TUF-verified Sigstore root, raw digest-pinned
+OCI manifest, exact public image and receipt bundles, and signed release receipt.
+Bind each file to its SHA-256 in the root-owned, read-only policy. Record the
+official issuer, TUF and registry origins plus the actual snapshot time and an
+expiry of at most one hour. Load neither keys nor trust roots from SSH input.
+An unknown key or expired/modified file requires a fresh installer snapshot.
+It contains no Portainer token/socket and no native PUT module.
 Policy uses exact bytes from probe_oidc.py, the reviewed workflow revision,
 and an explicitly approved direct_job_claims profile. A mismatch fails
 closed. Do not infer policy from an unverified token. The closed SSH fixture
-uses a synthetic RSA issuer key and an explicit proof stub to isolate the
-SSH protocol from public services.
+uses a synthetic RSA issuer key but real offline OCI and release attestations.
+This does not establish the exact claim profile of a real GitHub token.
 
 With the original Compose file list and verified local inputs, render
 baseline and append compose.base-test-oidc-readonly.override.yaml with
@@ -34,9 +40,9 @@ Never repeat after dispatch. Restore using the baseline command above and
 verify config hash, effective INFO settings and original listener. Remove
 only the owned temporary stage after verified restoration.
 
-Timing: the receiver caps the entire stdin/JWKS/two-provenance sequence at
-75 seconds. Each provenance subprocess has 30 seconds and JWKS requests
-have 5 seconds each. The client bounds SSH at 90 seconds after the token
+Timing: the receiver caps stdin, local snapshot validation and both offline
+provenance checks at 75 seconds. Each provenance subprocess has 30 seconds.
+No network fetch is permitted by the read-only verification handler. The client bounds SSH at 90 seconds after the token
 request and gives the whole job three minutes. The receipt is a fixed enum
 for token/runner, SSH transport or deadline, validation, verifier
 availability, provenance failure or success. Never export stderr or JWTs.

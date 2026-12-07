@@ -22,6 +22,21 @@ def audience(descriptor_bytes):
     return "craft:base:test:deployment:sha256:" + sha256(descriptor_bytes).hexdigest()
 
 
+class SnapshotKeys:
+    """Use only trusted locally staged keys, never token-supplied key material."""
+
+    def __init__(self, data):
+        self.keys = jwt.PyJWKSet.from_dict(data).keys
+
+    def get_signing_key_from_jwt(self, token):
+        header = jwt.get_unverified_header(token)
+        selected = [key for key in self.keys if key.key_id == header.get("kid")
+                    and key.algorithm_name == "RS256" and key.public_key_use in (None, "sig")]
+        if not header.get("kid") or len(selected) != 1:
+            raise jwt.PyJWTError("unknown_offline_signing_key")
+        return selected[0]
+
+
 def verify_identity(token, descriptor_bytes, *, revision, direct_job_claims, key_client=None):
     if not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise ValueError("invalid_trusted_revision")
