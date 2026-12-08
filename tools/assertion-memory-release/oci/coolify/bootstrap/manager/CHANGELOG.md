@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.4.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.3.0...craft-platform-manager-v1.4.0) (2026-12-08)
+
+
+### Features
+
+* **infra:** publish signed manager releases through Release Please ([#553](https://github.com/Bonzar/craft/issues/553)) ([a952bf1](https://github.com/Bonzar/craft/commit/a952bf1d4a1b25f44e99e5d5f4b8769cbe7fcc77))
+* **infra:** route manager egress through opt-in VLESS ([#552](https://github.com/Bonzar/craft/issues/552)) ([b7f4bc2](https://github.com/Bonzar/craft/commit/b7f4bc2e9547af5e30240c8c606120437365a4ab))
+
+
+### Bug Fixes
+
+* **manager:** admit release publication from verified main push ([#557](https://github.com/Bonzar/craft/issues/557)) ([63f8c60](https://github.com/Bonzar/craft/commit/63f8c609a690004b505936e5f333a7962b301703))
+* **manager:** publish from the protected base branch context ([#555](https://github.com/Bonzar/craft/issues/555)) ([58f335d](https://github.com/Bonzar/craft/commit/58f335dcc7085e8b5e204f9e277fc2e51291c83b))
+
 ## [1.3.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.2.0...craft-platform-manager-v1.3.0) (2026-12-08)
 
 
