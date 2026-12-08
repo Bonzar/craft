@@ -36,7 +36,9 @@ def select(records, event, head="", repo=""):
         seen_products.add(product)
         seen_components.add(component)
         branch = f"release-please--branches--main--components--{component}"
-        if event == "pull_request" and (repo != "Bonzar/craft" or head != branch):
+        if event in {"pull_request", "pull_request_target"} and (repo != "Bonzar/craft" or head != branch):
+            continue
+        if event == "pull_request_target" and product != "manager":
             continue
         selected.append({"product": product, "component": component, "path": source})
     return selected

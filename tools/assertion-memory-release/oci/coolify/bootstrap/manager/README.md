@@ -152,3 +152,9 @@ IPv4 and IPv6 defaults are attached to TUN only; no direct default remains
 when the tunnel exits. Connected container networks stay local. This does not
 change host SSH, Codex, or the surrounding VM network. Docker starts only
 after route verification; loss of Xray stops the nested engine.
+
+The manager's publication runs only after the exact same-repository release
+bot PR is merged into protected `main`. The release workflow runs in the
+protected base context, not on GitHub's synthetic pull-request merge ref.
+It still verifies the corresponding PR check and the immutable release
+policy before publishing.
