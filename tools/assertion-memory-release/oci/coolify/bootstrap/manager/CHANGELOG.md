@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.1](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.8.0...craft-platform-manager-v1.8.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **manager:** add a guarded private Visual TEST gateway origin ([58dbb34](https://github.com/Bonzar/craft/commit/58dbb34fb6edeb7213df27a002e6ab2151135c18))
+
 ## [1.8.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.7.2...craft-platform-manager-v1.8.0) (2026-12-08)
 
 
