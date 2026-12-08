@@ -289,11 +289,15 @@ The existing gateway's private HTTP integration uses an HTTPS URL at a
 backend DNS name that resolves to the private VM NIC **from the gateway**.
 The origin must serve a trusted chain matching that backend TLS name; a
 public CA cannot issue the origin certificate for a private IP alone.
-The gateway request explicitly sets the HTTP `Host` to the original
-public owner hostname and injects the configured `X-Craft-Gateway-Proof`
-constant, overriding any browser-supplied header with that name.
-Verify the gateway's TLS/SNI behavior with this Host/URL split before
-cutover. This mode has no plaintext, untrusted-CA or origin-rewrite fallback.
+For Yandex API Gateway, keep the HTTP `Host` equal to the private TLS
+hostname, not the public gateway domain: the provider verifies the
+origin certificate against that header. Store the exact private hostname
+(plus LF, mode 0400/0600) in `runtime-test/ingress-tls/gateway-origin-host`.
+After matching the private Host and the independently provisioned
+`X-Craft-Gateway-Proof`, nginx sends the pinned public owner hostname
+upstream. The browser's `Origin` remains unchanged; do not forward
+user-supplied alternate Host or gateway proof values. This mode has no
+plaintext or untrusted-CA fallback.
 The existing `base-ca.pem` affects nginx-to-Base TLS only, not gateway-to-nginx.
 
 Forward only the authorized browser headers, request content/method/query
