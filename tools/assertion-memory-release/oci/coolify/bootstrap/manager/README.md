@@ -108,3 +108,21 @@ authorize applying it against the existing Docker/Portainer state. Confirm
 registry and Git reachability from the actual deployment environment before
 enabling TEST GitOps. There is deliberately no manager or PROD release workflow
 added by this source.
+
+### Optional VM-side VLESS egress
+
+To send public traffic from the manager and nested stacks through VLESS, set
+`egress.vless_outbound` to a private Xray VLESS outbound object from the
+subscription config. The supported envelope is `protocol: vless`, `settings`
+with one `vnext` entry, and optional `streamSettings`. Keep this value in the
+same mode-0600 manager JSON, never in Git or an image. The upstream must resolve
+to a public IPv4 endpoint. Provide existing private DNS addresses in
+`inner_dns` when they must remain reachable directly. Do not use host networking.
+The old path remains unchanged if `egress` is omitted.
+
+The manager pins its transport endpoint and the configured private resolvers
+before changing any defaults inside its own network namespace. Its public
+IPv4 and IPv6 defaults are attached to TUN only; no direct default remains
+when the tunnel exits. Connected container networks stay local. This does not
+change host SSH, Codex, or the surrounding VM network. Docker starts only
+after route verification; loss of Xray stops the nested engine.

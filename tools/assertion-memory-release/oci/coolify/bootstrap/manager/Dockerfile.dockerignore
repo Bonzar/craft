@@ -9,3 +9,4 @@
 !coolify/bootstrap/manager/gitops/
 !coolify/bootstrap/manager/gitops/manager_gitops.py
 !coolify/bootstrap/manager/gitops/network_config.py
+!coolify/bootstrap/manager/gitops/manager_egress.py
