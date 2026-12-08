@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.7.2...craft-platform-manager-v1.8.0) (2026-12-08)
+
+
+### Features
+
+* **manager:** add isolated opt-in Portainer production lane ([0a9d594](https://github.com/Bonzar/craft/commit/0a9d59485409adbcefcc52ca4869d6f60a10b5cf))
+
 ## [1.7.2](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.7.1...craft-platform-manager-v1.7.2) (2026-12-08)
 
 
