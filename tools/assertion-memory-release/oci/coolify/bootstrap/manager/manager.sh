@@ -157,7 +157,7 @@ if docker container inspect craft-portainer >/dev/null 2>&1; then
     test "$(docker inspect -f '{{.Image}}' craft-portainer)" = "$portainer_id"
     test "$(docker inspect -f '{{index .Config.Labels "craft.manager"}}' craft-portainer)" = v1
     if [ -n "$dns_csv" ] &&
-       [ "$(docker inspect -f '{{join .HostConfig.Dns ","}}' craft-portainer)" != "$dns_csv" ]; then
+       [ "$(docker inspect -f '{{range $i, $dns := .HostConfig.Dns}}{{if $i}},{{end}}{{$dns}}{{end}}' craft-portainer)" != "$dns_csv" ]; then
         echo 'Existing Portainer resolver binding differs; explicit verified replacement required' >&2
         exit 1
     fi
