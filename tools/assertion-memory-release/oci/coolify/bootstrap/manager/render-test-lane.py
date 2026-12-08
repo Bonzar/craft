@@ -62,6 +62,41 @@ def stage_port(stage):
     return 8443 if stage == 'test' else 8444
 
 
+GATEWAY_TAG = '# craft-test-gateway-only\n'
+
+
+def gateway_key(root, stage, bind_ip):
+    marker = root / 'gateway-only'
+    key = root / 'gateway-key'
+    has_marker = marker.exists() or marker.is_symlink()
+    has_key = key.exists() or key.is_symlink()
+    if not has_marker and not has_key:
+        previous = root / 'nginx.conf'
+        if previous.is_file() and not previous.is_symlink():
+            with previous.open('rb') as stream:
+                if stream.read(len(GATEWAY_TAG)) == GATEWAY_TAG.encode('ascii'):
+                    raise ValueError('protected gateway TEST lane cannot silently downgrade')
+        return None
+    if stage != 'test' or bind_ip is None or not (has_marker and has_key):
+        raise ValueError('gateway TEST requires explicit private bind and guarded inputs')
+
+    def closed(path, limit):
+        exact_path(path, directory=False, protected=True)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            meta = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1
+                    or meta.st_uid != os.geteuid() or stat.S_IMODE(meta.st_mode) not in (0o400, 0o600)):
+                raise ValueError('expected protected gateway TEST input')
+            return stream.read(limit + 1)
+
+    if closed(marker, 2) != b'1\n':
+        raise ValueError('expected exact gateway TEST opt-in')
+    value = closed(key, 65)
+    if not re.fullmatch(rb'[0-9a-f]{64}\n', value):
+        raise ValueError('expected canonical gateway TEST key')
+    return value[:-1].decode('ascii')
+
+
 def render(config, stage='test'):
     port = stage_port(stage)
     config = exact_path(config, directory=False, protected=True)
@@ -120,8 +155,21 @@ def render(config, stage='test'):
         raise ValueError('Base runtime config must be readable by its service UID')
     codex = exact_path(inputs / 'codex', directory=True)
     tls_root = config.parent / ('runtime-' + stage) / 'ingress-tls'
-    if not {x.name for x in tls_root.iterdir()} <= {'chain.pem', 'key.pem', 'nginx.conf', 'base-ca.pem'}:
+    allowed = {'chain.pem', 'key.pem', 'nginx.conf', 'base-ca.pem'}
+    if stage == 'test':
+        allowed |= {'gateway-only', 'gateway-key'}
+    if not {x.name for x in tls_root.iterdir()} <= allowed:
         raise ValueError('expected dedicated TLS bundle')
+    gateway = gateway_key(tls_root, stage, bind_ip)
+    if gateway is not None:
+        with base_config.open('rb') as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ValueError('oversized Base runtime config')
+        runtime = json.loads(raw, object_pairs_hook=unique)
+        if (runtime.get('stage') != 'test' or runtime.get('state_directory') != '/state'
+                or runtime.get('public_origin') != 'https://' + name):
+            raise ValueError('gateway TEST requires the same exact browser origin in Base')
     exact_path(tls_root / 'chain.pem', directory=False)
     base_ca = tls_root / 'base-ca.pem'
     if base_ca.exists() or base_ca.is_symlink():
@@ -166,7 +214,7 @@ def render(config, stage='test'):
                            read_only=True, bind={'create_host_path': False}))
     manager = {'volumes': mounts}
     if bind_ip is not None:
-        manager['ports'] = [dict(target=port, published='443', host_ip=bind_ip, protocol='tcp')]
+        manager['ports'] = [dict(target=port, published=str(port) if gateway is not None else '443', host_ip=bind_ip, protocol='tcp')]
     if stage == 'prod':
         manager['environment'] = {'CRAFT_MANAGER_PROD_OPT_IN': '1'}
     overlay = dict(services={'manager': manager})
@@ -179,6 +227,14 @@ def render(config, stage='test'):
         proxy_buffering off;
         proxy_redirect off;
 '''
+    gate = ''
+    if gateway is not None:
+        # A bearer proof identifies the selected Gateway configuration, not an owner.
+        # Never relay the credential to either independent upstream.
+        gate = (f'        if ($http_x_craft_gateway_proof != "{gateway}") {{ return 403; }}\n'
+                '        location = /api/v1/admin { return 404; }\n'
+                '        location ^~ /api/v1/admin/ { return 404; }\n')
+        headers += '        proxy_set_header X-Craft-Gateway-Proof "";\n'
     tls = ''
     if base.scheme == 'https':
         tls = f'''
@@ -212,12 +268,12 @@ http {{
         ssl_certificate_key /run/craft-tls/key.pem;
         ssl_protocols TLSv1.2 TLSv1.3;
         if ($host != {name}) {{ return 421; }}
-        location / {{ return 404; }}
+{gate}        location / {{ return 404; }}
         {locations}
     }}
 }}
 '''
-    return overlay, ingress
+    return overlay, (GATEWAY_TAG + ingress if gateway is not None else ingress)
 
 
 def publish_ingress(config, source, stage='test'):
@@ -226,8 +282,17 @@ def publish_ingress(config, source, stage='test'):
     fd, pending = tempfile.mkstemp(prefix='.owner-https.', dir=destination.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
-            stream.write(source.read_bytes())
-        os.chmod(pending, 0o644)
+            payload = source.read_bytes()
+            if payload.startswith(GATEWAY_TAG.encode('ascii')):
+                if stage != 'test':
+                    raise ValueError('gateway TEST configuration cannot be published to PROD')
+                # The nested nginx runs as UID 101. Do not expose its gateway
+                # proof in a world-readable conf; manager root can still verify it.
+                os.fchown(stream.fileno(), 101, -1)
+                os.fchmod(stream.fileno(), 0o400)
+            else:
+                os.fchmod(stream.fileno(), 0o644)
+            stream.write(payload)
         os.replace(pending, destination)
     finally:
         Path(pending).unlink(missing_ok=True)
@@ -247,8 +312,13 @@ def main():
             return
         overlay, ingress = render(Path(argv[0]), stage)
         for path, content in ((argv[1], json.dumps(overlay)+'\n'), (argv[2], ingress)):
-            with open(path, 'x', encoding='utf-8') as stream:
-                stream.write(content)
+            if content.startswith(GATEWAY_TAG):
+                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                               'w', encoding='utf-8') as stream:
+                    stream.write(content)
+            else:
+                with open(path, 'x', encoding='utf-8') as stream:
+                    stream.write(content)
     except (ValueError, OSError, TypeError, AttributeError):
         raise SystemExit('TEST lane inputs rejected or inaccessible') from None
 
