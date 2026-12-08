@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.8.2...craft-platform-manager-v1.9.0) (2026-12-08)
+
+
+### Features
+
+* **manager:** allow an isolated private Visual PROD gateway ([0a57b95](https://github.com/Bonzar/craft/commit/0a57b95542fa2dd1412413e69d437b11332ccabd))
+
 ## [1.8.2](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.8.1...craft-platform-manager-v1.8.2) (2026-12-08)
 
 
