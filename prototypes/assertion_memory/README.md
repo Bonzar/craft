@@ -80,6 +80,12 @@ prototypes/assertion_memory/.local/runtime/bin/python \
 
 ### Подключение Codex на отдельном хосте
 
+Для Docker-развёртывания Base с внешним нативным App Server см.
+[настройку отдельных Unix-сокетов TEST и PROD](../../tools/assertion-memory-release/native-codex-gate/README.md#separate-socket-activated-test-and-prod-on-linux).
+Это отдельный способ подключения к уже авторизованному сервису. Base получает
+только сокет своего окружения; общий провайдер означает общий лимит Codex,
+а не общий доступ к данным или сессиям.
+
 Оставьте действующий профиль с `provider: "none"`, пока владелец не проверит
 учётную запись и доступность Codex в регионе нового хоста. Используйте
 официальный Codex CLI и официальный вход владельца под отдельным
