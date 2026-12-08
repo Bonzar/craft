@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.7.1](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.7.0...craft-platform-manager-v1.7.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **manager:** opt into an exact Docker Hub cache for TEST ([396ed25](https://github.com/Bonzar/craft/commit/396ed256b4ee5f278aab4dee409299cbc3cfcab2))
+
 ## [1.7.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.6.1...craft-platform-manager-v1.7.0) (2026-12-08)
 
 
