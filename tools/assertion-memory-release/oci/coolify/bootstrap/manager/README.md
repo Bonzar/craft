@@ -260,3 +260,48 @@ PROD HTTPS. If both stages publish privately, they require distinct
 approved host interfaces and distinct browser DNS names. Do not use flag
 omission to remove a deployed PROD; no cleanup or automatic downgrade
 is part of the PROD opt-in.
+
+### Existing HTTPS gateway to private TEST ingress
+
+This is an explicit TEST-only mode; no change to the default renderer or to
+PROD. Enable it only for an already-authorized gateway with connectivity to
+the private VPC. Use the normal TEST lane with its actual RFC1918
+`test_lane.host_bind_ip` and exact public owner hostname in both
+`test_lane.https_hostname` and Base runtime `public_origin=https://…`.
+The manager publishes only that private interface's TCP 8443 in gateway mode.
+The established public gateway continues to use HTTPS port 443. VPC
+routing and a firewall rule limited to the approved gateway source are
+external prerequisites, not managed or opened by the launcher.
+
+Place the two exact files `runtime-test/ingress-tls/gateway-only` (contents
+`1` plus LF) and `runtime-test/ingress-tls/gateway-key` (one freshly generated
+256-bit secret as lowercase hex plus LF) beside the existing TLS files.
+Both are local mode 0400/0600, owned by the launcher account. If either input
+is missing or invalid when the other is present, or a private bind was not
+provided, rendering fails. Once a guarded config has been generated, losing
+both inputs also refuses to render a weaker config. Keep both files in
+protected provisioned inputs;
+the higher-security mode is not inferred from a live request. In this mode
+the generated nginx configuration is deliberately private (UID 101, 0400);
+do not dump it with `nginx -T`, include it in logs, or track it in Git.
+
+The existing gateway's private HTTP integration uses an HTTPS URL at a
+backend DNS name that resolves to the private VM NIC **from the gateway**.
+The origin must serve a trusted chain matching that backend TLS name; a
+public CA cannot issue the origin certificate for a private IP alone.
+The gateway request explicitly sets the HTTP `Host` to the original
+public owner hostname and injects the configured `X-Craft-Gateway-Proof`
+constant, overriding any browser-supplied header with that name.
+Verify the gateway's TLS/SNI behavior with this Host/URL split before
+cutover. This mode has no plaintext, untrusted-CA or origin-rewrite fallback.
+The existing `base-ca.pem` affects nginx-to-Base TLS only, not gateway-to-nginx.
+
+Forward only the authorized browser headers, request content/method/query
+and response cookies from the same public origin. The nginx guard denies
+wrong hosts and missing/wrong proof, removes the proof from all upstream
+requests and does not replace Base session, Origin or CSRF checks. Keep
+TEST and PROD on their established distinct domains; do not set a wider
+cookie Domain. Use only `/visual` and `/api/v1/`; platform admin,
+Portainer and MCP remain unavailable. In a combined manager launch keep
+both existing lane flags; changing an outer published port can recreate
+the manager and is not a zero-interruption PROD operation.

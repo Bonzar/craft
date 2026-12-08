@@ -74,6 +74,94 @@ class RenderTests(unittest.TestCase):
                     lane.publish_ingress(config, rendered)
                     self.assertEqual((tls/'nginx.conf').read_text(), include)
 
+    def test_gateway_only_guarded_config_is_private_and_test_only(self):
+        import os
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root).resolve()
+            config = root / 'manager.json'
+            doc = {
+                'test': {'base': {}, 'visual': {}},
+                'test_lane': {
+                    'base_browser_upstream': 'http://base-test:8891',
+                    'visual_upstream': 'http://visual-test:8829',
+                    'https_hostname': 'public-test.fixture.invalid',
+                    'nginx_image': 'nginx@sha256:' + 'a'*64,
+                    'host_bind_ip': '10.2.3.4',
+                },
+            }
+            config.write_text(json.dumps(doc))
+            config.chmod(0o600)
+            base = root/'runtime-test/base'
+            codex = base/'codex'
+            codex.mkdir(parents=True, mode=0o700)
+            settings = base/'settings.json'
+            settings.write_text(json.dumps({'stage':'test','state_directory':'/state',
+                                            'public_origin':'https://public-test.fixture.invalid'}))
+            settings.chmod(0o600)
+            tls = root/'runtime-test/ingress-tls'
+            tls.mkdir()
+            (tls/'chain.pem').write_text('fixture-chain')
+            tls_key = tls/'key.pem'
+            tls_key.write_text('fixture-serving-key')
+            tls_key.chmod(0o600)
+            marker = tls/'gateway-only'
+            key = tls/'gateway-key'
+            fake_key = '6789abcdef012345'*4
+            actual_stat = Path.stat
+            def stat_as_service(path, *args, **kwargs):
+                s = actual_stat(path, *args, **kwargs)
+                if path in (settings, codex, tls_key):
+                    return SimpleNamespace(st_mode=s.st_mode, st_nlink=s.st_nlink,
+                                           st_uid=101 if path == tls_key else 10000)
+                return s
+            with patch.object(Path, 'stat', stat_as_service):
+                plain_overlay, plain = lane.render(config)
+                self.assertNotIn('Gateway-Proof', plain)
+                self.assertNotIn(lane.GATEWAY_TAG, plain)
+                marker.write_text('1\n')
+                marker.chmod(0o600)
+                with self.assertRaises(ValueError):
+                    lane.render(config)  # missing key cannot downgrade to legacy
+                key.write_text(fake_key+'\n')
+                key.chmod(0o644)
+                with self.assertRaises(ValueError):
+                    lane.render(config)
+                key.chmod(0o600)
+                key.write_text(fake_key+';\n')
+                with self.assertRaises(ValueError):
+                    lane.render(config)
+                key.write_text(fake_key+'\n')
+                overlay, ngx = lane.render(config)
+                self.assertEqual(overlay['services']['manager']['volumes'],
+                                 plain_overlay['services']['manager']['volumes'])
+                self.assertEqual(overlay['services']['manager']['ports'],
+                    [dict(target=8443, published='8443', host_ip='10.2.3.4', protocol='tcp')])
+                self.assertNotIn(fake_key, json.dumps(overlay))
+                self.assertIn('if ($host != public-test.fixture.invalid) { return 421; }', ngx)
+                self.assertIn('if ($http_x_craft_gateway_proof != "'+fake_key+'") { return 403; }', ngx)
+                self.assertEqual(ngx.count('proxy_set_header X-Craft-Gateway-Proof "";'), 3)
+                self.assertNotIn('proxy_set_header Origin', ngx)
+                self.assertIn('location = /api/v1/admin { return 404; }', ngx)
+                self.assertIn('location / { return 404; }', ngx)
+                staged = root/'rendered.conf'
+                staged.write_text(ngx)
+                with patch.object(os, 'fchown') as owner:
+                    lane.publish_ingress(config, staged)
+                owner.assert_called_once()
+                self.assertEqual(owner.call_args.args[1:], (101, -1))
+                self.assertEqual(stat.S_IMODE((tls/'nginx.conf').stat().st_mode), 0o400)
+                doc['test_lane'].pop('host_bind_ip')
+                config.write_text(json.dumps(doc))
+                with self.assertRaises(ValueError):
+                    lane.render(config)
+                with self.assertRaises(ValueError):
+                    lane.gateway_key(tls, 'prod', '10.2.3.4')
+                marker.unlink()
+                key.unlink()
+                with self.assertRaises(ValueError):
+                    lane.gateway_key(tls, 'test', '10.2.3.4')
+
     def test_actual_lifecycle_cold_repeat_and_disable(self):
         code = Path(__file__).with_name('manager.sh').read_text()
         lifecycle = code.split('# Engine-owned TEST browser network.', 1)[1].split('wait "$daemon"',1)[0].split('\n',1)[1]
