@@ -142,6 +142,19 @@ class RenderTests(unittest.TestCase):
                 self.assertIn('if ($http_x_craft_gateway_proof != "'+fake_key+'") { return 403; }', ngx)
                 self.assertEqual(ngx.count('proxy_set_header X-Craft-Gateway-Proof "";'), 3)
                 self.assertNotIn('proxy_set_header Origin', ngx)
+                private = tls/'gateway-origin-host'
+                private.write_text('private-origin.fixture.invalid\n')
+                private.chmod(0o600)
+                _, split = lane.render(config)
+                self.assertIn('if ($host != private-origin.fixture.invalid) { return 421; }', split)
+                self.assertIn('server_name private-origin.fixture.invalid;', split)
+                self.assertEqual(split.count('proxy_set_header Host public-test.fixture.invalid;'), 3)
+                self.assertIn('if ($http_x_craft_gateway_proof != "'+fake_key+'") { return 403; }', split)
+                self.assertNotIn('proxy_set_header Origin', split)
+                private.write_text('http://wrong.example.invalid\n')
+                with self.assertRaises((ValueError, UnicodeError)):
+                    lane.render(config)
+                private.unlink()
                 self.assertIn('location = /api/v1/admin { return 404; }', ngx)
                 self.assertIn('location / { return 404; }', ngx)
                 staged = root/'rendered.conf'

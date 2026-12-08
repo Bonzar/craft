@@ -70,7 +70,9 @@ def gateway_key(root, stage, bind_ip):
     key = root / 'gateway-key'
     has_marker = marker.exists() or marker.is_symlink()
     has_key = key.exists() or key.is_symlink()
-    if not has_marker and not has_key:
+    origin = root / 'gateway-origin-host'
+    has_origin = origin.exists() or origin.is_symlink()
+    if not has_marker and not has_key and not has_origin:
         previous = root / 'nginx.conf'
         if previous.is_file() and not previous.is_symlink():
             with previous.open('rb') as stream:
@@ -94,7 +96,15 @@ def gateway_key(root, stage, bind_ip):
     value = closed(key, 65)
     if not re.fullmatch(rb'[0-9a-f]{64}\n', value):
         raise ValueError('expected canonical gateway TEST key')
-    return value[:-1].decode('ascii')
+    origin_name = None
+    if has_origin:
+        raw = closed(origin, 254)
+        if not raw.endswith(b'\n'):
+            raise ValueError('expected canonical private gateway origin hostname')
+        origin_name = raw[:-1].decode('ascii')
+        if not FQDN.fullmatch(origin_name) or len(origin_name) > 253:
+            raise ValueError('expected canonical private gateway origin hostname')
+    return value[:-1].decode('ascii'), origin_name
 
 
 def render(config, stage='test'):
@@ -157,10 +167,11 @@ def render(config, stage='test'):
     tls_root = config.parent / ('runtime-' + stage) / 'ingress-tls'
     allowed = {'chain.pem', 'key.pem', 'nginx.conf', 'base-ca.pem'}
     if stage == 'test':
-        allowed |= {'gateway-only', 'gateway-key'}
+        allowed |= {'gateway-only', 'gateway-key', 'gateway-origin-host'}
     if not {x.name for x in tls_root.iterdir()} <= allowed:
         raise ValueError('expected dedicated TLS bundle')
     gateway = gateway_key(tls_root, stage, bind_ip)
+    ingress_name = name
     if gateway is not None:
         with base_config.open('rb') as stream:
             raw = stream.read(65537)
@@ -229,9 +240,18 @@ def render(config, stage='test'):
 '''
     gate = ''
     if gateway is not None:
+        proof, private_name = gateway
+        if private_name is not None:
+            if private_name == name:
+                raise ValueError('private origin hostname must differ from the public Web origin')
+            ingress_name = private_name
+            # The Gateway verifies TLS against HTTP Host. Only after exact
+            # private Host and proof checks, supply the provisioned public
+            # browser Host downstream. Origin stays byte-for-byte unchanged.
+            headers = headers.replace('Host $http_host', 'Host ' + name)
         # A bearer proof identifies the selected Gateway configuration, not an owner.
         # Never relay the credential to either independent upstream.
-        gate = (f'        if ($http_x_craft_gateway_proof != "{gateway}") {{ return 403; }}\n'
+        gate = (f'        if ($http_x_craft_gateway_proof != "{proof}") {{ return 403; }}\n'
                 '        location = /api/v1/admin { return 404; }\n'
                 '        location ^~ /api/v1/admin/ { return 404; }\n')
         headers += '        proxy_set_header X-Craft-Gateway-Proof "";\n'
@@ -263,11 +283,11 @@ http {{
     scgi_temp_path /tmp/scgi;
     server {{
         listen {port} ssl;
-        server_name {name};
+        server_name {ingress_name};
         ssl_certificate /run/craft-tls/chain.pem;
         ssl_certificate_key /run/craft-tls/key.pem;
         ssl_protocols TLSv1.2 TLSv1.3;
-        if ($host != {name}) {{ return 421; }}
+        if ($host != {ingress_name}) {{ return 421; }}
 {gate}        location / {{ return 404; }}
         {locations}
     }}
