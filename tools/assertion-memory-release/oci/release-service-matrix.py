@@ -5,6 +5,19 @@ from pathlib import Path
 import re
 
 ROOT = Path(".github/release-services")
+MANAGER_SOURCE = "tools/assertion-memory-release/oci/coolify/bootstrap/manager"
+
+
+def valid_profile(record):
+    if record["product"] == "manager":
+        return (record["component"] == "craft-platform-manager"
+                and record["path"] == MANAGER_SOURCE
+                and record["dockerfile"] == MANAGER_SOURCE + "/Dockerfile"
+                and record["health"] == "manager-package"
+                and record["rollout"] == [])
+    return (record["component"] != "craft-platform-manager"
+            and record["rollout"] == ["test", "prod"])
+
 
 
 def select(records, event, head="", repo=""):
@@ -18,7 +31,7 @@ def select(records, event, head="", repo=""):
                 or any(part in {".", ".."} for part in source.split("/"))
                 or product in seen_products or component in seen_components
                 or record["image"] != f"ghcr.io/bonzar/{component}"
-                or record["rollout"] != ["test", "prod"]):
+                or not valid_profile(record)):
             raise ValueError("invalid or duplicate release service")
         seen_products.add(product)
         seen_components.add(component)

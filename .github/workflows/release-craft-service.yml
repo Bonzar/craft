@@ -127,6 +127,7 @@ jobs:
       github.repository == 'Bonzar/craft' &&
       github.ref == 'refs/heads/main' &&
       github.ref_protected &&
+      (inputs.product != 'manager' || github.event.repository.private == false) &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -155,14 +156,61 @@ jobs:
           skip-github-release: true
           skip-github-pull-request: false
 
-  draft:
+  manager_immutable_policy:
     if: >-
+      inputs.product == 'manager' &&
+      github.repository == 'Bonzar/craft' && github.event.repository.private == false &&
+      github.event_name == 'pull_request' && github.event.action == 'closed' &&
+      github.event.pull_request.merged && github.event.pull_request.head.repo.full_name == 'Bonzar/craft' &&
+      github.event.pull_request.head.ref == 'release-please--branches--main--components--craft-platform-manager' &&
+      github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 &&
+      github.sha == github.event.pull_request.merge_commit_sha &&
+      contains(github.event.pull_request.labels.*.name, 'autorelease: pending')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: configured-release-pr-proposal
+    permissions: {}
+    outputs:
+      verified: ${{ steps.policy.outputs.verified }}
+    steps:
+      - name: Mint a repository-scoped read-only immutable-policy token
+        id: policy-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: '6088266'
+          private-key: ${{ secrets.CRAFT_RELEASE_PR_APP }}
+          owner: Bonzar
+          repositories: craft
+          permission-administration: read
+          skip-token-revoke: false
+      - name: Require immutable releases without altering repository settings
+        id: policy
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.policy-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          if ! enabled=$(gh api --method GET repos/Bonzar/craft/immutable-releases --jq .enabled 2>/dev/null) ||
+             [[ "$enabled" != true ]]; then
+            echo "Repository immutable release policy was not verified" >&2
+            exit 1
+          fi
+          printf 'verified=true\n' >> "$GITHUB_OUTPUT"
+
+  draft:
+    needs: manager_immutable_policy
+    if: >-
+      always() && !cancelled() &&
+      ((inputs.product == 'manager' && needs.manager_immutable_policy.result == 'success' &&
+        needs.manager_immutable_policy.outputs.verified == 'true') ||
+       (inputs.product != 'manager' && needs.manager_immutable_policy.result == 'skipped')) &&
       github.event_name == 'pull_request' && github.event.action == 'closed' &&
       github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' &&
       github.ref_protected && github.run_attempt == 1 && github.event.pull_request.merged &&
       github.event.pull_request.head.repo.full_name == 'Bonzar/craft' &&
       github.event.pull_request.head.ref == format('release-please--branches--main--components--{0}', inputs.component) &&
       github.sha == github.event.pull_request.merge_commit_sha &&
+      (inputs.product != 'manager' || github.event.repository.private == false) &&
       contains(github.event.pull_request.labels.*.name, 'autorelease: pending')
     runs-on: ubuntu-latest
     permissions:
@@ -223,7 +271,7 @@ jobs:
 
   finalize:
     needs: [draft, prepare]
-    if: needs.prepare.result == 'success'
+    if: inputs.product != 'manager' && needs.prepare.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:
@@ -278,6 +326,61 @@ jobs:
           bash tools/assertion-memory-release/oci/seal-draft.sh "$RUNNER_TEMP/craft-oci-receipt.json"
 
 
+  finalize_manager_archive:
+    needs: [draft, prepare, manager_immutable_policy]
+    if: >-
+      inputs.product == 'manager' && github.event.repository.private == false &&
+      needs.prepare.result == 'success' && needs.manager_immutable_policy.outputs.verified == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.archive_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/craft-manager-release
+      - name: Verify the exact protected manager archive and prepare its receipt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ inputs.product }}
+          SOURCE_SHA: ${{ needs.draft.outputs.sha }}
+          RELEASE_TAG: ${{ needs.draft.outputs.tag }}
+          DRAFT_RELEASE_ID: ${{ needs.draft.outputs.id }}
+          PAYLOAD_SHA256: ${{ needs.prepare.outputs.payload_sha256 }}
+          TRANSFER_SHA256: ${{ needs.prepare.outputs.transfer_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$(gh api repos/Bonzar/craft --jq .private)" == false ]]
+          bash tools/assertion-memory-release/oci/require-draft.sh >/dev/null
+          archive="$RUNNER_TEMP/craft-manager-release"
+          mv "$archive/image.tar.gz" "$archive/craft-platform-manager-linux-amd64.tar.gz"
+          python3 -B tools/assertion-memory-release/oci/verify-manager-release-archive.py \
+            "$archive/craft-platform-manager-linux-amd64.tar.gz" "$SOURCE_SHA" "$RELEASE_TAG" \
+            "$PAYLOAD_SHA256" "$TRANSFER_SHA256" "$DRAFT_RELEASE_ID" \
+            > "$archive/craft-oci-receipt.json"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            ${{ runner.temp }}/craft-manager-release/craft-platform-manager-linux-amd64.tar.gz
+            ${{ runner.temp }}/craft-manager-release/craft-oci-receipt.json
+      - name: Attach, read back and seal the immutable public manager release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANAGER_IMMUTABLE_POLICY_VERIFIED: ${{ needs.manager_immutable_policy.outputs.verified }}
+          PRODUCT: ${{ inputs.product }}
+          SOURCE_SHA: ${{ needs.draft.outputs.sha }}
+          RELEASE_TAG: ${{ needs.draft.outputs.tag }}
+          DRAFT_RELEASE_ID: ${{ needs.draft.outputs.id }}
+        run: bash tools/assertion-memory-release/oci/seal-manager-draft.sh "$RUNNER_TEMP/craft-manager-release"
+
   promote:
     needs: [draft, prepare, finalize]
     if: needs.finalize.result == 'success'
@@ -302,6 +405,7 @@ jobs:
     needs: [draft, prepare, promote]
     if: >-
       needs.promote.result == 'success' &&
+      (inputs.product == 'base' || inputs.product == 'visual') &&
       github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' &&
       github.ref_protected && github.run_attempt == '1' &&
       github.event_name == 'pull_request' && github.event.action == 'closed' &&

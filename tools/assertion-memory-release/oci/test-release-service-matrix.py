@@ -21,7 +21,7 @@ class ServiceRoutingTest(unittest.TestCase):
 
     def test_third_product_joins_without_a_new_dispatcher(self):
         self.assertEqual([r["product"] for r in routing.select(self.records, "push")],
-                         ["base", "visual", "sample"])
+                         ["base", "visual", "manager", "sample"])
 
     def test_each_generated_pr_selects_exactly_one_product(self):
         for record in self.records:
@@ -30,6 +30,37 @@ class ServiceRoutingTest(unittest.TestCase):
                 selected = routing.select(self.records, "pull_request", branch, "Bonzar/craft")
                 self.assertEqual([item["product"] for item in selected], [record["product"]])
                 self.assertEqual(routing.select(self.records, "pull_request", branch, "fork/craft"), [])
+
+    def test_manager_cannot_acquire_a_rollout_profile(self):
+        manager = next(record for record in self.records if record["product"] == "manager")
+        for changed in (
+            {"rollout": ["test", "prod"]},
+            {"product": "visual-independent"},
+            {"component": "other", "image": "ghcr.io/bonzar/other"},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                routing.select([manager | changed], "push")
+        workflow = (repo / ".github/workflows/release-craft-service.yml").read_text()
+        delivery = workflow.split("  deliver_test_git:\n", 1)[1]
+        self.assertIn("(inputs.product == 'base' || inputs.product == 'visual')", delivery)
+        self.assertNotIn("inputs.product == 'manager'", delivery)
+        self.assertIn("inputs.product == 'manager' && github.event.repository.private == false", workflow)
+        prepare = (repo / ".github/workflows/prepare-craft-release-image.yml").read_text()
+        self.assertIn("  publish:\n    if: inputs.product != 'manager'", prepare)
+        self.assertIn("  finalize:\n    needs: [draft, prepare]\n    if: inputs.product != 'manager'", workflow)
+        self.assertIn("  promote:\n    needs: [draft, prepare, finalize]", workflow)
+
+    def test_manager_sealed_context_rejects_an_extra_input(self):
+        manager = repo / routing.MANAGER_SOURCE
+        verify_spec = importlib.util.spec_from_file_location("manager_pin", manager / "verify-release-inputs.py")
+        verify = importlib.util.module_from_spec(verify_spec)
+        verify_spec.loader.exec_module(verify)
+        rows = (manager / "release-inputs.sha256").read_text()
+        verify.verify(rows)
+        with self.assertRaises(ValueError):
+            verify.verify(rows + "a" * 64 + "  instance/config.json\n")
+        with self.assertRaises(ValueError):
+            verify.verify(("a" if rows[0] != "a" else "b") + rows[1:])
 
     def test_old_paired_pr_has_no_release_job(self):
         self.assertEqual(routing.select(self.records, "pull_request",

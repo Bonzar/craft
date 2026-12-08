@@ -109,6 +109,32 @@ registry and Git reachability from the actual deployment environment before
 enabling TEST GitOps. There is deliberately no manager or PROD release workflow
 added by this source.
 
+### One call with the signed manager release
+
+Before installation verify the attested archive and receipt from the
+immutable manager GitHub Release against the trusted signer workflow/ref
+and release source. This is separate from application distribution. For
+a fresh VM also obtain a sealed archive of the official Portainer image
+pinned by portainer-manifest.json: the manager release does not provide it.
+With the two verified local files and a single closed manager JSON:
+
+    CRAFT_MANAGER_CONFIG_FILE=/secure/manager.json \
+      CRAFT_MANAGER_PREBUILT_ARCHIVE=/verified/craft-platform-manager-linux-amd64.tar.gz \
+      CRAFT_MANAGER_PREBUILT_ARCHIVE_SHA256=<signed-transfer-sha256> \
+      CRAFT_MANAGER_PREBUILT_IMAGE=<signed-image-tag> \
+      CRAFT_MANAGER_PREBUILT_ID=<signed-platform-manifest-or-config-ID> \
+      CRAFT_PORTAINER_ARCHIVE=/verified/pinned-portainer-linux-amd64.tar \
+      CRAFT_PORTAINER_ARCHIVE_SHA256=<verified-portainer-transfer-sha256> \
+      bash manager/start.sh
+
+Use the verified receipt's platform manifest as the image ID for
+containerd-backed Docker, or its config digest when the local classic
+Docker store reports config IDs. The launcher checks both transfer hashes
+before loading either image, then verifies the selected architecture and
+manager ID before changing Compose state. It loads Portainer only through
+the verified private nested engine. It does not retrieve the two archives
+from public links or interpret their signatures; authenticate them first.
+
 ### Optional VM-side VLESS egress
 
 To send public traffic from the manager and nested stacks through VLESS, set

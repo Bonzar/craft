@@ -37,6 +37,7 @@ jobs:
       - run: |
           python3 tools/assertion-memory-release/oci/test-release-service-matrix.py
           python3 tools/assertion-memory-release/oci/test-public-latest.py
+          python3 -B tools/assertion-memory-release/oci/test-manager-release-archive.py
 
   discover:
     if: >-

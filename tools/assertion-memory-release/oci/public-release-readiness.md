@@ -133,3 +133,30 @@ and head and verifies that the PR still points to both revisions. It
 reads repository metadata via the API without checking out the PR. An unrelated main update can coexist with the proposal. A change to
 that product's own manifest requires a refreshed proposal. The protected merge continues
 to trigger publication on the existing closed event.
+
+### Manager publication only (no deployment)
+
+The normal manager Release Please component publishes a signed linux/amd64
+Docker archive and receipt to an immutable public GitHub Release. It does
+not publish to GHCR or enter application deployment and does not change
+Base or Visual distribution. Repository Releases must be public, with
+immutable releases enabled and the existing protected Actions attestation
+and release-asset permissions. The manager requires a same-run readback of that policy before creating a draft, from a
+separate protected job. Using the existing proposal App secret in the same
+protected environment, it requests a repository-restricted Administration:read
+token, performs only GET immutable-releases, and returns a boolean. The token
+is revoked on job completion and never reaches build, attestation, asset
+upload, or finalization. GitHub App settings and its existing installation
+must already allow this read request; where absent, the owner must separately
+approve that App permission and the updated installation once. A denied
+mint/GET or non-true response prevents sealing. It never writes settings.
+Manager source inputs are sealed by its
+release-inputs.sha256; update that lock in the same source PR when changing
+its shared canonical runtime modules or installer Compose.
+
+The normal archive bootstrap also requires a separately verified sealed
+archive of the official pinned Linux/amd64 Portainer image. Manager
+Releases do not include or claim to supply this Portainer archive. Use the
+existing supported transfer for the fixed upstream manifest and config if
+the archive is not already available. Prepare both reviewed inputs and the
+private JSON before invoking the documented manager/start.sh once.
