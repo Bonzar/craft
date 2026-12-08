@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.7.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.6.1...craft-platform-manager-v1.7.0) (2026-12-08)
+
+
+### Features
+
+* **manager:** bootstrap the private TEST browser lane ([02ae5aa](https://github.com/Bonzar/craft/commit/02ae5aa94134db5c7a984a41da64555bfc2f5d93))
+
 ## [1.6.1](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.6.0...craft-platform-manager-v1.6.1) (2026-12-08)
 
 
