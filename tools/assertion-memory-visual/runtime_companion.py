@@ -18,6 +18,7 @@ SHA = re.compile(r'[a-f0-9]{40}')
 DIGEST = re.compile(r'[a-f0-9]{64}')
 ID = re.compile(r'[1-9][0-9]{0,19}')
 MAX_FILE = 64_000
+MAX_ENTRY = 66_000
 MAX_ZIP = 140_000
 
 
@@ -85,10 +86,14 @@ def verify_signed(raw, expected, archive_sha, signature, signers, *, stage='test
     return verify(raw,expected,archive_sha,stage=stage)
 
 
+def member_limit(name):
+    return MAX_ENTRY if name == 'asset-origin.py' else MAX_FILE
+
+
 def build(expected, files, *, packed=False):
     identity(**expected)
-    if set(files) != set(RUNTIME_FILES) or any(type(v) is not bytes or not 0<len(v)<=MAX_FILE
-                                               for v in files.values()):
+    if set(files) != set(RUNTIME_FILES) or any(type(v) is not bytes or not 0<len(v)<=member_limit(name)
+                                               for name,v in files.items()):
         raise ValueError('Invalid Visual runtime members')
     receipt={'scope':PACKED_SCOPE if packed else SCOPE, 'identity':expected, 'files':{name:digest(data) for name,data in files.items()}}
     out=BytesIO()
@@ -109,7 +114,7 @@ def verify(raw, expected, archive_sha, *, stage='test'):
         with zipfile.ZipFile(BytesIO(raw)) as z:
             members=z.infolist()
             if (len(members)!=3 or {m.filename for m in members} != {*RUNTIME_FILES,'receipt.json'}
-                    or any(not 0<m.file_size<=(4096 if m.filename=='receipt.json' else MAX_FILE)
+                    or any(not 0<m.file_size<=(4096 if m.filename=='receipt.json' else member_limit(m.filename))
                            or m.is_dir() or m.external_attr>>16!=0o100644
                            or m.compress_type!=zipfile.ZIP_STORED
                            or m.flag_bits & 1 for m in members)):

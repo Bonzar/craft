@@ -13,6 +13,7 @@ import time
 import runtime_joint as joint
 import runtime_receive as framing
 import runtime_bootstrap
+from runtime_companion import MAX_ENTRY
 
 HOST_SCOPE={
     'test':(Path('/etc/assertion-memory-visual/configured/test'),
@@ -91,8 +92,8 @@ def retention_reader_ready(stage, visual, runtime, port, key):
         st=os.fstat(source.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1:
             return False
-        raw=source.read(64_001)
-    if len(raw)>64_000:
+        raw=source.read(MAX_ENTRY + 1)
+    if len(raw)>MAX_ENTRY:
         return False
     expect={'stage':stage,'runtime_entry_sha':sha256(raw).hexdigest(),'static_digest':static,'current_only':True}
     conn=HTTPConnection('127.0.0.1',port,timeout=3)
