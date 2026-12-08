@@ -31,6 +31,29 @@ class ServiceRoutingTest(unittest.TestCase):
                 self.assertEqual([item["product"] for item in selected], [record["product"]])
                 self.assertEqual(routing.select(self.records, "pull_request", branch, "fork/craft"), [])
 
+    def test_protected_event_routes_only_the_manager(self):
+        for record in self.records:
+            product = record["product"]
+            branch = "release-please--branches--main--components--" + record["component"]
+            result = routing.select(self.records, "pull_request_target", branch, "Bonzar/craft")
+            self.assertEqual([row["product"] for row in result], ["manager"] if product == "manager" else [])
+            self.assertEqual(routing.select(self.records, "pull_request_target", branch, "fork/craft"), [])
+        self.assertEqual(routing.select(self.records, "pull_request_target", "main", "Bonzar/craft"), [])
+
+    def test_manager_uses_protected_base_only(self):
+        root = (repo / ".github/workflows/release-please.yml").read_text()
+        self.assertIn("  pull_request_target:\n    types: [closed]\n    branches: [main]", root)
+        self.assertIn("github.event_name == 'pull_request_target' && github.sha", root)
+        self.assertNotIn("github.event.pull_request.head.sha", root.split("  discover:\n",1)[1].split("  service:",1)[0])
+        workflow = (repo / ".github/workflows/release-craft-service.yml").read_text()
+        policy = workflow.split("  manager_immutable_policy:\n",1)[1].split("  draft:",1)[0]
+        self.assertIn("github.event_name == 'pull_request_target'", policy)
+        self.assertIn("github.event.pull_request.user.login == 'bonzar-craft-release[bot]'", policy)
+        self.assertIn("github.ref_protected && github.run_attempt == 1", policy)
+        self.assertIn("github.sha == github.event.pull_request.merge_commit_sha", policy)
+        draft = workflow.split("  draft:\n",1)[1].split("  prepare:",1)[0]
+        self.assertIn("inputs.product != 'manager' && github.event_name == 'pull_request'", draft)
+
     def test_manager_cannot_acquire_a_rollout_profile(self):
         manager = next(record for record in self.records if record["product"] == "manager")
         for changed in (

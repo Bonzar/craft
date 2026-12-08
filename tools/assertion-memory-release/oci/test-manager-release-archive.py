@@ -119,7 +119,7 @@ class ManagerArchive(unittest.TestCase):
         self.assertNotIn("    needs:", policy)
         self.assertIn("    needs: manager_immutable_policy\n", draft)
         gate = " ".join(line.strip() for line in
-                        draft.split("    if: >-\n")[1].split("github.event_name", 1)[0].splitlines()).strip()
+                        draft.split("    if: >-\n")[1].split("((inputs.product == 'manager' && github.event_name", 1)[0].splitlines()).strip()
         self.assertTrue(gate.endswith(" &&"))
         # Evaluate the closed dependency prefix of the actual workflow.
         # GitHub's explicit always() disables implicit success() for skipped needs;
