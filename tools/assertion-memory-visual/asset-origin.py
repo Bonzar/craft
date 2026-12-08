@@ -3,12 +3,13 @@ from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Network
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import time
 import stat
 from threading import BoundedSemaphore
@@ -474,7 +475,24 @@ def owner_live_csp_origin(environment, standalone, origin):
     return ' ' + origin
 
 
-def make_server(root, token, port=8829, *, environment='test', queue_origin=None, queue_token=None, runtime_health=None, standalone=None, pause=None, clock=time.time, owner_live_origin=None, portable_static=False):
+def visual_bind_address(host, portable_static):
+    if host is None:
+        return '127.0.0.1'
+    if not portable_static or not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', host):
+        raise ValueError('Visual bind requires a portable static service hostname')
+    # Pin one concrete RFC1918 IPv4 address; never bind using DNS twice.
+    records = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+    addresses = {IPv4Address(record[4][0]) for record in records}
+    private = tuple(map(IPv4Network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
+    if len(addresses) == 1:
+        address, = addresses
+        if any(address in network for network in private):
+            return str(address)
+    raise ValueError('Visual bind hostname must resolve to one private IPv4 address')
+
+
+def make_server(root, token, port=8829, *, environment='test', queue_origin=None, queue_token=None, runtime_health=None, standalone=None, pause=None, clock=time.time, owner_live_origin=None, portable_static=False, bind_host=None):
+    bind_address = visual_bind_address(bind_host, portable_static)
     if (environment not in ('test', 'prod') or (portable_static and token is not None)
             or (not portable_static and (not isinstance(token,str) or not HEX.fullmatch(token)))):
         raise ValueError('invalid dedicated TEST token')
@@ -1070,7 +1088,7 @@ def make_server(root, token, port=8829, *, environment='test', queue_origin=None
             finally:
                 self.slots.release()
 
-    return BoundedServer(('127.0.0.1', port), Handler)
+    return BoundedServer((bind_address, port), Handler)
 
 
 def process_settings(argv, env):
@@ -1091,6 +1109,7 @@ if __name__ == '__main__':
     import sys
     mode, port = process_settings(sys.argv[1:], os.environ)
     selected_root=os.environ.get('MEMORY_VISUAL_STATE_ROOT')
+    bind_host=os.environ.get('MEMORY_VISUAL_BIND_HOST')
     if selected_root is not None:
         root=Path(selected_root)
         if (not root.is_absolute() or not root.is_dir() or root.resolve(strict=True)!=root
@@ -1098,9 +1117,16 @@ if __name__ == '__main__':
             raise SystemExit('invalid portable Visual state root')
         # Visual serves only static assets here. Route browser /api/v1 directly
         # to Base in the generic same-origin ingress, never through this port.
-        with make_server(root, None, int(port), environment=mode, portable_static=True) as server:
+        try:
+            server = make_server(root, None, int(port), environment=mode,
+                                 portable_static=True, bind_host=bind_host)
+        except (ValueError, OSError):
+            raise SystemExit('invalid or unavailable portable Visual bind') from None
+        with server:
             server.serve_forever()
         raise SystemExit
+    if bind_host is not None:
+        raise SystemExit('Visual bind is only supported in portable static mode')
     credential = Path(os.environ['CREDENTIALS_DIRECTORY']) / 'asset-token'
     secret = read_small(credential, 66).decode('ascii').strip()
     site_origin=os.environ.get('MEMORY_VISUAL_STANDALONE_ORIGIN')
@@ -1116,7 +1142,7 @@ if __name__ == '__main__':
     queue_secret = (read_small(credential.with_name('queue-base-token'), 66).decode('ascii').strip()
                     if queue_origin else None)
     health_path=credential.with_name('runtime-health-token')
-    health=(digest(read_small(Path(__file__).resolve(strict=True),64_000)),
+    health=(digest(read_small(Path(__file__).resolve(strict=True),66_000)),
             read_small(health_path,66).decode('ascii').strip()) if health_path.is_file() else None
     enabled=os.environ.get('MEMORY_VISUAL_STANDALONE_PAUSE','0')
     if enabled not in ('0','1') or enabled=='1' and standalone is None:
