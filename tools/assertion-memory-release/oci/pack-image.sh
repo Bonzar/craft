@@ -33,21 +33,48 @@ case "$product" in
     ln -s "releases/$release" "$work/context/payload/current"
     install -m 0644 tools/assertion-memory-visual/asset-origin.py "$work/context/payload/"
     ;;
+  manager)
+    manager=tools/assertion-memory-release/oci/coolify/bootstrap/manager
+    context=tools/assertion-memory-release/oci
+    recipe="$context/coolify/bootstrap/manager/Dockerfile"
+    cmp -- "$dockerfile" "$recipe"
+    bash -n "$manager/start.sh"
+    sh -n "$manager/manager.sh"
+    PYTHONPATH="$context/portainer-gitops" python3 -B "$manager/test-inner-dns.py"
+    python3 -B "$manager/test-manager-egress.py"
+    python3 -B "$manager/verify-release-inputs.py"
+    # Stage only reviewed source files (never instance config), and use
+    # their deterministic checked byte-list as the common payload identity.
+    archive="$manager/release-inputs.sha256"
+    while read -r hash path; do
+      test -n "$hash" && test -f "$context/$path"
+      install -D -m 0644 "$context/$path" "$work/context/payload/$path"
+    done < "$archive"
+    dockerfile="$work/context/payload/coolify/bootstrap/manager/Dockerfile"
+    ;;
   *) exit 1 ;;
 esac
 payload_sha256=$(sha256sum "$archive" | cut -d ' ' -f1)
 build_args=()
+build_context="$work/context"
 if [[ "$product" == base ]]; then
   build_args=(--build-arg "RELEASE_TAG=$RELEASE_TAG" --build-arg "PAYLOAD_SHA256=$payload_sha256")
+elif [[ "$product" == manager ]]; then
+  build_args=(--provenance=false)
+  build_context="$work/context/payload"
 fi
 docker build --platform linux/amd64 --tag "$IMAGE_TAG" "${build_args[@]}" \
   --label "org.opencontainers.image.revision=$SOURCE_SHA" \
   --label "org.opencontainers.image.version=$RELEASE_TAG" \
   --label "io.github.bonzar.craft.payload.sha256=$payload_sha256" \
-  --file "$dockerfile" "$work/context"
+  --file "$dockerfile" "$build_context"
 if [[ "$product" == base ]]; then
   docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c \
     'from prototypes.assertion_memory import portable_runtime; from prototypes.assertion_memory.browser_api import app'
+elif [[ "$product" == manager ]]; then
+  # The source release smoke never starts the privileged manager or Docker.
+  [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{json .Config.Entrypoint}}' "$IMAGE_TAG")" == 'linux/amd64 ["/usr/local/bin/craft-manager"]' ]]
+  docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c     'import sys; sys.path.insert(0,"/usr/local/lib/craft-manager/gitops"); from network_config import inner_dns; assert inner_dns({}) == ()'
 else
   docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c \
     'from pathlib import Path; import runpy; p=runpy.run_path("asset-origin.py"); root=Path("/var/lib/assertion-memory-visual/test"); key=p["current_release"](root); assert p["manifest"](root,key)'

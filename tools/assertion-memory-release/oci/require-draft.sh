@@ -5,6 +5,7 @@ set -euo pipefail
 case "$PRODUCT" in
   base) prefix=assertion-memory ;;
   visual) prefix=assertion-memory-visual ;;
+  manager) prefix=craft-platform-manager ;;
   *) exit 1 ;;
 esac
 [[ "$RELEASE_TAG" =~ ^${prefix}-v[0-9]+\.[0-9]+\.[0-9]+$ ]]

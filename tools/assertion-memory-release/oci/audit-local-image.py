@@ -6,7 +6,7 @@ import re
 import sys
 import tarfile
 
-payload_prefix = ("opt/craft/base/", "opt/craft/visual/")
+payload_prefix = ("opt/craft/base/", "opt/craft/visual/", "usr/local/lib/craft-manager/")
 pattern = re.compile(rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----\s+[A-Za-z0-9+/]{24}|\b(?:gh[pousr]_[a-zA-Z0-9]{30,}|github_pat_[A-Za-z0-9_]{35,}|AKIA[A-Z0-9]{16}|sk-(?:proj-)?[a-zA-Z0-9_-]{35,})\b")
 for file in sys.argv[1:]:
     print(pathlib.Path(file).name)

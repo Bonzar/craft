@@ -15,11 +15,29 @@ cleanup_override() {
     if [[ -n $override ]]; then rm -f -- "$override"; fi
 }
 trap cleanup_override EXIT
+archive=${CRAFT_PORTAINER_ARCHIVE:-}
+if [[ -n $archive ]]; then
+    : "${CRAFT_PORTAINER_ARCHIVE_SHA256:?trusted transfer checksum}"
+    [[ $CRAFT_PORTAINER_ARCHIVE_SHA256 =~ ^[a-f0-9]{64}$ ]]
+    test "$(sha256sum < "$archive" | cut -d' ' -f1)" = "$CRAFT_PORTAINER_ARCHIVE_SHA256"
+fi
 manager_ref=${CRAFT_MANAGER_PREBUILT_IMAGE:-}
+manager_archive=${CRAFT_MANAGER_PREBUILT_ARCHIVE:-}
+if [[ -n $manager_archive ]]; then
+    : "${CRAFT_MANAGER_PREBUILT_ARCHIVE_SHA256:?verified signed release archive checksum}"
+    [[ $CRAFT_MANAGER_PREBUILT_ARCHIVE_SHA256 =~ ^[a-f0-9]{64}$ ]]
+    [[ -n $manager_ref && -n $archive ]] || exit 1
+    test "$(sha256sum < "$manager_archive" | cut -d' ' -f1)" = "$CRAFT_MANAGER_PREBUILT_ARCHIVE_SHA256"
+fi
 if [[ -n $manager_ref ]]; then
     : "${CRAFT_MANAGER_PREBUILT_ID:?expected verified local manager image ID}"
     [[ $manager_ref =~ ^(ghcr\.io/bonzar/)?craft-platform-manager(:[A-Za-z0-9_.-]+|@sha256:[a-f0-9]{64})$ ]]
     [[ $CRAFT_MANAGER_PREBUILT_ID =~ ^sha256:[a-f0-9]{64}$ ]]
+    if [[ -n $manager_archive ]]; then
+        # Both sealed archive checks ran above. No instance changes before
+        # selecting and verifying the exact loaded linux/amd64 image.
+        docker load --input "$manager_archive" >/dev/null
+    fi
     test "$(docker image inspect --platform linux/amd64 --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$manager_ref")" = "$CRAFT_MANAGER_PREBUILT_ID linux/amd64"
     override=$(mktemp)
     chmod 0600 "$override"
@@ -35,12 +53,6 @@ source_docker() {
         docker "$@"
     fi
 }
-archive=${CRAFT_PORTAINER_ARCHIVE:-}
-if [[ -n $archive ]]; then
-    : "${CRAFT_PORTAINER_ARCHIVE_SHA256:?trusted transfer checksum}"
-    [[ $CRAFT_PORTAINER_ARCHIVE_SHA256 =~ ^[a-f0-9]{64}$ ]]
-    test "$(sha256sum < "$archive" | cut -d' ' -f1)" = "$CRAFT_PORTAINER_ARCHIVE_SHA256"
-fi
 compose up -d "${manager_build[@]}"
 if [[ -n $manager_ref ]]; then
     running=$(compose ps -q manager)

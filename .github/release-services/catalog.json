@@ -22,5 +22,14 @@
       "test",
       "prod"
     ]
+  },
+  {
+    "product": "manager",
+    "path": "tools/assertion-memory-release/oci/coolify/bootstrap/manager",
+    "component": "craft-platform-manager",
+    "dockerfile": "tools/assertion-memory-release/oci/coolify/bootstrap/manager/Dockerfile",
+    "image": "ghcr.io/bonzar/craft-platform-manager",
+    "health": "manager-package",
+    "rollout": []
   }
 ]
