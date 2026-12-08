@@ -51,7 +51,10 @@ def verify(archive, source, tag, payload, transfer, draft):
         descriptors = metadata("index.json")["manifests"]
         require(len(descriptors) == 1)
         descriptor = descriptors[0]
-        require(descriptor["platform"] == {"os": "linux", "architecture": "amd64"})
+        # Docker save may omit the optional OCI descriptor platform. The hashed
+        # image config must still declare linux/amd64; an explicit hint must agree.
+        if "platform" in descriptor:
+            require(descriptor["platform"] == {"os": "linux", "architecture": "amd64"})
         manifest = metadata(verify_blob(descriptor))
         config_name = verify_blob(manifest["config"])
         config = metadata(config_name)
