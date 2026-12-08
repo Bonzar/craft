@@ -300,7 +300,8 @@ user-supplied alternate Host or gateway proof values. This mode has no
 plaintext or untrusted-CA fallback.
 The existing `base-ca.pem` affects nginx-to-Base TLS only, not gateway-to-nginx.
 
-Forward only the authorized browser headers, request content/method/query
+nginx discards Cloud Gateway-added transport/identity headers and forwards
+only allowlisted browser headers. Pass request content/method/query
 and response cookies from the same public origin. The nginx guard denies
 wrong hosts and missing/wrong proof, removes the proof from all upstream
 requests and does not replace Base session, Origin or CSRF checks. Keep

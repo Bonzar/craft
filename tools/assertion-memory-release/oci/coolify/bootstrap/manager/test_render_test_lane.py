@@ -141,7 +141,12 @@ class RenderTests(unittest.TestCase):
                 self.assertIn('if ($host != public-test.fixture.invalid) { return 421; }', ngx)
                 self.assertIn('if ($http_x_craft_gateway_proof != "'+fake_key+'") { return 403; }', ngx)
                 self.assertEqual(ngx.count('proxy_set_header X-Craft-Gateway-Proof "";'), 3)
-                self.assertNotIn('proxy_set_header Origin', ngx)
+                self.assertEqual(ngx.count('proxy_pass_request_headers off;'), 3)
+                for field in ('Cookie', 'Origin', 'Content-Type', 'X-CSRF-Token', 'Sec-Fetch-Site'):
+                    var = field.lower().replace('-', '_')
+                    self.assertEqual(ngx.count(f'proxy_set_header {field} $http_{var};'), 3)
+                self.assertNotIn('X-Forwarded-', ngx)
+                self.assertNotIn('proxy_set_header Authorization', ngx)
                 private = tls/'gateway-origin-host'
                 private.write_text('private-origin.fixture.invalid\n')
                 private.chmod(0o600)
@@ -150,7 +155,7 @@ class RenderTests(unittest.TestCase):
                 self.assertIn('server_name private-origin.fixture.invalid;', split)
                 self.assertEqual(split.count('proxy_set_header Host public-test.fixture.invalid;'), 3)
                 self.assertIn('if ($http_x_craft_gateway_proof != "'+fake_key+'") { return 403; }', split)
-                self.assertNotIn('proxy_set_header Origin', split)
+                self.assertEqual(split.count('proxy_set_header Origin $http_origin;'), 3)
                 private.write_text('http://wrong.example.invalid\n')
                 with self.assertRaises((ValueError, UnicodeError)):
                     lane.render(config)
