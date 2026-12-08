@@ -324,6 +324,26 @@ docker() {
                     lane.render(config,'prod')
                 cfg['prod']['base']['ASSERTION_RUNTIME_PRIVATE_TOKEN']='private-prod'
                 config.write_text(json.dumps(cfg))
+                for stage in ('test','prod'):
+                    cfg[stage+'_lane']['host_bind_ip']='10.2.3.4'
+                    tls=root/f'runtime-{stage}'/'ingress-tls'
+                    for nm,value in {'gateway-only':'1\n','gateway-key':('a' if stage=='test' else 'b')*64+'\n',
+                                     'gateway-origin-host':'private.fixture.invalid\n'}.items():
+                        p=tls/nm
+                        p.write_text(value)
+                        p.chmod(0o600)
+                config.write_text(json.dumps(cfg))
+                for stage,port in (('test',8443),('prod',8444)):
+                    rendered,payload=lane.render(config,stage)
+                    self.assertEqual(rendered['services']['manager']['ports'],
+                                     [dict(target=port,published=str(port),host_ip='10.2.3.4',protocol='tcp')])
+                    self.assertIn('server_name private.fixture.invalid;',payload)
+                    self.assertIn(f'proxy_set_header Host owner.{stage}.invalid;',payload)
+                secret=root/'runtime-prod'/'ingress-tls'/'gateway-key'
+                secret.write_text('a'*64+'\n')
+                with self.assertRaisesRegex(ValueError,'share TEST gateway proof'):
+                    lane.render(config,'prod')
+                secret.write_text('b'*64+'\n')
                 sock.unlink()
                 with self.assertRaisesRegex(ValueError,'socket-only'):
                     lane.render(config,'prod')

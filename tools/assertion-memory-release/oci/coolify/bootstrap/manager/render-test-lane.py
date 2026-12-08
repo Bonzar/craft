@@ -63,6 +63,7 @@ def stage_port(stage):
 
 
 GATEWAY_TAG = '# craft-test-gateway-only\n'
+PROD_GATEWAY_TAG = '# craft-prod-gateway-only\n'
 
 
 def gateway_key(root, stage, bind_ip):
@@ -76,11 +77,13 @@ def gateway_key(root, stage, bind_ip):
         previous = root / 'nginx.conf'
         if previous.is_file() and not previous.is_symlink():
             with previous.open('rb') as stream:
-                if stream.read(len(GATEWAY_TAG)) == GATEWAY_TAG.encode('ascii'):
-                    raise ValueError('protected gateway TEST lane cannot silently downgrade')
+                prefix = stream.read(max(len(GATEWAY_TAG),len(PROD_GATEWAY_TAG)))
+                if any(prefix.startswith(tag.encode('ascii')) for tag in (GATEWAY_TAG,PROD_GATEWAY_TAG)):
+                    raise ValueError('protected gateway lane cannot silently downgrade')
         return None
-    if stage != 'test' or bind_ip is None or not (has_marker and has_key):
-        raise ValueError('gateway TEST requires explicit private bind and guarded inputs')
+    if (stage not in ('test','prod') or root.parent.name != 'runtime-' + stage
+            or bind_ip is None or not (has_marker and has_key) or (stage == 'prod' and not has_origin)):
+        raise ValueError('gateway requires its own private bind and lane-specific inputs')
 
     def closed(path, limit):
         exact_path(path, directory=False, protected=True)
@@ -136,13 +139,20 @@ def render(config, stage='test'):
     base = upstream(lane['base_browser_upstream'], allow_verified_https=True)
     visual = upstream(lane['visual_upstream'], allow_verified_https=False)
 
+    tls_root = config.parent / ('runtime-' + stage) / 'ingress-tls'
+    gateway = gateway_key(tls_root, stage, bind_ip)
+    ingress_name = name
     if stage == 'prod':
         # A separate lane cannot adopt the TEST hostname, routes, TLS key or
         # mounted model socket. Never render mounts for a shared endpoint.
         other = cfg.get('test_lane', {})
         test_hosts = {urlsplit(other.get(k, '')).hostname for k in ('base_browser_upstream','visual_upstream')}
+        other_ip = other.get('host_bind_ip')
+        other_gateway = gateway_key(config.parent/'runtime-test/ingress-tls','test',other_ip) if other else None
+        if gateway is not None and other_gateway is not None and gateway[0] == other_gateway[0]:
+            raise ValueError('PROD cannot share TEST gateway proof')
         if (name == other.get('https_hostname') or base.hostname == visual.hostname or
-                bind_ip is not None and bind_ip == other.get('host_bind_ip') or
+                (bind_ip is not None and bind_ip == other_ip and gateway is None and other_gateway is None) or
                 {base.hostname, visual.hostname} & test_hosts):
             raise ValueError('PROD browser destination overlaps TEST')
         prod_root = config.parent / 'runtime-prod'
@@ -164,23 +174,19 @@ def render(config, stage='test'):
     if base_config.stat().st_uid != 10000:
         raise ValueError('Base runtime config must be readable by its service UID')
     codex = exact_path(inputs / 'codex', directory=True)
-    tls_root = config.parent / ('runtime-' + stage) / 'ingress-tls'
-    allowed = {'chain.pem', 'key.pem', 'nginx.conf', 'base-ca.pem'}
-    if stage == 'test':
-        allowed |= {'gateway-only', 'gateway-key', 'gateway-origin-host'}
+    allowed = {'chain.pem', 'key.pem', 'nginx.conf', 'base-ca.pem',
+               'gateway-only', 'gateway-key', 'gateway-origin-host'}
     if not {x.name for x in tls_root.iterdir()} <= allowed:
         raise ValueError('expected dedicated TLS bundle')
-    gateway = gateway_key(tls_root, stage, bind_ip)
-    ingress_name = name
     if gateway is not None:
         with base_config.open('rb') as stream:
             raw = stream.read(65537)
         if len(raw) > 65536:
             raise ValueError('oversized Base runtime config')
         runtime = json.loads(raw, object_pairs_hook=unique)
-        if (runtime.get('stage') != 'test' or runtime.get('state_directory') != '/state'
+        if (runtime.get('stage') != stage or runtime.get('state_directory') != '/state'
                 or runtime.get('public_origin') != 'https://' + name):
-            raise ValueError('gateway TEST requires the same exact browser origin in Base')
+            raise ValueError('gateway requires the same exact lane browser origin in Base')
     exact_path(tls_root / 'chain.pem', directory=False)
     base_ca = tls_root / 'base-ca.pem'
     if base_ca.exists() or base_ca.is_symlink():
@@ -301,7 +307,8 @@ http {{
     }}
 }}
 '''
-    return overlay, (GATEWAY_TAG + ingress if gateway is not None else ingress)
+    tag = GATEWAY_TAG if stage == 'test' else PROD_GATEWAY_TAG
+    return overlay, (tag + ingress if gateway is not None else ingress)
 
 
 def publish_ingress(config, source, stage='test'):
@@ -311,9 +318,9 @@ def publish_ingress(config, source, stage='test'):
     try:
         with os.fdopen(fd, 'wb') as stream:
             payload = source.read_bytes()
-            if payload.startswith(GATEWAY_TAG.encode('ascii')):
-                if stage != 'test':
-                    raise ValueError('gateway TEST configuration cannot be published to PROD')
+            if any(payload.startswith(tag.encode('ascii')) for tag in (GATEWAY_TAG,PROD_GATEWAY_TAG)):
+                if not payload.startswith((GATEWAY_TAG if stage == 'test' else PROD_GATEWAY_TAG).encode('ascii')):
+                    raise ValueError('gateway configuration must match the exact lane')
                 # The nested nginx runs as UID 101. Do not expose its gateway
                 # proof in a world-readable conf; manager root can still verify it.
                 os.fchown(stream.fileno(), 101, -1)
@@ -340,7 +347,7 @@ def main():
             return
         overlay, ingress = render(Path(argv[0]), stage)
         for path, content in ((argv[1], json.dumps(overlay)+'\n'), (argv[2], ingress)):
-            if content.startswith(GATEWAY_TAG):
+            if content.startswith((GATEWAY_TAG,PROD_GATEWAY_TAG)):
                 with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
                                'w', encoding='utf-8') as stream:
                     stream.write(content)
