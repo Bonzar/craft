@@ -1,3 +1,0 @@
-slug = "codex-rules"
-harness = "codex"
-for = ["start-context-codex"]

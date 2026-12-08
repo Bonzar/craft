@@ -1,9 +1,0 @@
-{
-  "exporters": {
-    "otlphttp/monium_logs": {
-      "headers": {
-        "Authorization": "Application-Key ${env:MONIUM_LOGS_APPLICATION_KEY}"
-      }
-    }
-  }
-}
