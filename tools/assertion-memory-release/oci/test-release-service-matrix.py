@@ -31,28 +31,50 @@ class ServiceRoutingTest(unittest.TestCase):
                 self.assertEqual([item["product"] for item in selected], [record["product"]])
                 self.assertEqual(routing.select(self.records, "pull_request", branch, "fork/craft"), [])
 
-    def test_protected_event_routes_only_the_manager(self):
-        for record in self.records:
-            product = record["product"]
-            branch = "release-please--branches--main--components--" + record["component"]
-            result = routing.select(self.records, "pull_request_target", branch, "Bonzar/craft")
-            self.assertEqual([row["product"] for row in result], ["manager"] if product == "manager" else [])
-            self.assertEqual(routing.select(self.records, "pull_request_target", branch, "fork/craft"), [])
-        self.assertEqual(routing.select(self.records, "pull_request_target", "main", "Bonzar/craft"), [])
+    def test_manager_push_checks_exact_bot_merge(self):
+        from copy import deepcopy
+        source, head = "a" * 40, "b" * 40
+        valid = {
+            "state": "closed", "merged_at": "2026-12-08T00:00:00Z",
+            "merge_commit_sha": source, "user": {"login": "bonzar-craft-release[bot]"},
+            "base": {"ref": "main", "repo": {"full_name": "Bonzar/craft"}},
+            "head": {"ref": "release-please--branches--main--components--craft-platform-manager",
+                     "repo": {"full_name": "Bonzar/craft"}, "sha": head},
+            "labels": [{"name": "autorelease: pending"}],
+        }
+        self.assertEqual(routing.manager_release_head([valid], source), head)
+        for field, value in (
+            ("state", "open"), ("merged_at", None), ("merge_commit_sha", "c"*40),
+            ("user", {"login": "other"}), ("labels", [{"name": "autorelease: tagged"}]),
+        ):
+            with self.subTest(field=field):
+                self.assertEqual(routing.manager_release_head([valid | {field: value}], source), "")
+        for field, child, value in (
+            ("base", "ref", "dev"), ("head", "repo", {"full_name": "fork/craft"}),
+            ("head", "ref", "release-please--branches--main--components--assertion-memory"),
+            ("head", "sha", "not-a-sha"),
+        ):
+            changed = deepcopy(valid)
+            changed[field][child] = value
+            with self.subTest(field=field, child=child):
+                self.assertEqual(routing.manager_release_head([changed], source), "")
+        with self.assertRaises(ValueError):
+            routing.manager_release_head([valid, valid], source)
 
-    def test_manager_uses_protected_base_only(self):
+    def test_manager_uses_protected_main_push_only(self):
         root = (repo / ".github/workflows/release-please.yml").read_text()
-        self.assertIn("  pull_request_target:\n    types: [closed]\n    branches: [main]", root)
-        self.assertIn("github.event_name == 'pull_request_target' && github.sha", root)
-        self.assertNotIn("github.event.pull_request.head.sha", root.split("  discover:\n",1)[1].split("  service:",1)[0])
+        self.assertNotIn("pull_request_target:", root)
+        self.assertIn("repos/Bonzar/craft/commits/$GITHUB_SHA/pulls", root)
+        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", root)
+        self.assertIn("github.ref_protected && github.run_attempt == 1", root)
         workflow = (repo / ".github/workflows/release-craft-service.yml").read_text()
         policy = workflow.split("  manager_immutable_policy:\n",1)[1].split("  draft:",1)[0]
-        self.assertIn("github.event_name == 'pull_request_target'", policy)
-        self.assertIn("github.event.pull_request.user.login == 'bonzar-craft-release[bot]'", policy)
+        self.assertIn("github.event_name == 'push'", policy)
+        self.assertIn("inputs.manager_source_sha == github.sha", policy)
         self.assertIn("github.ref_protected && github.run_attempt == 1", policy)
-        self.assertIn("github.sha == github.event.pull_request.merge_commit_sha", policy)
         draft = workflow.split("  draft:\n",1)[1].split("  prepare:",1)[0]
         self.assertIn("inputs.product != 'manager' && github.event_name == 'pull_request'", draft)
+        self.assertEqual(routing.select(self.records, "pull_request_target"), [])
 
     def test_manager_cannot_acquire_a_rollout_profile(self):
         manager = next(record for record in self.records if record["product"] == "manager")

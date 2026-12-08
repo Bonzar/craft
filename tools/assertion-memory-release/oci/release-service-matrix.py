@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 
 ROOT = Path(".github/release-services")
 MANAGER_SOURCE = "tools/assertion-memory-release/oci/coolify/bootstrap/manager"
@@ -21,6 +22,8 @@ def valid_profile(record):
 
 
 def select(records, event, head="", repo=""):
+    if event not in {"push", "pull_request", "workflow_dispatch"}:
+        return []
     selected = []
     seen_products = set()
     seen_components = set()
@@ -36,15 +39,44 @@ def select(records, event, head="", repo=""):
         seen_products.add(product)
         seen_components.add(component)
         branch = f"release-please--branches--main--components--{component}"
-        if event in {"pull_request", "pull_request_target"} and (repo != "Bonzar/craft" or head != branch):
-            continue
-        if event == "pull_request_target" and product != "manager":
+        if event == "pull_request" and (repo != "Bonzar/craft" or head != branch):
             continue
         selected.append({"product": product, "component": component, "path": source})
     return selected
 
 
+def manager_release_head(associated_prs, source_sha):
+    """Accept only the corresponding merged, release-bot manager PR."""
+    if not re.fullmatch(r"[0-9a-f]{40}", source_sha) or not isinstance(associated_prs, list):
+        raise ValueError("invalid merge provenance")
+    matches = []
+    for pr in associated_prs:
+        head = pr.get("head") or {}
+        base = pr.get("base") or {}
+        if (pr.get("state") == "closed" and pr.get("merged_at")
+                and pr.get("merge_commit_sha") == source_sha
+                and (pr.get("user") or {}).get("login") == "bonzar-craft-release[bot]"
+                and base.get("ref") == "main"
+                and (base.get("repo") or {}).get("full_name") == "Bonzar/craft"
+                and (head.get("repo") or {}).get("full_name") == "Bonzar/craft"
+                and head.get("ref") == "release-please--branches--main--components--craft-platform-manager"
+                and any(label.get("name") == "autorelease: pending" for label in pr.get("labels", []))
+                and re.fullmatch(r"[0-9a-f]{40}", head.get("sha", ""))):
+            matches.append(head["sha"])
+    if len(matches) > 1:
+        raise ValueError("ambiguous manager release provenance")
+    return matches[0] if matches else ""
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--manager-push":
+        source = sys.argv[2]
+        head = manager_release_head(json.loads(Path(sys.argv[3]).read_text()), source)
+        if head:
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print("head=" + head, file=output)
+                print("source=" + source, file=output)
+        raise SystemExit(0)
     records = json.loads((ROOT / "catalog.json").read_text())
     for definition in records:
         folder = ROOT / definition["product"]
