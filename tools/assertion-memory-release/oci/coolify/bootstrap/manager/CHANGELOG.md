@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.7.2](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.7.1...craft-platform-manager-v1.7.2) (2026-12-08)
+
+
+### Bug Fixes
+
+* **manager:** allow slow Portainer repository clones to finish ([1ee2efb](https://github.com/Bonzar/craft/commit/1ee2efb5c52f573f840cbea65fd6236153076e05))
+
 ## [1.7.1](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.7.0...craft-platform-manager-v1.7.1) (2026-12-08)
 
 
