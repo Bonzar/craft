@@ -37,7 +37,18 @@ for file in sys.argv[1:]:
                         )
                         if reference_library and pattern.search(data):
                             print("Excluded signature match in byte-identical upstream GnuTLS library")
-                        if data.startswith(b"SQLite format 3\x00") or (pattern.search(data) and not reference_library):
+                        # Official linux/amd64 docker:28.5.2-dind (pinned in the manager Dockerfile).
+                        # This exact upstream binary triggers the token pattern.
+                        reference_dockerd = (
+                            name == "usr/local/bin/dockerd"
+                            and hashlib.sha256(data).hexdigest()
+                            == "f5662c71aa5fb15316a212c6888e0379661685f86e8a52aaadc116442e57b509"
+                        )
+                        if reference_dockerd and pattern.search(data):
+                            print("Excluded signature match in byte-identical upstream dockerd")
+                        if data.startswith(b"SQLite format 3\x00") or (
+                            pattern.search(data) and not (reference_library or reference_dockerd)
+                        ):
                             hits.append(("content", name))
                         if name.startswith(payload_prefix) and (re.search(r"\.(?:sqlite\d*|db|pem|key|env)(?:$|[.-])", name) or re.search(r"(?:test|prod)[-_](?:config|runtime)\.", name, re.I)):
                             hits.append(("packaged runtime config path", name))
