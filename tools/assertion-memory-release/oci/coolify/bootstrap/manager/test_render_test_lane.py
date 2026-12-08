@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import stat
 from pathlib import Path
 import subprocess
 import tempfile
@@ -81,8 +82,9 @@ config=example-json
 case_name=$1
 state=$2
 jq() {
-    case "$2" in
-        'has("test_lane")') test "$case_name" != off ;;
+    case "$*" in
+        *'has("test_lane")'*) test "$case_name" != off && test "$case_name" != prod ;;
+        *'has("prod_lane")'*) test "$case_name" = both || test "$case_name" = prod ;;
         *nginx_image*) printf 'nginx@sha256:%064d\n' 0 ;;
         *host_bind_ip*) if [ "$case_name" = bind ]; then echo '10.1.2.3'; fi ;;
         *) exit 90 ;;
@@ -92,24 +94,24 @@ ingress_identity() { echo verified-input; }
 docker() {
     case "$1 $2" in
         'network inspect')
-            test -f "$state/network" || return 1
+            test -f "$state/network-$ingress_stage" || return 1
             if [ "$#" -gt 3 ]; then echo 'bridge 1'; fi ;;
-        'network create') touch "$state/network"; echo network ;;
-        'container inspect') test -f "$state/container" ;;
+        'network create') touch "$state/network-$ingress_stage"; echo network ;;
+        'container inspect') test -f "$state/container-$ingress_stage" ;;
         'inspect -f')
             case "$3" in
-                *test-browser-input*) echo verified-input ;;
-                *test-browser*) echo 1 ;;
+                *browser-input*) echo verified-input ;;
+                *browser*) echo 1 ;;
                 *Running*) echo true ;;
                 *) exit 91 ;;
             esac ;;
         'run -d')
-            touch "$state/container"
+            touch "$state/container-$ingress_stage"
             printf '%s\n' "$@" >> "$state/runs" ;;
-        'exec craft-owner-ingress-test')
+        'exec craft-owner-ingress-test'|'exec craft-owner-ingress-prod')
             test "$3 $4 $5" = 'nginx -t -q' ;;
         'rm -f')
-            rm -f "$state/container" ;;
+            rm -f "$state/container-$ingress_stage" ;;
         *) exit 92 ;;
     esac
 }
@@ -120,7 +122,7 @@ docker() {
                                text=True, check=True, capture_output=True)
             state = Path(root)
             run('off')
-            self.assertFalse((state/'network').exists())
+            self.assertFalse((state/'network-test').exists())
             run('local')
             first = (state/'runs').read_text()
             self.assertNotIn('--publish', first)
@@ -130,9 +132,95 @@ docker() {
             run('local')
             self.assertEqual((state/'runs').read_text(), first)
             run('off')
-            self.assertFalse((state/'container').exists())
+            self.assertFalse((state/'container-test').exists())
             run('bind')
             self.assertIn('--publish\n8443:8443', (state/'runs').read_text()[len(first):])
+            run('both')
+            self.assertTrue((state/'container-prod').exists())
+            self.assertIn('craft-prod-browser', (state/'runs').read_text())
+            both = (state/'runs').read_text()
+            run('both')
+            self.assertEqual((state/'runs').read_text(), both)
+            with self.assertRaises(subprocess.CalledProcessError):
+                run('off')
+            self.assertTrue((state/'container-prod').exists())
+
+
+    def test_prod_renderer_separates_binds_routes_and_tokens(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root).resolve()
+            config = root/'manager.json'
+            owner_paths = {}
+            cfg = {}
+            for stage in ('test', 'prod'):
+                base = root/f'runtime-{stage}'/'base'
+                base.mkdir(parents=True)
+                codex = base/'codex'
+                codex.mkdir(mode=0o700)
+                owner_paths[codex] = 10000
+                settings = base/'settings.json'
+                owner_paths[settings] = 10000
+                settings.write_text(json.dumps({'stage':stage,'state_directory':'/state',
+                    'public_origin':f'https://owner.{stage}.invalid','service':{
+                        'capture_app_server_socket':'/run/craft-base-model/app-server.sock'}}))
+                settings.chmod(0o600)
+                tls = base.parent/'ingress-tls'
+                tls.mkdir()
+                (tls/'chain.pem').write_text('chain '+stage)
+                key = tls/'key.pem'
+                owner_paths[key] = 101
+                key.write_text('key '+stage)
+                key.chmod(0o600)
+                if stage=='prod':
+                    sock = codex/'app-server.sock'
+                    sock.touch(mode=0o600)
+                cfg[stage]={'base':{'ASSERTION_RUNTIME_PRIVATE_TOKEN':'private-'+stage}, 'visual':{}}
+                cfg[stage+'_lane']={'https_hostname':f'owner.{stage}.invalid',
+                    'nginx_image':'nginx@sha256:'+'a'*64,
+                    'base_browser_upstream':f'http://base-{stage}:8891',
+                    'visual_upstream':f'http://visual-{stage}:8829'}
+            config.write_text(json.dumps(cfg))
+            config.chmod(0o600)
+            original_stat, original_lstat = Path.stat, Path.lstat
+            def owned(statfn, path, uid, *a, **kw):
+                from types import SimpleNamespace
+                st=statfn(path,*a,**kw)
+                if uid is None:
+                    return st
+                return SimpleNamespace(st_mode=st.st_mode,st_nlink=st.st_nlink,st_uid=uid,st_size=st.st_size,st_dev=st.st_dev,st_ino=st.st_ino)
+            def fake_stat(path,*a,**kw):
+                return owned(original_stat,path,owner_paths.get(path),*a,**kw)
+            def fake_lstat(path,*a,**kw):
+                out=owned(original_lstat,path,10000 if path==sock else None,*a,**kw)
+                if path==sock:
+                    out.st_mode = stat.S_IFSOCK | 0o600
+                return out
+            with patch.object(Path,'stat',fake_stat), patch.object(Path,'lstat',fake_lstat):
+                test, test_ingress=lane.render(config)
+                prod, prod_ingress=lane.render(config,'prod')
+                self.assertNotIn('ports',prod['services']['manager'])
+                self.assertNotIn('environment',test['services']['manager'])
+                self.assertEqual(prod['services']['manager']['environment'],{'CRAFT_MANAGER_PROD_OPT_IN':'1'})
+                self.assertTrue(all('/craft-runtime/prod/' in p['target'] and p['read_only']
+                                    for p in prod['services']['manager']['volumes']))
+                self.assertIn('listen 8444 ssl',prod_ingress)
+                self.assertNotIn('base-test',prod_ingress)
+                self.assertIn('listen 8443 ssl',test_ingress)
+                self.assertNotIn('base-prod',test_ingress)
+                cfg['prod_lane']['https_hostname']=cfg['test_lane']['https_hostname']
+                config.write_text(json.dumps(cfg))
+                with self.assertRaisesRegex(ValueError,'overlaps TEST'):
+                    lane.render(config,'prod')
+                cfg['prod_lane']['https_hostname']='owner.prod.invalid'
+                cfg['prod']['base']['ASSERTION_RUNTIME_PRIVATE_TOKEN']=cfg['test']['base']['ASSERTION_RUNTIME_PRIVATE_TOKEN']
+                config.write_text(json.dumps(cfg))
+                with self.assertRaisesRegex(ValueError,'share TEST Base secrets'):
+                    lane.render(config,'prod')
+                cfg['prod']['base']['ASSERTION_RUNTIME_PRIVATE_TOKEN']='private-prod'
+                config.write_text(json.dumps(cfg))
+                sock.unlink()
+                with self.assertRaisesRegex(ValueError,'socket-only'):
+                    lane.render(config,'prod')
 
     def test_denies_dangerous_endpoints(self):
         for value in ['http://127.0.0.1:8891','http://8.8.8.8:8891',

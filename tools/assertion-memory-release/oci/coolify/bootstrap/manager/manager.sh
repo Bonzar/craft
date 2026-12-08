@@ -45,10 +45,11 @@ accept() {
     printf '%s %s\n' "$id" "$(docker inspect -f '{{.Id}}' craft-portainer)"
 }
 
-ingress_identity() {
-    nginx_image=$(jq -er '.test_lane.nginx_image | select(test("^nginx@sha256:[0-9a-f]{64}$"))' "$config")
-    publish=$(jq -r '.test_lane.host_bind_ip // ""' "$config")
-    inputs=/run/craft-runtime/test
+ingress_identity() (
+    ingress_stage=${1:-test}
+    nginx_image=$(jq -er --arg lane "${ingress_stage}_lane" '.[$lane].nginx_image | select(test("^nginx@sha256:[0-9a-f]{64}$"))' "$config")
+    publish=$(jq -r --arg lane "${ingress_stage}_lane" '.[$lane].host_bind_ip // ""' "$config")
+    inputs=/run/craft-runtime/$ingress_stage
     (
         {
             printf '%s\n' "$nginx_image" "$publish"
@@ -58,12 +59,14 @@ ingress_identity() {
             fi
         } | sha256sum | cut -d' ' -f1
     )
-}
+)
 
 ingress_health() {
-    if jq -e 'has("test_lane")' "$config" >/dev/null; then
-        test "$(docker inspect -f '{{.State.Running}} {{index .Config.Labels "craft.manager.test-browser-input"}}' craft-owner-ingress-test)" = "true $(ingress_identity)"
-    fi
+    for ingress_stage in test prod; do
+        if jq -e "has(\"${ingress_stage}_lane\")" "$config" >/dev/null; then
+            test "$(docker inspect -f "{{.State.Running}} {{index .Config.Labels \"craft.manager.$ingress_stage-browser-input\"}}" "craft-owner-ingress-$ingress_stage")" = "true $(ingress_identity "$ingress_stage")"
+        fi
+    done
 }
 
 case "${1:-}" in
@@ -90,22 +93,31 @@ case "${1:-}" in
 esac
 
 test "$(stat -c '%a' "$config")" = 600
-jq -e 'type == "object" and
-       ((keys - ["test","inner_dns","egress","test_lane","docker_hub_mirror"]) == ["admin_password","server_ca","server_chain","server_key"])
+jq -e '. as $config | type == "object" and
+       ((keys - ["test","prod","inner_dns","egress","test_lane","prod_lane","docker_hub_mirror"]) == ["admin_password","server_ca","server_chain","server_key"])
        and ([.admin_password,.server_ca,.server_chain,.server_key] | all(.[]; type == "string" and length > 0))
        and (.admin_password | length >= 20)
-       and (if has("test_lane") then (has("test") and (.test_lane | type == "object" and ((keys - ["host_bind_ip"]) == ["base_browser_upstream","https_hostname","nginx_image","visual_upstream"]) and all(.[]; type == "string"))) else true end)
-       and (if has("test") then (.test | type == "object" and keys == ["base","visual"]
+       and (has("prod") == has("prod_lane"))
+       and (has("prod") == (env.CRAFT_MANAGER_PROD_OPT_IN == "1"))
+       and (all(["test","prod"][]; . as $stage |
+             if $config | has($stage + "_lane") then ($config | has($stage) and
+                (.[$stage + "_lane"] | type == "object" and ((keys - ["host_bind_ip"]) == ["base_browser_upstream","https_hostname","nginx_image","visual_upstream"]) and all(.[]; type == "string"))) else true end))
+       and (all(["test","prod"][]; . as $stage | if $config | has($stage) then
+           ($config[$stage] | type == "object" and keys == ["base","visual"]
            and all(.[]; type == "object" and all(to_entries[];
-               (.key | test("^[A-Z][A-Z0-9_]{0,80}$")) and (.value | type == "string" and (contains("\u0000")|not))))) else true end)' "$config" >/dev/null
+               (.key | test("^[A-Z][A-Z0-9_]{0,80}$")) and (.value | type == "string" and (contains("\u0000")|not)))))
+           else true end))' "$config" >/dev/null
 
-if jq -e 'has("test_lane")' "$config" >/dev/null; then
-    test -f /run/craft-runtime/test/base/settings.json
-    test -d /run/craft-runtime/test/base/codex
-    test -f /run/craft-runtime/test/ingress-tls/nginx.conf
-    test -f /run/craft-runtime/test/ingress-tls/chain.pem
-    test -f /run/craft-runtime/test/ingress-tls/key.pem
-fi
+for ingress_stage in test prod; do
+    if jq -e "has(\"${ingress_stage}_lane\")" "$config" >/dev/null; then
+        stage_inputs=/run/craft-runtime/$ingress_stage
+        test -f "$stage_inputs/base/settings.json"
+        test -d "$stage_inputs/base/codex"
+        test -f "$stage_inputs/ingress-tls/nginx.conf"
+        test -f "$stage_inputs/ingress-tls/chain.pem"
+        test -f "$stage_inputs/ingress-tls/key.pem"
+    fi
+done
 
 # Validate before creating state, starting Docker or printing input values.
 inner_dns=$(python3 -B /usr/local/lib/craft-manager/gitops/network_config.py)
@@ -226,48 +238,56 @@ else
 fi
 # Engine-owned TEST browser network. Independent release stacks join it by
 # external name; no shared state or privileged access is passed to nginx.
-ingress_name=craft-owner-ingress-test
-if jq -e 'has("test_lane")' "$config" >/dev/null; then
-    browser_network=craft-test-browser
-    if ! docker network inspect "$browser_network" >/dev/null 2>&1; then
-        docker network create --driver bridge --label craft.manager.test-browser=1 "$browser_network" >/dev/null
+for ingress_stage in test prod; do
+    ingress_name=craft-owner-ingress-$ingress_stage
+    ingress_port=8443
+    if [ "$ingress_stage" = prod ]; then ingress_port=8444; fi
+    if jq -e "has(\"${ingress_stage}_lane\")" "$config" >/dev/null; then
+        browser_network=craft-$ingress_stage-browser
+        if ! docker network inspect "$browser_network" >/dev/null 2>&1; then
+            docker network create --driver bridge --label "craft.manager.$ingress_stage-browser=1" "$browser_network" >/dev/null
+        fi
+        test "$(docker network inspect -f "{{.Driver}} {{index .Labels \"craft.manager.$ingress_stage-browser\"}}" "$browser_network")" = 'bridge 1'
+        nginx_image=$(jq -er --arg lane "${ingress_stage}_lane" '.[$lane].nginx_image | select(test("^nginx@sha256:[0-9a-f]{64}$"))' "$config")
+        publish=$(jq -r --arg lane "${ingress_stage}_lane" '.[$lane].host_bind_ip // ""' "$config")
+        inputs=/run/craft-runtime/$ingress_stage
+        identity=$(ingress_identity "$ingress_stage")
+        if docker container inspect "$ingress_name" >/dev/null 2>&1; then
+            test "$(docker inspect -f "{{index .Config.Labels \"craft.manager.$ingress_stage-browser\"}}" "$ingress_name")" = 1
+            test "$(docker inspect -f "{{index .Config.Labels \"craft.manager.$ingress_stage-browser-input\"}}" "$ingress_name")" = "$identity" || {
+                if [ "$ingress_stage" = test ]; then docker stop "$ingress_name" >/dev/null; fi
+                echo "$ingress_stage ingress inputs changed; refusing to reuse mismatched ingress" >&2; exit 1
+            }
+            if [ "$(docker inspect -f '{{.State.Running}}' "$ingress_name")" != true ]; then
+                docker start "$ingress_name" >/dev/null
+            fi
+        else
+            # With no host_bind_ip, both Docker layers publish zero browser ports.
+            # Only the stock HTTPS port enters the dedicated outer namespace if opted in.
+            set --
+            if [ -n "$publish" ]; then
+                set -- --publish "$ingress_port:$ingress_port"
+            fi
+            if [ -f "$inputs/ingress-tls/base-ca.pem" ]; then
+                set -- "$@" --mount "type=bind,source=$inputs/ingress-tls/base-ca.pem,target=/run/craft-tls/base-ca.pem,readonly"
+            fi
+            docker run -d --pull missing --name "$ingress_name" --network "$browser_network" \
+                --label "craft.manager.$ingress_stage-browser=1" --label "craft.manager.$ingress_stage-browser-input=$identity" \
+                --user 101:101 --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+                --cap-drop ALL --security-opt no-new-privileges:true "$@" \
+                --mount "type=bind,source=$inputs/ingress-tls/nginx.conf,target=/etc/nginx/nginx.conf,readonly" \
+                --mount "type=bind,source=$inputs/ingress-tls/chain.pem,target=/run/craft-tls/chain.pem,readonly" \
+                --mount "type=bind,source=$inputs/ingress-tls/key.pem,target=/run/craft-tls/key.pem,readonly" \
+                --entrypoint nginx "$nginx_image" -g 'daemon off;' >/dev/null
+        fi
+        docker exec "$ingress_name" nginx -t -q
+    elif docker container inspect "$ingress_name" >/dev/null 2>&1; then
+        test "$(docker inspect -f "{{index .Config.Labels \"craft.manager.$ingress_stage-browser\"}}" "$ingress_name")" = 1
+        if [ "$ingress_stage" = prod ]; then
+            # Omitting an opt-in must never remove an existing PROD workload.
+            echo 'Existing PROD ingress requires the explicit configured PROD lane' >&2; exit 1
+        fi
+        docker rm -f "$ingress_name" >/dev/null
     fi
-    test "$(docker network inspect -f '{{.Driver}} {{index .Labels "craft.manager.test-browser"}}' "$browser_network")" = 'bridge 1'
-    nginx_image=$(jq -er '.test_lane.nginx_image | select(test("^nginx@sha256:[0-9a-f]{64}$"))' "$config")
-    publish=$(jq -r '.test_lane.host_bind_ip // ""' "$config")
-    inputs=/run/craft-runtime/test
-    identity=$(ingress_identity)
-    if docker container inspect "$ingress_name" >/dev/null 2>&1; then
-        test "$(docker inspect -f '{{index .Config.Labels "craft.manager.test-browser"}}' "$ingress_name")" = 1
-        test "$(docker inspect -f '{{index .Config.Labels "craft.manager.test-browser-input"}}' "$ingress_name")" = "$identity" || {
-            docker stop "$ingress_name" >/dev/null
-            echo 'TEST ingress inputs changed; refusing to reuse mismatched ingress' >&2; exit 1
-        }
-        if [ "$(docker inspect -f '{{.State.Running}}' "$ingress_name")" != true ]; then
-            docker start "$ingress_name" >/dev/null
-        fi
-    else
-        # With no host_bind_ip, both Docker layers publish zero browser ports.
-        # Only the stock HTTPS port enters the dedicated outer namespace if opted in.
-        set --
-        if [ -n "$publish" ]; then
-            set -- --publish 8443:8443
-        fi
-        if [ -f "$inputs/ingress-tls/base-ca.pem" ]; then
-            set -- "$@" --mount "type=bind,source=$inputs/ingress-tls/base-ca.pem,target=/run/craft-tls/base-ca.pem,readonly"
-        fi
-        docker run -d --pull missing --name "$ingress_name" --network "$browser_network" \
-            --label craft.manager.test-browser=1 --label "craft.manager.test-browser-input=$identity" \
-            --user 101:101 --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
-            --cap-drop ALL --security-opt no-new-privileges:true "$@" \
-            --mount "type=bind,source=$inputs/ingress-tls/nginx.conf,target=/etc/nginx/nginx.conf,readonly" \
-            --mount "type=bind,source=$inputs/ingress-tls/chain.pem,target=/run/craft-tls/chain.pem,readonly" \
-            --mount "type=bind,source=$inputs/ingress-tls/key.pem,target=/run/craft-tls/key.pem,readonly" \
-            --entrypoint nginx "$nginx_image" -g 'daemon off;' >/dev/null
-    fi
-    docker exec "$ingress_name" nginx -t -q
-elif docker container inspect "$ingress_name" >/dev/null 2>&1; then
-    test "$(docker inspect -f '{{index .Config.Labels "craft.manager.test-browser"}}' "$ingress_name")" = 1
-    docker rm -f "$ingress_name" >/dev/null
-fi
+done
 wait "$daemon"

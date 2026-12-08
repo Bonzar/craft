@@ -12,11 +12,25 @@ compose_files=(-f compose.base-test-one-call.yaml)
 manager_build=(--build)
 override=''
 lane_dir=''
-case ${1:-} in
-    '') ;;
-    --test-lane) [[ $# -eq 1 ]] || exit 2 ;;
-    *) exit 2 ;;
-esac
+stages=()
+test_enabled=false
+prod_enabled=false
+for flag in "$@"; do
+    case "$flag" in
+        --test-lane) ! "$test_enabled" || exit 2; test_enabled=true ;;
+        --prod-lane) ! "$prod_enabled" || exit 2; prod_enabled=true ;;
+        *) exit 2 ;;
+    esac
+done
+if "$test_enabled"; then stages+=(test); fi
+if "$prod_enabled"; then
+    stages+=(prod)
+    if ! "$test_enabled"; then
+        # PROD-only is supported for a genuinely PROD-only config, never
+        # as a way to omit an existing TEST mount or browser route.
+        python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit("Configured TEST requires explicit --test-lane with PROD" if "test" in d or "test_lane" in d else None)' "$CRAFT_MANAGER_CONFIG_FILE"
+    fi
+fi
 cleanup_override() {
     if [[ -n $override ]]; then rm -f -- "$override"; fi
     if [[ -n $lane_dir ]]; then rm -rf -- "$lane_dir"; fi
@@ -28,12 +42,17 @@ if [[ -n $archive ]]; then
     [[ $CRAFT_PORTAINER_ARCHIVE_SHA256 =~ ^[a-f0-9]{64}$ ]]
     test "$(sha256sum < "$archive" | cut -d' ' -f1)" = "$CRAFT_PORTAINER_ARCHIVE_SHA256"
 fi
-if [[ ${1:-} == --test-lane ]]; then
+if "$test_enabled" || "$prod_enabled"; then
     lane_dir=$(mktemp -d)
-    python3 -B manager/render-test-lane.py "$CRAFT_MANAGER_CONFIG_FILE" \
-        "$lane_dir/compose.json" "$lane_dir/owner-https.conf"
-    python3 -B manager/render-test-lane.py --publish-ingress "$CRAFT_MANAGER_CONFIG_FILE" "$lane_dir/owner-https.conf"
-    compose_files+=(-f "$lane_dir/compose.json")
+    # Validate every explicit lane before touching generated config or Docker.
+    for stage in "${stages[@]}"; do
+        python3 -B manager/render-test-lane.py --stage "$stage" "$CRAFT_MANAGER_CONFIG_FILE" \
+            "$lane_dir/$stage.compose.json" "$lane_dir/$stage.owner-https.conf"
+        compose_files+=(-f "$lane_dir/$stage.compose.json")
+    done
+    for stage in "${stages[@]}"; do
+        python3 -B manager/render-test-lane.py --stage "$stage" --publish-ingress "$CRAFT_MANAGER_CONFIG_FILE" "$lane_dir/$stage.owner-https.conf"
+    done
 fi
 manager_ref=${CRAFT_MANAGER_PREBUILT_IMAGE:-}
 manager_archive=${CRAFT_MANAGER_PREBUILT_ARCHIVE:-}
@@ -57,6 +76,11 @@ if [[ -n $manager_ref ]]; then
         test "$(docker image inspect --platform linux/amd64 --format '{{index .Config.Labels "io.github.bonzar.craft.test-lane-contract"}}' "$manager_ref")" = 1 || {
             echo 'TEST lane requires a verified manager image with lane contract 1' >&2
             exit 1
+        }
+    fi
+    if "$prod_enabled"; then
+        test "$(docker image inspect --platform linux/amd64 --format '{{index .Config.Labels "io.github.bonzar.craft.prod-lane-contract"}}' "$manager_ref")" = 1 || {
+            echo 'PROD lane requires a verified manager image with PROD lane contract 1' >&2; exit 1;
         }
     fi
     override=$(mktemp)

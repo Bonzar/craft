@@ -43,6 +43,8 @@ case "$product" in
     PYTHONPATH="$context/portainer-gitops" python3 -B "$manager/test-inner-dns.py"
     python3 -B "$manager/test-manager-egress.py"
     python3 -B "$manager/test_render_test_lane.py"
+    python3 -B "$manager/gitops/test_manager_gitops.py"
+    python3 -B -m unittest discover -s "$context/portainer-gitops" -p test_gitops.py
     python3 -B "$manager/verify-release-inputs.py"
     # Stage only reviewed source files (never instance config), and use
     # their deterministic checked byte-list as the common payload identity.
@@ -86,6 +88,7 @@ for path in ("compose.base-test-one-call.yaml", "manager/start.sh", "manager/por
     assert (root / path).is_file()
 lane = runpy.run_path(str(root / "manager/render-test-lane.py"))
 assert lane["upstream"]("https://test.private.invalid:443", allow_verified_https=True).scheme == "https"
+assert (lane["stage_port"]("test"), lane["stage_port"]("prod")) == (8443, 8444)
 '
 else
   docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c \

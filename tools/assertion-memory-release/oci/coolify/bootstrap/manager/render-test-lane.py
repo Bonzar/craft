@@ -56,16 +56,23 @@ def exact_path(path, *, directory, protected=False):
     return path
 
 
-def render(config):
+def stage_port(stage):
+    if stage not in ('test', 'prod'):
+        raise ValueError('invalid release stage')
+    return 8443 if stage == 'test' else 8444
+
+
+def render(config, stage='test'):
+    port = stage_port(stage)
     config = exact_path(config, directory=False, protected=True)
     with config.open('rb') as stream:
         content = stream.read(131073)
     if len(content) > 131072:
         raise ValueError('oversized manager config')
     cfg = json.loads(content, object_pairs_hook=unique)
-    if set(cfg.get('test', {})) != {'base', 'visual'}:
+    if set(cfg.get(stage, {})) != {'base', 'visual'}:
         raise ValueError('TEST GitOps profiles required')
-    lane = cfg.get('test_lane')
+    lane = cfg.get(stage + '_lane')
     required = {'base_browser_upstream', 'visual_upstream', 'https_hostname', 'nginx_image'}
     if (type(lane) is not dict or not required <= set(lane) <= required | {'host_bind_ip'}
             or any(type(item) is not str for item in lane.values())):
@@ -84,13 +91,35 @@ def render(config):
     base = upstream(lane['base_browser_upstream'], allow_verified_https=True)
     visual = upstream(lane['visual_upstream'], allow_verified_https=False)
 
+    if stage == 'prod':
+        # A separate lane cannot adopt the TEST hostname, routes, TLS key or
+        # mounted model socket. Never render mounts for a shared endpoint.
+        other = cfg.get('test_lane', {})
+        test_hosts = {urlsplit(other.get(k, '')).hostname for k in ('base_browser_upstream','visual_upstream')}
+        if (name == other.get('https_hostname') or base.hostname == visual.hostname or
+                bind_ip is not None and bind_ip == other.get('host_bind_ip') or
+                {base.hostname, visual.hostname} & test_hosts):
+            raise ValueError('PROD browser destination overlaps TEST')
+        prod_root = config.parent / 'runtime-prod'
+        test_root = config.parent / 'runtime-test'
+        if (prod_root/'base/codex').exists() and (test_root/'base/codex').exists():
+            if (prod_root/'base/codex').samefile(test_root/'base/codex'):
+                raise ValueError('PROD cannot share TEST model directory')
+            a,b = (p/'base/codex/app-server.sock' for p in (prod_root,test_root))
+            if a.exists() and b.exists() and a.samefile(b):
+                raise ValueError('PROD cannot share TEST model socket')
+        creds = cfg.get('test', {}).get('base', {})
+        for field in ('ASSERTION_RUNTIME_PRIVATE_TOKEN', 'ASSERTION_RUNTIME_OWNER_PASSWORD'):
+            if field in creds and creds[field] == cfg[stage]['base'].get(field):
+                raise ValueError('PROD cannot share TEST Base secrets')
+
     # Adjacent fixed paths are intentional: the input cannot select an arbitrary host mount.
-    inputs = config.parent / 'runtime-test' / 'base'
+    inputs = config.parent / ('runtime-' + stage) / 'base'
     base_config = exact_path(inputs / 'settings.json', directory=False, protected=True)
     if base_config.stat().st_uid != 10000:
         raise ValueError('Base runtime config must be readable by its service UID')
     codex = exact_path(inputs / 'codex', directory=True)
-    tls_root = config.parent / 'runtime-test' / 'ingress-tls'
+    tls_root = config.parent / ('runtime-' + stage) / 'ingress-tls'
     if not {x.name for x in tls_root.iterdir()} <= {'chain.pem', 'key.pem', 'nginx.conf', 'base-ca.pem'}:
         raise ValueError('expected dedicated TLS bundle')
     exact_path(tls_root / 'chain.pem', directory=False)
@@ -103,19 +132,43 @@ def render(config):
     else:
         trusted_ca = '/etc/ssl/certs/ca-certificates.crt'
     key = exact_path(tls_root / 'key.pem', directory=False, protected=True)
+    if stage == 'prod':
+        with base_config.open('rb') as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ValueError('oversized Base runtime config')
+        runtime = json.loads(raw, object_pairs_hook=unique)
+        model = runtime.get('service', {})
+        if (runtime.get('stage') != 'prod' or runtime.get('state_directory') != '/state' or
+                runtime.get('public_origin') != 'https://' + name or
+                model.get('capture_app_server_socket') != '/run/craft-base-model/app-server.sock'):
+            raise ValueError('PROD Base configuration does not match isolated runtime contract')
+        if {entry.name for entry in codex.iterdir()} != {'app-server.sock'}:
+            raise ValueError('PROD requires a dedicated socket-only model directory')
+        sock = codex / 'app-server.sock'
+        meta = sock.lstat()
+        if not stat.S_ISSOCK(meta.st_mode) or meta.st_uid != 10000 or stat.S_IMODE(meta.st_mode) != 0o600:
+            raise ValueError('PROD requires a private native model socket')
+        other_key = config.parent/'runtime-test/ingress-tls/key.pem'
+        if other_key.exists():
+            exact_path(other_key, directory=False, protected=True)
+            if key.stat().st_size > 65536 or other_key.stat().st_size > 65536 or key.read_bytes() == other_key.read_bytes():
+                raise ValueError('PROD cannot share TEST TLS key')
     if not key.stat().st_mode & stat.S_IRUSR or key.stat().st_uid != 101:
         raise ValueError('TLS key must be privately readable by nginx UID 101')
     mounts = []
     for source, target in (
-        (base_config, '/run/craft-runtime/test/base/settings.json'),
-        (codex, '/run/craft-runtime/test/base/codex'),
-        (tls_root, '/run/craft-runtime/test/ingress-tls'),
+        (base_config, f'/run/craft-runtime/{stage}/base/settings.json'),
+        (codex, f'/run/craft-runtime/{stage}/base/codex'),
+        (tls_root, f'/run/craft-runtime/{stage}/ingress-tls'),
     ):
         mounts.append(dict(type='bind', source=str(source), target=target,
                            read_only=True, bind={'create_host_path': False}))
     manager = {'volumes': mounts}
     if bind_ip is not None:
-        manager['ports'] = [dict(target=8443, published='443', host_ip=bind_ip, protocol='tcp')]
+        manager['ports'] = [dict(target=port, published='443', host_ip=bind_ip, protocol='tcp')]
+    if stage == 'prod':
+        manager['environment'] = {'CRAFT_MANAGER_PROD_OPT_IN': '1'}
     overlay = dict(services={'manager': manager})
 
     # Scope the stock nginx listener to the configured TEST HTTPS vhost.
@@ -153,7 +206,7 @@ http {{
     uwsgi_temp_path /tmp/uwsgi;
     scgi_temp_path /tmp/scgi;
     server {{
-        listen 8443 ssl;
+        listen {port} ssl;
         server_name {name};
         ssl_certificate /run/craft-tls/chain.pem;
         ssl_certificate_key /run/craft-tls/key.pem;
@@ -167,8 +220,9 @@ http {{
     return overlay, ingress
 
 
-def publish_ingress(config, source):
-    destination = config.parent / 'runtime-test' / 'ingress-tls' / 'nginx.conf'
+def publish_ingress(config, source, stage='test'):
+    stage_port(stage)
+    destination = config.parent / ('runtime-' + stage) / 'ingress-tls' / 'nginx.conf'
     fd, pending = tempfile.mkstemp(prefix='.owner-https.', dir=destination.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
@@ -180,14 +234,19 @@ def publish_ingress(config, source):
 
 
 def main():
-    if len(sys.argv) != 4:
+    argv = sys.argv[1:]
+    stage = 'test'
+    if argv[:1] == ['--stage'] and len(argv) >= 2:
+        stage, argv = argv[1], argv[2:]
+    if len(argv) != 3:
         raise SystemExit('expected config path and two new output paths')
     try:
-        if sys.argv[1] == '--publish-ingress':
-            publish_ingress(Path(sys.argv[2]), Path(sys.argv[3]))
+        stage_port(stage)
+        if argv[0] == '--publish-ingress':
+            publish_ingress(Path(argv[1]), Path(argv[2]), stage)
             return
-        overlay, ingress = render(Path(sys.argv[1]))
-        for path, content in ((sys.argv[2], json.dumps(overlay)+'\n'), (sys.argv[3], ingress)):
+        overlay, ingress = render(Path(argv[0]), stage)
+        for path, content in ((argv[1], json.dumps(overlay)+'\n'), (argv[2], ingress)):
             with open(path, 'x', encoding='utf-8') as stream:
                 stream.write(content)
     except (ValueError, OSError, TypeError, AttributeError):

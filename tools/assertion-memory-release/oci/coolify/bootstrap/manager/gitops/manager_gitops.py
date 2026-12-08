@@ -1,6 +1,7 @@
 """Private Portainer CE GitOps setup on the existing manager namespace."""
 import http.client
 import json
+import os
 import re
 import socket
 import ssl
@@ -19,7 +20,7 @@ STACK_REPOSITORY_CREATE = '/stacks/create/standalone/repository'
 
 
 def invoke(cfg, ca):
-    if 'test' not in cfg:
+    if 'test' not in cfg and 'prod' not in cfg:
         print('Manager ready; TEST GitOps not configured', flush=True)
         return
     context = ssl.create_default_context(cafile=ca)
@@ -52,7 +53,12 @@ def invoke(cfg, ca):
 
     token = call('POST', '/auth', {'Username': 'admin', 'Password': cfg['admin_password']})['jwt']
     require(isinstance(token, str) and re.fullmatch(r'[A-Za-z0-9._-]{12,8192}', token))
-    report = configure(lambda *args: call(*args, token=token), cfg['test'])
+    transport = lambda *args: call(*args, token=token)
+    if 'prod' in cfg:
+        require('prod_lane' in cfg and os.environ.get('CRAFT_MANAGER_PROD_OPT_IN') == '1')
+        report = configure(transport, cfg.get('test'), prod=cfg['prod'])
+    else:
+        report = configure(transport, cfg['test'])
     print(json.dumps(report), flush=True)
 
 

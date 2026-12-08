@@ -221,3 +221,42 @@ contains the matching host launcher files in
 `/usr/local/share/craft-manager/bootstrap`. Prepared immutable seed refs,
 verified app images, pinned nginx image availability to the nested engine,
 trusted DNS/TLS inputs and live acceptance are still deployment inputs.
+
+### Explicit PROD lane
+
+Do not copy TEST credentials or bind its Codex socket into PROD. After real
+TEST acceptance of the exact immutable Base and Visual receipts, prepare
+existing protected refs `delivery/portainer/base-prod` and
+`delivery/portainer/visual-prod`. Each contains one respective service in
+`compose.json`, digest pinned to that accepted release and no private
+values. The GitOps helper uses its existing private repository source
+without changing TEST refs or stack names. No promotion or branch creation
+is triggered by this launcher; existing automatic delivery remains TEST-only.
+
+Use the same manager instance and the same closed configuration. Add a
+`prod` map and `prod_lane` object with the corresponding structure used
+by `test` and `test_lane`, but distinct browser aliases, closed Base
+secrets, upstream targets and HTTPS hostname. Run `manager/start.sh
+--test-lane --prod-lane` when both lanes are configured. The verified manager
+image must declare both contracts. A genuinely PROD-only installation may
+use only `--prod-lane` when **both** `test` and `test_lane` are absent
+from the closed config. It is not a route for disabling TEST on an existing
+instance; do not remove TEST settings from an existing combined manager. A
+first PROD provisioning still requires
+admitted inputs: it is not activated implicitly by publication of an image.
+
+The production inputs live beside the manager config in `runtime-prod`:
+the separate Base settings are `stage=prod`, `state_directory=/state`, with
+its own distinct public origin and no TEST socket references. The canonical
+native `base/codex/app-server.sock` is a real owner-only UID 10000 Unix
+socket in a dedicated socket-only directory; its Base-container target must
+be `/run/craft-base-model/app-server.sock`. Provide separate TLS material
+under `runtime-prod/ingress-tls` with the same UID/mode rules. Child
+PROD stacks mount only `/run/craft-runtime/prod/base/…`; separate
+`craft-base-prod` Compose project-named state ensures a different volume
+from TEST. Both PROD stacks attach only to `craft-prod-browser`.
+Without explicit `prod_lane.host_bind_ip` neither Docker layer publishes
+PROD HTTPS. If both stages publish privately, they require distinct
+approved host interfaces and distinct browser DNS names. Do not use flag
+omission to remove a deployed PROD; no cleanup or automatic downgrade
+is part of the PROD opt-in.
