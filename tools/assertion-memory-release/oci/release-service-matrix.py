@@ -68,7 +68,41 @@ def manager_release_head(associated_prs, source_sha):
     return matches[0] if matches else ""
 
 
+def resume_product_pr(pr, number, records):
+    """Take identity only from a closed, merge-verified, tagged release-bot PR."""
+    if not re.fullmatch(r"[1-9][0-9]{0,8}", number) or not isinstance(pr, dict):
+        raise ValueError("invalid requested product release PR")
+    if (pr.get("number") != int(number) or pr.get("merged") is not True
+            or pr.get("state") != "closed" or not pr.get("merged_at")
+            or (pr.get("user") or {}).get("login") != "bonzar-craft-release[bot]"
+            or not any(label.get("name") == "autorelease: tagged" for label in pr.get("labels", []))):
+        raise ValueError("expected one merged and tagged release-bot PR")
+    base, head = (pr.get("base") or {}), (pr.get("head") or {})
+    branch, source, gate = head.get("ref"), pr.get("merge_commit_sha"), head.get("sha")
+    repo = "Bonzar/craft"
+    if (base.get("ref") != "main"
+            or any((ref.get("repo") or {}).get("full_name") != repo for ref in (base, head))
+            or not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)
+                       for sha in (source, gate))):
+        raise ValueError("unexpected product release provenance")
+    selected = select(records, "pull_request", branch, repo)
+    if len(selected) != 1 or selected[0]["product"] not in {"base", "visual"}:
+        raise ValueError("resume requires one independent Base or Visual release")
+    component = selected[0]["component"]
+    if not re.fullmatch(r"chore\(main\): release " + re.escape(component) + r" [0-9]+\.[0-9]+\.[0-9]+",
+                        pr.get("title", "")):
+        raise ValueError("unexpected release proposal title")
+    return {"pr": number, "branch": branch, "source": source, "head": gate}
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--resume-product":
+        records = json.loads((ROOT / "catalog.json").read_text())
+        resolved = resume_product_pr(json.loads(Path(sys.argv[3]).read_text()), sys.argv[2], records)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            for key, value in resolved.items():
+                print(f"{key}={value}", file=output)
+        raise SystemExit(0)
     if len(sys.argv) == 4 and sys.argv[1] == "--manager-push":
         source = sys.argv[2]
         head = manager_release_head(json.loads(Path(sys.argv[3]).read_text()), source)
