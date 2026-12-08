@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.1](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.6.0...craft-platform-manager-v1.6.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **manager:** preserve Portainer DNS across Docker restarts ([0864ba9](https://github.com/Bonzar/craft/commit/0864ba9605ac0a923dd31a8880a46dcb41620e68))
+
 ## [1.6.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.5.0...craft-platform-manager-v1.6.0) (2026-12-08)
 
 
