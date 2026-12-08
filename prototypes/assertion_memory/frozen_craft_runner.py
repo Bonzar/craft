@@ -206,9 +206,10 @@ def _native_wire(command):
 
 
 class NativeSession:
-    def __init__(self, wire, thread, stats, role):
+    def __init__(self, wire, thread, stats, role, *, external=False):
         self.wire, self.thread, self.stats, self.role = wire, thread, stats, role
         self.native_failure = None
+        self.external = external
 
     def remember_failure(self, **fields):
         record = dict(role=self.role, **fields)
@@ -225,6 +226,14 @@ class NativeSession:
     @record_native_turn
     def turn(self, request, *, tools, dispatch):
         original = self.wire._notification
+        allowed = {tool['name'] for tool in tools} if self.external else set()
+        active_turn = None
+        calls = set()
+        def started(turn):
+            nonlocal active_turn
+            active_turn = turn
+        if self.external:
+            self.wire.begin_turn()
         def notification(message):
             if 'id' not in message:
                 return original(message)
@@ -234,8 +243,16 @@ class NativeSession:
             params = message['params']
             if params.get('threadId') != self.thread or params.get('namespace') is not None:
                 raise ModelError('dynamic request escaped the admitted scope')
+            if self.external:
+                call = params.get('callId')
+                if (active_turn is None or params.get('turnId') != active_turn
+                        or type(call) is not str or not call or call in calls or len(calls) >= 64):
+                    raise ModelError('Invalid external App Server tool call identity')
+                calls.add(call)
+            active = not self.external or (
+                self.role == 'generator' and params.get('tool') in allowed)
             result = dispatch({'jsonrpc':'2.0','id':message['id'],'method':'tools/call',
-                               'params':{'name':params.get('tool'),'arguments':params.get('arguments')}})
+                               'params':{'name':params.get('tool'),'arguments':params.get('arguments')}}) if active else {}
             success = self.role == 'generator' and 'result' in result
             self.stats['tool_results'].append(success)
             transcript = self.stats.get('visible_transcript')
@@ -261,7 +278,8 @@ class NativeSession:
                 schema = (repair_schema(request['objections']) if operation == 'repair'
                           else OUTPUT_SCHEMAS.get(operation, SCHEMA))
                 raw = session.turn(request, schema, error_counts=error_counts,
-                                   transport_observation=observation)
+                                   transport_observation=observation,
+                                   **({'on_turn_started': started} if self.external else {}))
             except Exception as error:
                 known = {'provider outcome uncertain': 'provider_outcome_uncertain',
                          'provider completion turn identity mismatch': 'completion_turn_mismatch',

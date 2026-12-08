@@ -32,6 +32,7 @@ class Settings:
     private_binding: tuple[Path, Path] | None
     owner_state: Path
     private_token_file: Path | None
+    browser_service_host: str | None = None
 
     @classmethod
     def load(cls, environ):
@@ -47,7 +48,8 @@ class Settings:
             raise ValueError('oversized Base runtime config')
         value = json.loads(raw, object_pairs_hook=_distinct)
         required = {'stage', 'state_directory', 'public_origin', 'browser_port', 'private_port', 'service'}
-        if type(value) is not dict or not required <= set(value) <= required | {'private_operations', 'private_token_file'}:
+        optional = {'private_operations', 'private_token_file', 'browser_service_host'}
+        if type(value) is not dict or not required <= set(value) <= required | optional:
             raise ValueError('invalid Base runtime config')
         if value['stage'] not in ('test', 'prod'):
             raise ValueError('invalid Base instance protocol label')
@@ -59,7 +61,13 @@ class Settings:
             raise ValueError('expected explicit Base browser HTTPS origin')
         ports = value['browser_port'], value['private_port']
         if ports[0] == ports[1] or not all(type(p) is int and 1024 <= p <= 65535 for p in ports):
-            raise ValueError('expected two distinct Base loopback ports')
+            raise ValueError('expected two distinct Base runtime ports')
+        browser_host = None
+        if 'browser_service_host' in value:
+            from .browser_listener import validate_browser_service_host
+            if config_stat.st_uid not in (0, os.geteuid()) or config_stat.st_nlink != 1:
+                raise ValueError('expected a protected Base browser binding configuration')
+            browser_host = validate_browser_service_host(value['browser_service_host'])
         service = value['service']
         if type(service) is not dict or 'db' in service:
             raise ValueError('Base state determines the only database')
@@ -91,7 +99,7 @@ class Settings:
                 raise ValueError('expected one protected Base token source')
             token_file = expected
         return cls(value['stage'], state, origin, *ports,
-                   ServiceConfig(db=str(database), **service), (release, digest), private_binding, owner_state, token_file)
+                   ServiceConfig(db=str(database), **service), (release, digest), private_binding, owner_state, token_file, browser_host)
 
 
 @contextmanager
@@ -185,7 +193,8 @@ def main():
             graph = create_app(database, state,
                 password=password if first_owner else None, public_origin=settings.origin,
                 browser_owner_api=browser, owner_snapshot_events=True, discover_legacy_dashboard=False)
-            return browser_listener(browser_surface(graph), settings.browser_port, on_failure=stop_parent)
+            return browser_listener(browser_surface(graph), settings.browser_port,
+                                    on_failure=stop_parent, service_host=settings.browser_service_host)
 
         app = create_http_app(settings.service, token, urlsplit(settings.origin).netloc,
                               port=settings.private_port, browser_lifespan=browser_lifespan, neutral_factory=factory)

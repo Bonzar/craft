@@ -26,14 +26,22 @@ def configured_capture_cycle(config):
             raise ValueError(f'App Server capture requires a canonical absolute {name}')
         return value
 
-    binary = path('ASSERTION_CAPTURE_APP_SERVER_BIN')
-    catalog = path('ASSERTION_CAPTURE_APP_SERVER_CATALOG')
-    home = path('CODEX_HOME')
-    if not home.is_dir() or not os.access(binary, os.X_OK):
-        raise ValueError('App Server capture requires an executable binary and existing profile')
-    def assemble(work, stats):
-        return serve_cycle(binary, home, work, stats, stock_catalog=catalog,
-                           hook_trust=release_frozen_hook_trust())
+    if config.capture_app_server_socket is not None:
+        from .turn_source.external_cycle import external_capture_cycle
+
+        def assemble(_work, stats):
+            return external_capture_cycle(config.capture_app_server_socket,
+                                          config.capture_app_server_workdir, stats,
+                                          turn_timeout=config.timeout or 120)
+    else:
+        binary = path('ASSERTION_CAPTURE_APP_SERVER_BIN')
+        catalog = path('ASSERTION_CAPTURE_APP_SERVER_CATALOG')
+        home = path('CODEX_HOME')
+        if not home.is_dir() or not os.access(binary, os.X_OK):
+            raise ValueError('App Server capture requires an executable binary and existing profile')
+        def assemble(work, stats):
+            return serve_cycle(binary, home, work, stats, stock_catalog=catalog,
+                               hook_trust=release_frozen_hook_trust())
 
     def factory(_context_id):
         from contextlib import contextmanager
