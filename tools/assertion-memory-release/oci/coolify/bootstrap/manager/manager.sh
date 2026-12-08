@@ -91,7 +91,7 @@ esac
 
 test "$(stat -c '%a' "$config")" = 600
 jq -e 'type == "object" and
-       ((keys - ["test","inner_dns","egress","test_lane"]) == ["admin_password","server_ca","server_chain","server_key"])
+       ((keys - ["test","inner_dns","egress","test_lane","docker_hub_mirror"]) == ["admin_password","server_ca","server_chain","server_key"])
        and ([.admin_password,.server_ca,.server_chain,.server_key] | all(.[]; type == "string" and length > 0))
        and (.admin_password | length >= 20)
        and (if has("test_lane") then (has("test") and (.test_lane | type == "object" and ((keys - ["host_bind_ip"]) == ["base_browser_upstream","https_hostname","nginx_image","visual_upstream"]) and all(.[]; type == "string"))) else true end)
@@ -109,6 +109,7 @@ fi
 
 # Validate before creating state, starting Docker or printing input values.
 inner_dns=$(python3 -B /usr/local/lib/craft-manager/gitops/network_config.py)
+docker_hub_mirror=$(python3 -B /usr/local/lib/craft-manager/gitops/network_config.py docker-hub-mirror)
 set --
 dns_csv=''
 for resolver in $inner_dns; do
@@ -171,7 +172,13 @@ if jq -e 'has("egress")' "$config" >/dev/null; then
         sleep 1
     done
 fi
-dockerd --host="$DOCKER_HOST" --pidfile=/run/craft-engine/docker.pid --storage-driver=overlay2 "$@" &
+start_nested_engine() {
+    if [ -n "$docker_hub_mirror" ]; then
+        set -- "$@" "--registry-mirror=$docker_hub_mirror"
+    fi
+    exec dockerd --host="$DOCKER_HOST" --pidfile=/run/craft-engine/docker.pid --storage-driver=overlay2 "$@"
+}
+start_nested_engine "$@" &
 daemon=$!
 if [ -n "$egress" ]; then
     (

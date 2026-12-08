@@ -1,4 +1,4 @@
-"""Read only the optional private resolvers for the inner Docker network."""
+"""Validate the optional private resolvers and Docker Hub mirror for the inner daemon."""
 from ipaddress import ip_address, ip_network
 import json
 import sys
@@ -29,11 +29,25 @@ def inner_dns(config):
     return tuple(out)
 
 
+def docker_hub_mirror(config):
+    if 'docker_hub_mirror' not in config:
+        return ''
+    value = config['docker_hub_mirror']
+    if type(value) is not str or value != 'https://mirror.gcr.io':
+        raise ValueError('expected the approved Docker Hub mirror')
+    return value
+
+
 if __name__ == '__main__':
     try:
         with open('/run/craft-manager.json') as f:
             config = json.load(f, object_pairs_hook=no_duplicates)
-        for dns in inner_dns(config):
-            print(dns)
+        if sys.argv[1:] == ['docker-hub-mirror']:
+            print(docker_hub_mirror(config))
+        elif not sys.argv[1:]:
+            for dns in inner_dns(config):
+                print(dns)
+        else:
+            raise ValueError('unknown inner network setting')
     except (OSError, ValueError, TypeError):
-        sys.exit('Invalid or unreadable optional inner_dns configuration')
+        sys.exit('Invalid or unreadable optional inner Docker network configuration')

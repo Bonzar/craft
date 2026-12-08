@@ -90,6 +90,15 @@ Portainer explicitly; an existing Portainer with different explicit DNS
 is not replaced automatically. No fallback resolver is added. Registry
 access from the inner daemon itself is a separate reachability check.
 
+An optional top-level `"docker_hub_mirror":"https://mirror.gcr.io"` configures
+only the nested Docker daemon's standard Docker Hub cache. Omit the key for
+unchanged registry behavior. The value is a fixed, verified HTTPS endpoint;
+arbitrary mirrors, credentials and other URLs are not accepted. Keep the
+ingress reference pinned as `nginx@sha256:…`: the logical Docker Hub name and
+digest are unchanged, and explicit GHCR references do not go through this
+mirror. Cache misses still follow Docker's native Hub behavior; verify the
+chosen digest from the deployment network. No host daemon or route changes.
+
 ## Repository sources and release boundary
 
 From this repository, run the entrypoint from the parent bootstrap directory
