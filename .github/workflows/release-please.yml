@@ -17,6 +17,11 @@ on:
         type: boolean
         default: false
         required: true
+      resume_product_draft_pr:
+        description: Resume an existing unpublished product draft from its verified merged release PR
+        type: string
+        default: ''
+        required: false
 permissions: {}
 
 jobs:
@@ -42,7 +47,11 @@ jobs:
   discover:
     if: >-
       github.repository == 'Bonzar/craft' &&
-      (github.event_name != 'workflow_dispatch' || (inputs.propose_release_prs && !inputs.probe_coolify)) &&
+      (github.event_name != 'workflow_dispatch' ||
+        (!inputs.probe_coolify &&
+         ((inputs.propose_release_prs && inputs.resume_product_draft_pr == '') ||
+          (!inputs.propose_release_prs && inputs.resume_product_draft_pr != '' &&
+           github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1)))) &&
       (github.event_name != 'pull_request' ||
         (github.event.pull_request.head.repo.full_name == github.repository &&
          startsWith(github.event.pull_request.head.ref, 'release-please--branches--main--components--')))
@@ -54,6 +63,9 @@ jobs:
       matrix: ${{ steps.services.outputs.matrix }}
       manager_pr_head: ${{ steps.manager_source.outputs.head }}
       manager_source_sha: ${{ steps.manager_source.outputs.source }}
+      resume_pr: ${{ steps.resume.outputs.pr }}
+      resume_pr_head: ${{ steps.resume.outputs.head }}
+      resume_source_sha: ${{ steps.resume.outputs.source }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -87,11 +99,25 @@ jobs:
               break
             fi
           done
+      - name: Identify one existing release draft by its merged bot PR
+        id: resume
+        if: github.event_name == 'workflow_dispatch' && inputs.resume_product_draft_pr != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.resume_product_draft_pr }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,8}$ ]]
+          response="$(mktemp)"
+          trap 'rm -f "$response"' EXIT
+          gh api "repos/Bonzar/craft/pulls/$PR_NUMBER" > "$response"
+          python3 -B tools/assertion-memory-release/oci/release-service-matrix.py --resume-product "$PR_NUMBER" "$response"
       - id: services
         env:
-          RELEASE_HEAD: ${{ github.event.pull_request.head.ref }}
-          RELEASE_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          EVENT: ${{ github.event_name }}
+          RELEASE_HEAD: ${{ steps.resume.outputs.branch || github.event.pull_request.head.ref }}
+          RELEASE_HEAD_REPO: ${{ steps.resume.outputs.branch != '' && 'Bonzar/craft' || github.event.pull_request.head.repo.full_name }}
+          EVENT: ${{ steps.resume.outputs.branch != '' && 'pull_request' || github.event_name }}
         run: python3 tools/assertion-memory-release/oci/release-service-matrix.py
 
   service:
@@ -118,13 +144,16 @@ jobs:
       source_path: ${{ matrix.service.path }}
       manager_pr_head: ${{ matrix.service.product == 'manager' && needs.discover.outputs.manager_pr_head || '' }}
       manager_source_sha: ${{ matrix.service.product == 'manager' && needs.discover.outputs.manager_source_sha || '' }}
+      resume_pr: ${{ needs.discover.outputs.resume_pr }}
+      resume_pr_head: ${{ needs.discover.outputs.resume_pr_head }}
+      resume_source_sha: ${{ needs.discover.outputs.resume_source_sha }}
 
   probe_coolify:
     if: >-
       github.repository == 'Bonzar/craft' &&
       github.ref == 'refs/heads/main' &&
       github.ref_protected &&
-      inputs.probe_coolify && !inputs.propose_release_prs
+      inputs.probe_coolify && !inputs.propose_release_prs && inputs.resume_product_draft_pr == ''
     runs-on: ubuntu-latest
     environment: configured-release-visual-test
     permissions: {}

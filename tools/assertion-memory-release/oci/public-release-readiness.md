@@ -160,3 +160,14 @@ Releases do not include or claim to supply this Portainer archive. Use the
 existing supported transfer for the fixed upstream manifest and config if
 the archive is not already available. Prepare both reviewed inputs and the
 private JSON before invoking the documented manager/start.sh once.
+
+### Возобновление уже созданного черновика Base или Visual
+
+Если Release Please создал черновик, но сборка не началась, не публикуйте его
+в интерфейсе и не создавайте тег отдельно. В том же workflow Release Please
+на защищённой `main` передайте номер исходного PR в
+`resume_product_draft_pr`. Оставьте остальные поля выключенными. Запуск
+проверяет, что это слитый PR релизного бота с зелёной проверкой точной
+ревизии, использует только совпадающий черновик и продолжает штатные
+сборку, проверку подписи и публикацию. Повторное создание релиза не требуется.
+Возобновление публикует точный digest, но не меняет `latest` и не запускает доставку на TEST.

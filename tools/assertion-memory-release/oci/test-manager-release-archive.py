@@ -148,7 +148,9 @@ class ManagerArchive(unittest.TestCase):
         prepare = (REPO / ".github/workflows/prepare-craft-release-image.yml").read_text()
         workflow = (REPO / ".github/workflows/release-craft-service.yml").read_text()
         self.assertIn("  publish:\n    if: inputs.product != 'manager'", prepare)
-        self.assertIn("  finalize:\n    needs: [draft, prepare]\n    if: inputs.product != 'manager'", workflow)
+        finalize = workflow.split("  finalize:\n", 1)[1].split("    runs-on:", 1)[0]
+        self.assertIn("needs: [draft, prepare]", finalize)
+        self.assertIn("inputs.product != 'manager'", finalize)
         job = workflow.split("  finalize_manager_archive:\n")[1].split("  promote:\n")[0]
         self.assertNotIn("packages: write", job)
         self.assertIn("seal-manager-draft.sh", job)

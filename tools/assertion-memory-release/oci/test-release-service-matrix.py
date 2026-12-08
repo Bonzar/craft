@@ -92,7 +92,9 @@ class ServiceRoutingTest(unittest.TestCase):
         self.assertIn("inputs.product == 'manager' && github.event.repository.private == false", workflow)
         prepare = (repo / ".github/workflows/prepare-craft-release-image.yml").read_text()
         self.assertIn("  publish:\n    if: inputs.product != 'manager'", prepare)
-        self.assertIn("  finalize:\n    needs: [draft, prepare]\n    if: inputs.product != 'manager'", workflow)
+        finalize = workflow.split("  finalize:\n", 1)[1].split("    runs-on:", 1)[0]
+        self.assertIn("needs: [draft, prepare]", finalize)
+        self.assertIn("inputs.product != 'manager'", finalize)
         self.assertIn("  promote:\n    needs: [draft, prepare, finalize]", workflow)
 
     def test_manager_sealed_context_rejects_an_extra_input(self):
@@ -106,6 +108,43 @@ class ServiceRoutingTest(unittest.TestCase):
             verify.verify(rows + "a" * 64 + "  instance/config.json\n")
         with self.assertRaises(ValueError):
             verify.verify(("a" if rows[0] != "a" else "b") + rows[1:])
+
+    def test_resume_is_bound_to_one_exact_merged_product_pr(self):
+        repo_key = {"repo": {"full_name": "Bonzar/craft"}}
+        pr = {
+            "number": 570, "state": "closed", "merged": True, "merged_at": "2026-12-08",
+            "user": {"login": "bonzar-craft-release[bot]"},
+            "labels": [{"name": "autorelease: tagged"}],
+            "base": {**repo_key, "ref": "main"},
+            "head": {**repo_key, "ref": "release-please--branches--main--components--assertion-memory",
+                     "sha": "a" * 40},
+            "merge_commit_sha": "b" * 40, "title": "chore(main): release assertion-memory 9.2.0",
+        }
+        self.assertEqual(routing.resume_product_pr(pr, "570", self.records),
+            {"pr": "570", "branch": pr["head"]["ref"], "source": "b"*40, "head": "a"*40})
+        for change in ({"merged": False}, {"number": 571}, {"labels": []},
+                       {"merge_commit_sha": "main"}, {"user": {"login": "owner"}},
+                       {"head": {**pr["head"], "repo": {"full_name": "foreign/craft"}}},
+                       {"head": {**pr["head"], "ref": "release-please--branches--main--components--craft-platform-manager"}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                routing.resume_product_pr({**pr, **change}, "570", self.records)
+
+    def test_product_chain_checks_only_required_successful_jobs_after_optional_skip(self):
+        workflow = (repo / ".github/workflows/release-craft-service.yml").read_text()
+        for job, required in {
+            "prepare": ("draft",), "finalize": ("draft", "prepare"),
+            "promote": ("draft", "prepare", "finalize"),
+            "deliver_test_git": ("draft", "prepare", "promote"),
+        }.items():
+            block = workflow.split("  " + job + ":\n", 1)[1].split("    permissions:", 1)[0]
+            self.assertIn("!cancelled()", block)
+            for dependency in required:
+                self.assertIn("needs." + dependency + ".result == 'success'", block)
+        prepare = workflow.split("  prepare:\n", 1)[1].split("    permissions:", 1)[0]
+        self.assertIn("outputs.created == 'true' && needs.draft.outputs.draft == 'true'", prepare)
+        self.assertIn("require-draft.sh >/dev/null", workflow)
+        delivery = workflow.split("  deliver_test_git:\n", 1)[1]
+        self.assertIn("github.event.action == 'closed'", delivery)
 
     def test_old_paired_pr_has_no_release_job(self):
         self.assertEqual(routing.select(self.records, "pull_request",

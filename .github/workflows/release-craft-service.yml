@@ -22,6 +22,15 @@ on:
         required: false
         type: string
         default: ''
+      resume_pr:
+        type: string
+        default: ''
+      resume_pr_head:
+        type: string
+        default: ''
+      resume_source_sha:
+        type: string
+        default: ''
 permissions: {}
 concurrency:
   group: craft-standalone-release-${{ inputs.product }}
@@ -217,7 +226,9 @@ jobs:
         github.event.pull_request.head.repo.full_name == 'Bonzar/craft' &&
         github.event.pull_request.head.ref == format('release-please--branches--main--components--{0}', inputs.component) &&
         github.sha == github.event.pull_request.merge_commit_sha &&
-        contains(github.event.pull_request.labels.*.name, 'autorelease: pending'))) &&
+        contains(github.event.pull_request.labels.*.name, 'autorelease: pending')) ||
+       (inputs.product != 'manager' && github.event_name == 'workflow_dispatch' &&
+        inputs.resume_pr != '' && inputs.resume_pr_head != '' && inputs.resume_source_sha != '')) &&
       github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' &&
       github.ref_protected && github.run_attempt == 1
     runs-on: ubuntu-latest
@@ -227,16 +238,16 @@ jobs:
       issues: write
       pull-requests: write
     outputs:
-      created: ${{ steps.release.outputs[format('{0}--release_created', inputs.source_path)] }}
-      tag: ${{ steps.release.outputs[format('{0}--tag_name', inputs.source_path)] }}
-      sha: ${{ steps.release.outputs[format('{0}--sha', inputs.source_path)] }}
-      id: ${{ steps.release.outputs[format('{0}--id', inputs.source_path)] }}
-      draft: ${{ steps.release.outputs[format('{0}--draft', inputs.source_path)] }}
+      created: ${{ steps.resume.outputs.created || steps.release.outputs[format('{0}--release_created', inputs.source_path)] }}
+      tag: ${{ steps.resume.outputs.tag || steps.release.outputs[format('{0}--tag_name', inputs.source_path)] }}
+      sha: ${{ steps.resume.outputs.sha || steps.release.outputs[format('{0}--sha', inputs.source_path)] }}
+      id: ${{ steps.resume.outputs.id || steps.release.outputs[format('{0}--id', inputs.source_path)] }}
+      draft: ${{ steps.resume.outputs.draft || steps.release.outputs[format('{0}--draft', inputs.source_path)] }}
     steps:
       - name: Require the successful product gate for the merged PR revision
         env:
           GH_TOKEN: ${{ github.token }}
-          EXPECTED_HEAD: ${{ inputs.product == 'manager' && inputs.manager_pr_head || github.event.pull_request.head.sha }}
+          EXPECTED_HEAD: ${{ inputs.resume_pr_head || (inputs.product == 'manager' && inputs.manager_pr_head) || github.event.pull_request.head.sha }}
           PRODUCT: ${{ inputs.product }}
         run: |
           set -euo pipefail
@@ -253,6 +264,7 @@ jobs:
           done < <(gh api "repos/Bonzar/craft/actions/workflows/release-please.yml/runs?event=pull_request&head_sha=$EXPECTED_HEAD&status=success" --paginate --jq '.workflow_runs[].id')
           "$found"
       - id: release
+        if: inputs.resume_pr == ''
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7
         with:
           token: ${{ github.token }}
@@ -262,9 +274,40 @@ jobs:
           skip-github-release: false
           skip-github-pull-request: true
 
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: inputs.resume_pr != ''
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reuse exactly the already verified product draft
+        id: resume
+        if: inputs.resume_pr != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ inputs.product }}
+          COMPONENT: ${{ inputs.component }}
+          SOURCE_PATH: ${{ inputs.source_path }}
+          SOURCE_SHA: ${{ inputs.resume_source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
+          version="$(git show "$SOURCE_SHA:.github/release-services/$PRODUCT/manifest.json" |
+            jq -er --arg path "$SOURCE_PATH" '.[$path] | select(type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))')"
+          RELEASE_TAG="$COMPONENT-v$version"
+          DRAFT_RELEASE_ID="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=50" |
+            jq -ers --arg tag "$RELEASE_TAG" --arg sha "$SOURCE_SHA" '
+              [ .[][] | select(.tag_name == $tag and .target_commitish == $sha and .draft == true and .prerelease == false) ] |
+              select(length == 1) | .[0].id')"
+          export SOURCE_SHA RELEASE_TAG DRAFT_RELEASE_ID
+          bash tools/assertion-memory-release/oci/require-draft.sh >/dev/null
+          printf 'created=true\ndraft=true\ntag=%s\nsha=%s\nid=%s\n' \
+            "$RELEASE_TAG" "$SOURCE_SHA" "$DRAFT_RELEASE_ID" >> "$GITHUB_OUTPUT"
+
   prepare:
     needs: draft
-    if: needs.draft.outputs.created == 'true' && needs.draft.outputs.draft == 'true'
+    if: ${{ !cancelled() && needs.draft.result == 'success' && needs.draft.outputs.created == 'true' && needs.draft.outputs.draft == 'true' }}
     permissions:
       contents: write
       packages: write
@@ -279,7 +322,7 @@ jobs:
 
   finalize:
     needs: [draft, prepare]
-    if: inputs.product != 'manager' && needs.prepare.result == 'success'
+    if: ${{ !cancelled() && inputs.product != 'manager' && needs.draft.result == 'success' && needs.prepare.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:
@@ -391,7 +434,7 @@ jobs:
 
   promote:
     needs: [draft, prepare, finalize]
-    if: needs.finalize.result == 'success'
+    if: ${{ !cancelled() && needs.draft.result == 'success' && needs.prepare.result == 'success' && needs.finalize.result == 'success' && inputs.resume_pr == '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -412,6 +455,7 @@ jobs:
   deliver_test_git:
     needs: [draft, prepare, promote]
     if: >-
+      !cancelled() && needs.draft.result == 'success' && needs.prepare.result == 'success' &&
       needs.promote.result == 'success' &&
       (inputs.product == 'base' || inputs.product == 'visual') &&
       github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' &&
