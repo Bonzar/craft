@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # Existing Release Please finalization; manager is an archive, not a deployment.
 set -euo pipefail
-[[ $# == 1 && "$PRODUCT" == manager && "$GITHUB_REPOSITORY" == Bonzar/craft &&
-   "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == pull_request &&
-   "$GITHUB_RUN_ATTEMPT" == 1 && "$GITHUB_SHA" == "$SOURCE_SHA" ]] || exit 1
+# The manager release is admitted only by the protected main push workflow.
+if ! [[ $# == 1 && "${PRODUCT:-}" == manager && "${GITHUB_REPOSITORY:-}" == Bonzar/craft &&
+        "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_REF_PROTECTED:-}" == true &&
+        "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_RUN_ATTEMPT:-}" == 1 &&
+        "${GITHUB_SHA:-}" =~ ^[a-f0-9]{40}$ && "$GITHUB_SHA" == "${SOURCE_SHA:-}" ]]; then
+  echo "Manager archive finalization requires a first protected main push for the exact release commit." >&2
+  exit 1
+fi
 [[ "$(gh api repos/Bonzar/craft --jq .private)" == false ]] || exit 1
 # Only the repository-scoped manager policy job can supply this proof in Actions;
 # the token itself never leaves that read-only job.
-[[ "${MANAGER_IMMUTABLE_POLICY_VERIFIED:-}" == true ]] || exit 1
+[[ "${MANAGER_IMMUTABLE_POLICY_VERIFIED:-}" == true ]] || { echo "Manager immutable policy was not verified." >&2; exit 1; }
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 name=craft-platform-manager-linux-amd64.tar.gz
 archive="$1/$name"
