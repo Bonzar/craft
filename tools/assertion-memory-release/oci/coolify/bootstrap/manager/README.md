@@ -155,6 +155,7 @@ after route verification; loss of Xray stops the nested engine.
 
 The manager's publication runs only after the exact same-repository release
 bot PR is merged into protected `main`. The release workflow runs in the
-protected base context, not on GitHub's synthetic pull-request merge ref.
+protected push context of `main`, never on a pull-request ref. GitHub is asked
+for the PR associated with the exact push SHA; other pushes do not publish.
 It still verifies the corresponding PR check and the immutable release
 policy before publishing.

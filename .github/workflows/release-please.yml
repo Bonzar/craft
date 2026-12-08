@@ -5,9 +5,6 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, closed]
     branches: [main]
-  pull_request_target:
-    types: [closed]
-    branches: [main]
   workflow_dispatch:
     inputs:
       probe_coolify:
@@ -48,26 +45,48 @@ jobs:
       (github.event_name != 'workflow_dispatch' || (inputs.propose_release_prs && !inputs.probe_coolify)) &&
       (github.event_name != 'pull_request' ||
         (github.event.pull_request.head.repo.full_name == github.repository &&
-         startsWith(github.event.pull_request.head.ref, 'release-please--branches--main--components--'))) &&
-      (github.event_name != 'pull_request_target' ||
-        (github.event.action == 'closed' && github.event.pull_request.merged &&
-         github.event.pull_request.user.login == 'bonzar-craft-release[bot]' &&
-         github.event.pull_request.head.repo.full_name == github.repository &&
-         github.event.pull_request.head.ref == 'release-please--branches--main--components--craft-platform-manager' &&
-         github.event.pull_request.base.ref == 'main' &&
-         github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 &&
-         github.sha == github.event.pull_request.merge_commit_sha &&
-         contains(github.event.pull_request.labels.*.name, 'autorelease: pending')))
+         startsWith(github.event.pull_request.head.ref, 'release-please--branches--main--components--')))
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
     outputs:
       matrix: ${{ steps.services.outputs.matrix }}
+      manager_pr_head: ${{ steps.manager_source.outputs.head }}
+      manager_source_sha: ${{ steps.manager_source.outputs.source }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event_name == 'pull_request_target' && github.sha || github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
           persist-credentials: false
+      - name: Identify an exact merged manager release from the protected main push
+        id: manager_source
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          github.ref_protected && github.run_attempt == 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          temp="$(mktemp)"
+          result_file="$(mktemp)"
+          trap 'rm -f "$temp" "$result_file"' EXIT
+          # Retry association reads only for an apparent release merge. The
+          # commit subject is a hint to wait, not proof or an admission gate.
+          for delay in 0 3 6 9; do
+            if [[ "$delay" != 0 ]]; then
+              [[ "$(git show -s --format=%s "$GITHUB_SHA")" =~ ^chore\(main\):\ release\ craft-platform-manager\  ]] || break
+              sleep "$delay"
+            fi
+            gh api "repos/Bonzar/craft/commits/$GITHUB_SHA/pulls?per_page=100" > "$temp"
+            GITHUB_OUTPUT="$result_file" python3 -B tools/assertion-memory-release/oci/release-service-matrix.py --manager-push "$GITHUB_SHA" "$temp"
+            if [[ -s "$result_file" ]]; then
+              cat "$result_file" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
       - id: services
         env:
           RELEASE_HEAD: ${{ github.event.pull_request.head.ref }}
@@ -97,6 +116,8 @@ jobs:
       product: ${{ matrix.service.product }}
       component: ${{ matrix.service.component }}
       source_path: ${{ matrix.service.path }}
+      manager_pr_head: ${{ matrix.service.product == 'manager' && needs.discover.outputs.manager_pr_head || '' }}
+      manager_source_sha: ${{ matrix.service.product == 'manager' && needs.discover.outputs.manager_source_sha || '' }}
 
   probe_coolify:
     if: >-
