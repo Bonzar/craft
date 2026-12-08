@@ -1,0 +1,11 @@
+**
+!portainer-gitops/
+!portainer-gitops/advance.py
+!portainer-gitops/bootstrap.py
+!coolify/
+!coolify/bootstrap/
+!coolify/bootstrap/manager/
+!coolify/bootstrap/manager/manager.sh
+!coolify/bootstrap/manager/gitops/
+!coolify/bootstrap/manager/gitops/manager_gitops.py
+!coolify/bootstrap/manager/gitops/network_config.py

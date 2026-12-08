@@ -1,0 +1,28 @@
+name: craft-platform
+services:
+  manager:
+    build:
+      context: ../..
+      dockerfile: coolify/bootstrap/manager/Dockerfile
+    init: true
+    privileged: true
+    restart: unless-stopped
+    tmpfs:
+      - /run/craft-engine
+    volumes:
+      - engine-data:/var/lib/docker
+      - manager-data:/var/lib/craft-manager
+      - type: bind
+        source: ${CRAFT_MANAGER_CONFIG_FILE:?path to the closed manager JSON}
+        target: /run/craft-manager.json
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/craft-manager", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+volumes:
+  engine-data:
+  manager-data:

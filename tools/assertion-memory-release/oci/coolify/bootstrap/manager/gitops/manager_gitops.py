@@ -1,0 +1,57 @@
+"""Private Portainer CE GitOps setup on the existing manager namespace."""
+import http.client
+import json
+import re
+import socket
+import ssl
+import sys
+
+from advance import no_duplicates
+from bootstrap import configure, require
+
+CONFIG = '/run/craft-manager.json'
+CA = '/var/lib/craft-manager/tls/ca'
+HOST = 'portainer.craft.internal'
+PORT = 9443
+
+
+def invoke(cfg, ca):
+    if 'test' not in cfg:
+        print('Manager ready; TEST GitOps not configured', flush=True)
+        return
+    context = ssl.create_default_context(cafile=ca)
+
+    def call(method, path, body=None, token=None):
+        conn = http.client.HTTPSConnection(HOST, PORT, context=context, timeout=45)
+        # TLS still verifies the configured manager hostname, but only
+        # the private loopback socket is dialed. No proxy or redirects.
+        conn._create_connection = lambda _addr, timeout, src: socket.create_connection(
+            ('127.0.0.1', PORT), timeout, src)
+        headers = {'Accept': 'application/json', 'Content-Type': 'application/json'}
+        if token is not None:
+            headers['Authorization'] = 'Bearer ' + token
+        try:
+            conn.request(method, '/api' + path,
+                         body=None if body is None else json.dumps(body).encode(),
+                         headers=headers)
+            response = conn.getresponse()
+            require(200 <= response.status < 300)
+            raw = response.read(524289)
+            require(len(raw) <= 524288)
+            return json.loads(raw, object_pairs_hook=no_duplicates)
+        finally:
+            conn.close()
+
+    token = call('POST', '/auth', {'Username': 'admin', 'Password': cfg['admin_password']})['jwt']
+    require(isinstance(token, str) and re.fullmatch(r'[A-Za-z0-9._-]{12,8192}', token))
+    report = configure(lambda *args: call(*args, token=token), cfg['test'])
+    print(json.dumps(report), flush=True)
+
+
+if __name__ == '__main__':
+    try:
+        with open(CONFIG) as cfg:
+            invoke(json.load(cfg, object_pairs_hook=no_duplicates), CA)
+    except Exception as exc:
+        # Keep server bodies, tokens, credentials and env values out of logs.
+        sys.exit('Manager TEST GitOps stopped: ' + type(exc).__name__)
