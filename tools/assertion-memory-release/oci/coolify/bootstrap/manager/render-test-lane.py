@@ -255,6 +255,14 @@ def render(config, stage='test'):
                 '        location = /api/v1/admin { return 404; }\n'
                 '        location ^~ /api/v1/admin/ { return 404; }\n')
         headers += '        proxy_set_header X-Craft-Gateway-Proof "";\n'
+        # Managed gateways can append transport or provider identity headers
+        # even when the request template only names browser fields. Never
+        # relay those extra headers to either app. The owner API rejects them.
+        headers += '        proxy_pass_request_headers off;\n'
+        for field in ('Cookie', 'Origin', 'Content-Type', 'X-CSRF-Token', 'Sec-Fetch-Site',
+                      'Accept', 'Accept-Encoding', 'If-None-Match', 'Last-Event-ID', 'User-Agent'):
+            var = field.lower().replace('-', '_')
+            headers += f'        proxy_set_header {field} $http_{var};\n'
     tls = ''
     if base.scheme == 'https':
         tls = f'''
