@@ -1,0 +1,110 @@
+# Craft single-container manager
+
+From the shared bootstrap directory:
+
+```sh
+CRAFT_MANAGER_CONFIG_FILE=/absolute/path/to/manager.json \
+  bash manager/start.sh
+```
+
+The one closed, mode-0600 JSON supplies `admin_password`, `server_ca`,
+`server_chain` and `server_key`. The private certificate needs SAN
+`portainer.craft.internal`. The build uses the pinned DinD image and the
+Alpine packages curl and jq. The entrypoint streams a Docker image archive from the approved cached image
+when the nested daemon lacks it. It never pulls Portainer from the network.
+No workload images are imported at bootstrap.
+
+The outer project has one privileged DinD container, two named state volumes,
+one read-only config mount and zero published ports. Portainer runs only
+inside its Docker Engine, with that engine's private socket. Its TLS port
+is published to loopback inside the manager namespace. No public or host
+loopback port is created by the outer Compose project. Codex stays external.
+
+Bootstrap starts only Portainer on a fresh installation. It does not create
+Base/Visual stacks, environments or release credentials. Keep their existing
+release workflows independent. Reserve four distinct Compose project names
+for Base TEST, Visual TEST, Base PROD and Visual PROD, each with its own
+non-external app network, state volumes and credentials. The isolated
+application projects share a single Docker environment. Portainer CE
+environment-wide Standard access does not guarantee TEST/PROD write isolation
+there. Do not reuse existing environment-wide release credentials with the
+shared endpoint. Prove stack-scoped authorization before enabling any
+workflow against it. Existing approved transport is also out of scope for
+this offline draft.
+
+The two volumes are independently portable as a paired stopped snapshot.
+Keep the input file separate. Reuse only a matched pair from this layout
+and preserve the inner engine store ownership marker. Back up each old engine
+and Portainer store separately before later migration. Do not merge Docker
+data roots or overwrite Portainer databases. An existing runtime's restart
+policy is part of its engine state, so a workload-free installation uses a
+fresh pair. This draft performs no legacy adoption or cleanup.
+
+Releases use the published GHCR digest and native Portainer stack actions.
+The manager does not depend on a local registry, SSH receiver or HTTPS
+readiness proxy. Verify GHCR manifest and layer access from the nested
+engine before enabling release delivery. Host registry access and healthy
+Portainer alone do not prove this route. Keep the automatic archive workflow
+out of the cutover until its supported transport has been reviewed.
+
+Render with `docker compose -f compose.base-test-one-call.yaml config --services`.
+It must return only manager. Check the full render for no port publication
+or host socket mount. Then require an isolated cold and repeat acceptance:
+one outer container, one inner Portainer, no workloads, same state, healthy
+private TLS, and rejection of unmarked data. The stock runtime test and
+migration are pending.
+
+## Optional TEST GitOps in the same call
+
+To enable the scoped GitOps bootstrap add `"test":{"base":{},"visual":{}}`
+to the same closed JSON. Profile values are passed privately to Portainer as
+stack environment, never to Git; fill the maps with the existing isolated TEST
+settings. First prepare the two protected safe seed refs and ensure their
+Compose mounts, networks and digests belong to the intended TEST stacks without
+secrets in Git. Neither this invocation nor adding the key sets the GitHub
+delivery readiness variable. It creates no permanent Portainer access key and
+does not touch PROD or legacy stacks. With the key omitted the old
+manager-only startup remains supported. The former empty-engine `accept` check
+is only for manager-only startup; enabled startup returns the scoped stack
+readback instead, not a workload health receipt. A failure at this final step
+exits nonzero while leaving the underlying manager up for safe inspection;
+running again checks existing exact matches and does not redeploy them.
+
+A verified prebuilt amd64 manager image can be loaded from the same offline
+release kit before startup, or pulled at its exact manifest digest where
+GHCR is available. Supply `CRAFT_MANAGER_PREBUILT_IMAGE` (the fixed
+`craft-platform-manager` repository, with explicit tag or digest) and
+`CRAFT_MANAGER_PREBUILT_ID` (the receipt's expected Docker image ID).
+The same one-call entrypoint checks that loaded identity before any Compose
+change and checks the running identity, using no build or pull in this mode.
+The published content and release receipt must be authenticated before
+invocation; a local image tag alone is not accepted as identity.
+
+The same private input may optionally contain an inner_dns array of one
+to three distinct numeric private VPC resolver addresses (IPv4 private
+ranges or IPv6 ULA). Confirm reachability from the intended nested network;
+public, loopback, link-local and malformed inputs are rejected. Omission
+preserves the old startup with no configured override. The addresses
+configure both the inner daemon's container default and a newly created
+Portainer explicitly; an existing Portainer with different explicit DNS
+is not replaced automatically. No fallback resolver is added. Registry
+access from the inner daemon itself is a separate reachability check.
+
+## Repository sources and release boundary
+
+From this repository, run the entrypoint from the parent bootstrap directory
+(or by its full path). The Compose build context is the OCI directory so the
+image consumes the same GitOps validation modules as the release tests, not
+a second embedded copy. The Dockerfile-specific ignore list allows only these
+modules and the manager runtime sources into the image build context. Keep
+the private JSON outside the checkout; no credential values, runtime addresses
+or deployment state belong in Git.
+
+Before installing on an existing host, use a separately verified manager
+artifact with its source pin, archive checksum (for offline transfer), Linux
+amd64 platform manifest and config identities. Staging source does not publish
+that artifact, prepare the two protected seed refs, enable a GitHub gate, or
+authorize applying it against the existing Docker/Portainer state. Confirm
+registry and Git reachability from the actual deployment environment before
+enabling TEST GitOps. There is deliberately no manager or PROD release workflow
+added by this source.
