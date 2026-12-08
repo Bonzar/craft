@@ -1,6 +1,8 @@
 """Prototype: run a separate browser-only ASGI service in the Base process."""
 import asyncio
 from contextlib import asynccontextmanager, contextmanager
+from ipaddress import IPv4Address, IPv4Network
+import re
 import socket
 
 import uvicorn
@@ -19,10 +21,44 @@ class _SideServer(uvicorn.Server):
         # Older available uvicorn entrypoint uses this method instead.
         pass
 
-def _prepare_socket(port):
+_PRIVATE_NETWORKS = tuple(map(IPv4Network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
+_SERVICE_ALIAS = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
+
+
+def _is_private_address(address):
+    return any(network.network_address < address < network.broadcast_address for network in _PRIVATE_NETWORKS)
+
+
+def validate_browser_service_host(host):
+    if type(host) is str:
+        try:
+            address = IPv4Address(host)
+        except ValueError:
+            if (_SERVICE_ALIAS.fullmatch(host) and any('a' <= c <= 'z' for c in host)
+                    and host != 'localhost' and not re.fullmatch(r'0x[0-9a-f]+', host)):
+                return host
+        else:
+            if _is_private_address(address):
+                return host
+    raise ValueError('expected a private Base browser IPv4 address or single-label service alias')
+
+
+def _browser_bind_address(host):
+    validate_browser_service_host(host)
+    # Resolve exactly once; never hand a mutable name back to bind().
+    addresses = {
+        info[4][0] for info in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+    }
+    if len(addresses) != 1 or not _is_private_address(IPv4Address(next(iter(addresses)))):
+        raise ValueError('expected Base browser service host to resolve to one private IPv4 address')
+    return next(iter(addresses))
+
+
+def _prepare_socket(port, *, service_host=None):
+    address = '127.0.0.1' if service_host is None else _browser_bind_address(service_host)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        sock.bind(('127.0.0.1', port))
+        sock.bind((address, port))
         sock.setblocking(False)
         return sock
     except BaseException:
@@ -36,11 +72,13 @@ def _prepare_server(app):
     ))
 
 @asynccontextmanager
-async def browser_listener(app, port, *, on_failure=None, _bind=_prepare_socket, _server=_prepare_server):
+async def browser_listener(app, port, *, on_failure=None, service_host=None,
+                           _bind=_prepare_socket, _server=_prepare_server):
     """Own socket and child lifecycle; trusted config must pin the actual port."""
     if not callable(app) or type(port) is not int or not 1024 <= port <= 65535:
         raise ValueError('invalid Base browser listener binding')
-    with _bind(port) as listener:
+    binding = _bind(port) if service_host is None else _bind(port, service_host=service_host)
+    with binding as listener:
         server = _server(app)
         stopping = False
 

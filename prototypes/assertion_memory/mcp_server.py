@@ -54,6 +54,8 @@ class ServiceConfig:
     auto_process_fresh_mac: bool = False
     capture_app_server_session: str | None = None
     capture_app_server_roles: bool = False
+    capture_app_server_socket: str | None = None
+    capture_app_server_workdir: str | None = None
     conversation_context_limit: int = 8
 
     def __post_init__(self):
@@ -79,6 +81,14 @@ class ServiceConfig:
         if self.capture_app_server_roles and (self.capture_app_server_session is not None
                 or self.provider != 'codex' or self.model != 'gpt-6.2-sol'):
             raise ValueError('Source roles require the stock Codex 6.2 capture cycle')
+        external = (self.capture_app_server_socket, self.capture_app_server_workdir)
+        if external != (None, None):
+            if (not self.capture_app_server_roles or self.command or self.review_model is not None
+                    or self.reasoning_effort not in (None, 'low')
+                    or any(type(value) is not str or not Path(value).is_absolute()
+                           or len(value) > 256 or any(c in value for c in ('\x00', '\r', '\n'))
+                           or '..' in Path(value).parts for value in external)):
+                raise ValueError('External App Server requires a closed source-role socket and workdir')
         if self.capture_app_server_session is not None:
             session = self.capture_app_server_session
             if (type(session) is not str or normalize_session_ids((session,)) != (session,)
@@ -147,6 +157,10 @@ class ServiceConfig:
             model = SubprocessModel(self.command, timeout=self.timeout, usage_ledger=usage)
         elif self.provider == 'local':
             model = LocalOpenAIModel(self.endpoint, self.model, timeout=self.timeout, usage_ledger=usage)
+        elif self.capture_app_server_socket is not None:
+            from .turn_source.external_cycle import ExternalSemanticModel
+            model = ExternalSemanticModel(self.capture_app_server_socket, self.capture_app_server_workdir,
+                                          self.timeout or 120)
         elif self.provider == 'codex':
             model = CodexModel(model=self.model, timeout=self.timeout, usage_ledger=usage,
                                reasoning_effort=self.reasoning_effort)
@@ -171,6 +185,9 @@ class ServiceConfig:
             embedder = CachedEmbedder(store, backend, 'fastembed:' + self.embedding_model)
             candidates = CandidateSearch(embedder, identity='fastembed:' + self.embedding_model)
         identity = [self.provider, self.command, self.endpoint, self.model]
+        if self.capture_app_server_socket is not None:
+            identity.append(('external-app-server', self.capture_app_server_socket,
+                             self.capture_app_server_workdir))
         if self.review_model is not None or self.reasoning_effort is not None:
             identity.append({'review_model':self.review_model,'route_profile_key':self.route_profile_key})
         model_key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()

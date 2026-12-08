@@ -229,9 +229,16 @@ class Session:
     def __exit__(self,*_):
         self.transport.close()
 
-    def turn(self, value, schema, *, seal_on_draft=False, error_counts=None, transport_observation=None):
+    def _connection_is_current(self):
+        wire = self.transport
+        if self.process is None:
+            return wire.process is None and wire.is_open()
+        return wire.process is self.process and self.process.poll() is None
+
+    def turn(self, value, schema, *, seal_on_draft=False, error_counts=None,
+             transport_observation=None, on_turn_started=None):
         wire=self.transport
-        if wire.process is not self.process or self.process.poll() is not None:
+        if not self._connection_is_current():
             raise RepairDenied('persistent process lost')
         text=_json(value)
         if len(text)>MAX_INPUT_BYTES:
@@ -241,6 +248,8 @@ class Session:
         if type(turn) is not str or not turn or turn in self.turn_ids:
             raise RepairDenied('unexpected persistent turn identity')
         self.turn_ids.append(turn)
+        if on_turn_started is not None:
+            on_turn_started(turn)
         final={}
         draft_observed=False
         def is_final(item):
@@ -316,7 +325,7 @@ class Session:
                 raise error
             for item in completed.get('items',[]):
                 observe(item)
-            if len(final)!=1 or wire.process is not self.process or self.process.poll() is not None:
+            if len(final)!=1 or not self._connection_is_current():
                 raise RepairDenied('unsettled single final result')
             return _json(_decode(next(iter(final.values()))))
         raise RepairDenied('provider completion missing')

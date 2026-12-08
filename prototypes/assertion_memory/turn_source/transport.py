@@ -28,7 +28,62 @@ def read_frame(stream):
     return obj
 
 
-class StdioTransport:
+class RpcTransport:
+    """Shared bounded JSON-RPC handling for local and external App Server sessions."""
+
+    def _initialize_rpc(self, cancelled):
+        self.cancelled = cancelled
+        self.messages = deque()
+        self.pending_bytes = 0
+        self.request_id = 0
+        self.counter = 0
+        self.received_bytes = 0
+        self.closed = False
+        self.broker_failed = False
+
+    def notify(self,method,params):
+        self._send({'jsonrpc':'2.0','method':method,'params':params})
+
+    def _notification(self,message):
+        method=message.get('method')
+        if not isinstance(method,str):raise ValueError('Invalid app-server notification')
+        if 'id' in message:
+            # No interactive or execution authorizations in this proof.
+            self._send({'jsonrpc':'2.0','id':message['id'],
+                        'error':{'code':-32601,'message':'Server requests are not authorized'}})
+            return None
+        return method,message.get('params',{})
+
+    def call(self,method,params):
+        self.request_id+=1
+        rid=self.request_id
+        self._send({'jsonrpc':'2.0','id':rid,'method':method,'params':params})
+        while True:
+            message=self._receive()
+            if 'method' in message:
+                notification=self._notification(message)
+                if notification is not None:
+                    size=len(encode(message))
+                    if self.pending_bytes+size>MAX_PENDING_BYTES:
+                        raise RuntimeError('Unconsumed app-server notification buffer exhausted')
+                    self.pending_bytes+=size
+                    self.messages.append((notification,size))
+                continue
+            if type(message.get('id')) is not int or message['id']!=rid or 'result' not in message:
+                raise RuntimeError('App-server rejected request or replied out of order')
+            return message['result']
+
+    def events(self):
+        while self.messages:
+            if self.broker_failed:raise RuntimeError('Source MCP broker failed')
+            notification,size=self.messages.popleft()
+            self.pending_bytes-=size
+            yield notification
+        while True:
+            notification=self._notification(self._receive())
+            if notification is not None:yield notification
+
+class StdioTransport(RpcTransport):
     def __init__(self, command, *, timeout=None, cancelled=lambda:False, allow_spawn=False, offline_test_process=None):
         # Construction does not invoke a provider. Explicitly enabling the test
         # constructor is required even if the supplied subprocess is synthetic.
@@ -36,16 +91,9 @@ class StdioTransport:
             raise RuntimeError('Subprocess proof is disabled by default.')
         self.command=tuple(command)
         self.seconds=timeout
-        self.cancelled=cancelled
+        self._initialize_rpc(cancelled)
         self.offline_test_process=offline_test_process
-        self.messages=deque()
-        self.pending_bytes=0
         self.incoming=bytearray()
-        self.request_id=0
-        self.counter=0
-        self.received_bytes=0
-        self.closed=False
-        self.broker_failed=False
         if not self.command or not Path(self.command[0]).is_absolute():
             raise ValueError('A trusted absolute executable is required')
         if timeout is not None and (type(timeout) not in (int,float) or not 0 < timeout < float("inf")):
@@ -152,48 +200,6 @@ class StdioTransport:
             if not received:raise EOFError('App-server exited before replying')
             self.received_bytes+=len(received)
             self.incoming.extend(received)
-
-    def notify(self,method,params):
-        self._send({'jsonrpc':'2.0','method':method,'params':params})
-
-    def _notification(self,message):
-        method=message.get('method')
-        if not isinstance(method,str):raise ValueError('Invalid app-server notification')
-        if 'id' in message:
-            # No interactive or execution authorizations in this proof.
-            self._send({'jsonrpc':'2.0','id':message['id'],
-                        'error':{'code':-32601,'message':'Server requests are not authorized'}})
-            return None
-        return method,message.get('params',{})
-
-    def call(self,method,params):
-        self.request_id+=1
-        rid=self.request_id
-        self._send({'jsonrpc':'2.0','id':rid,'method':method,'params':params})
-        while True:
-            message=self._receive()
-            if 'method' in message:
-                notification=self._notification(message)
-                if notification is not None:
-                    size=len(encode(message))
-                    if self.pending_bytes+size>MAX_PENDING_BYTES:
-                        raise RuntimeError('Unconsumed app-server notification buffer exhausted')
-                    self.pending_bytes+=size
-                    self.messages.append((notification,size))
-                continue
-            if type(message.get('id')) is not int or message['id']!=rid or 'result' not in message:
-                raise RuntimeError('App-server rejected request or replied out of order')
-            return message['result']
-
-    def events(self):
-        while self.messages:
-            if self.broker_failed:raise RuntimeError('Source MCP broker failed')
-            notification,size=self.messages.popleft()
-            self.pending_bytes-=size
-            yield notification
-        while True:
-            notification=self._notification(self._receive())
-            if notification is not None:yield notification
 
     def close(self):
         if self.closed:return
