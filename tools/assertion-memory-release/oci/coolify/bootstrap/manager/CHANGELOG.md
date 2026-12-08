@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.8.2](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.8.1...craft-platform-manager-v1.8.2) (2026-12-08)
+
+
+### Bug Fixes
+
+* **manager:** forward only browser headers from Visual TEST gateway ([f4e9bff](https://github.com/Bonzar/craft/commit/f4e9bff1038ffbf1c456162761e852e69ec04460))
+* **manager:** separate TEST gateway TLS and browser hosts ([e39e693](https://github.com/Bonzar/craft/commit/e39e69373ef3b07e609c8334a4cf67e8912a3e46))
+
 ## [1.8.1](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.8.0...craft-platform-manager-v1.8.1) (2026-12-08)
 
 
