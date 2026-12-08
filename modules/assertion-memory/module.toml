@@ -1,2 +1,0 @@
-slug = "assertion-memory"
-events = ["session-start", "session-end", "after-compact", "subagent-start"]

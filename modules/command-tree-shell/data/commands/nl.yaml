@@ -1,7 +1,0 @@
-# $schema: ../../../schemas/command.schema.json
-command: nl
-description: "Number lines of files"
-classification: READONLY
-strict: false
-global_options:
-  --help: {overrides: READONLY}

@@ -1,0 +1,82 @@
+{
+  "networks": {
+    "browser": {
+      "external": true,
+      "name": "craft-test-browser"
+    }
+  },
+  "services": {
+    "base": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "environment": [
+        "BASE_BROWSER_ALIAS=${BASE_BROWSER_ALIAS:?manager TEST configuration must provide BASE_BROWSER_ALIAS}",
+        "ASSERTION_RUNTIME_CONFIG=/run/craft-base-settings.json",
+        "ASSERTION_RUNTIME_PRIVATE_TOKEN=${ASSERTION_RUNTIME_PRIVATE_TOKEN:?manager TEST configuration must provide ASSERTION_RUNTIME_PRIVATE_TOKEN}",
+        "ASSERTION_RUNTIME_OWNER_PASSWORD"
+      ],
+      "healthcheck": {
+        "interval": "15s",
+        "retries": 4,
+        "start_period": "30s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/python3",
+          "-B",
+          "-c",
+          "import os, urllib.request; h=os.environ[\"BASE_BROWSER_ALIAS\"]; q=urllib.request.Request(\"http://\"+h+\":8891/api/v1/health\",headers={\"Host\":\"127.0.0.1\"}); r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open(q,timeout=2); raise SystemExit(0 if r.status==200 else 1)"
+        ],
+        "timeout": "4s"
+      },
+      "image": "ghcr.io/bonzar/assertion-memory@sha256:3745cee548ad8312a3218335fe1f5767a48f7d9a1b25165bee486e6e4dcd34ee",
+      "labels": {
+        "io.bonzar.craft.release": "assertion-memory-v9.2.0",
+        "io.bonzar.craft.source": "e4a5d53d6d31412e64d0e6e006370dfbab84ff48"
+      },
+      "networks": {
+        "browser": {
+          "aliases": [
+            "${BASE_BROWSER_ALIAS:?manager TEST configuration must provide BASE_BROWSER_ALIAS}"
+          ]
+        }
+      },
+      "read_only": true,
+      "restart": "unless-stopped",
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "tmpfs": [
+        "/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777"
+      ],
+      "volumes": [
+        {
+          "source": "state",
+          "target": "/state",
+          "type": "volume"
+        },
+        {
+          "bind": {
+            "create_host_path": false
+          },
+          "read_only": true,
+          "source": "/run/craft-runtime/test/base/settings.json",
+          "target": "/run/craft-base-settings.json",
+          "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": false
+          },
+          "read_only": true,
+          "source": "/run/craft-runtime/test/base/codex",
+          "target": "/run/craft-base-model",
+          "type": "bind"
+        }
+      ]
+    }
+  },
+  "volumes": {
+    "state": {}
+  }
+}

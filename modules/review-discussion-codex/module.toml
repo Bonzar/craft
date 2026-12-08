@@ -1,3 +1,0 @@
-slug = "review-discussion-codex"
-for = ["review-discussion"]
-harness = "codex"
