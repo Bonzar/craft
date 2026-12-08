@@ -13,6 +13,9 @@ CONFIG = '/run/craft-manager.json'
 CA = '/var/lib/craft-manager/tls/ca'
 HOST = 'portainer.craft.internal'
 PORT = 9443
+DEFAULT_API_TIMEOUT = 45
+STACK_REPOSITORY_CREATE_TIMEOUT = 900
+STACK_REPOSITORY_CREATE = '/stacks/create/standalone/repository'
 
 
 def invoke(cfg, ca):
@@ -22,7 +25,12 @@ def invoke(cfg, ca):
     context = ssl.create_default_context(cafile=ca)
 
     def call(method, path, body=None, token=None):
-        conn = http.client.HTTPSConnection(HOST, PORT, context=context, timeout=45)
+        # The repository-create response waits for Portainer's synchronous
+        # Git clone; other admin API calls keep the shorter socket deadline.
+        timeout = (STACK_REPOSITORY_CREATE_TIMEOUT
+                   if method == 'POST' and path.partition('?')[0] == STACK_REPOSITORY_CREATE
+                   else DEFAULT_API_TIMEOUT)
+        conn = http.client.HTTPSConnection(HOST, PORT, context=context, timeout=timeout)
         # TLS still verifies the configured manager hostname, but only
         # the private loopback socket is dialed. No proxy or redirects.
         conn._create_connection = lambda _addr, timeout, src: socket.create_connection(
