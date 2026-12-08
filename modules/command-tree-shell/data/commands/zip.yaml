@@ -1,8 +1,0 @@
-# $schema: ../../../schemas/command.schema.json
-command: zip
-description: "Package and compress files into ZIP archives"
-classification: LOCAL_EFFECTS
-risk: LOW
-strict: false
-global_options:
-  --help: {overrides: READONLY}

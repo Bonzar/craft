@@ -1,7 +1,0 @@
-# $schema: ../../../schemas/command.schema.json
-command: df
-description: "Report file system disk space usage"
-classification: READONLY
-strict: false
-global_options:
-  --help: {overrides: READONLY}
