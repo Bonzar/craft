@@ -65,7 +65,7 @@ esac
 
 test "$(stat -c '%a' "$config")" = 600
 jq -e 'type == "object" and
-       ((keys - ["test","inner_dns"]) == ["admin_password","server_ca","server_chain","server_key"])
+       ((keys - ["test","inner_dns","egress"]) == ["admin_password","server_ca","server_chain","server_key"])
        and ([.admin_password,.server_ca,.server_chain,.server_key] | all(.[]; type == "string" and length > 0))
        and (.admin_password | length >= 20)
        and (if has("test") then (.test | type == "object" and keys == ["base","visual"]
@@ -111,12 +111,41 @@ stage server_ca "$state/tls/ca"
 stage server_chain "$state/tls/cert"
 stage server_key "$state/tls/key"
 
-dockerd --host="$DOCKER_HOST" --pidfile=/run/craft-engine/docker.pid --storage-driver=overlay2 "$@" &
-daemon=$!
-cleanup() { kill -TERM "$daemon" 2>/dev/null || :; wait "$daemon" || :; }
+daemon=''
+egress=''
+watchdog=''
+cleanup() {
+    for pid in "$watchdog" "$daemon" "$egress"; do
+        [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || :
+    done
+    for pid in "$watchdog" "$daemon" "$egress"; do
+        [ -z "$pid" ] || wait "$pid" || :
+    done
+}
 trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
+if jq -e 'has("egress")' "$config" >/dev/null; then
+    rm -f /run/craft-engine/egress.ready
+    # inner_dns consists only of private IP literals validated above.
+    # Deliberate splitting: one optional resolver per argv item.
+    python3 -B /usr/local/lib/craft-manager/gitops/manager_egress.py $inner_dns &
+    egress=$!
+    until test -f /run/craft-engine/egress.ready; do
+        kill -0 "$egress"
+        sleep 1
+    done
+fi
+dockerd --host="$DOCKER_HOST" --pidfile=/run/craft-engine/docker.pid --storage-driver=overlay2 "$@" &
+daemon=$!
+if [ -n "$egress" ]; then
+    (
+        while kill -0 "$egress" 2>/dev/null && kill -0 "$daemon" 2>/dev/null; do sleep 1; done
+        # TUN removal drops the public defaults; stop serving a broken setup.
+        kill -TERM "$daemon" 2>/dev/null || :
+    ) &
+    watchdog=$!
+fi
 tries=0
 until docker info >/dev/null 2>&1; do
     kill -0 "$daemon"
