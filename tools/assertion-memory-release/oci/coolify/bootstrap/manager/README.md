@@ -261,20 +261,22 @@ approved host interfaces and distinct browser DNS names. Do not use flag
 omission to remove a deployed PROD; no cleanup or automatic downgrade
 is part of the PROD opt-in.
 
-### Existing HTTPS gateway to private TEST ingress
+### Existing HTTPS gateways to private Visual ingress
 
-This is an explicit TEST-only mode; no change to the default renderer or to
-PROD. Enable it only for an already-authorized gateway with connectivity to
+This is explicit per-lane opt-in and does not change default rendering.
+Enable it only for an already-authorized gateway with connectivity to
 the private VPC. Use the normal TEST lane with its actual RFC1918
 `test_lane.host_bind_ip` and exact public owner hostname in both
 `test_lane.https_hostname` and Base runtime `public_origin=https://…`.
-The manager publishes only that private interface's TCP 8443 in gateway mode.
+The manager publishes only that private interface's TCP 8443 (TEST) or
+8444 (PROD) in gateway mode. PROD has a separate certificate/private key,
+gateway proof, public browser hostname and existing independent browser network.
 The established public gateway continues to use HTTPS port 443. VPC
 routing and a firewall rule limited to the approved gateway source are
 external prerequisites, not managed or opened by the launcher.
 
-Place the two exact files `runtime-test/ingress-tls/gateway-only` (contents
-`1` plus LF) and `runtime-test/ingress-tls/gateway-key` (one freshly generated
+Place the two exact files `runtime-<stage>/ingress-tls/gateway-only` (contents
+`1` plus LF) and `runtime-<stage>/ingress-tls/gateway-key` (one freshly generated
 256-bit secret as lowercase hex plus LF) beside the existing TLS files.
 Both are local mode 0400/0600, owned by the launcher account. If either input
 is missing or invalid when the other is present, or a private bind was not
@@ -292,7 +294,7 @@ public CA cannot issue the origin certificate for a private IP alone.
 For Yandex API Gateway, keep the HTTP `Host` equal to the private TLS
 hostname, not the public gateway domain: the provider verifies the
 origin certificate against that header. Store the exact private hostname
-(plus LF, mode 0400/0600) in `runtime-test/ingress-tls/gateway-origin-host`.
+(plus LF, mode 0400/0600) in `runtime-<stage>/ingress-tls/gateway-origin-host`.
 After matching the private Host and the independently provisioned
 `X-Craft-Gateway-Proof`, nginx sends the pinned public owner hostname
 upstream. The browser's `Origin` remains unchanged; do not forward
