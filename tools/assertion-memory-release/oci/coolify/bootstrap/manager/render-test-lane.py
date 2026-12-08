@@ -1,0 +1,198 @@
+"""Render the opt-in TEST lane overlays; never copy private settings into output."""
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+PRIVATE = tuple(map(ipaddress.IPv4Network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
+FQDN = re.compile(rf'{LABEL}(?:\.{LABEL})+\Z')
+
+
+def upstream(value, *, allow_verified_https):
+    if type(value) is not str or not re.fullmatch(r'[a-z0-9.:/-]{1,280}', value):
+        raise ValueError('invalid upstream')
+    url = urlsplit(value)
+    host = url.hostname or ''
+    # No paths, trailing slash, user info, query, or control characters in generated directives.
+    if not url.port or not 1 <= url.port <= 65535 or value != f'{url.scheme}://{host}:{url.port}':
+        raise ValueError('expected exact upstream origin with port')
+    if url.scheme == 'http':
+        # Local trusted container DNS only, not a literal IP or relative hostname.
+        if not re.fullmatch(LABEL, host) or not re.search('[a-z]', host) or host == 'localhost' or re.fullmatch('0x[0-9a-f]+', host):
+            raise ValueError('expected one-label Docker alias')
+    elif not (allow_verified_https and url.scheme == 'https' and FQDN.fullmatch(host)
+              and re.search('[a-z]', host) and len(host) <= 253):
+        raise ValueError('expected private named TLS endpoint or local Docker alias')
+    return url
+
+
+def unique(keys):
+    result = {}
+    for key, value in keys:
+        if key in result:
+            raise ValueError('duplicate manager setting')
+        result[key] = value
+    return result
+
+
+def exact_path(path, *, directory, protected=False):
+    if (not path.is_absolute() or path.resolve(strict=True) != path
+            or re.search(r'[\x00-\x1f\x7f$]', str(path))):
+        raise ValueError('expected canonical runtime path')
+    pv = path.stat()
+    if not (stat.S_ISDIR(pv.st_mode) if directory else stat.S_ISREG(pv.st_mode)):
+        raise ValueError('wrong runtime file type')
+    if directory:
+        if pv.st_mode & 0o077 or pv.st_uid != 10000:
+            raise ValueError('Codex directory must be private to Base')
+    elif pv.st_nlink != 1 or pv.st_mode & (0o077 if protected else 0o022):
+        raise ValueError('unprotected runtime file')
+    return path
+
+
+def render(config):
+    config = exact_path(config, directory=False, protected=True)
+    with config.open('rb') as stream:
+        content = stream.read(131073)
+    if len(content) > 131072:
+        raise ValueError('oversized manager config')
+    cfg = json.loads(content, object_pairs_hook=unique)
+    if set(cfg.get('test', {})) != {'base', 'visual'}:
+        raise ValueError('TEST GitOps profiles required')
+    lane = cfg.get('test_lane')
+    required = {'base_browser_upstream', 'visual_upstream', 'https_hostname', 'nginx_image'}
+    if (type(lane) is not dict or not required <= set(lane) <= required | {'host_bind_ip'}
+            or any(type(item) is not str for item in lane.values())):
+        raise ValueError('invalid TEST lane settings')
+
+    name = lane['https_hostname']
+    if not isinstance(name, str) or len(name) > 253 or not FQDN.fullmatch(name) or not re.search('[a-z]', name):
+        raise ValueError('expected explicit TEST HTTPS hostname')
+    if not re.fullmatch(r'nginx@sha256:[0-9a-f]{64}', lane['nginx_image']):
+        raise ValueError('expected pinned official nginx image')
+    bind_ip = lane.get('host_bind_ip')
+    if bind_ip is not None:
+        ip = ipaddress.IPv4Address(bind_ip)
+        if str(ip) != bind_ip or not any(n.network_address < ip < n.broadcast_address for n in PRIVATE):
+            raise ValueError('expected an explicitly approved private host IP')
+    base = upstream(lane['base_browser_upstream'], allow_verified_https=True)
+    visual = upstream(lane['visual_upstream'], allow_verified_https=False)
+
+    # Adjacent fixed paths are intentional: the input cannot select an arbitrary host mount.
+    inputs = config.parent / 'runtime-test' / 'base'
+    base_config = exact_path(inputs / 'settings.json', directory=False, protected=True)
+    if base_config.stat().st_uid != 10000:
+        raise ValueError('Base runtime config must be readable by its service UID')
+    codex = exact_path(inputs / 'codex', directory=True)
+    tls_root = config.parent / 'runtime-test' / 'ingress-tls'
+    if not {x.name for x in tls_root.iterdir()} <= {'chain.pem', 'key.pem', 'nginx.conf', 'base-ca.pem'}:
+        raise ValueError('expected dedicated TLS bundle')
+    exact_path(tls_root / 'chain.pem', directory=False)
+    base_ca = tls_root / 'base-ca.pem'
+    if base_ca.exists() or base_ca.is_symlink():
+        if base.scheme != 'https':
+            raise ValueError('Base CA requires a verified HTTPS upstream')
+        exact_path(base_ca, directory=False)
+        trusted_ca = '/run/craft-tls/base-ca.pem'
+    else:
+        trusted_ca = '/etc/ssl/certs/ca-certificates.crt'
+    key = exact_path(tls_root / 'key.pem', directory=False, protected=True)
+    if not key.stat().st_mode & stat.S_IRUSR or key.stat().st_uid != 101:
+        raise ValueError('TLS key must be privately readable by nginx UID 101')
+    mounts = []
+    for source, target in (
+        (base_config, '/run/craft-runtime/test/base/settings.json'),
+        (codex, '/run/craft-runtime/test/base/codex'),
+        (tls_root, '/run/craft-runtime/test/ingress-tls'),
+    ):
+        mounts.append(dict(type='bind', source=str(source), target=target,
+                           read_only=True, bind={'create_host_path': False}))
+    manager = {'volumes': mounts}
+    if bind_ip is not None:
+        manager['ports'] = [dict(target=8443, published='443', host_ip=bind_ip, protocol='tcp')]
+    overlay = dict(services={'manager': manager})
+
+    # Scope the stock nginx listener to the configured TEST HTTPS vhost.
+    headers = '''
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_redirect off;
+'''
+    tls = ''
+    if base.scheme == 'https':
+        tls = f'''
+        proxy_ssl_server_name on;
+        proxy_ssl_name {base.hostname};
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate {trusted_ca};
+        proxy_ssl_verify_depth 3;
+'''
+    # Default response is a local 404; no management, control or MCP routes.
+    blocks = [('= /visual', visual.geturl(), ''), ('^~ /visual/', visual.geturl(), ''),
+              ('^~ /api/v1/', base.geturl(), tls)]
+    locations = ''.join(f'location {match} {{\n        set $upstream {destination};\n'
+                        f'        proxy_pass $upstream$request_uri;{headers}{extra}}}\n'
+                        for match, destination, extra in blocks)
+    ingress = f'''pid /tmp/nginx.pid;
+error_log stderr warn;
+events {{}}
+http {{
+    access_log off;
+    resolver 127.0.0.11 valid=30s ipv6=off;
+    client_body_temp_path /tmp/client_body;
+    proxy_temp_path /tmp/proxy;
+    fastcgi_temp_path /tmp/fastcgi;
+    uwsgi_temp_path /tmp/uwsgi;
+    scgi_temp_path /tmp/scgi;
+    server {{
+        listen 8443 ssl;
+        server_name {name};
+        ssl_certificate /run/craft-tls/chain.pem;
+        ssl_certificate_key /run/craft-tls/key.pem;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        if ($host != {name}) {{ return 421; }}
+        location / {{ return 404; }}
+        {locations}
+    }}
+}}
+'''
+    return overlay, ingress
+
+
+def publish_ingress(config, source):
+    destination = config.parent / 'runtime-test' / 'ingress-tls' / 'nginx.conf'
+    fd, pending = tempfile.mkstemp(prefix='.owner-https.', dir=destination.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(source.read_bytes())
+        os.chmod(pending, 0o644)
+        os.replace(pending, destination)
+    finally:
+        Path(pending).unlink(missing_ok=True)
+
+
+def main():
+    if len(sys.argv) != 4:
+        raise SystemExit('expected config path and two new output paths')
+    try:
+        if sys.argv[1] == '--publish-ingress':
+            publish_ingress(Path(sys.argv[2]), Path(sys.argv[3]))
+            return
+        overlay, ingress = render(Path(sys.argv[1]))
+        for path, content in ((sys.argv[2], json.dumps(overlay)+'\n'), (sys.argv[3], ingress)):
+            with open(path, 'x', encoding='utf-8') as stream:
+                stream.write(content)
+    except (ValueError, OSError, TypeError, AttributeError):
+        raise SystemExit('TEST lane inputs rejected or inaccessible') from None
+
+
+if __name__ == '__main__':
+    main()

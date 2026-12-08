@@ -14,6 +14,7 @@ FILES = (
     "coolify/bootstrap/manager/gitops/network_config.py",
     "coolify/bootstrap/manager/manager.sh",
     "coolify/bootstrap/manager/portainer-manifest.json",
+    "coolify/bootstrap/manager/render-test-lane.py",
     "coolify/bootstrap/manager/start.sh",
     "portainer-gitops/advance.py",
     "portainer-gitops/bootstrap.py",

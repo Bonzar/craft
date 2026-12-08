@@ -159,3 +159,56 @@ protected push context of `main`, never on a pull-request ref. GitHub is asked
 for the PR associated with the exact push SHA; other pushes do not publish.
 It still verifies the corresponding PR check and the immutable release
 policy before publishing.
+
+### Opt-in portable TEST lane
+
+Use `manager/start.sh --test-lane` and the absolute
+`CRAFT_MANAGER_CONFIG_FILE`. The opt-in host renderer uses Python 3.
+Keep the existing independent `test.base` and `test.visual` profiles. Add:
+
+    "test_lane": {
+      "base_browser_upstream": "http://my-base-test:8891",
+      "visual_upstream": "http://my-visual-test:8829",
+      "https_hostname": "owner-test.internal.example",
+      "nginx_image": "nginx@sha256:<verified official nginx image digest>"
+    }
+
+The startup itself creates the dedicated inner `craft-test-browser` network
+and starts one stock nginx container with a read-only filesystem, nonroot
+identity and no capabilities. Each separate TEST Compose supplies that
+network as external, with its own unique alias. Keep state, credentials and
+release refs independent. No host nginx, second installer or additional
+service daemon is required. Without `host_bind_ip`, no port is published
+at either Docker level. To make the owner browser reachable from a trusted
+private network, explicitly add e.g. `"host_bind_ip": "10.10.0.15"`; this must
+be an actual, approved private host interface reachable via private DNS.
+Only TEST HTTPS on 443 is then published. The deployment firewall still
+restricts the intended audience; nginx never routes to MCP, Portainer or
+Codex. Base enforces the owner browser authentication and CSRF as before.
+
+Beside the closed input put only `runtime-test/base/settings.json` (0600,
+UID 10000), `runtime-test/base/codex/` (0700, UID 10000) and the dedicated
+`runtime-test/ingress-tls/` bundle. The bundle contains `chain.pem` and
+`key.pem` for the operator's already trusted TEST certificate and exactly
+the configured hostname. The key must be mode 0400 or 0600, UID 101, and
+the public chain must be readable by UID 101. Mount the two Base inputs
+read-only from `/run/craft-runtime/test/base/` in the Base stack alone.
+No Base files, Docker socket or secrets are passed to nginx. The allowed
+nginx-only TLS bundle is mounted read-only; the launcher renders its own
+`nginx.conf`. Identical repeats keep the instance; unexpected config or
+image drift fails rather than adopting an unrelated ingress.
+
+For a separately hosted Base use e.g.
+`https://base-test.internal.example:443`: private DNS/firewall must route
+only to its protected browser ingress. The certificate must match that
+private DNS name and be verifiable by the nginx image trust bundle or
+the operator's optional `ingress-tls/base-ca.pem`. The owner browser sees
+one HTTPS origin; preserve its Host, Origin, Cookie and CSRF requests.
+Base `public_origin` is the owner's HTTPS origin, not this private upstream.
+
+Manager 1.6.1 does not implement this contract. Use the reviewed source or
+a later verified image declaring lane contract 1. The manager archive
+contains the matching host launcher files in
+`/usr/local/share/craft-manager/bootstrap`. Prepared immutable seed refs,
+verified app images, pinned nginx image availability to the nested engine,
+trusted DNS/TLS inputs and live acceptance are still deployment inputs.
