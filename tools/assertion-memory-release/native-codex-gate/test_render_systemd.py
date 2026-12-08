@@ -13,7 +13,8 @@ class RenderSystemd(unittest.TestCase):
         out = render(self.front, self.native, self.workdir, 1002, 1003)
         s = out["craft-codex-base-test.socket"]
         u = out["craft-codex-base-test.service"]
-        self.assertIn("SocketUser=10000", s)
+        self.assertIn(f"ExecStartPost=/usr/bin/chown --no-dereference 10000:10000 {self.front}", s)
+        self.assertNotIn("SocketUser=", s)
         self.assertIn("SocketMode=0600", s)
         self.assertIn("RestrictAddressFamilies=AF_UNIX", u)
         self.assertIn("ProtectHome=yes", u)
