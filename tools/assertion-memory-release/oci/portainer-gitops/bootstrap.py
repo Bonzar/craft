@@ -15,16 +15,21 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def require(condition):
     if not condition:raise ValueError('Portainer TEST configuration or readback does not match')
 
-def desired(product,env):
+def desired(product,env,stage='test'):
+    require(stage in ('test','prod'))
     require(type(env) is dict and all(KEY.fullmatch(k) and isinstance(v,str) and '\x00' not in v
             for k,v in env.items()))
-    return dict(Name=NAMES[product],
-        RepositoryReferenceName='refs/heads/delivery/portainer/'+product+'-test',
+    return dict(Name=NAMES[product] if stage=='test' else 'craft-'+product+'-prod',
+        RepositoryReferenceName='refs/heads/delivery/portainer/'+product+'-'+stage,
         ComposeFile='compose.json', AutoUpdate={'Interval':POLL}, Env=[{'name':k,'value':v} for k,v in sorted(env.items())])
 
-def configure(call, profiles):
-    require(type(profiles) is dict and set(profiles)==set(NAMES))
-    specs={k:desired(k,profiles[k]) for k in NAMES}
+def configure(call, profiles, *, prod=None):
+    require(profiles is not None or prod is not None)
+    specs=[]
+    for stage, selected in (('test', profiles), ('prod', prod)):
+        if selected is not None:
+            require(type(selected) is dict and set(selected)==set(NAMES))
+            specs.extend(desired(k,selected[k],stage) for k in NAMES)
     endpoints=call('GET','/endpoints')
     matches=[e['Id'] for e in endpoints if e.get('URL')=='unix:///var/run/docker.sock']
     require(len(matches)==1 and type(matches[0]) is int and matches[0]>0)
@@ -53,7 +58,7 @@ def configure(call, profiles):
                 sorted((e['name'],e['value']) for e in d['Env']))
     # Refuse to adopt or rewrite string/legacy stacks, and validate both
     # profiles before a single write. Existing names on other endpoints fail.
-    for d in specs.values():
+    for d in specs:
         hits=[s for s in current if s.get('Name')==d['Name']]
         require(len(hits)<=1)
         if hits:
@@ -68,12 +73,12 @@ def configure(call, profiles):
         matches=[src for src in fresh if src.get('id')==new['id']]
         require(len(matches)==1)
         source_id=validate_source(matches[0])
-    for was_present,d in zip(existing,specs.values()):
+    for was_present,d in zip(existing,specs):
         if not was_present:
             result=call('POST','/stacks/create/standalone/repository'+endpoint_query,{**d,'SourceID':source_id})
             require(type(result.get('Id')) is int and result['Id']>0)
             verify(call('GET','/stacks/'+str(result['Id'])),d)
-    return dict(stacks=2,created=existing.count(False),verified_git_configuration=True)
+    return dict(stacks=len(specs),created=existing.count(False),verified_git_configuration=True)
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
