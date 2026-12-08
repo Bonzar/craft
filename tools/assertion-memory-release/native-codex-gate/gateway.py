@@ -1,0 +1,340 @@
+"""Opt-in method boundary for one native Base / App Server WebSocket session."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import struct
+import sys
+
+from websockets.asyncio.client import unix_connect
+from websockets.asyncio.server import unix_serve
+
+MAX_FRAME = 1_048_576
+VERSION = '0.172.0-alpha.2'
+MODEL = 'gpt-6.2-sol'
+CONFIG = {
+    'model_reasoning_effort': 'low', 'web_search': 'disabled', 'project_doc_max_bytes': 0,
+    **dict.fromkeys(('agents.enabled', 'features.shell_tool', 'features.hooks',
+        'features.plugins', 'features.apps', 'features.unified_exec', 'features.code_mode',
+        'features.multi_agent', 'features.default_mode_request_user_input'), False),
+}
+TOOLS = [
+    {'type':'function', 'name':'frozen_capture', 'description':'Read admitted frozen capture context.',
+     'inputSchema':{'type':'object','properties':{
+        'action':{'enum':['search','thought','links','source']},
+        'query':{'type':'string'},'id':{'type':'string'},
+        'event_date':{'type':'string','description':'Exact event calendar date (YYYY-MM-DD) for thought search'}},
+        'additionalProperties':False}},
+    {'type':'function','name':'frozen_validate',
+     'description':'Check draft shape and already disclosed reference IDs; no new facts or writes.',
+     'inputSchema':{'type':'object','properties':{'proposal':{'type':'object'}},
+        'required':['proposal'],'additionalProperties':False}},
+]
+INIT = {'clientInfo': {'name':'craft-base','version':'1'}, 'capabilities':{'experimentalApi':True}}
+ID = re.compile(r'[A-Za-z0-9_.:-]{1,160}\Z')
+
+class Denied(ValueError):
+    """Never include request frames, upstream payload or paths in errors."""
+
+def require(x):
+    if not x:
+        raise Denied('native method scope rejected')
+
+def bounded_id(x):
+    return type(x) is str and ID.fullmatch(x) is not None
+
+def call_id(x):
+    return (type(x) is int and 0 <= x <= 2**53-1) or bounded_id(x)
+
+def pairs(items):
+    obj = dict(items)
+    require(len(obj) == len(items))
+    return obj
+
+def bad_number(_):
+    raise Denied('invalid JSON number')
+
+def encode(obj):
+    out = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(',',':'))
+    require(len(out.encode()) <= MAX_FRAME)
+    return out
+
+def decode(raw):
+    require(type(raw) is str and len(raw.encode()) <= MAX_FRAME)
+    value = json.loads(raw, object_pairs_hook=pairs, parse_constant=bad_number)
+    require(type(value) is dict and value.get('jsonrpc','2.0') == '2.0')
+    return value
+
+def same(a,b):
+    # JSON booleans are not interchangeable with numeric values.
+    return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(b, sort_keys=True, allow_nan=False)
+
+def message(method, params, **fields):
+    return {'jsonrpc':'2.0','method':method,'params':params,**fields}
+
+def result(ident, obj):
+    return {'jsonrpc':'2.0','id':ident,'result':obj}
+
+class Gate:
+    def __init__(self, workdir):
+        self.workdir = workdir
+        self.phase = 'new'
+        self.request = None
+        self.last_id = 0
+        self.thread = self.turn = None
+        self.turn_ids = set()
+        self.callback = {}
+        self.calls = set()
+        self.callback_ids = set()
+        self.tools = False
+
+    def client(self, frame):
+        f = decode(frame)
+        if 'method' not in f:
+            require(set(f) == {'jsonrpc','id','result'} and call_id(f['id']))
+            r = f['result']; ident = f['id']
+            require(self.turn is not None and ident in self.callback and type(r) is dict and
+                    set(r)=={'success','contentItems'} and type(r['success']) is bool)
+            items = r['contentItems']
+            require(type(items) is list and len(items)==1 and type(items[0]) is dict and
+                    set(items[0])=={'type','text'} and items[0]['type']=='inputText' and
+                    type(items[0]['text']) is str)
+            del self.callback[ident]
+            return encode(result(ident, r))
+
+        m, p = f['method'], f.get('params')
+        require(type(m) is str and type(p) is dict and self.request is None)
+        if m=='initialized':
+            require(set(f)=={'jsonrpc','method','params'} and self.phase=='init-reply' and not p)
+            self.phase='initialized'
+            return encode(message(m, {}))
+
+        require(set(f)=={'jsonrpc','id','method','params'} and type(f['id']) is int and
+                self.last_id < f['id'] <= 2**53-1)
+        if m=='initialize':
+            require(self.phase=='new' and same(p, INIT))
+        elif m=='thread/start':
+            require(self.phase=='initialized' and type(p.get('baseInstructions')) is str and
+                    0 < len(p['baseInstructions']) <= 8192)
+            self.tools='dynamicTools' in p
+            fixed={'ephemeral':True,'sandbox':'read-only','approvalPolicy':'never',
+                   'environments':[],'runtimeWorkspaceRoots':[], 'cwd':self.workdir,
+                   'model':MODEL,'modelProvider':'openai','allowProviderModelFallback':False,'config':CONFIG}
+            if self.tools:
+                fixed['dynamicTools']=TOOLS
+            require(same({k:v for k,v in p.items() if k!='baseInstructions'}, fixed))
+        elif m=='mcpServerStatus/list':
+            require(self.phase=='thread' and same(p, {'threadId':self.thread,'limit':1,'detail':'toolsAndAuthOnly'}))
+        elif m=='turn/start':
+            require(self.phase=='ready' and self.turn is None and len(self.turn_ids)<128 and
+                    set(p)=={'threadId','input','outputSchema'} and p['threadId']==self.thread and
+                    type(p['outputSchema']) is dict and p['outputSchema'].get('type')=='object')
+            box=p['input']
+            require(type(box) is list and len(box)==1 and type(box[0]) is dict and
+                    set(box[0])=={'type','text','text_elements'} and box[0]['type']=='text' and
+                    type(box[0]['text']) is str and box[0]['text_elements']==[])
+            self.calls.clear()
+            self.callback_ids.clear()
+        else:
+            raise Denied('native method scope rejected')
+        self.request=(f['id'],m)
+        self.last_id=f['id']
+        return encode(message(m,p,id=f['id']))
+
+    def server(self, frame):
+        f=decode(frame)
+        if 'method' not in f:
+            require(self.request is not None and type(f.get('id')) is int and f['id']==self.request[0]
+                    and not (set(f)-{'jsonrpc','id','result','error'}) and
+                    ('result' in f) != ('error' in f))
+            ident, m=self.request
+            self.request=None
+            if 'error' in f:
+                raise Denied('native upstream rejected request')
+            r=f['result']
+            require(type(r) is dict)
+            if m=='initialize':
+                require(type(r.get('userAgent')) is str and re.search(
+                    r'(?<![\w.-])'+re.escape(VERSION)+r'(?![\w.-])', r['userAgent']))
+                self.phase='init-reply'
+                r={'userAgent':f'codex/{VERSION}'}
+            elif m=='thread/start':
+                thread=r.get('thread')
+                require(type(thread) is dict and bounded_id(thread.get('id')) and thread.get('ephemeral') is True)
+                fixed={'sandbox':{'type':'readOnly','networkAccess':False},'approvalPolicy':'never',
+                       'model':MODEL,'modelProvider':'openai','reasoningEffort':'low',
+                       'instructionSources':[],'cwd':self.workdir}
+                for k,v in fixed.items():
+                    actual=r.get(k)
+                    if k=='sandbox':
+                        require(type(actual) is dict)
+                        actual={field:actual.get(field) for field in v}
+                    require(same(actual,v))
+                self.thread=thread['id']
+                r={**fixed,'thread':{'id':self.thread,'ephemeral':True}}
+                self.phase='thread'
+            elif m=='mcpServerStatus/list':
+                require(r.get('data')==[] and r.get('nextCursor') is None)
+                self.phase='ready'
+                r={'data':[],'nextCursor':None}
+            else:
+                require(type(r.get('turn')) is dict)
+                turn=r['turn'].get('id')
+                require(bounded_id(turn) and turn not in self.turn_ids)
+                self.turn=turn
+                self.turn_ids.add(turn)
+                r={'turn':{'id':turn}}
+            return encode(result(ident,r))
+
+        m,p=f['method'],f.get('params')
+        require(type(m) is str and type(p) is dict)
+        if 'id' in f:
+            require(m=='item/tool/call' and self.tools and self.turn is not None and
+                    p.get('threadId')==self.thread and p.get('turnId')==self.turn and
+                    not (set(p)-{'threadId','turnId','namespace','tool','callId','arguments'}) and
+                    p.get('namespace') is None and p.get('tool') in ('frozen_capture','frozen_validate') and
+                    bounded_id(p.get('callId')) and p['callId'] not in self.calls and len(self.calls)<64 and
+                    call_id(f['id']) and f['id'] not in self.callback_ids)
+            a=p.get('arguments')
+            require(type(a) is dict)
+            if p['tool']=='frozen_validate':
+                require(set(a)=={'proposal'} and type(a['proposal']) is dict)
+            else:
+                require(not (set(a)-{'action','query','id','event_date'}) and
+                        a.get('action') in ('search','thought','links','source') and
+                        all(type(v) is str for v in a.values()))
+            self.calls.add(p['callId'])
+            self.callback_ids.add(f['id'])
+            self.callback[f['id']]=p['callId']
+            return encode(message(m,p,id=f['id']))
+
+        # Never relay global/control notifications, even if interleaved.
+        if m not in ('item/started','item/completed','item/agentMessage/delta','turn/completed'):
+            return None
+        require(self.turn is not None and p.get('threadId')==self.thread)
+        scoped={'threadId':self.thread}
+        if m=='turn/completed':
+            t=p.get('turn')
+            require(type(t) is dict and t.get('id')==self.turn and not self.callback and
+                    t.get('status') in ('completed','failed','interrupted') and type(t.get('items')) is list)
+            items=[item for raw in t['items'] if (item:=self._agent_item(raw)) is not None]
+            scoped['turn']={'id':self.turn,'status':t['status'],'items':items,
+                            'error':None if t.get('error') is None else {}}
+            self.turn=None
+        else:
+            require(p.get('turnId')==self.turn)
+            scoped['turnId']=self.turn
+            if m=='item/agentMessage/delta':
+                # Base uses deltas solely as an observation that a draft exists.
+                return encode(message(m,scoped))
+            item=self._agent_item(p.get('item'))
+            if item is None:
+                return None
+            scoped['item']=item
+        return encode(message(m,scoped))
+
+    @staticmethod
+    def _agent_item(item):
+        require(type(item) is dict)
+        if item.get('type')!='agentMessage' or item.get('phase')!='final_answer':
+            return None
+        require(bounded_id(item.get('id')) and type(item.get('text')) is str)
+        return {k:item[k] for k in ('type','phase','id','text')}
+
+def restricted_upstream(raw):
+    p=Path(raw)
+    require(p.is_absolute())
+    p=p.resolve(strict=True)
+    parent=p.parent.lstat()
+    s=p.lstat()
+    require(parent.st_uid==s.st_uid==os.geteuid() and stat.S_ISDIR(parent.st_mode) and
+            stat.S_ISSOCK(s.st_mode) and stat.S_IMODE(parent.st_mode)==0o700 and stat.S_IMODE(s.st_mode)==0o600)
+    return str(p), (s.st_dev,s.st_ino)
+
+async def handler(client, upstream, workdir):
+    try:
+        gate=Gate(workdir)
+        path, identity=restricted_upstream(upstream)
+        sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        sock.setblocking(False)
+        try:
+            await asyncio.wait_for(asyncio.get_running_loop().sock_connect(sock,path), 5)
+            if sys.platform.startswith('linux'):
+                _,uid,_=struct.unpack('3i',sock.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+                require(uid==os.geteuid())
+            require(restricted_upstream(upstream)==(path,identity))
+        except BaseException:
+            sock.close()
+            raise
+        async with unix_connect(sock=sock,uri='ws://localhost',
+            proxy=None,open_timeout=5,close_timeout=1,compression=None,max_size=MAX_FRAME,max_queue=4) as provider:
+            async def relay(src,dst,policy):
+                async for raw in src:
+                    forwarded=policy(raw)
+                    if forwarded is not None:
+                        await dst.send(forwarded)
+            tasks={asyncio.create_task(relay(client,provider,gate.client)),
+                   asyncio.create_task(relay(provider,client,gate.server))}
+            try:
+                await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for t in tasks:
+                    t.cancel()
+                outcomes=await asyncio.gather(*tasks,return_exceptions=True)
+            if any(isinstance(x,Exception) for x in outcomes):
+                await client.close(code=1008,reason='native method scope rejected')
+    except Exception:
+        await client.close(code=1008,reason='native method scope rejected')
+
+async def run(frontend, upstream, workdir, activated):
+    active=0
+    async def serve(ws):
+        nonlocal active
+        if active>=16:
+            await ws.close(code=1013,reason='native gate capacity')
+            return
+        active+=1
+        try:
+            async with asyncio.timeout(900):
+                await handler(ws,upstream,workdir)
+        except TimeoutError:
+            await ws.close(code=1008,reason='native gate deadline')
+        finally:
+            active-=1
+    require(bool(Path(workdir).is_absolute()) and str(Path(workdir))==workdir)
+    restricted_upstream(upstream)
+    options=dict(origins=[None],compression=None,max_size=MAX_FRAME,max_queue=4,close_timeout=1)
+    import logging
+    logger=logging.getLogger('craft-codex-gate-quiet')
+    logger.disabled=True
+    options['logger']=logger
+    if activated:
+        require(os.environ.get('LISTEN_PID')==str(os.getpid()) and os.environ.get('LISTEN_FDS')=='1')
+        fd=socket.socket(fileno=3)
+        require(fd.family==socket.AF_UNIX and fd.type==socket.SOCK_STREAM and
+                fd.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN)==1 and fd.getsockname()==frontend)
+        options['sock']=fd
+        frontend=None
+    else:
+        path=Path(frontend)
+        require(path.is_absolute() and path.parent.resolve(strict=True)==path.parent and
+                path.parent.stat().st_uid==os.geteuid() and stat.S_IMODE(path.parent.stat().st_mode)==0o700)
+        os.umask(0o177)
+    async with unix_serve(serve,frontend,**options) as server:
+        await server.serve_forever()
+
+if __name__=='__main__':
+    import argparse
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--listen',required=True)
+    parser.add_argument('--upstream',required=True)
+    parser.add_argument('--workdir',required=True)
+    parser.add_argument('--socket-activation',action='store_true')
+    args=parser.parse_args()
+    try:
+        asyncio.run(run(args.listen,args.upstream,args.workdir,args.socket_activation))
+    except (Denied,OSError,ValueError):
+        raise SystemExit('native gate admission failed') from None
