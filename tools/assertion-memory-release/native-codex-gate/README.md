@@ -1,4 +1,4 @@
-# Craft Base TEST native method gate (review-only)
+# Craft Base native method gate
 
 This opt-in boundary is not an App Server, credential broker, or model caller.
 It opens one upstream native Unix WebSocket per Base connection. It never
@@ -27,7 +27,7 @@ notifications are never forwarded. No payload or credential diagnostics.
 A gate is not a defense against a malicious provider manufacturing normal
 model text; keep the provider under the admitted process/account and OS
 restrictions. An unfiltered upstream mount into the Base container defeats this
-boundary entirely. Do not mount it there or into Visual/PROD.
+boundary entirely. Do not mount the raw App Server socket or authorization home in TEST, PROD or Visual.
 
 Checks: Python compile; three policy tests; real local two-Unix-WebSocket
 synthetic test (requires available Unix bind) asserts one native turn and its
@@ -37,20 +37,53 @@ initialize, negative control methods on the gate only, no-model ephemeral
 thread/opened scope/empty MCP status, TEST isolation; a separately authorized
 synthetic live callback is still required to count as model acceptance.
 
-## Socket-activated TEST on Linux
+## Separate socket-activated TEST and PROD on Linux
 
-Render the optional TEST units with render_systemd.py. Supply the existing
-provider's unprivileged numeric UID and GID, its verified native Unix rendezvous,
-a dedicated empty TEST working directory, and a front path ending in
-runtime-test/base/codex/app-server.sock. Do not supply the old privileged
-relay or bind-mount the upstream endpoint or auth home into Base.
+The renderer only writes unit files into a fresh directory; it does not
+activate a service. Omitting `--stage` renders TEST as before. PROD must be
+explicitly selected with `--stage prod`, and the running manager must
+separately admit the PROD lane. Provision the chosen stage under the
+canonical parent of the closed manager configuration:
 
-The unit expects the release's gateway.py in /opt/craft-codex-filter and a
-dedicated virtual environment under /opt/craft-codex-filter/venv with the
-requirements.txt dependency installed using the universal wheel and hash
-verification. Stage those as root-owned. Prepare the immediate front-socket
-directory as UID/GID 10000, mode 0700. Verify the rendered units with
-systemd-analyze before installation. Activate only the TEST socket; the
-existing provider is neither restarted nor exposed. Then initialize through
-the gate and verify that an out-of-scope synthetic request closes at the gate
-without reaching upstream. Mount only the front socket directory into Base.
+| Stage | Dedicated front socket suffix | Dedicated provider-side workdir |
+|---|---|---|
+| TEST | `runtime-test/base/codex/app-server.sock` | `/var/lib/craft-codex-base-test-empty` |
+| PROD | `runtime-prod/base/codex/app-server.sock` | `/var/lib/craft-codex-base-prod-empty` |
+
+The immediate front directory must be owner-only, UID/GID 10000:10000,
+mode 0700. Use a separate, canonical empty workdir for each stage, owned by
+root and mode 0555. Supply the admitted native Codex rendezvous and its
+unprivileged numeric UID and GID from protected outside configuration.
+Neither stage uses the legacy privileged relay.
+
+```sh
+python3 render_systemd.py --stage prod \
+  --front "$RUNTIME_ROOT/runtime-prod/base/codex/app-server.sock" \
+  --native-rendezvous "$NATIVE_RENDEZVOUS" --uid "$PROVIDER_UID" --gid "$PROVIDER_GID" \
+  --workdir /var/lib/craft-codex-base-prod-empty --out "$EMPTY_UNIT_DIR"
+systemd-analyze verify "$EMPTY_UNIT_DIR/craft-codex-base-prod.socket" \
+  "$EMPTY_UNIT_DIR/craft-codex-base-prod.service"
+```
+
+The units expect the release's `gateway.py` and virtual environment in
+`/opt/craft-codex-filter`. Stage these as root-owned and install the
+dependency from `requirements.txt` using the hash-verified wheel. After
+admitting the inputs, install and activate only the selected stage's socket.
+No restart of the provider or the other stage is needed.
+
+Mount only the selected stage's front socket directory read-only in its
+Base container at `/run/craft-base-model`. The TEST socket is never mounted
+in PROD, or vice versa. Base sets `service.capture_app_server_socket` to
+`/run/craft-base-model/app-server.sock` and
+`service.capture_app_server_workdir` to its provider-side workdir above.
+There is no TCP port for either gate; private browser HTTPS is an independent
+ingress. Stages can use the same already authorized native provider and
+therefore share its account quota. That does not share the front socket,
+workspace, or admitted thread/tool scope, and does not require another login.
+
+Verify from the selected stage that the front socket has UID/GID
+10000:10000 and mode 0600, the upstream and other front socket aren't
+mounted in Base, native initialize succeeds, and an unapproved method
+closes at the gate without reaching upstream. Check that any authorized
+live acceptance uses synthetic input and that its native tool result returns
+in the same turn.
