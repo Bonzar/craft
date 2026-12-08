@@ -11,8 +11,15 @@ printf '%s  %s\n' "$digest" manager/portainer-manifest.json | sha256sum -c - >/d
 compose_files=(-f compose.base-test-one-call.yaml)
 manager_build=(--build)
 override=''
+lane_dir=''
+case ${1:-} in
+    '') ;;
+    --test-lane) [[ $# -eq 1 ]] || exit 2 ;;
+    *) exit 2 ;;
+esac
 cleanup_override() {
     if [[ -n $override ]]; then rm -f -- "$override"; fi
+    if [[ -n $lane_dir ]]; then rm -rf -- "$lane_dir"; fi
 }
 trap cleanup_override EXIT
 archive=${CRAFT_PORTAINER_ARCHIVE:-}
@@ -20,6 +27,13 @@ if [[ -n $archive ]]; then
     : "${CRAFT_PORTAINER_ARCHIVE_SHA256:?trusted transfer checksum}"
     [[ $CRAFT_PORTAINER_ARCHIVE_SHA256 =~ ^[a-f0-9]{64}$ ]]
     test "$(sha256sum < "$archive" | cut -d' ' -f1)" = "$CRAFT_PORTAINER_ARCHIVE_SHA256"
+fi
+if [[ ${1:-} == --test-lane ]]; then
+    lane_dir=$(mktemp -d)
+    python3 -B manager/render-test-lane.py "$CRAFT_MANAGER_CONFIG_FILE" \
+        "$lane_dir/compose.json" "$lane_dir/owner-https.conf"
+    python3 -B manager/render-test-lane.py --publish-ingress "$CRAFT_MANAGER_CONFIG_FILE" "$lane_dir/owner-https.conf"
+    compose_files+=(-f "$lane_dir/compose.json")
 fi
 manager_ref=${CRAFT_MANAGER_PREBUILT_IMAGE:-}
 manager_archive=${CRAFT_MANAGER_PREBUILT_ARCHIVE:-}
@@ -39,6 +53,12 @@ if [[ -n $manager_ref ]]; then
         docker load --input "$manager_archive" >/dev/null
     fi
     test "$(docker image inspect --platform linux/amd64 --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$manager_ref")" = "$CRAFT_MANAGER_PREBUILT_ID linux/amd64"
+    if [[ -n $lane_dir ]]; then
+        test "$(docker image inspect --platform linux/amd64 --format '{{index .Config.Labels "io.github.bonzar.craft.test-lane-contract"}}' "$manager_ref")" = 1 || {
+            echo 'TEST lane requires a verified manager image with lane contract 1' >&2
+            exit 1
+        }
+    fi
     override=$(mktemp)
     chmod 0600 "$override"
     printf 'services:\n  manager:\n    image: "%s"\n    platform: linux/amd64\n    pull_policy: never\n' "$manager_ref" > "$override"

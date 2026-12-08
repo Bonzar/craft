@@ -42,6 +42,7 @@ case "$product" in
     sh -n "$manager/manager.sh"
     PYTHONPATH="$context/portainer-gitops" python3 -B "$manager/test-inner-dns.py"
     python3 -B "$manager/test-manager-egress.py"
+    python3 -B "$manager/test_render_test_lane.py"
     python3 -B "$manager/verify-release-inputs.py"
     # Stage only reviewed source files (never instance config), and use
     # their deterministic checked byte-list as the common payload identity.
@@ -74,7 +75,18 @@ if [[ "$product" == base ]]; then
 elif [[ "$product" == manager ]]; then
   # The source release smoke never starts the privileged manager or Docker.
   [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{json .Config.Entrypoint}}' "$IMAGE_TAG")" == 'linux/amd64 ["/usr/local/bin/craft-manager"]' ]]
-  docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c     'import sys; sys.path.insert(0,"/usr/local/lib/craft-manager/gitops"); from network_config import inner_dns; assert inner_dns({}) == ()'
+  docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c     '
+import runpy, sys
+from pathlib import Path
+sys.path.insert(0, "/usr/local/lib/craft-manager/gitops")
+from network_config import inner_dns
+assert inner_dns({}) == ()
+root = Path("/usr/local/share/craft-manager/bootstrap")
+for path in ("compose.base-test-one-call.yaml", "manager/start.sh", "manager/portainer-manifest.json"):
+    assert (root / path).is_file()
+lane = runpy.run_path(str(root / "manager/render-test-lane.py"))
+assert lane["upstream"]("https://test.private.invalid:443", allow_verified_https=True).scheme == "https"
+'
 else
   docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c \
     'from pathlib import Path; import runpy; p=runpy.run_path("asset-origin.py"); root=Path("/var/lib/assertion-memory-visual/test"); key=p["current_release"](root); assert p["manifest"](root,key)'
