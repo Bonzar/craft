@@ -1,4 +1,0 @@
-# Official MCP SDK; Python >=3.10. Embeddings are optional (requirements-runtime.txt).
-mcp==1.30.0
-# Native external Codex App Server over a private Unix socket.
-websockets==15.0.1

@@ -1,5 +1,0 @@
-# Хук проверяет вердикт на остановке хода. Скилл готовит поручение заранее.
-slug = "turn-review"
-events = ["stop", "post-tool", "prompt", "after-compact", "model-message"]
-
-# Поставщики подключаются через for = ["turn-review"] и ведут объём по общему контракту.

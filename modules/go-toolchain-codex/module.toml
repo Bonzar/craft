@@ -1,5 +1,0 @@
-# Адаптер подключает подготовку Go к сборщикам только в Codex.
-slug = "go-toolchain-codex"
-for = ["craft-sync", "command-tree-shell"]
-requires = ["go-toolchain"]
-harness = "codex"

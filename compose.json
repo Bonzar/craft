@@ -1,0 +1,52 @@
+{
+  "networks": {
+    "browser": {
+      "external": true,
+      "name": "craft-test-browser"
+    }
+  },
+  "services": {
+    "visual": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "environment": {
+        "MEMORY_VISUAL_BIND_HOST": "${VISUAL_BROWSER_ALIAS:?manager TEST configuration must provide VISUAL_BROWSER_ALIAS}",
+        "MEMORY_VISUAL_PORT": "8829",
+        "MEMORY_VISUAL_STAGE": "test",
+        "MEMORY_VISUAL_STATE_ROOT": "/opt/craft/visual",
+        "VISUAL_BROWSER_ALIAS": "${VISUAL_BROWSER_ALIAS:?manager TEST configuration must provide VISUAL_BROWSER_ALIAS}"
+      },
+      "healthcheck": {
+        "interval": "15s",
+        "retries": 4,
+        "start_period": "30s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/python3",
+          "-B",
+          "-c",
+          "import os, urllib.request; h=os.environ[\"VISUAL_BROWSER_ALIAS\"]; r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open(\"http://\"+h+\":8829/healthz\",timeout=2); raise SystemExit(0 if r.status==200 else 1)"
+        ],
+        "timeout": "4s"
+      },
+      "image": "ghcr.io/bonzar/assertion-memory-visual@sha256:da3f0d10821e104ac89e39a1614cf0e90153a6c890eec38482f57ea6e3dbb18a",
+      "labels": {
+        "io.bonzar.craft.release": "assertion-memory-visual-v7.1.0",
+        "io.bonzar.craft.source": "ba904c1b6628b2b21e90b3a1a32f4488edc17cd1"
+      },
+      "networks": {
+        "browser": {
+          "aliases": [
+            "${VISUAL_BROWSER_ALIAS:?manager TEST configuration must provide VISUAL_BROWSER_ALIAS}"
+          ]
+        }
+      },
+      "read_only": true,
+      "restart": "unless-stopped",
+      "security_opt": [
+        "no-new-privileges:true"
+      ]
+    }
+  }
+}
