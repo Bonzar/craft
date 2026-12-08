@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.1.0](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.0.4...assertion-memory-visual-v7.1.0) (2026-12-08)
+
+
+### Features
+
+* **visual:** allow private container binding ([ff83ec3](https://github.com/Bonzar/craft/commit/ff83ec3ffc07d52bb72688a8d911cafd324f2f0a))
+
 ## [7.0.4](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.0.3...assertion-memory-visual-v7.0.4) (2026-12-06)
 
 
