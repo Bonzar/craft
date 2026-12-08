@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.0](https://github.com/Bonzar/craft/compare/assertion-memory-v9.1.32...assertion-memory-v9.2.0) (2026-12-08)
+
+
+### Features
+
+* **base:** use an isolated external Codex App Server ([8832107](https://github.com/Bonzar/craft/commit/8832107bd0c6abe4831d7c17825fcef24439c0c7))
+
 ## [9.1.32](https://github.com/Bonzar/craft/compare/assertion-memory-v9.1.31...assertion-memory-v9.1.32) (2026-12-06)
 
 
