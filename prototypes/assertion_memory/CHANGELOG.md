@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.12](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.11...assertion-memory-v9.2.12) (2026-12-09)
+
+
+### Bug Fixes
+
+* **assertion-memory:** identify post-bind answer failure stage in the internal journal ([#628](https://github.com/Bonzar/craft/issues/628)) ([42eb85f](https://github.com/Bonzar/craft/commit/42eb85fb5e0e71b0fdb972e3348cb5c2f6999fde))
+
 ## [9.2.11](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.10...assertion-memory-v9.2.11) (2026-12-09)
 
 
