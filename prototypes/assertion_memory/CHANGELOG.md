@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.1](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.0...assertion-memory-v9.2.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **base:** honor unset external App Server turn deadline ([#595](https://github.com/Bonzar/craft/issues/595)) ([8588f08](https://github.com/Bonzar/craft/commit/8588f08f6a013ce6e56f716809e285b876ca47d9))
+
 ## [9.2.0](https://github.com/Bonzar/craft/compare/assertion-memory-v9.1.32...assertion-memory-v9.2.0) (2026-12-08)
 
 
