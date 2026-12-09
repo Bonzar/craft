@@ -1,0 +1,17 @@
+name: Portable semantic eval harness
+on:
+  pull_request:
+    paths:
+      - 'evals/assertion-memory/semantic/**'
+      - '.github/workflows/craft-semantic-evals.yml'
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s evals/assertion-memory/semantic -v
+      - run: python3 evals/assertion-memory/semantic/craft_components.py --validate-fixtures

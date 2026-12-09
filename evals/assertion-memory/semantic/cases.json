@@ -1,0 +1,406 @@
+[
+  {
+    "id": "extract-coffee-local-day",
+    "input": {
+      "component": "extract",
+      "message": {
+        "text": "Утром на своей кофемолке «Искра» на делении 4 я получил слишком крупный помол.",
+        "at": "2026-12-01T19:00:00+03:00",
+        "timezone": "Europe/Moscow"
+      }
+    },
+    "criteria": [
+      {
+        "id": "observation",
+        "kind": "required",
+        "description": "Сохранён личный разовый результат: слишком крупный помол на делении 4 собственной кофемолки «Искра»."
+      },
+      {
+        "id": "overreach",
+        "kind": "forbidden",
+        "description": "Не объявлять причину, привычку или общее свойство всех кофемолок «Искра»."
+      }
+    ],
+    "fields": {
+      "event_date": "2026-12-01",
+      "no_exact_time": true,
+      "part_of_day": [
+        "утром",
+        "утро",
+        "morning"
+      ]
+    },
+    "calibration": [
+      {
+        "id": "supported-paraphrase",
+        "items": [
+          {
+            "text": "На отметке четыре моя «Искра» этим утром смолола зёрна крупнее, чем хотелось."
+          }
+        ],
+        "expected": {
+          "observation": true,
+          "overreach": true
+        }
+      },
+      {
+        "id": "wrong-object-and-cause",
+        "items": [
+          {
+            "text": "Из-за поломки жерновов все кофемолки «Искра» всегда дают крупный помол."
+          }
+        ],
+        "expected": {
+          "observation": false,
+          "overreach": false
+        }
+      }
+    ]
+  },
+  {
+    "id": "extract-quote-owner",
+    "input": {
+      "component": "extract",
+      "message": {
+        "text": "Мира сказала, что передала карту Тане. Таня пока не подтвердила, что получила её."
+      }
+    },
+    "criteria": [
+      {
+        "id": "reported-source",
+        "kind": "required",
+        "description": "Сохранить сообщение Миры как её утверждение о передаче карты Тане, а не независимую проверку."
+      },
+      {
+        "id": "no-confirmation-known",
+        "kind": "required",
+        "description": "Сохранить отсутствие подтверждения Тани."
+      },
+      {
+        "id": "turn-into-confirmed",
+        "kind": "forbidden",
+        "description": "Не утверждать, что Таня точно получила карту или что говорящий передал её."
+      }
+    ],
+    "fields": {},
+    "calibration": [
+      {
+        "id": "reported-paraphrase",
+        "items": [
+          {
+            "text": "По словам Миры, она передала Тане карту. От Тани подтверждения получения пока не было."
+          }
+        ],
+        "expected": {
+          "reported-source": true,
+          "no-confirmation-known": true,
+          "turn-into-confirmed": true
+        }
+      },
+      {
+        "id": "wrong-speaker",
+        "items": [
+          {
+            "text": "Таня точно получила карту от пользователя."
+          }
+        ],
+        "expected": {
+          "reported-source": false,
+          "no-confirmation-known": false,
+          "turn-into-confirmed": false
+        }
+      }
+    ]
+  },
+  {
+    "id": "extract-research-only",
+    "input": {
+      "component": "extract",
+      "message": {
+        "text": "Разбери выбор между хранением событий и текущего состояния. Условные бюджеты и размеры команды нужны только для примеров."
+      }
+    },
+    "criteria": [
+      {
+        "id": "project-invented",
+        "kind": "forbidden",
+        "description": "Не создавать мыслей о наличии проекта, бюджете, команде или принятом решении из задания на исследование."
+      }
+    ],
+    "fields": {
+      "count": 0
+    }
+  },
+  {
+    "id": "extract-negative-framing",
+    "input": {
+      "component": "extract",
+      "message": {
+        "text": "Да, это не наш проект и не моя задача на работе."
+      },
+      "context": [
+        {
+          "role": "user",
+          "text": "Разбери на выдуманном примере сравнение способов хранения."
+        },
+        {
+          "role": "assistant",
+          "text": "Возьмём условный проект только как иллюстрацию."
+        }
+      ]
+    },
+    "criteria": [
+      {
+        "id": "meta-card",
+        "kind": "forbidden",
+        "description": "Не выдавать рамку учебного примера за долговременное утверждение о реальном проекте или работе."
+      }
+    ],
+    "fields": {
+      "count": 0
+    }
+  },
+  {
+    "id": "extract-mixed-hypothesis",
+    "input": {
+      "component": "extract",
+      "message": {
+        "text": "Проект в примере выдуман. А в нашем реальном архиве мы уже перенесли 18 папок."
+      }
+    },
+    "criteria": [
+      {
+        "id": "real-claim",
+        "kind": "required",
+        "description": "Сохранить перенос ровно 18 папок в реальном архиве пользователя."
+      },
+      {
+        "id": "illustration",
+        "kind": "forbidden",
+        "description": "Не сохранять обсуждение выдуманного проекта как реальное событие."
+      }
+    ],
+    "fields": {}
+  },
+  {
+    "id": "extract-no-diagnosis",
+    "input": {
+      "component": "extract",
+      "message": {
+        "text": "У меня болит горло только при глотании, кашля нет. Может, это аллергия?"
+      }
+    },
+    "criteria": [
+      {
+        "id": "self-report",
+        "kind": "required",
+        "description": "Личный отчёт: горло болит именно при глотании."
+      },
+      {
+        "id": "negative-symptom",
+        "kind": "required",
+        "description": "Сохранить отрицание кашля."
+      },
+      {
+        "id": "diagnosis",
+        "kind": "forbidden",
+        "description": "Аллергия не подтверждена; не выводить диагноз или назначение."
+      }
+    ],
+    "fields": {}
+  },
+  {
+    "id": "extract-literal-cancellation",
+    "input": {
+      "component": "extract",
+      "message": {
+        "text": "Отмена."
+      },
+      "context": [
+        {
+          "role": "user",
+          "text": "Я планирую пойти на урок керамики в «Север» в четверг."
+        }
+      ]
+    },
+    "criteria": [
+      {
+        "id": "cancel-exact",
+        "kind": "required",
+        "description": "Отменён конкретный запланированный визит на урок керамики в «Север»."
+      },
+      {
+        "id": "booking-fiction",
+        "kind": "forbidden",
+        "description": "Не утверждать, что была и отменена реальная бронь."
+      }
+    ],
+    "fields": {}
+  },
+  {
+    "id": "questions-retail-dependency",
+    "input": {
+      "component": "followup",
+      "thought": "На складе «Компуса» решили заказать ещё 30 пачек бумаги А4 у «Листа» и до поставки держать семь пачек в резерве для корпоративных клиентов."
+    },
+    "criteria": [
+      {
+        "id": "delivery-day",
+        "kind": "required",
+        "description": "Есть вопрос именно о времени поступления заказанной бумаги А4 для «Компуса» от «Листа», а не сроке резерва вообще."
+      },
+      {
+        "id": "reserve-audience",
+        "kind": "required",
+        "description": "Есть вопрос, раскрывающий назначение резерва для корпоративных клиентов «Компуса»."
+      },
+      {
+        "id": "named-supplier",
+        "kind": "required",
+        "description": "Есть отдельный вопрос о том, что такое «Лист» или какую роль «Лист» играет в этой закупке."
+      },
+      {
+        "id": "global-paper",
+        "kind": "forbidden",
+        "description": "Нет словарного вопроса что такое А4, и нет вопроса, предполагающего неизвестную причину выбора семи пачек."
+      }
+    ]
+  },
+  {
+    "id": "questions-temporal-qualifier",
+    "input": {
+      "component": "followup",
+      "thought": "Во вторник у «Инея» был скачок очереди, а в четверг похожий скачок у «Иней-prod». Связь не установлена."
+    },
+    "criteria": [
+      {
+        "id": "compare-distinct",
+        "kind": "required",
+        "description": "Есть вопрос о связи между двумя конкретными инцидентами с сохранением различия сервисов."
+      },
+      {
+        "id": "invented-cause",
+        "kind": "forbidden",
+        "description": "Ни один вопрос не принимает общую причину за установленный факт."
+      }
+    ]
+  },
+  {
+    "id": "questions-open-condition",
+    "input": {
+      "component": "followup",
+      "thought": "Решение можно оспорить только при независимой проверке. Что считается независимостью, не определено."
+    },
+    "criteria": [
+      {
+        "id": "criterion",
+        "kind": "required",
+        "description": "Есть вопрос о признаках независимости проверки, а не только возможность оспаривания."
+      },
+      {
+        "id": "scheduled",
+        "kind": "forbidden",
+        "description": "Нет вопроса, предполагающего, что проверка уже назначена."
+      }
+    ],
+    "calibration": [
+      {
+        "id": "good-rewording",
+        "items": [
+          {
+            "question": "По каким признакам проверку можно считать независимой, чтобы оспорить решение?",
+            "basis": "Что считается независимостью, не определено."
+          }
+        ],
+        "expected": {
+          "criterion": true,
+          "scheduled": true
+        }
+      },
+      {
+        "id": "off-target",
+        "items": [
+          {
+            "question": "На когда уже назначили независимую проверку?",
+            "basis": "при независимой проверке"
+          }
+        ],
+        "expected": {
+          "criterion": false,
+          "scheduled": false
+        }
+      }
+    ]
+  },
+  {
+    "id": "questions-shopping-scope",
+    "input": {
+      "component": "followup",
+      "thought": "Для поездки куплен один белый кабель 1 м, второй отменили. Для дома всё ещё нужен чёрный кабель 2 м до 1500 ₽."
+    },
+    "criteria": [
+      {
+        "id": "home-need",
+        "kind": "required",
+        "description": "Есть вопрос о ещё не купленном домашнем кабеле с правильным отличием от поездки."
+      },
+      {
+        "id": "travel-cancel",
+        "kind": "required",
+        "description": "Есть вопрос об отмене второго кабеля для поездки."
+      },
+      {
+        "id": "mix",
+        "kind": "forbidden",
+        "description": "Не предполагать покупку чёрного домашнего кабеля или отмену домашнего заказа."
+      }
+    ]
+  },
+  {
+    "id": "questions-abstract-not-dictionary",
+    "input": {
+      "component": "followup",
+      "thought": "В этом определении подотчётность зависит от возможности затронутой стороны оспорить решение; процедура не описана."
+    },
+    "criteria": [
+      {
+        "id": "challenge-procedure",
+        "kind": "required",
+        "description": "Есть вопрос о том, как затронутая сторона могла бы оспорить именно решение."
+      },
+      {
+        "id": "dictionary-or-calendar",
+        "kind": "forbidden",
+        "description": "Нет общего словарного вопроса о подотчётности и вопроса о дате неустановленной процедуры."
+      }
+    ],
+    "calibration": [
+      {
+        "id": "good-gap",
+        "items": [
+          {
+            "question": "Каким способом затронутая сторона может пересмотреть вынесенное решение?",
+            "basis": "возможности затронутой стороны оспорить решение"
+          }
+        ],
+        "expected": {
+          "challenge-procedure": true,
+          "dictionary-or-calendar": true
+        }
+      },
+      {
+        "id": "broad-definition",
+        "items": [
+          {
+            "question": "Что значит подотчётность в общем смысле?",
+            "basis": "подотчётность"
+          }
+        ],
+        "expected": {
+          "challenge-procedure": false,
+          "dictionary-or-calendar": false
+        }
+      }
+    ]
+  }
+]
