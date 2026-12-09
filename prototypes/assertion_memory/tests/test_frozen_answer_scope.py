@@ -49,5 +49,39 @@ class FrozenAnswerScope(unittest.TestCase):
         self.assertEqual(len(checked), 2)
 
 
+    def test_followup_retains_generic_timing_and_referent_rules(self):
+        text = 'Use the first state until the stated milestone.'
+        questions = [{'slot': 0, 'questions': [{'question': 'When is the milestone expected?',
+                                                'basis': 'the stated milestone'}]}]
+        seen = []
+
+        def generate(request, *, tools, dispatch):
+            seen.append(request)
+            return {'groups': questions}
+
+        def review(request, *, tools, dispatch):
+            seen.append(request)
+            return {'edits': []}
+
+        with FrozenApplicationCycle(lambda: nullcontext(SimpleNamespace(turn=generate)),
+                                    lambda: nullcontext(SimpleNamespace(turn=review))) as cycle:
+            self.assertEqual(cycle.followup_questions([text]), questions)
+        for request in seen:
+            self.assertIn('ask about that timing separately', request['instruction'])
+            self.assertIn('does not establish timing or certainty', request['instruction'])
+            self.assertNotIn('decision, restriction, or reserve', request['instruction'])
+        self.assertIn('standalone question asking what', seen[1]['instruction'])
+
+    def test_overview_unknown_request_keeps_contract_without_a_seed_example(self):
+        from ..overview_review import _UNKNOWN_RULES
+
+        self.assertIn('exact unknown clause from the answer', _UNKNOWN_RULES)
+        self.assertIn('stable gap_id', _UNKNOWN_RULES)
+        self.assertIn('basis=lookup_required', _UNKNOWN_RULES)
+        self.assertIn('query/limit or source_ids', _UNKNOWN_RULES)
+        self.assertNotIn('approval-date', _UNKNOWN_RULES)
+        self.assertNotIn('approval date and issuer', _UNKNOWN_RULES)
+
+
 if __name__ == '__main__':
     unittest.main()
