@@ -10,9 +10,15 @@ def path(value):
         raise argparse.ArgumentTypeError("expected an absolute canonical path without spaces")
     return PurePosixPath(value)
 
-def render(front, native, workspace, uid, gid, *, stage="test"):
+def render(front, native, workspace, uid, gid, *, stage="test", gateway_revision=None):
     if stage not in ("test", "prod"):
         raise ValueError("expected explicit Base stage")
+    gateway = "/opt/craft-codex-filter/gateway.py"
+    if gateway_revision is not None:
+        if (stage != "test" or type(gateway_revision) is not str
+                or re.fullmatch(r"[0-9a-f]{40}", gateway_revision) is None):
+            raise ValueError("expected a full lowercase Git commit SHA for Base TEST only")
+        gateway = f"/opt/craft-codex-filter/test-revisions/{gateway_revision}/gateway.py"
     service_name = f"craft-codex-base-{stage}"
     label = stage.upper()
     if tuple(front.parts[-4:]) != (f"runtime-{stage}", "base", "codex", "app-server.sock"):
@@ -76,13 +82,14 @@ MemoryMax=96M
 TasksMax=24
 Restart=on-failure
 RestartSec=2s
-ExecStart=/opt/craft-codex-filter/venv/bin/python3 -I -B /opt/craft-codex-filter/gateway.py --socket-activation --listen {front} --workdir {workspace} --upstream {upstream}
+ExecStart=/opt/craft-codex-filter/venv/bin/python3 -I -B {gateway} --socket-activation --listen {front} --workdir {workspace} --upstream {upstream}
 """
     return {f"{service_name}.socket": sock, f"{service_name}.service": unit}
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--stage", choices=("test", "prod"), default="test")
+    p.add_argument("--gateway-revision", help="optional immutable Base TEST gateway commit SHA")
     p.add_argument("--front", required=True, type=path)
     p.add_argument("--native-rendezvous", required=True, type=path)
     p.add_argument("--workdir", required=True, type=path)
@@ -91,7 +98,7 @@ def main():
     p.add_argument("--out", required=True, type=Path)
     a = p.parse_args()
     try:
-        files = render(a.front,a.native_rendezvous,a.workdir,a.uid,a.gid,stage=a.stage)
+        files = render(a.front,a.native_rendezvous,a.workdir,a.uid,a.gid,stage=a.stage, gateway_revision=a.gateway_revision)
         if not a.out.is_dir() or any((a.out/n).exists() or (a.out/n).is_symlink() for n in files):
             raise ValueError("expected fresh, existing output directory")
         for name, content in files.items():

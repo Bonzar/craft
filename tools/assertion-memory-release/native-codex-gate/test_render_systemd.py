@@ -46,6 +46,30 @@ class RenderSystemd(unittest.TestCase):
             with self.subTest(stage=stage), self.assertRaises(ValueError):
                 render(front, self.native, workdir, 1002, 1003, stage=stage)
 
+    def test_test_gateway_revision_changes_only_the_service_entry_path(self):
+        rev = "8ec1957f2d79d48d282994932637166ade0715b0"
+        default = render(self.front, self.native, self.workdir, 1002, 1003)
+        pinned = render(self.front, self.native, self.workdir, 1002, 1003,
+                        stage="test", gateway_revision=rev)
+        self.assertEqual(set(pinned), set(default))
+        self.assertEqual(pinned["craft-codex-base-test.socket"], default["craft-codex-base-test.socket"])
+        path = f"/opt/craft-codex-filter/test-revisions/{rev}/gateway.py"
+        self.assertEqual(pinned["craft-codex-base-test.service"],
+            default["craft-codex-base-test.service"].replace("/opt/craft-codex-filter/gateway.py", path))
+        self.assertIn(f"/venv/bin/python3 -I -B {path} --socket-activation",
+                      pinned["craft-codex-base-test.service"])
+
+    def test_gateway_revision_refuses_paths_refs_and_prod(self):
+        rev = "8ec1957f2d79d48d282994932637166ade0715b0"
+        for invalid in ("", "main", "HEAD", "../" + rev, rev[:-1], rev.upper(),
+                        rev + "\n", rev[:38] + "%n", 1, False):
+            with self.subTest(revision=invalid), self.assertRaises(ValueError):
+                render(self.front, self.native, self.workdir, 1002, 1003, gateway_revision=invalid)
+        with self.assertRaises(ValueError):
+            render(path("/var/lib/craft-test/runtime-prod/base/codex/app-server.sock"), self.native,
+                   path("/var/lib/craft-codex-base-prod-empty"), 1002, 1003, stage="prod",
+                   gateway_revision=rev)
+
     def test_refuses_wrong_scopes(self):
         for front, native, cwd, uid, gid in (
             (PurePosixPath("/run/craft-codex-service/bridge"), self.native, self.workdir, 1002, 1003),
