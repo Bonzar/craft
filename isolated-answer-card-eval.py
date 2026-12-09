@@ -57,7 +57,11 @@ with tempfile.TemporaryDirectory(prefix='isolated-answer-card-',dir='/tmp') as t
     def bounded(self, method, *args, **kwargs):
         if method=='turn/start':
             if len(calls)>=limit: raise ModelError('Focused eval refused excess semantic turn')
-            calls.append(limit)
+            sequence=('research','verify','research','verify',OP)
+            payload=json.loads(args[0]['input'][0]['text'])
+            if payload.get('operation')!=sequence[len(calls)]:
+                raise ModelError('Focused eval refused out-of-order semantic operation')
+            calls.append(payload['operation'])
         return original(self,method,*args,**kwargs)
     answers=[]
     with patch.object(UnixWebSocketTransport,'call',bounded):
