@@ -32,7 +32,7 @@ def configured_capture_cycle(config):
         def assemble(_work, stats):
             return external_capture_cycle(config.capture_app_server_socket,
                                           config.capture_app_server_workdir, stats,
-                                          turn_timeout=config.timeout or 120)
+                                          turn_timeout=config.timeout)
     else:
         binary = path('ASSERTION_CAPTURE_APP_SERVER_BIN')
         catalog = path('ASSERTION_CAPTURE_APP_SERVER_CATALOG')
