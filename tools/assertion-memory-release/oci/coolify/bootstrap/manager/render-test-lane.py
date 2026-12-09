@@ -279,8 +279,18 @@ def render(config, stage='test'):
         proxy_ssl_verify_depth 3;
 '''
     # Default response is a local 404; no management, control or MCP routes.
-    blocks = [('= /visual', visual.geturl(), ''), ('^~ /visual/', visual.geturl(), ''),
-              ('^~ /api/v1/', base.geturl(), tls)]
+    # The current owner cookie belongs to /api/v1. Expire same-host legacy
+    # cookies on the TEST landing page before browser JS calls the owner API.
+    # Do not touch the live cookie, permit ambiguous cookies, or clear a domain.
+    visual_headers = ''
+    if stage == 'test' and gateway is not None:
+        for path in ('/', '/api', '/api/', '/api/v1/'):
+            visual_headers += ('        add_header Set-Cookie "gv_session=; Path=' + path
+                               + '; Max-Age=0; Secure; HttpOnly; SameSite=Strict";\n')
+    blocks = [('= /visual', visual.geturl(), visual_headers),
+              ('= /visual/', visual.geturl(), visual_headers)] if visual_headers else [
+                  ('= /visual', visual.geturl(), '')]
+    blocks += [('^~ /visual/', visual.geturl(), ''), ('^~ /api/v1/', base.geturl(), tls)]
     locations = ''.join(f'location {match} {{\n        set $upstream {destination};\n'
                         f'        proxy_pass $upstream$request_uri;{headers}{extra}}}\n'
                         for match, destination, extra in blocks)
