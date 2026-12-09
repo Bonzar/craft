@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.2.0](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.1.1...assertion-memory-visual-v7.2.0) (2026-12-09)
+
+
+### Features
+
+* **visual:** add opt-in Kaeru constellation layout ([#610](https://github.com/Bonzar/craft/issues/610)) ([f9e2b37](https://github.com/Bonzar/craft/commit/f9e2b37a72f889a5c17533f560c2b33f23d88212))
+
 ## [7.1.1](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.1.0...assertion-memory-visual-v7.1.1) (2026-12-09)
 
 
