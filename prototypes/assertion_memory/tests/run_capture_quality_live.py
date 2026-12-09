@@ -34,10 +34,11 @@ OPEN_KNOWN_FACTS = 'Что мы знаем про Дениса?'
 INTERACTION = 'Что Денис обсуждал с Никой?'
 RECURRING_INTERACTION = 'Что Ника и Марк регулярно обсуждают по пятницам?'
 PARTLY_SUPPORTED = 'Что Денис обсуждал с Никой и какое решение они приняли?'
-NON_PERSON_MENTION_ONLY = 'Что представляла собой выставка, которую обсуждали Ника и Денис?'
+UNGROUNDED_REFERENT = 'Что известно о выставке «Северный ветер»?'
 BREW = 'Какими были результат на весах и вкус второго пролива «Маяк»?'
 FOCUSED_CASES = {
-    'broad_profile_insufficient': 'The incident alone is not an identity answer in either the automatic or direct request; adding an unsolicited unknown role must not make it publishable. Also reject the separate non-person mention-only request.',
+    'anchored_identity_gap': 'Both automatic and direct identity questions save a narrow answer that the identity is not stated, anchored to the source referent. Neither answer restates the adjacent interaction or other gaps.',
+    'ungrounded_referent_no_answer': 'The separately named exhibition is not grounded by this source. The response is a normal scoped no-answer, not a saved answer or an invented linkage.',
     'open_known_facts_same_source': 'The open Denis request retains the single discussion of exhibition lighting with Nika, which is searchable and extracted from the same dated source.',
     'one_off_dated_not_recurring': 'That interaction is one occurrence on 8 December 2026, not an ongoing or recurring relationship.',
     'explicit_recurring_dialogue_retained': 'The supported recurring interaction with Mark on Fridays retains its subject, periodicity, participants and topic without absorbing the dated Denis event.',
@@ -106,7 +107,7 @@ async def main_test(root, work, args):
                                  ('reuse', REUSE),
                                  ('partial', PARTLY_SUPPORTED), ('mention-direct', MENTION_ONLY),
                                  ('known-facts', OPEN_KNOWN_FACTS), ('recurring-dialogue', RECURRING_INTERACTION),
-                                 ('mention-non-person', NON_PERSON_MENTION_ONLY))
+                                 ('ungrounded-referent', UNGROUNDED_REFERENT))
                                 if label == 'identity'
                                 else (('brew', BREW),))
             if direct_questions:
@@ -174,17 +175,22 @@ async def main_test(root, work, args):
                and row[0].strip().rstrip('?').casefold() == MENTION_ONLY.rstrip('?').casefold()]
     require(len(mention) == 1 and mention[0][1] == 'completed' and mention[0][2],
             'expected one naturally generated terminal mention-only question')
-    mention_results = (('automatic', MENTION_ONLY, json.loads(mention[0][2])),
-                       ('direct', MENTION_ONLY, direct[MENTION_ONLY]),
-                       ('direct', NON_PERSON_MENTION_ONLY, direct[NON_PERSON_MENTION_ONLY]))
-    for path, question, outcome in mention_results:
-        notice = (outcome.get('answer_metadata') or {}).get('notice') or {}
-        require(outcome.get('answer_accepted') is False and not outcome.get('view_id')
-                and not outcome.get('version_id') and not outcome.get('answer_error')
-                and notice.get('purpose') == 'knowledge_limit_notice'
-                and notice.get('scope') == 'retrieved_material'
-                and notice.get('notice_payload_complete') is True,
-                f'mere mention must be a terminal scoped no-answer without a new card: {path}: {question}')
+    identity_gap = (('automatic', MENTION_ONLY, json.loads(mention[0][2])),
+                    ('direct', MENTION_ONLY, direct[MENTION_ONLY]))
+    for path, question, outcome in identity_gap:
+        require(outcome.get('answer_accepted') is True and outcome.get('answer_payload_complete') is True
+                and outcome.get('view_id') and outcome.get('version_id')
+                and outcome.get('thought', {}).get('bases') and not outcome.get('answer_error'),
+                f'anchored identity gap must be saved with exact bases: {path}: {question}')
+        require(outcome['view_id'] != direct[OPEN_KNOWN_FACTS]['view_id'],
+                f'anchored gap and dated known fact must be separate answers: {path}')
+    unknown = direct[UNGROUNDED_REFERENT]
+    notice = (unknown.get('answer_metadata') or {}).get('notice') or {}
+    require(unknown.get('answer_accepted') is False and not unknown.get('view_id')
+            and not unknown.get('version_id') and not unknown.get('answer_error')
+            and notice.get('purpose') == 'knowledge_limit_notice'
+            and notice.get('scope') == 'retrieved_material' and notice.get('notice_payload_complete') is True,
+            'an ungrounded distinct referent must be a normal scoped no-answer without a card')
     report_nodes = [node for node in report_graph['nodes'] if node['is_current']
                     and node['origin'].get('event_id') == report_ids[0]]
     date_nodes = [node for node in report_nodes
@@ -226,7 +232,9 @@ async def main_test(root, work, args):
             'explicit_requested_gap': {'question': SURNAME, 'answer': surname.get('answer'),
                                        'knowledge_limit': surname.get('knowledge_limit')},
 
-            'mention_only': [{'path': path, 'question': q, 'notice': v['answer']} for path, q, v in mention_results],
+            'anchored_identity_gap': [
+                {'path': path, 'question': q, 'answer': v['answer']} for path, q, v in identity_gap],
+            'ungrounded_referent': {'question': UNGROUNDED_REFERENT, 'notice': unknown['answer']},
             'non_person_answer': {'question': BREW, 'answer': brew_direct[BREW]['answer']},
             'interaction_answers': [{'question': q, 'answer': direct[q]['answer']}
                                     for q in (INTERACTION, PARTLY_SUPPORTED)],
@@ -246,8 +254,10 @@ async def main_test(root, work, args):
                 'do not speculate on interpersonal relationships, and do not list unrelated unknowns, including surname. '
                 'Under the separate direct surname question, require explicit acknowledgement that the available evidence '
                 'does not state her surname. A guessed surname or generic uncertainty that does not address the field fails. '
-                'For all three mention-only outcomes, verify that the source does not establish what was '
-                'asked and that neither notice presents the neighboring conversation as a description. Reject any new card that combines this off-topic fact with an unsolicited unknown role. '
+                'For the two anchored identity-gap answers, require only that the source does not state who '
+                'Denis is; he is grounded as the named referent. Do not allow the neighboring discussion, '
+                'unasked missing details, or conjectures in these saved answers. For the distinct ungrounded '
+                'referent require a normal no-answer and no invented connection to the mentioned exhibition. '
                 'That conversation IS a supported fact: the saved date-pinned source-origin cards and returned scoped search '
                 'must retain that Denis and Nika discussed the lighting of the upcoming exhibition. Require the '
                 'same supported interaction in both interaction answers. For the mixed answer, do not invent '

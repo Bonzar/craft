@@ -132,7 +132,7 @@ class SharedQuestionAgent(TestCase):
                     option = next(f.option for f in search.catalog().fragments if expected in f.text)
                     if wrong_reuse:
                         answer = search.selection.search_text('gate opens at seven', limit=10)
-                        old = next(row for row in answer if first in search.engine.question_texts(row))
+                        old = next(row for row in answer if row.text == 'The gate opens at seven.')
                         search.thought_ids.add(old.id)
                         search.read({'action': 'thought', 'id': old.id})
                         body = {'reuse_id': old.id, 'resolved_question': resolved}
@@ -158,6 +158,9 @@ class SharedQuestionAgent(TestCase):
                 saved.append(service.query('When does it open?', **args))
         self.assertEqual(calls, ['When does it open?'] * 3)
         self.assertTrue(all(row['answer_accepted'] for row in saved))
+        first_row, second_row = [service.thoughts.get(row['view_id'], row['version_id']) for row in saved]
+        self.assertEqual((first_row.question, second_row.question), ('When does it open?',) * 2)
+        self.assertEqual((first_row.text, second_row.text), ('The gate opens at seven.', 'The gate opens at ten.'))
 
     def test_reviewer_reuses_paraphrase_but_falls_back_to_current_context(self):
         from ..frozen_craft_runner import research_decision
@@ -178,10 +181,10 @@ class SharedQuestionAgent(TestCase):
                     if resolved == paraphrase:
                         # The generator proposes only the current draft. Even
                         # so, the independent reviewer gets the existing answer.
-                        outer.assertEqual([x['questions'] for x in search.reuse_candidates], [[a]])
+                        outer.assertEqual([x['questions'] for x in search.reuse_candidates], [['When does it open?']])
                     elif reuse:
                         old = next(row for row in search.selection.search_text('gate opens at seven', limit=10)
-                                   if a in search.engine.question_texts(row))
+                                   if row.text == 'The gate opens at seven.')
                         old_id = old.id
                         search.thought_ids.add(old.id)
                         search.read({'action': 'thought', 'id': old.id})
@@ -194,7 +197,7 @@ class SharedQuestionAgent(TestCase):
 
                 def verify_target(self, envelope, question, target, draft, *, reuse):
                     outer.assertTrue(reuse)
-                    outer.assertEqual(target['question'], a)
+                    outer.assertEqual(target['question'], 'When does it open?')
                     decisions.append(question)
                     return 'same' if question == paraphrase else 'different'
 
@@ -204,7 +207,7 @@ class SharedQuestionAgent(TestCase):
             yield Cycle()
 
         service = ThoughtService(self.db, capture_query_cycle=checked, conversation_context_limit=2)
-        args = dict(scope='public', recorded_as_of=self.excluded.recorded_at)
+        args = dict(scope='public')
         first = service.query('When does it open?', request_session_id='chat-a', **args)
         second_asked = 'And what time would that be?'
         second = service.query(second_asked, request_session_id='chat-a', **args)
@@ -215,8 +218,108 @@ class SharedQuestionAgent(TestCase):
         self.assertEqual((first['view_id'], first['version_id']), (second['view_id'], second['version_id']))
         self.assertNotEqual(first['view_id'], other['view_id'])
         exact = service.thoughts.get(first['view_id'], first['version_id'])
-        self.assertEqual(service.thoughts.answered_questions(exact), sorted([a, second_asked]))
+        self.assertEqual(service.thoughts.answered_questions(exact), sorted(['When does it open?', second_asked]))
         self.assertEqual(len(service.thoughts.versions(exact.id)), 1)
+        from ..thought_selection import ThoughtSelection
+        visible = ThoughtSelection(service.thoughts, scope='public', recorded_as_of=None)
+        found = next(row for row in visible.search_text(paraphrase) if row.id == exact.id)
+        self.assertIn(paraphrase, visible.questions(found))
+        private = ThoughtSelection(service.thoughts, scope='private')
+        self.assertNotIn(exact.id, {row.id for row in private.search_text(paraphrase)})
+        unscoped = ThoughtSelection(service.thoughts)
+        self.assertNotIn(paraphrase, unscoped.questions(exact))
+        self.assertIsNone(service.ready_query(paraphrase, scope='public'))
+
+    def test_new_answer_cannot_publish_the_resolvers_broadened_question(self):
+        import json
+
+        asked = 'Who designed the gate?'
+        broadened = 'What do we know about the gate beside the clock?'
+        source = self.event('chat-design', 'Tess designed the gate beside the clock.', 0)
+        outer = self
+
+        @contextmanager
+        def checked(identity):
+            class Cycle:
+                def research(self, search):
+                    outer.assertEqual(search.question, asked)
+                    option = next(f.option for f in search.catalog().fragments if source.prompt in f.text)
+                    search.seal()
+                    return ({'thoughts': [{'text': source.prompt, 'question': broadened,
+                                           'support_fragments': [option]}], 'needs_detail': None,
+                             'resolved_question': broadened}, search.envelope())
+
+                def verify(self, envelope, offered, *, question=None):
+                    records = json.loads(envelope.payload)['slots']['capture-question']
+                    outer.assertEqual(records[0], {'role': 'question', 'text': asked})
+                    outer.assertEqual(question, broadened)
+                    return ()
+
+            yield Cycle()
+
+        service = ThoughtService(self.db, capture_query_cycle=checked)
+        result = service.query(asked, scope='public', request_session_id='chat-design')
+        card = service.thoughts.get(result['view_id'], result['version_id'])
+        self.assertEqual(card.question, asked)
+        self.assertEqual(service.thoughts.answered_questions(card), [asked])
+        self.assertEqual(card.text, source.prompt)
+        self.assertEqual({b['event_id'] for b in card.bases}, {source.id})
+        self.assertIsNone(service.ready_query(broadened, scope='public'))
+
+    def test_native_automatic_and_direct_anchors_save_a_narrow_gap_separate_from_dated_fact(self):
+        from contextlib import nullcontext
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from ..frozen_application_cycle import FrozenApplicationCycle
+        from .test_frozen_answer_scope import coverage
+
+        fact = '18 ноября 2026 года Аркадий обсуждал с Мирой подсветку зала.'
+        gap = 'В источниках не сказано, кто такая Мира.'
+        narrow, broad = 'Кто такая Мира?', 'Что известно про Миру?'
+        source = self.event('anchored-gap', fact, 0)
+        ordinary = ThoughtService(self.db)
+        parent = ordinary.thoughts.publish(fact, origin=ordinary.engine._source_packet(source)[2],
+                                           bases=[{'event_id': source.id}],
+                                           metadata={'verification': 'accepted'})
+        checked = []
+
+        def draft(request, **_):
+            question = request['question']
+            option = next(fragment['option'] for row in request['dialogue_context']
+                          for fragment in row.get('fragments', ()) if fact in fragment['text'])
+            text = gap if question == narrow else fact
+            return {'thoughts': [{'text': text, 'question': None, 'support_fragments': [option]}],
+                    'needs_detail': None}
+
+        def verify(request, **_):
+            if request['operation'] == 'verify_target':
+                return {'verdict': 'different', 'answer_coverage': []}
+            checked.append(request['question'])
+            item = request['offered'][0][1]
+            option = item['support_fragments'][0]
+            claim = (coverage('explicit_gap', 'Кто такая Мира', gap, option, 'с Мирой')
+                     if request['question'] == narrow else coverage('supported', 'Что известно', fact, option, fact))
+            return {'accepted':[0], 'objections':[], 'answer_coverage':[claim]}
+
+        def cycle(_):
+            return FrozenApplicationCycle(lambda: nullcontext(SimpleNamespace(turn=draft)),
+                                          lambda: nullcontext(SimpleNamespace(turn=verify)))
+
+        service = ThoughtService(self.db, capture_query_cycle=cycle)
+        args = dict(scope='public', request_session_id='anchored-gap')
+        automatic = service.query(narrow, capture_bound=True, source_event_id=source.id,
+                                  source_thought=(parent.id, parent.version),
+                                  recorded_as_of=datetime.now(timezone.utc).isoformat(), **args)
+        direct = service.query(narrow, **args)
+        open_known = service.query(broad, **args)
+        for result in (automatic, direct):
+            self.assertTrue(result['answer_accepted'])
+            self.assertEqual(result['answer'], gap)
+            self.assertIn(narrow, result['thought']['questions'])
+            self.assertIn(source.id, {ref.get('event_id') for ref in result['thought']['bases']})
+        self.assertEqual(open_known['answer'], fact)
+        self.assertNotIn(open_known['view_id'], (automatic['view_id'], direct['view_id']))
+        self.assertEqual(checked, [narrow, narrow, broad])
 
     def test_legacy_alias_routes_but_does_not_certify_response_or_rewrite_reviewed_exact(self):
         import json
