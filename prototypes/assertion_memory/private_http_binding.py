@@ -41,6 +41,13 @@ def _factory(stage,root,protected,legacy_token,**options):
             raise ValueError('Wrong private operation source identity')
     return sys.modules['private_host'].factory(stage,root,protected,legacy_token,**options)
 
+def oci_sites_factory(stage, database, legacy_token, artifact, scoped_tokens):
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    return _factory(stage, root, None, legacy_token, portable_database=database,
+                    expected_artifact=artifact, oci_sites_tokens=scoped_tokens)
+
+
 def portable_neutral_factory(stage,root,protected,database,legacy_token,*,artifact):
     """Explicit destinations only; private_host retains release and key admission."""
     import stat
