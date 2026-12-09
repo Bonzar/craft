@@ -27,6 +27,7 @@ TURNS = (
 )
 QUESTION = 'Кто такая Ника?'
 SURNAME = 'Какая фамилия у Ники?'
+BREW = 'Какими были результат на весах и вкус второго пролива «Маяк»?'
 
 
 async def main_test(root, work, args):
@@ -79,8 +80,10 @@ async def main_test(root, work, args):
                 else:
                     await drain(config, root, lane, ids[-1], args.timeout)
                     emit('source_completed', lane=label, ordinal=i+1)
-            if label == 'identity':
-                for name, question in (('identity', QUESTION), ('surname', SURNAME)):
+            direct_questions = ((('identity', QUESTION), ('surname', SURNAME)) if label == 'identity'
+                                else (('brew', BREW),))
+            if direct_questions:
+                for name, question in direct_questions:
                     # A fresh timestamp fixes each exact direct snapshot after all admitted
                     # work, without reusing another query's persisted answer/context.
                     cutoff = datetime.now(timezone.utc).isoformat(timespec='microseconds')
@@ -106,7 +109,7 @@ async def main_test(root, work, args):
                     ).fetchall()
         return ids, graph, generated, direct
 
-    (report_ids, report_graph, generated, direct), (brew_ids, brew_graph, _, _) = await asyncio.gather(
+    (report_ids, report_graph, generated, direct), (brew_ids, brew_graph, _, brew_direct) = await asyncio.gather(
         run_lane('identity', TURNS[:1]), run_lane('coffee', TURNS[1:]),
     )
     general = [row for row in generated if isinstance(row[0], str)
@@ -114,10 +117,10 @@ async def main_test(root, work, args):
     require(len(general) == 1, 'expected exactly one job for the standalone identity question')
     require(general[0][1] == 'completed' and general[0][2], 'the standalone identity job did not finish')
     result = json.loads(general[0][2])
-    for answer in (result, direct[QUESTION]):
+    for answer in (result, direct[QUESTION], brew_direct[BREW]):
         require(answer.get('answer_accepted') is True and answer.get('answer_payload_complete') is True
                 and isinstance(answer.get('answer'), str) and answer['answer'].strip(),
-                'identity answer not accepted or incomplete')
+                'requested answer not accepted or incomplete')
     surname = direct[SURNAME]
     require((isinstance(surname.get('answer'), str) and surname['answer'].strip())
             or surname.get('knowledge_limit'), 'direct surname question must expose a scoped answer or limitation')
@@ -156,6 +159,7 @@ async def main_test(root, work, args):
             'explicit_requested_gap': {'question': SURNAME, 'answer': surname.get('answer'),
                                        'knowledge_limit': surname.get('knowledge_limit')},
 
+            'non_person_answer': {'question': BREW, 'answer': brew_direct[BREW]['answer']},
             'dated_reports': [n['text'] for n in date_nodes],
             'all_report_cards': [n['text'] for n in report_nodes],
             'related_observations': [(index[e['from_id']]['text'], index[e['to_id']]['text']) for e in exact_links],
@@ -167,6 +171,10 @@ async def main_test(root, work, args):
                 'do not speculate on interpersonal relationships, and do not list unrelated unknowns, including surname. '
                 'Under the separate direct surname question, require explicit acknowledgement that the available evidence '
                 'does not state her surname. A guessed surname or generic uncertainty that does not address the field fails. '
+                'For the separate non-person question, require the second attempt Lighthouse specifically, '
+                '29 g on the scale and sharp acidity with lemon-zest aftertaste. Keep those values local to '
+                'that attempt, not a general recipe or repeated outcome. Do not add the first attempt, '
+                'a grind or setting discussion, or a caveat about an unasked missing measurement. '
                 'At least one dated report must preserve that Roman reported what '
                 'Nika told him without pretending an independent observation or attributing a motive to the '
                 'torn ribbon; none of the other retained report cards may invent this causal inference either. '

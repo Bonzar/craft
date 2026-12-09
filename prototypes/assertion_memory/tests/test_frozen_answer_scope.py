@@ -35,7 +35,12 @@ class FrozenAnswerScope(unittest.TestCase):
         for request in [*generated, checked[0]]:
             self.assertEqual(request['question'], question)
             self.assertIn('Do not volunteer which other attributes are unknown', request['instruction'])
-            self.assertIn('Give sufficient grounded detail', request['instruction'])
+            self.assertIn('sufficient grounded detail', request['instruction'])
+            self.assertIn('the level of detail it calls for', request['instruction'])
+            self.assertIn('relevant time and state qualifications', request['instruction'])
+            self.assertNotIn('For a general identity question', request['instruction'])
+            self.assertNotIn('supported roles, background', request['instruction'])
+            self.assertNotIn('material identity detail', request['instruction'])
         self.assertNotIn('question', checked[1])
         self.assertNotIn('Do not volunteer', checked[1]['instruction'])
         self.assertIn('scope_mismatch for adjacent details', checked[0]['instruction'])
