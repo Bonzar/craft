@@ -59,6 +59,74 @@
   const action=(title,fn)=>{const e=element('button',title);e.type='button';e.addEventListener('click',fn);return e;};
   const shorten=id=>id.length>19?id.slice(0,9)+'…'+id.slice(-6):id;
   const move=(id,n)=>{offsets.set(id,n);void refresh();};
+  let queueHistory, queueHistoryAbort, queueHistoryEpoch;
+  function invalidateQueueHistory(){
+    queueHistoryAbort?.abort();
+    queueHistoryAbort=undefined;queueHistory=undefined;
+  }
+  async function queueHistoricalRevision(signal,pin){
+    if(queueHistory&&Date.now()-queueHistory.saved<5000)return queueHistory.revision;
+    const opts={credentials:'same-origin',cache:'no-store',redirect:'error',signal};
+    let reply=await fetch('/api/v1/graph?mode=current&history=1',opts);
+    if(reply.status===202&&pin()){
+      await new Promise(resolve=>setTimeout(resolve,1000));
+      if(!pin())throw Error();
+      reply=await fetch('/api/v1/graph?mode=current&history=1',opts);
+    }
+    if(reply.status!==200)throw Error();
+    const manifest=await reply.json();
+    const revision=manifest.revision;
+    if(!pin()||typeof revision!=='string'||!revision||revision.length>160||
+       (queueHistoryEpoch&&manifest.owner_live_epoch!==queueHistoryEpoch))throw Error();
+    queueHistory={revision,saved:Date.now()};
+    return revision;
+  }
+  function appendQueueContext(root,item,queueId){
+    if(queueId==='interactive'&&typeof item.question_text==='string'&&item.question_text.trim()
+        &&Array.from(item.question_text).length<=8000){
+      root.append(element('p',item.question_text,'queue-source-preview'));
+    }
+    const id=item.thought_node_id;
+    if(!['interactive','maintenance'].includes(queueId)||typeof id!=='string'
+        ||id.length>2000||!/^thought-version:.+:[1-9][0-9]*$/.test(id))return;
+    const label=queueId==='interactive'?'Исходная мысль':'Мысль задачи';
+    const body=element('p','','queue-source-preview');
+    const key='thought:'+id;
+    const fetchThought=async()=>{
+      if(load.disabled||previewPending.size||!panel.open)return;
+      previewPending.add(key);load.disabled=true;
+      const current=generation, epoch=previewEpoch;
+      const controller=new AbortController();
+      queueHistoryAbort=controller;
+      const pinned=()=>current===generation&&epoch===previewEpoch&&panel.open&&root.isConnected
+        &&!controller.signal.aborted;
+      try{
+        const revision=await queueHistoricalRevision(controller.signal,pinned);
+        if(!pinned())return;
+        const query=new URLSearchParams({revision,offset:'0',limit:'240'});
+        const response=await fetch('/api/v1/nodes/'+encodeURIComponent(id)+'?'+query,
+                                   {credentials:'same-origin',cache:'no-store',redirect:'error',signal:controller.signal});
+        if(!response.ok){if(response.status===409)queueHistory=undefined;throw Error()}
+        const card=await response.json();
+        if(!pinned())return;
+        if(card.id!==id||card.revision!==revision||card.text_offset!==0||typeof card.text!=='string')throw Error();
+        const link=element('a',label+' · открыть');
+        const params=new URLSearchParams({kind:'node',id,mode:'current',history:'1'});
+        if(new URLSearchParams(location.search).get('view')==='kaeru')params.set('view','kaeru');
+        link.href='?'+params;
+        body.replaceChildren(element('span',Array.from(card.text).slice(0,240).join('')),link);
+        load.remove();
+      }catch{
+        if(pinned())body.textContent='Мысль недоступна';
+      }finally{
+        if(queueHistoryAbort===controller)queueHistoryAbort=undefined;
+        previewPending.delete(key);load.disabled=false;drainPreviews();
+      }
+    };
+    const load=action(label,fetchThought);
+    root.append(load,body);
+    previewJobs.set(root,{key,run:fetchThought});watchPreview(root);
+  }
   function card(item,previous,queueId){
     const root=element('article','','queue-card');
     const row=element('div','','queue-card-top');
@@ -171,6 +239,7 @@
       group.append(list);
       root.append(element('p',labels(phases,item.phase,'Этап не указан'),'queue-lane-status'),group);
     }else if(controlsReady&&queueId==='source'&&rev(item.preview_revision))root.append(sourceExcerpt(item,true));
+    appendQueueContext(root,item,queueId);
     if(Object.hasOwn(hold,item.hold_reason))root.append(element('p',hold[item.hold_reason],'queue-lane-status'));
     if(typeof item.session_id==='string'&&item.session_id)detail.append(element('p','Сессия: '+item.session_id));
     if(cardAction)root.append(cardAction);
@@ -508,7 +577,7 @@
         return;
       }
       if(receipt.stage!==intent.stage||receipt.cleared!==true)throw Error();
-      previewEpoch++;previews.clear();previewPending.clear();autoSeen.clear();visiblePreviews.clear();
+      previewEpoch++;invalidateQueueHistory();previews.clear();previewPending.clear();autoSeen.clear();visiblePreviews.clear();
       previewObserver?.disconnect();previewObserver=null;previewJobs.clear();
       fetchAbort?.abort();
       offsets.clear();rendered.clear();lanes.clear();container.replaceChildren();
@@ -736,6 +805,10 @@
       if(!panel.open||current!==generation||sourceEpoch!==directQueueEpoch)return;
       const base=pages.values().next().value;
       if([...pages.values()].some(x=>x.stage!==base.stage||x.release_version!==base.release_version||sourceEpoch&&x.owner_live_epoch!==sourceEpoch))throw Error();
+      if(queueHistoryEpoch!==base.owner_live_epoch){
+        invalidateQueueHistory();
+        queueHistoryEpoch=base.owner_live_epoch;
+      }
       const version=typeof base.release_version==='string'&&base.release_version?' · База '+base.release_version:'';
       const label=base.stage.toUpperCase()+version;
       if(status.textContent!==label)status.textContent=label;
@@ -766,7 +839,7 @@
     }
   }
   function stop(){
-    generation++;clearState=null;closeClear();previews.clear();previewObserver?.disconnect();previewObserver=null;
+    generation++;invalidateQueueHistory();clearState=null;closeClear();previews.clear();previewObserver?.disconnect();previewObserver=null;
     autoSeen.clear();previewJobs.clear();visiblePreviews.clear();dirty=false;fetchAbort?.abort();stream?.close();stream=null;
     if(timer)clearInterval(timer);timer=null;
   }

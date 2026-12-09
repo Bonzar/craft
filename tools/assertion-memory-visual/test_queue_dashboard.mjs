@@ -3,16 +3,24 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {runInNewContext} from 'node:vm';
-const script=await readFile(new URL('./queue-dashboard.js',import.meta.url),'utf8');
+import {versionableBundle} from './bundle.mjs';
+const checkedOverlay=await readFile(new URL('./queue-dashboard.js',import.meta.url),'utf8');
+const packed=await versionableBundle(new URL('.',import.meta.url).pathname);
+const bundle=Object.entries(packed).find(([name])=>name.startsWith('assets/index-')&&name.endsWith('.js'))[1].toString();
+const overlayStart=bundle.indexOf(checkedOverlay);
+assert.notEqual(overlayStart,-1,'stock bundled Visual must contain the exact queue overlay');
+assert.equal(bundle.indexOf(checkedOverlay,overlayStart+1),-1);
+const script=bundle.slice(overlayStart,overlayStart+checkedOverlay.length);
 
-function harness({stage='test',control=null,session={authenticated:true},prepare,put,standalone=false,sessionPolicy=null,processingPolicy=null,observe=false,clear=null,clearWrite,legacyClearToken,legacyClearTransport=false,nativeProcessing=false,sourceEpoch,startupPacked=false,limitsState}={}){
+function harness({stage='test',control=null,session={authenticated:true},prepare,put,standalone=false,sessionPolicy=null,processingPolicy=null,observe=false,clear=null,clearWrite,legacyClearToken,legacyClearTransport=false,nativeProcessing=false,sourceEpoch,startupPacked=false,limitsState,nodeCard}={}){
   class Element {
-    constructor(tag=''){this.tag=tag;this.items=[];this.listeners={};this.open=false;this.dataset={};}
+    constructor(tag=''){this.tag=tag;this.items=[];this.listeners={};this.open=false;this.dataset={};this.isConnected=true;}
     addEventListener(name,fn){this.listeners[name]=fn;}
     append(...nodes){this.items.push(...nodes);}
     replaceChildren(...nodes){this.items=nodes;}
     setAttribute(name,value){this[name]=value;}
     focus(){doc.activeElement=this;}
+    remove(){this.isConnected=false;}
     close(){this.open=false;this.listeners.close();}
     showModal(){this.open=true;}
     querySelector(key){return mapping[key];}
@@ -53,12 +61,14 @@ function harness({stage='test',control=null,session={authenticated:true},prepare
     unobserve(e){targets.delete(e);}
     disconnect(){targets.clear();}
   }
-  runInNewContext(script,{document:doc,EventSource,AbortController,...(startupPacked?{releaseFirstOwnerSnapshot(){}}:{}),...(observe?{IntersectionObserver:IO}:{}),addEventListener(name,fn){windowHandlers[name]=fn;},
+  runInNewContext(script,{document:doc,EventSource,AbortController,URLSearchParams,location:{search:'?view=kaeru',reload(){}},...(startupPacked?{releaseFirstOwnerSnapshot(){}}:{}),...(observe?{IntersectionObserver:IO}:{}),addEventListener(name,fn){windowHandlers[name]=fn;},
     navigator:{clipboard:{writeText:async id=>writes.push(id)}},
     setInterval:fn=>{scheduled=fn;return 1;},clearInterval(){scheduled=null;},
     fetch:async (url,options)=>{
       assert.equal(options.credentials,'same-origin');assert.equal(options.redirect,'error');
       urls.push(url);
+      if(url==='/api/v1/graph?mode=current&history=1'&&nodeCard)return Response.json({revision:'stock-history-revision'});
+      if(url.startsWith('/api/v1/nodes/')&&nodeCard)return nodeCard(url);
       if(url.startsWith('/api/v1/processing/database/clear-v2')){
         const args=JSON.parse(options.body);
         clearCalls.push({url,args,method:options.method,csrf:options.headers['x-csrf-token']});
@@ -657,4 +667,78 @@ test('owner edits concurrency independently for each queue',async()=>{
     limits:{questions:3,utterances:2,links:1}},token:'123.'+'a'.repeat(64)}]);
   assert.equal(app.limitNode('parallelism-feedback').textContent,'Лимиты сохранены.');
   assert.equal(save.disabled,true);
+});
+
+test('queue shows exact question and opens only exact authorized version in Kaeru mode',async()=>{
+  const id='thought-version:ordinary%2Ffact:2';
+  const h=harness({nodeCard:async url=>{
+    assert.equal(url,'/api/v1/nodes/'+encodeURIComponent(id)+'?revision=stock-history-revision&offset=0&limit=240');
+    return Response.json({id,revision:'stock-history-revision',text_offset:0,text:'<em>Historical thought</em>'});
+  }});
+  h.setData([{id:'interactive',status:'active',total:2,items:[
+      {id:'manual',status:'ready',phase:'query',question_text:'<b>Direct question?</b>'},
+      {id:'generated',status:'ready',phase:'query',question_text:'Question from thought?',thought_node_id:id}
+    ]},{id:'maintenance',status:'active',total:2,items:['consolidate','refresh'].map(phase=>(
+      {id:phase,status:'ready',phase,thought_node_id:id}))}]);
+  await h.open();
+  const card=(r,id)=>h.find(r,e=>e.tag==='article'&&h.text(e).includes(id));
+  const manual=card(h.container,'Direct question?');
+  assert.equal(h.find(manual,e=>e.textContent==='<b>Direct question?</b>').tag,'p');
+  assert.equal(h.find(manual,e=>e.textContent==='Исходная мысль'),undefined);
+  for(const item of [card(h.container,'Question from thought?'),card(h.container,'Поиск связей'),card(h.container,'Перепроверка вывода')]){
+    const action=h.find(item,e=>['Исходная мысль','Мысль задачи'].includes(e.textContent));
+    await action.listeners.click();
+  }
+  assert.ok(h.find(h.container,e=>e.textContent==='<em>Historical thought</em>'));
+  for(const text of ['Исходная мысль · открыть','Мысль задачи · открыть']){
+    const link=h.find(h.container,e=>e.tag==='a'&&e.textContent===text);
+    const params=new URLSearchParams(link.href);
+    assert.equal(params.get('id'),id);
+    assert.equal(params.get('view'),'kaeru');
+    assert.equal(params.get('history'),'1');
+  }
+});
+
+test('queue never links denied, missing or mismatched graph cards',async()=>{
+  for(const failed of [new Response('',{status:401}),new Response('',{status:404}),
+                      Response.json({id:'thought-version:t:3',revision:'stock-history-revision',text_offset:0,text:'Late sibling'})]){
+    const h=harness({nodeCard:async()=>failed});
+    h.setData([{id:'maintenance',status:'active',total:1,
+      items:[{id:'job',status:'ready',phase:'refresh',thought_node_id:'thought-version:t:2'}]}]);
+    await h.open();
+    await h.find(h.container,e=>e.textContent==='Мысль задачи').listeners.click();
+    assert.ok(h.find(h.container,e=>e.textContent==='Мысль недоступна'));
+    assert.equal(h.find(h.container,e=>e.tag==='a'),undefined);
+    assert.equal(h.find(h.container,e=>e.textContent==='Late sibling'),undefined);
+  }
+});
+
+test('an in-flight queue thought cannot enter detached or closed cards',async()=>{
+  let reply,started;
+  const pending=new Promise(resolve=>{started=resolve});
+  const h=harness({nodeCard:()=>new Promise(resolve=>{reply=resolve;started();})});
+  h.setData([{id:'maintenance',status:'active',total:1,
+    items:[{id:'job',status:'ready',phase:'refresh',thought_node_id:'thought-version:t:2'}]}]);
+  await h.open();
+  const task=h.find(h.container,e=>e.textContent==='Мысль задачи').listeners.click();
+  await pending;
+  h.panel.close();
+  reply(Response.json({id:'thought-version:t:2',revision:'stock-history-revision',text_offset:0,text:'Previously visible'}));
+  await task;
+  assert.equal(h.find(h.container,e=>e.textContent==='Previously visible'),undefined);
+  assert.equal(h.find(h.container,e=>e.tag==='a'),undefined);
+});
+
+test('visible queue thought previews reuse the global bounded auto-preview budget',async()=>{
+  let opened=0;
+  const h=harness({observe:true,nodeCard:async url=>{
+    opened++;
+    const id=decodeURIComponent(url.split('?')[0].split('/').at(-1));
+    return Response.json({id,revision:'stock-history-revision',text_offset:0,text:'Synthetic thought'});
+  }});
+  h.setData([{id:'maintenance',status:'active',total:9,items:Array.from({length:9},(_,i)=>(
+    {id:'job'+i,status:'ready',phase:'refresh',thought_node_id:'thought-version:t'+i+':2'}))}]);
+  await h.open();
+  h.intersect();await h.delay();
+  assert.equal(opened,6);
 });

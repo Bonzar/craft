@@ -92,7 +92,7 @@ def base_owner_browser(*, stage, config, verified_identity, release_lease, inter
                 interactive_enabled=getattr(active,'interactive_enabled',interactive_enabled),
                 limit=limit,offset=offset,lane=stage,can_change=True,
                 session_control=active.processing_session_ids is not None or active.auto_process_fresh_mac,
-                batch_cards=True,clear_ready=False,
+                batch_cards=True,clear_ready=False,owner_card_context=True,
                 batch_remove=batch_granted and writer_ready())
 
     node_writer=native_node_writer(stage=stage,database=database,identity=verified_identity,
