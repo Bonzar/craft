@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.2](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.9.1...craft-platform-manager-v1.9.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **base:** restore scoped hosted Sites ingress in Docker ([#596](https://github.com/Bonzar/craft/issues/596)) ([152fc48](https://github.com/Bonzar/craft/commit/152fc48aa5c8410cba5778cfda55f8228c28735b))
+
 ## [1.9.1](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.9.0...craft-platform-manager-v1.9.1) (2026-12-09)
 
 
