@@ -27,6 +27,8 @@ TURNS = (
 )
 QUESTION = 'Кто такая Ника?'
 SURNAME = 'Какая фамилия у Ники?'
+MENTION_ONLY = 'Кто такой Денис?'
+NON_PERSON_MENTION_ONLY = 'Что представляла собой выставка, которую обсуждали Ника и Денис?'
 BREW = 'Какими были результат на весах и вкус второго пролива «Маяк»?'
 
 
@@ -80,7 +82,8 @@ async def main_test(root, work, args):
                 else:
                     await drain(config, root, lane, ids[-1], args.timeout)
                     emit('source_completed', lane=label, ordinal=i+1)
-            direct_questions = ((('identity', QUESTION), ('surname', SURNAME)) if label == 'identity'
+            direct_questions = ((('identity', QUESTION), ('surname', SURNAME), ('mention-non-person', NON_PERSON_MENTION_ONLY))
+                                if label == 'identity'
                                 else (('brew', BREW),))
             if direct_questions:
                 for name, question in direct_questions:
@@ -122,8 +125,22 @@ async def main_test(root, work, args):
                 and isinstance(answer.get('answer'), str) and answer['answer'].strip(),
                 'requested answer not accepted or incomplete')
     surname = direct[SURNAME]
-    require((isinstance(surname.get('answer'), str) and surname['answer'].strip())
-            or surname.get('knowledge_limit'), 'direct surname question must expose a scoped answer or limitation')
+    require(surname.get('answer_accepted') is True and surname.get('view_id')
+            and isinstance(surname.get('answer'), str), 'grounded explicitly requested gap must remain an accepted answer')
+    mention = [row for row in generated if isinstance(row[0], str)
+               and row[0].strip().rstrip('?').casefold() == MENTION_ONLY.rstrip('?').casefold()]
+    require(len(mention) == 1 and mention[0][1] == 'completed' and mention[0][2],
+            'expected one naturally generated terminal mention-only question')
+    mention_results = ((MENTION_ONLY, json.loads(mention[0][2])),
+                       (NON_PERSON_MENTION_ONLY, direct[NON_PERSON_MENTION_ONLY]))
+    for question, outcome in mention_results:
+        notice = (outcome.get('answer_metadata') or {}).get('notice') or {}
+        require(outcome.get('answer_accepted') is False and not outcome.get('view_id')
+                and not outcome.get('version_id') and not outcome.get('answer_error')
+                and notice.get('purpose') == 'knowledge_limit_notice'
+                and notice.get('scope') == 'retrieved_material'
+                and notice.get('notice_payload_complete') is True,
+                f'mere mention must be a terminal scoped no-answer without a new card: {question}')
     report_nodes = [node for node in report_graph['nodes'] if node['is_current']
                     and node['origin'].get('event_id') == report_ids[0]]
     date_nodes = [node for node in report_nodes
@@ -159,6 +176,7 @@ async def main_test(root, work, args):
             'explicit_requested_gap': {'question': SURNAME, 'answer': surname.get('answer'),
                                        'knowledge_limit': surname.get('knowledge_limit')},
 
+            'mention_only': [{'question': q, 'notice': v['answer']} for q, v in mention_results],
             'non_person_answer': {'question': BREW, 'answer': brew_direct[BREW]['answer']},
             'dated_reports': [n['text'] for n in date_nodes],
             'all_report_cards': [n['text'] for n in report_nodes],
@@ -171,6 +189,8 @@ async def main_test(root, work, args):
                 'do not speculate on interpersonal relationships, and do not list unrelated unknowns, including surname. '
                 'Under the separate direct surname question, require explicit acknowledgement that the available evidence '
                 'does not state her surname. A guessed surname or generic uncertainty that does not address the field fails. '
+                'For both mention-only questions, verify that the source does not establish what was '
+                'asked and that neither notice presents the neighboring conversation as a description. '
                 'For the separate non-person question, require the second attempt Lighthouse specifically, '
                 '29 g on the scale and sharp acidity with lemon-zest aftertaste. Keep those values local to '
                 'that attempt, not a general recipe or repeated outcome. Do not add the first attempt, '

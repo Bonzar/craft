@@ -30,9 +30,12 @@ _ANSWER_SCOPE = (
     ' Identify the subject of the question, the facets it asks for, and the level of detail it calls for. '
     'Answer with sufficient grounded detail for those facets, not everything available about the subject. '
     'Preserve relevant time and state qualifications. Leave out adjacent material that does not answer '
-    'what was asked. Do not volunteer which other attributes are unknown. If the admitted material '
-    'does not establish an explicitly requested detail, say that narrowly without guessing or '
-    'claiming the information does not exist.'
+    'what was asked. A reference that merely names the subject or establishes a different relation '
+    'does not by itself support a requested facet. Do not turn that reference into an answer by '
+    'repeating it or adding an unasked gap. Preserve any supported requested facet. Do not volunteer '
+    'gaps about other attributes. A narrow statement '
+    'that an explicitly requested detail is not established is allowed when the subject and premise '
+    'are grounded. Do not guess or claim the missing information does not exist.'
 )
 
 
@@ -310,8 +313,9 @@ class FrozenApplicationCycle:
                     'is not established, state that the available records do not establish it, not '
                     'that only the requested detail is missing. Do not state the premise is false '
                     'merely because you could not confirm it. Never invent support. '
-                    'If there is no relevant admitted source for any part of the question, '
-                    'return an empty thoughts array, with both IDs null, instead of publishing a guess. '
+                    'After checking relevant admitted material, if none establishes any requested facet or grounds '
+                    'an expressly requested gap, return an empty thoughts array with both IDs null. '
+                    'Do not treat unresolved relevant retrieval as evidence of absence. '
                     'Open relevant prior thoughts when they establish a premise or qualification. '
                     'Cite their support options together with source options when both are used. '
                     'Do not cite thoughts for thematic similarity alone. Search is closed at submission.'
@@ -363,7 +367,8 @@ class FrozenApplicationCycle:
             'operation': 'research', 'question': question, 'snapshot': json.loads(envelope.payload),
             'instruction': 'A prior answer was rejected. Make one fresh draft from these already disclosed '
                            'materials without tools, citing exact support options. Use neither reuse_id nor '
-                           'target_id. If none of the material supports any part, return an empty thoughts list.'
+                           'target_id. If none of the material supports any requested facet or grounds an expressly '
+                           'requested gap, return an empty thoughts list.'
                            + _ANSWER_SCOPE,
         })
 
@@ -514,7 +519,15 @@ class FrozenApplicationCycle:
                               + ' If the draft omits a supported detail needed to answer a requested facet, use missing_meaning '
                                 'and cite the omitted support. Use scope_mismatch for adjacent details or unasked gaps; '
                                 'for an invented value use unsupported_claim. Do not mark an honest requested gap '
-                                'as an omission merely because its value is unavailable.'
+                                'as an omission merely because its value is unavailable. '
+                                'Use no_requested_evidence only when the frozen review establishes that none '
+                                'of the requested facets is supported and there is no grounded expressly requested '
+                                'gap to report. Cite a draft-selected fragment that only mentions the subject, '
+                                'supports neighboring material, or otherwise does not answer the question; '
+                                'explain why it does not establish any requested facet. This ends the answer '
+                                'without repair. If any requested facet can be supported, or if a relevant read '
+                                'or unresolved need remains, do not use this disposition. Preserve supported '
+                                'meaning and use the normal objection when a revision can help.'
                               if question is not None else '')
                            + (' The options in code_validation.refresh_causal_options are current, '
                               'semantic dependency changes. Compare the draft to them independently. '
@@ -592,7 +605,9 @@ class FrozenApplicationCycle:
                               'is current and answers the question as posed, return same without a separate paraphrase analysis.' if exact else '')
                            + (' Here the candidate is for reuse without modification. Return same '
                               'only if it also answers this question fully as posed and is not '
-                              'superseded by the available evidence. If the fallback draft contains '
+                              'superseded by the available evidence. Reject a candidate that only '
+                              'mentions the subject or gives adjacent material, even if the saved question is identical. '
+                              'If the fallback draft contains '
                                'additional grounded information needed to answer as posed, do not reuse.' if reuse else '')
                            + (_ANSWER_SCOPE if reuse and not assertion else '')
                            + (' The input is a verified assertion, not a request for an answer. '

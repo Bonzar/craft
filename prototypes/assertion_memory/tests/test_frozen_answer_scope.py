@@ -4,7 +4,9 @@ from types import SimpleNamespace
 import unittest
 
 from ..frozen_application_cycle import FrozenApplicationCycle
-from ..frozen_source_envelope import FrozenSourceEnvelope
+from ..frozen_single_source import FrozenSingleSource
+from ..frozen_source_envelope import FrozenObjection, FrozenSourceEnvelope
+from ..model import ModelError, SemanticUnavailable
 
 
 class FrozenAnswerScope(unittest.TestCase):
@@ -34,7 +36,8 @@ class FrozenAnswerScope(unittest.TestCase):
             cycle.verify(envelope, [(0, draft['thoughts'][0])])
         for request in [*generated, checked[0]]:
             self.assertEqual(request['question'], question)
-            self.assertIn('Do not volunteer which other attributes are unknown', request['instruction'])
+            self.assertIn('repeating it or adding an unasked gap', request['instruction'])
+            self.assertIn('Preserve any supported requested facet', request['instruction'])
             self.assertIn('sufficient grounded detail', request['instruction'])
             self.assertIn('the level of detail it calls for', request['instruction'])
             self.assertIn('relevant time and state qualifications', request['instruction'])
@@ -42,7 +45,9 @@ class FrozenAnswerScope(unittest.TestCase):
             self.assertNotIn('supported roles, background', request['instruction'])
             self.assertNotIn('material identity detail', request['instruction'])
         self.assertNotIn('question', checked[1])
-        self.assertNotIn('Do not volunteer', checked[1]['instruction'])
+        self.assertNotIn('adding an unasked gap', checked[1]['instruction'])
+        self.assertIn('no_requested_evidence only when', checked[0]['instruction'])
+        self.assertNotIn('no_requested_evidence', checked[1]['instruction'])
         self.assertIn('scope_mismatch for adjacent details', checked[0]['instruction'])
         self.assertEqual(checked[0]['snapshot'], checked[1]['snapshot'])
         self.assertEqual(checked[0]['snapshot_sha256'], checked[1]['snapshot_sha256'])
@@ -81,6 +86,79 @@ class FrozenAnswerScope(unittest.TestCase):
         self.assertIn('query/limit or source_ids', _UNKNOWN_RULES)
         self.assertNotIn('approval-date', _UNKNOWN_RULES)
         self.assertNotIn('approval date and issuer', _UNKNOWN_RULES)
+
+
+    def test_terminal_no_evidence_is_bound_to_answer_slot_and_offered_support(self):
+        records = [{'role': 'source', 'text': 'The account mentions a second label.'},
+                   {'role': 'context', 'text': 'Unrelated background.'}]
+        envelope = FrozenSourceEnvelope.bind('fixture', [('turn', records)])
+        catalog = SimpleNamespace(records=records, bases=[{} for _ in records], fragments=[
+            SimpleNamespace(option=i, record_index=i) for i in range(len(records))])
+        draft = {'text': 'It is mentioned in the account.', 'question': None,
+                 'support_fragments': [0]}
+        body = {'thoughts': [draft], 'needs_detail': None}
+        checks = []
+        engine = SimpleNamespace(_emit=lambda *a, **kw: checks.append(a[0]),
+                                 _bind_constructed_drafts=lambda *a, **kw: self.fail('must not bind a card'))
+        for question, answer_scope, option, hint, error in (
+            ('What is the second label?', True, 0, 'Cited material only mentions it.', SemanticUnavailable),
+            ('What is the second label?', True, 1, 'Cited material only mentions it.', ModelError),
+            ('What is the second label?', True, 0, None, ModelError),
+            ('What is the second label?', False, 0, 'Refresh must not discard the card.', ModelError),
+            (None, False, 0, 'Extraction cannot use an answer verdict.', ModelError),
+        ):
+            with self.subTest(question=question, answer_scope=answer_scope, option=option, hint=hint):
+                verify_calls = []
+                def verify(current, slots, **kwargs):
+                    verify_calls.append(kwargs)
+                    return [FrozenObjection(0, option, 'no_requested_evidence', hint)]
+                cycle = SimpleNamespace(verify=verify, repair=lambda *a, **kw: self.fail('must not repair'))
+                adapter = FrozenSingleSource(engine, None)
+                with self.assertRaises(error) as caught:
+                    adapter.review(cycle, envelope, catalog, body, question=question, answer_scope=answer_scope)
+                self.assertEqual(len(verify_calls), 1)
+                self.assertEqual(getattr(caught.exception, 'empty_ground', False), error is SemanticUnavailable)
+        self.assertEqual(checks, ['frozen_answer_no_requested_evidence'])
+
+    def test_supported_partial_answer_keeps_normal_scope_repair(self):
+        records = [{'role': 'source', 'text': 'An established result and neighboring material.'}]
+        envelope = FrozenSourceEnvelope.bind('fixture', [('turn', records)])
+        catalog = SimpleNamespace(records=records, bases=[{} for _ in records], fragments=[SimpleNamespace(option=0, record_index=0)])
+        initial = dict(text='Result with unrelated details.', question=None, support_fragments=[0])
+        corrected = dict(text='Established result.', question=None, support_fragments=[0])
+        observed = []
+        def verify(current, slots, **kwargs):
+            observed.append(('verify', slots[0][1]['text']))
+            return [FrozenObjection(0, 0, 'scope_mismatch', 'Drop unrelated clause.')] if len(observed) == 1 else []
+        def repair(*args):
+            observed.append(('repair',))
+            return {0: {'thoughts': [corrected], 'needs_detail': None}}
+        engine = SimpleNamespace(_emit=lambda *a, **kw: None,
+                                 _bind_constructed_drafts=lambda rows, *a, **kw: (rows,))
+        adapter = FrozenSingleSource(engine, None)
+        self.assertEqual(adapter.review(SimpleNamespace(verify=verify, repair=repair), envelope, catalog,
+                         {'thoughts': [initial], 'needs_detail': None}, question='What was the result?',
+                         answer_scope=True), [corrected])
+        self.assertEqual(observed, [('verify', initial['text']), ('repair',), ('verify', corrected['text'])])
+
+
+    def test_existing_surrogate_requires_evidence_even_with_exact_question(self):
+        question = 'What is the second label?'
+        envelope = FrozenSourceEnvelope.bind('fixture', [('capture-question', [])])
+        target = {'question': question, 'text': 'It is mentioned in the account.'}
+        verified = []
+        def reject(request, *, tools, dispatch):
+            verified.append(request)
+            return {'verdict': 'different'}
+        with FrozenApplicationCycle(lambda: nullcontext(SimpleNamespace(turn=lambda *a, **kw: None)),
+                                    lambda: nullcontext(SimpleNamespace(turn=reject))) as cycle:
+            cycle._envelope = envelope
+            self.assertFalse(cycle.verify_exact_reuse(envelope, question, target))
+            self.assertEqual(cycle.verify_target(envelope, question, target, {}, reuse=True), 'different')
+        self.assertTrue(verified[0]['code_validation']['exact_question'])
+        for request in verified:
+            self.assertIn('even if the saved question is identical', request['instruction'])
+            self.assertIn('mentions the subject or gives adjacent material', request['instruction'])
 
 
 if __name__ == '__main__':

@@ -4,7 +4,7 @@ from . import query_timing as timing
 from .frozen_source_envelope import FrozenObjection, FrozenSourceEnvelope
 from .model import ModelError
 from .event_time import bind as bind_event_time
-from .thought_engine import SourceDraftRepairPending
+from .thought_engine import SourceDraftRepairPending, empty_material
 from .thought_engine_contract import thought_drafts
 from .thought_support import prepare_support
 
@@ -179,6 +179,13 @@ class FrozenSingleSource:
                                 or ref.option not in current[ref.slot]['support_fragments']):
                             raise ModelError('unbound non-durable disposition')
                         dropped.add(ref.slot)
+                    elif ref.reason == 'no_requested_evidence':
+                        if (not answer_scope or question is None or len(current) != 1 or accepted
+                                or ref.option not in current[ref.slot]['support_fragments']
+                                or not isinstance(ref.repair_hint, str) or not ref.repair_hint.strip()):
+                            raise ModelError('unbound no-requested-evidence disposition')
+                        self.engine._emit('frozen_answer_no_requested_evidence')
+                        raise empty_material('No relevant evidence was found in admitted materials.')
                     elif ref.reason in REASONS:
                         rejected[ref.slot]=ref
                     else:

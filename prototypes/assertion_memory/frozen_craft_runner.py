@@ -73,7 +73,7 @@ VERIFY_SCHEMA = {
                 'slot': {'type': 'integer'},
                 'option': {'type': 'integer'},
                 'reason': {'type': 'string', 'enum': [
-                    'unsupported_claim', 'missing_meaning', 'scope_mismatch', 'not_durable',
+                    'unsupported_claim', 'missing_meaning', 'scope_mismatch', 'not_durable', 'no_requested_evidence',
                 ]},
                 'repair_hint': {'type': 'string'},
             },
