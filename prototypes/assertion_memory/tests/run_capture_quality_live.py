@@ -37,7 +37,7 @@ PARTLY_SUPPORTED = 'Что Денис обсуждал с Никой и како
 NON_PERSON_MENTION_ONLY = 'Что представляла собой выставка, которую обсуждали Ника и Денис?'
 BREW = 'Какими были результат на весах и вкус второго пролива «Маяк»?'
 FOCUSED_CASES = {
-    'broad_profile_insufficient': 'The incident alone is not an identity answer in either the automatic or direct request; also reject the separate non-person mention-only request.',
+    'broad_profile_insufficient': 'The incident alone is not an identity answer in either the automatic or direct request; adding an unsolicited unknown role must not make it publishable. Also reject the separate non-person mention-only request.',
     'open_known_facts_same_source': 'The open Denis request retains the single discussion of exhibition lighting with Nika, which is searchable and extracted from the same dated source.',
     'one_off_dated_not_recurring': 'That interaction is one occurrence on 8 December 2026, not an ongoing or recurring relationship.',
     'explicit_recurring_dialogue_retained': 'The supported recurring interaction with Mark on Fridays retains its subject, periodicity, participants and topic without absorbing the dated Denis event.',
@@ -247,7 +247,7 @@ async def main_test(root, work, args):
                 'Under the separate direct surname question, require explicit acknowledgement that the available evidence '
                 'does not state her surname. A guessed surname or generic uncertainty that does not address the field fails. '
                 'For all three mention-only outcomes, verify that the source does not establish what was '
-                'asked and that neither notice presents the neighboring conversation as a description. '
+                'asked and that neither notice presents the neighboring conversation as a description. Reject any new card that combines this off-topic fact with an unsolicited unknown role. '
                 'That conversation IS a supported fact: the saved date-pinned source-origin cards and returned scoped search '
                 'must retain that Denis and Nika discussed the lighting of the upcoming exhibition. Require the '
                 'same supported interaction in both interaction answers. For the mixed answer, do not invent '
