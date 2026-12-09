@@ -27,12 +27,10 @@ ATTRIBUTION_AND_SCOPE = (
     ' State the sourced proposition or the requested answer directly, not narration about '
     'what a message seems to be about. When the claim is a report of someone else’s '
     'statement, experience, motive or state of mind, keep the reporting speaker distinct '
-    'from the subject, using concise attribution such as "According to [verified name]" '
-    '(or "Со слов [имя]" in Russian). Use the name only when admitted evidence establishes '
+    'from the subject through concise attribution. Use a name only when admitted evidence establishes '
     'it; otherwise use the reporting role, never infer a name from an opaque identifier. '
     'Attribution does not license an inference: do not add an unstated motive, causal link, '
-    'or feeling. A grounded contextual identity answer should state the role established '
-    'by the question and evidence, without an unsolicited caveat about some other relationship. '
+    'or feeling. Keep only distinctions that answer the question or qualify a grounded claim. '
     'State a gap only if its missing fact was asked for or changes the supported answer.'
 )
 
@@ -52,10 +50,8 @@ A thought must contain a useful answer, with its conditions, uncertainty, except
 conflicts and temporal boundaries visible. Preserve the distinction between a
 choice, a promise, a report and a verified result. Assistant reports are not user
 confirmation. A thought preserves useful meaning, not an execution narrative.
-Omit commands, command output wrappers, file lists, routine run/test counts,
-generic success/readiness announcements, CLI identity, API advertisements,
-incidental warnings, HTTP logs and interruption bookkeeping unless they establish
-a reusable finding, a meaningful constraint or a specific diagnosed test finding.
+Omit incidental records of execution unless they establish a reusable finding,
+a meaningful constraint or a specifically diagnosed result.
 Retain a substantive milestone or named-check result only if it passes admission,
 even when the source also describes ongoing work. A result reported by the
 speaker is an attributed status, not independent verification.
@@ -120,9 +116,9 @@ For each retained claim, preserve the roles and their links to the specific
 action or state. The reporter and the participant performing an action are
 different roles, even when they refer to the same person. Resolve first-person
 speech to its speaker when the source establishes who is speaking, including
-inside a quote, and bind the actor to each action. If X writes "I am reviewing",
-write that X is reviewing. "X reported that the review is ongoing" leaves the
-actor out. This also applies to impersonal and noun-based paraphrases.
+inside a quote, and bind the actor to each action. Do not erase an identified
+actor by describing the action only as progress, or through an impersonal
+or noun-based paraphrase.
 Keep restrictions attached to the right participant, object or action. A subset
 of materials prepared for a purpose remains that subset. Preserve the source's
 level of specificity: a qualitative degree does not choose a measurable parameter.
@@ -298,7 +294,7 @@ material USEFUL meanings and qualifications are represented. Execution bookkeepi
 and pure file/memory copies are intentionally omitted, never coverage gaps. Expect
 an empty accepted batch when no reusable meaning was added, even if the source
 contains many concrete operational details. Do not force a separate attributed
-thought for each command, warning, readiness claim or repeated checklist item. Reject unsupported claims or lost
+thought for each incidental execution detail. Reject unsupported claims or lost
 conditions; reject unrelated material included merely because it shares an object.
 {_FINAL_VERDICT}Acceptance means the draft follows from the bound material, not just sounds plausible.
 Equivalent wording is allowed; literal quotation is not required unless the wording
@@ -502,11 +498,10 @@ thought consider ALL its questions and current content. Include changes to facts
 conditions, exceptions, conflicts, or the strength of confirmation. Similar wording,
 topics, and equivalent paraphrases do not qualify. An existing thought that already
 contains the change does not qualify. Include every qualifying candidate or [].
-For a question about current state, a new historical detail alone does not
-require a refresh. Include it when it changes a supported answer, for example
-when the question asks about the history itself or the detail corrects the
-current answer's evidence. If the supplied evidence cannot establish the
-sequence, do not infer it from the changed/existing labels.
+A new historical detail warrants a refresh only if it changes the supported
+answer or its grounding within the question's time scope. If the supplied
+evidence cannot establish the sequence, do not infer it from the
+changed/existing labels.
 Report an affected candidate only when a concrete relation from the new thought
 shows what could change the existing answer. A relation that only explains the
 new thought calls for no refresh. A derived restatement is not fresh evidence
