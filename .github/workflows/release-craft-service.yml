@@ -252,16 +252,24 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ && "$PRODUCT" =~ ^[a-z][a-z0-9-]{0,63}$ ]]
+          # The API status=success filter can omit successful PR runs. Filter
+          # the completed exact revision locally; an API error fails closed.
+          runs="$(gh api "repos/Bonzar/craft/actions/workflows/release-please.yml/runs?event=pull_request&head_sha=$EXPECTED_HEAD" --paginate |
+            jq -rs --arg head "$EXPECTED_HEAD" '
+              .[].workflow_runs[] | select(.head_sha == $head and .event == "pull_request" and
+                .status == "completed" and .conclusion == "success") |
+              .id | select(type == "number" and . > 0 and floor == .)')"
           found=false
           while read -r run; do
-            if gh api "repos/Bonzar/craft/actions/runs/$run/jobs" --paginate |
-              jq -es --arg name "Validate generated release PR ($PRODUCT)" '
-                [.[].jobs[] | select(.conclusion == "success" and
-                  (.name == $name or (.name | endswith(" / " + $name))))] | length > 0' >/dev/null; then
+            [[ -n "$run" ]] || continue
+            jobs="$(gh api "repos/Bonzar/craft/actions/runs/$run/jobs" --paginate)"
+            if jq -es --arg name "Validate generated release PR ($PRODUCT)" '
+                [.[].jobs[] | select(.status == "completed" and .conclusion == "success" and
+                  (.name == $name or (.name | endswith(" / " + $name))))] | length > 0' <<< "$jobs" >/dev/null; then
               found=true
               break
             fi
-          done < <(gh api "repos/Bonzar/craft/actions/workflows/release-please.yml/runs?event=pull_request&head_sha=$EXPECTED_HEAD&status=success" --paginate --jq '.workflow_runs[].id')
+          done <<< "$runs"
           "$found"
       - id: release
         if: inputs.resume_pr == ''
