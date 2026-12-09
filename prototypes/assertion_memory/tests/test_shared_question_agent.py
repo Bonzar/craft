@@ -71,6 +71,59 @@ class SharedQuestionAgent(TestCase):
         self.assertEqual(self.calls[0][1], [])
         self.assertIsNone(self.calls[0][2]['scopes'])
 
+    def test_post_bind_worker_failure_is_correlated_and_payload_free(self):
+        import asyncio
+        import json
+        import sqlite3
+        from unittest.mock import patch
+        from .. import query_timing as timing
+        from ..query_jobs import QueryJobs
+        from ..thought_engine import ThoughtEngine
+
+        marker = 'PRIVATE_FAILURE_SENTINEL_DO_NOT_LOG'
+        cycle = self.paths()
+        logs = []
+
+        def query_worker(**arguments):
+            with MemoryStore(self.path) as store:
+                return ThoughtService(store, capture_query_cycle=cycle).query(**arguments)
+
+        async def run():
+            jobs = QueryJobs(self.path, query_worker, lambda **_: None)
+            async with jobs.lifespan():
+                result = await jobs(query=f'At what time does the gate open? {marker}',
+                                    query_request_id=f'private-request-{marker}')
+                while result['query_state'] in ('queued', 'running'):
+                    await asyncio.sleep(.01)
+                    result = await jobs(query_job_id=result['query_job_id'])
+                return result
+
+        with patch.object(timing, '_write_line', logs.append), patch.object(
+                ThoughtEngine, '_publish', side_effect=sqlite3.OperationalError(
+                    f'bad sink /private/{marker}.sqlite3 token={marker}')) as publish:
+            result = asyncio.run(asyncio.wait_for(run(), timeout=10))
+        self.assertEqual(result['query_state'], 'failed')
+        self.assertEqual(result['answer_error']['code'], 'query_failed')
+        self.assertNotIn('failure_phase', result)
+        self.assertNotIn(marker, json.dumps(result))
+        self.assertEqual(len(self.calls), 1)
+        publish.assert_called_once()
+
+        serialized = b''.join(logs)
+        self.assertNotIn(marker.encode(), serialized)
+        self.assertNotIn(b'OperationalError', serialized)
+        rows = [json.loads(row) for row in logs]
+        failure, = [e for e in rows if 'failure_phase' in e]
+        self.assertEqual((failure['stage'], failure['status'],
+                          failure['failure_phase'], failure['failure_category']),
+                         ('answer', 'failed', 'commit_publish', 'storage'))
+        self.assertEqual(failure['trace_id'], result['query_job_id'])
+        self.assertIn('run_id', failure)
+        self.assertTrue(any(r['stage'] == 'capture_bind_drafts' and r['status'] == 'ok'
+                            and r['run_id'] == failure['run_id'] for r in rows))
+        self.assertTrue(any(r['stage'] == 'job_total' and r['status'] == 'failed'
+                            and r['trace_id'] == failure['trace_id'] for r in rows))
+
     def test_manual_chat_and_automatic_source_have_one_context_setting(self):
         self_cfg = ServiceConfig(db=self.path, provider='none', conversation_context_limit=1)
         service = self_cfg.service(self.db)

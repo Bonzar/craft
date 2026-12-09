@@ -163,6 +163,52 @@ class FrozenAnswerScope(unittest.TestCase):
         self.assertEqual(observed, [('verify', initial['text']), ('repair',), ('verify', corrected['text'])])
 
 
+    def test_post_bind_target_review_diagnostics_distinguish_turn_response_and_later_failure(self):
+        import json
+        from unittest.mock import patch
+        from .. import query_timing as timing
+
+        marker = 'PRIVATE_TARGET_FAILURE_SENTINEL'
+        question = f'What is the second label? {marker}'
+        envelope = FrozenSourceEnvelope.bind('fixture', [('capture-question', [])])
+        target = {'question': question, 'text': marker}
+        for case, phase, category, kind in (
+            ('transport', 'target_review_turn', 'connection', ConnectionError),
+            ('invalid_shape', 'target_review_response', 'contract', ModelError),
+            ('invalid_coverage', 'target_review_response', 'contract', ModelError),
+            ('later_local', 'post_bind_reuse', 'invalid_state', ValueError),
+        ):
+            with self.subTest(case=case):
+                calls, logs = [], []
+                def turn(request, **_):
+                    calls.append(request['operation'])
+                    if case == 'transport':
+                        raise ConnectionError(f'token={marker} /private/{marker}')
+                    if case == 'invalid_shape':
+                        return {'verdict': marker}
+                    if case == 'invalid_coverage':
+                        return {'verdict': 'same', 'answer_coverage': []}
+                    return {'verdict': 'different', 'answer_coverage': []}
+
+                with patch.object(timing, '_write_line', logs.append), timing.bind(
+                        trace_id='a'*32, run_id='b'*32):
+                    with self.assertRaises(kind), timing.span('answer'):
+                        timing.answer_checkpoint('post_bind_reuse')
+                        with FrozenApplicationCycle(lambda: nullcontext(SimpleNamespace(turn=None)),
+                                                    lambda: nullcontext(SimpleNamespace(turn=turn))) as cycle:
+                            cycle._envelope = envelope
+                            self.assertEqual(cycle.verify_target(envelope, question, target, {}, reuse=True),
+                                             'different')
+                        raise ValueError(marker)
+                self.assertEqual(calls, ['verify_target'])
+                event, = logs
+                self.assertNotIn(marker.encode(), event)
+                self.assertNotIn(kind.__name__.encode(), event)
+                event = json.loads(event)
+                self.assertEqual((event['stage'], event['status'], event['failure_phase'],
+                                  event['failure_category'], event['trace_id'], event['run_id']),
+                                 ('answer', 'failed', phase, category, 'a'*32, 'b'*32))
+
     def test_existing_surrogate_requires_evidence_even_with_exact_question(self):
         question = 'What is the second label?'
         envelope = FrozenSourceEnvelope.bind('fixture', [('capture-question', [])])

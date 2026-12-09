@@ -3,6 +3,7 @@ import json
 from dataclasses import dataclass
 from threading import Lock
 
+from . import query_timing as timing
 from .frozen_application_cycle import frozen_capture_tool, frozen_validate_tool
 from .frozen_single_source import FrozenSingleSource
 from .frozen_source_envelope import FrozenSourceEnvelope
@@ -449,6 +450,7 @@ class PreparedProcessing:
 
         engine = self.research.engine
         canonical = self.research.selection.thoughts
+        timing.answer_checkpoint('commit_version_guard')
         with engine.store.transaction(write=True):
             previous = self.reused or self.target
             if previous is not None and canonical.get(previous.id) != previous:
@@ -462,6 +464,7 @@ class PreparedProcessing:
                 if head is None or head.id != identity or head.version != expected:
                     raise ThoughtConflict('used semantic basis changed after research')
             if self.reused is not None:
+                timing.answer_checkpoint('commit_reuse')
                 thought = self.reused
                 for basis in self.repeated_sources:
                     attach_repeat_source(canonical, thought, basis)
@@ -469,9 +472,11 @@ class PreparedProcessing:
                     canonical.save_answer_receipt(thought, *self.answered_question,
                                                    scopes=self.research.selection.context['scopes'])
             else:
+                timing.answer_checkpoint('commit_publish')
                 thought = engine._publish(self.verified, origin=self.origin,
                                           target=self.target, rebuild=False,
                                           whole_refresh=self.whole_refresh)[0]
+            timing.answer_checkpoint('commit_links_or_finish')
             if self.reused is None or self.question_origin is not None:
                 publish_grounded_links(canonical, thought, question_origin=self.question_origin, previous=self.target)
             if (self.target is not None and thought.id == self.target.id
@@ -662,6 +667,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
             for basis in assertion[2]:
                 if basis not in verified[0][1]:
                     verified[0][1].append(basis)
+        timing.answer_checkpoint('post_bind_reuse')
         if not assertion and target is None and len(verified) == 1:
             basis_ids = research.raw_anchors(verified[0][1])
             for offered in research.reuse_candidates:
@@ -699,6 +705,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                     and _keeps_verified_relationships(reviewed_repeat, verified[0][1])):
                 return reused(reviewed_repeat)
             target = reviewed_repeat
+        timing.answer_checkpoint('post_bind_target')
         if target is not None:
             verdict = 'same' if target is reviewed_repeat else cycle.verify_target(envelope, question, {
                 'id': target.id, 'version': target.version,
@@ -765,6 +772,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
             if not completed.get('event_time') and revision['retain_previous_time'] and prior['event_time']:
                 completed['event_time'] = prior['event_time']
             verified = [(completed, bases)]
+    timing.answer_checkpoint('post_bind_finalize')
     if not assertion and source_thought is not None and target is None and len(verified) == 1:
         draft, bases = verified[0]
         same = research.matching_sibling_answer(question, draft, bases, source_event_id,
