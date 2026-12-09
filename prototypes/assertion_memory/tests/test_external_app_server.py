@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
+from unittest.mock import patch
 
 from ..mcp_server import ServiceConfig
 from ..turn_source.external_transport import UnixWebSocketTransport
@@ -21,6 +22,25 @@ class ExternalAppServerTest(unittest.TestCase):
                           capture_app_server_socket='/run/codex/control.sock')
         config = ServiceConfig(**basic, **external, capture_app_server_roles=True)
         self.assertEqual(config.capture_app_server_socket, external['capture_app_server_socket'])
+
+    def test_unset_turn_deadline_waits_but_remains_cancellable(self):
+        for limit in (None, 120):
+            with self.subTest(limit=limit):
+                wire = UnixWebSocketTransport.__new__(UnixWebSocketTransport)
+                wire._initialize_rpc(lambda: False)
+                wire.turn_timeout = limit
+                with patch('prototypes.assertion_memory.turn_source.external_transport.time.monotonic',
+                           side_effect=[0, 121, 601, 100000]):
+                    wire.begin_turn()
+                    if limit is None:
+                        for _ in range(3):
+                            self.assertIsNone(wire._remaining())
+                    else:
+                        with self.assertRaises(TimeoutError):
+                            wire._remaining()
+                wire.cancelled = lambda: True
+                with self.assertRaisesRegex(RuntimeError, 'Generation cancelled'):
+                    wire._remaining()
 
     def test_source_generator_can_use_only_the_base_owned_tools(self):
         from ..turn_source.external_cycle import session_instructions

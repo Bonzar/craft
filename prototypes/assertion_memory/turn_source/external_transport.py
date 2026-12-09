@@ -21,7 +21,7 @@ class UnixWebSocketTransport(RpcTransport):
                 or info.st_uid != os.geteuid()
                 or parent.st_uid != info.st_uid or (info.st_mode | parent.st_mode) & 0o077):
             raise ValueError('App Server socket and its directory must be private to Base')
-        if not (0 < connect_timeout <= 30 and 0 < turn_timeout <= 1800):
+        if not (0 < connect_timeout <= 30) or (turn_timeout is not None and not 0 < turn_timeout <= 1800):
             raise ValueError('Invalid App Server deadline')
         self._initialize_rpc(cancelled)
         self.deadline = None
@@ -35,7 +35,7 @@ class UnixWebSocketTransport(RpcTransport):
         return not self.closed and self._socket.state.name == 'OPEN'
 
     def begin_turn(self):
-        self.deadline = time.monotonic() + self.turn_timeout
+        self.deadline = None if self.turn_timeout is None else time.monotonic() + self.turn_timeout
 
     def _remaining(self):
         if self.closed or self.cancelled():

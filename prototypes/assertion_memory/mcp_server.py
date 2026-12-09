@@ -160,7 +160,7 @@ class ServiceConfig:
         elif self.capture_app_server_socket is not None:
             from .turn_source.external_cycle import ExternalSemanticModel
             model = ExternalSemanticModel(self.capture_app_server_socket, self.capture_app_server_workdir,
-                                          self.timeout or 120)
+                                          self.timeout)
         elif self.provider == 'codex':
             model = CodexModel(model=self.model, timeout=self.timeout, usage_ledger=usage,
                                reasoning_effort=self.reasoning_effort)
