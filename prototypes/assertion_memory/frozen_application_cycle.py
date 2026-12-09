@@ -29,16 +29,12 @@ _DURABLE_UTTERANCE = (
 
 
 _ANSWER_SCOPE = (
-    ' Answer the question as posed. Give sufficient grounded detail for its requested facets, '
-    'not a catalogue of everything about the subject. For a general identity question, '
-    'combine materially informative, supported roles, background and sustained work or practice '
-    'that characterize that same subject. Preserve the distinction between past and current '
-    'roles and concrete details that make the main practice meaningful. If only a contextual '
-    'role is known, give that role directly without reducing identity to an incidental action. '
-    'Leave out nearby conversations, events and relationships unless they help answer what was asked. '
-    'Do not volunteer which other attributes are unknown. When the question explicitly asks '
-    'for a field that admitted material does not establish, say that narrowly instead of '
-    'guessing or claiming the information does not exist.'
+    ' Identify the subject of the question, the facets it asks for, and the level of detail it calls for. '
+    'Answer with sufficient grounded detail for those facets, not everything available about the subject. '
+    'Preserve relevant time and state qualifications. Leave out adjacent material that does not answer '
+    'what was asked. Do not volunteer which other attributes are unknown. If the admitted material '
+    'does not establish an explicitly requested detail, say that narrowly without guessing or '
+    'claiming the information does not exist.'
 )
 
 
@@ -523,7 +519,7 @@ class FrozenApplicationCycle:
                            'the exact phrase. Do not require a clock time for a dated event.'
                            + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT
                            + (_ANSWER_SCOPE
-                              + ' For a missing supported requested facet or material identity detail, use missing_meaning '
+                              + ' If the draft omits a supported detail needed to answer a requested facet, use missing_meaning '
                                 'and cite the omitted support. Use scope_mismatch for adjacent details or unasked gaps; '
                                 'for an invented value use unsupported_claim. Do not mark an honest requested gap '
                                 'as an omission merely because its value is unavailable.'
