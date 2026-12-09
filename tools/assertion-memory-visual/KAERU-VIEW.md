@@ -16,6 +16,9 @@ reader, board, replay, datasets, networking and branding are not part of this
 adaptation. Base topics determine constellation membership; only actual Base
 relations are drawn. When one point belongs to several topics, the first topic
 by stable identity determines its placement without changing any membership.
+If Base has no usable topics, placement groups connected components of the
+visible relation graph. Isolated nodes stay in the surrounding field. These
+visual groups do not create topics, modify cards, or add relations.
 
 The role of the hook in the shipped entrypoint is geometry only. The existing
 single-slot owner graph cache is not read or written by this mode. Previously

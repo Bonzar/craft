@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {runInNewContext} from 'node:vm';
 import {versionableBundle} from './bundle.mjs';
-import {kaeruSelected,kaeruConstellationPositions} from './kaeru-view-overlay.mjs';
+import {kaeruSelected,kaeruConstellationPositions,kaeruConnectedGroups} from './kaeru-view-overlay.mjs';
 
 const root=fileURLToPath(new URL('.',import.meta.url));
 test('view parameter is a single strict opt-in; placement uses canonical memberships and does not mutate inputs',()=>{
@@ -37,10 +37,10 @@ test('packed presentGraph keeps stock render by default and delivers the same re
   assert.ok(js.includes('Copyright (c) 2026 LamantinAI / GrumpyChubbyCat'));
   assert.ok(js.includes('releaseKaeruSelected&&n.searchParams.set(`view`,`kaeru`)'));
   assert.ok(js.includes('releaseKaeruSelected?ownerGraphCache(null)'));
-  assert.ok(js.includes('if(e.kaeruPlacement)f=releaseKaeruConstellationPositions(t,a,e.kaeruPlacement)'));
+  assert.ok(js.includes('if(e.kaeruPlacement)f=releaseKaeruConstellationPositions(t,a,e.kaeruPlacement,e.kaeruVisibleEdges)'));
   const helpers=js.slice(js.indexOf('const releaseKaeruSelected='),js.indexOf('\n};\n',js.indexOf('const releaseKaeruConstellationPositions='))+4);
   const method=js.slice(js.indexOf('async presentGraph('),js.indexOf('failLoad(e){',js.indexOf('async presentGraph(')));
-  const graph={positions:Float32Array.from([1,2,3,4,5,6]),flags:Uint32Array.of(0,0),edges:Uint32Array.of(0,1)};
+  const graph={positions:Float32Array.from([1,2,3,4,5,6]),flags:Uint32Array.of(0,0),edges:Uint32Array.of(0,1),visibleEdges:Uint32Array.of(0,1)};
   const topics={revision:'rev',topics:[{id:'base-topic'}]},manifest={revision:'rev',selector:{history:false,session_id:null}};
   async function render(search){
     const trace=[];
@@ -51,7 +51,8 @@ test('packed presentGraph keeps stock render by default and delivers the same re
       dd:(graph,topics,args)=>{
         trace.push(['scene-layout',!!args.kaeruPlacement]);
         assert.ok(args.kaeruPlacement);
-        const positions=kaeruConstellationPositions(graph.positions,[{id:'base-topic',members:[0,1]}],args.kaeruPlacement);
+        assert.equal(args.kaeruVisibleEdges,graph.visibleEdges);
+        const positions=kaeruConstellationPositions(graph.positions,[],args.kaeruPlacement,args.kaeruVisibleEdges);
         return {...box,topics,graph:{...graph,positions}};
       }
     };
@@ -79,4 +80,22 @@ test('packed presentGraph keeps stock render by default and delivers the same re
   assert.deepEqual(kaeru[0],['scene-layout',true]);
   assert.equal(kaeru[1][1],false);
   assert.notDeepEqual(kaeru[1][2],control[1][2]);
+});
+
+test('topic-free graphs separate actual visible connected groups and leave isolates ungrouped',()=>{
+  const ids=['a','b','c','d','e','isolated'], edgePairs=Uint32Array.of(0,1,1,2,3,4);
+  const groups=kaeruConnectedGroups(ids.length,edgePairs,ids);
+  assert.deepEqual(groups,[{id:'a',members:[0,1,2]},{id:'d',members:[3,4]}]);
+  const source=new Float32Array(ids.length*3),copy=edgePairs.slice();
+  const layout=kaeruConstellationPositions(source,[],{ids},edgePairs);
+  const control=kaeruConstellationPositions(source,[],{ids},Uint32Array.of());
+  assert.notDeepEqual(layout,control);
+  assert.ok(layout[1]>0&&layout[4]>0&&layout[7]>0);
+  assert.ok(layout[10]<0&&layout[13]<0);
+  assert.deepEqual(layout.slice(15),control.slice(15));
+  assert.deepEqual(edgePairs,copy);
+  // If genuine source topics exist, their membership, not connectivity, determines placement.
+  const themes=[{id:'one',members:[0,4]}];
+  assert.deepEqual(kaeruConstellationPositions(source,themes,{ids},edgePairs),
+    kaeruConstellationPositions(source,themes,{ids},new Uint32Array()));
 });

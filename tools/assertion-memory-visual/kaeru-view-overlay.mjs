@@ -7,10 +7,44 @@ export function kaeruSelected(search) {
   return values.length===1&&values[0]==='kaeru';
 }
 
-export function kaeruConstellationPositions(source,themes,options) {
+export function kaeruConnectedGroups(count,edges,ids){
+  const parent=Int32Array.from({length:count},(_,i)=>i),rank=new Uint8Array(count);
+  const find=i=>{while(parent[i]!==i){parent[i]=parent[parent[i]];i=parent[i];}return i;};
+  // Only existing visible edge pairs, not every stored edge and not spatial proximity.
+  // Ignore self-edges; disconnected singleton nodes stay in the surrounding field.
+  for(let i=0;i+1<(edges?.length??0);i+=2){
+    const a=edges[i],b=edges[i+1];
+    if(!Number.isInteger(a)||!Number.isInteger(b)||a<0||b<0||a>=count||b>=count||a===b)continue;
+    let x=find(a),y=find(b);
+    if(x===y)continue;
+    if(rank[x]<rank[y])[x,y]=[y,x];
+    parent[y]=x;
+    if(rank[x]===rank[y])rank[x]++;
+  }
+  const groups=new Map();
+  // Start from endpoints to avoid 1 object per isolated record on large sparse graphs.
+  const membership=new Uint8Array(count);
+  for(let i=0;i+1<(edges?.length??0);i+=2){
+    const a=edges[i],b=edges[i+1];
+    if(!Number.isInteger(a)||!Number.isInteger(b)||a<0||b<0||a>=count||b>=count||a===b)continue;
+    for(const node of [a,b]){
+      if(membership[node])continue;
+      membership[node]=1;
+      const root=find(node), id=ids?.[node]??String(node).padStart(12,'0');
+      const group=groups.get(root)??{id,members:[]};
+      if(id<group.id)group.id=id;
+      group.members.push(node); groups.set(root,group);
+    }
+  }
+  return [...groups.values()];
+}
+
+export function kaeruConstellationPositions(source,themes,options,visibleEdges) {
   const count=source.length/3, positions=new Float32Array(source.length);
   // Kaeru's first-initiative convention; Base's real topics remain authoritative.
-  const groups=themes.filter(group=>group.members.length).slice().sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+  const actual=themes.filter(group=>group.members.length);
+  const groups=(actual.length?actual:kaeruConnectedGroups(count,visibleEdges,options?.ids))
+    .sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
   const chosen=new Int32Array(count).fill(-1), sizes=new Uint32Array(groups.length);
   for(let k=0;k<groups.length;k++)for(const ordinal of groups[k].members){
     if(chosen[ordinal]===-1){chosen[ordinal]=k;sizes[k]++;}
@@ -51,11 +85,11 @@ function once(script,anchor,replacement){
 }
 export function patchKaeruView(script) {
   script=once(script,'let l=this.graphMode===`connections`?t(e,r,await this.graphWirePlacement(e,i,placement)):dd(e,r,{history:n.selector.history,sessionId:n.selector.session_id})',
-    'let l=releaseKaeruSelected?dd(e,r,{history:n.selector.history,sessionId:n.selector.session_id,kaeruPlacement:placement??{}}):this.graphMode===`connections`?t(e,r,await this.graphWirePlacement(e,i,placement)):dd(e,r,{history:n.selector.history,sessionId:n.selector.session_id})');
+    'let l=releaseKaeruSelected?dd(e,r,{history:n.selector.history,sessionId:n.selector.session_id,kaeruPlacement:placement??{},kaeruVisibleEdges:e.visibleEdges}):this.graphMode===`connections`?t(e,r,await this.graphWirePlacement(e,i,placement)):dd(e,r,{history:n.selector.history,sessionId:n.selector.session_id})');
   script=once(script,'{individualMode:this.graphMode===`connections`,preserveCamera:!!placement&&c,',
     '{individualMode:!releaseKaeruSelected&&this.graphMode===`connections`,preserveCamera:!!placement&&c,');
   script=once(script,'u.reusedNodes||(u.coupledViews=be(f,a,d,n,r,l,i));let k=[];',
-    'u.reusedNodes||(u.coupledViews=be(f,a,d,n,r,l,i));if(e.kaeruPlacement)f=releaseKaeruConstellationPositions(t,a,e.kaeruPlacement);let k=[];');
+    'u.reusedNodes||(u.coupledViews=be(f,a,d,n,r,l,i));if(e.kaeruPlacement)f=releaseKaeruConstellationPositions(t,a,e.kaeruPlacement,e.kaeruVisibleEdges);let k=[];');
   script=once(script,'updateUrl(e,t){let n=new URL(location.href);n.search=``,',
     'updateUrl(e,t){let n=new URL(location.href);n.search=``,releaseKaeruSelected&&n.searchParams.set(`view`,`kaeru`),');
   // The current owner cache is single-slot. Never read or overwrite it from the alternate view.
@@ -63,5 +97,6 @@ export function patchKaeruView(script) {
     'const cache=releaseKaeruSelected?ownerGraphCache(null):(this.releaseGraphCache??=ownerGraphCache(browserOwnerTopologyStore()));');
   return '/*! Kaeru v0.7.0 constellation math; '+attribution.replaceAll('*/','* /')+'*/\n'+
     'const releaseKaeruSelected=('+kaeruSelected.toString()+')(location.search);\n'+
+    'const kaeruConnectedGroups='+kaeruConnectedGroups.toString()+';\n'+
     'const releaseKaeruConstellationPositions='+kaeruConstellationPositions.toString()+';\n'+script;
 }
