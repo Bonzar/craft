@@ -77,6 +77,51 @@ class FollowupOriginQueueTests(unittest.TestCase):
             self.assertEqual(worker._read(key)['query_state'], 'completed')
             self.assertNotIn('source_thought', seen[-1][1])
 
+    def test_sibling_origin_receipts_share_exactly_one_same_source_query(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = SimpleNamespace(db=str(Path(temporary) / 'isolated.sqlite3'))
+            event = SimpleNamespace(id='raw-a', scope='scope-a', session_id='session-a',
+                                    recorded_at='2026-11-30T12:00:00Z')
+            initiators = []
+
+            async def submit(identity, question, source=event):
+                thought = SimpleNamespace(id=identity, version=1, text=identity)
+                def cycle(_):
+                    return nullcontext(SimpleNamespace(followup_questions=lambda _: [
+                        {'questions': [{'question': question}]},
+                    ]))
+                return await submit_published_thought_questions(
+                    config, thought, source, cycle, lambda _: initiators.append(identity))
+
+            async def submit_siblings():
+                # Initialize concurrently too; SQLite must serialize the shared enqueue.
+                a, b = await asyncio.gather(submit('a', 'Кто такая Ника?'),
+                                            submit('b', 'Кто   такая Ника'))
+                return a, b
+
+            parent, sibling = asyncio.run(submit_siblings())
+            self.assertEqual(parent, sibling)
+            self.assertEqual(sorted(initiators), ['a', 'b'])
+            self.assertNotEqual(asyncio.run(submit(
+                'specific', 'Для кого Ника приготовила коробку?')), parent)
+            for attr, value in (
+                ('id', 'raw-other'), ('scope', 'scope-other'), ('session_id', 'session-other'),
+                ('recorded_at', '2026-11-30T12:01:00Z'),
+            ):
+                with self.subTest(attr=attr):
+                    other = SimpleNamespace(**(vars(event) | {attr: value}))
+                    self.assertNotEqual(asyncio.run(submit(
+                        'other-' + attr, 'Кто такая Ника?', other)), parent)
+
+            worker = QueryJobs(config.db, None, None)
+            with worker._connect() as db:
+                origins = db.execute(
+                    "SELECT origin_thought_id,origin_version FROM memory_published_question_origins "
+                    "WHERE job_id=? ORDER BY origin_thought_id", parent).fetchall()
+                count = db.execute("SELECT count(*) FROM memory_interactive_queries").fetchone()[0]
+            self.assertEqual(origins, [('a', 1), ('b', 1)])
+            self.assertEqual(count, 6)
+
     def test_origin_is_reserved_and_requires_a_capture_event(self):
         with self.assertRaisesRegex(ValueError, 'reserved'):
             asyncio.run(QueryJobs('unused', None, None)(query='q', source_thought=('thought-a', 1)))

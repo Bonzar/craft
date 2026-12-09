@@ -22,8 +22,9 @@ SCHEMA = {
 }
 RULES = (
     ' Return event_time=null for habitual/general statements or unknown absolute dates. For a particular '
-    'occurrence, cite an already selected support option bearing its temporal evidence. A bare "in the '
-    'morning", "this evening" or "after lunch" in the current dialogue day uses anchor=utterance-day '
+    'occurrence, cite an already selected support option bearing its temporal evidence. When a single '
+    'occurrence is anchored by "today", "сегодня", "this evening", or a bare "in the morning" or '
+    '"after lunch" in the current dialogue day, use anchor=utterance-day '
     'and local_date=null and timezone=null: code uses the cited utterance timestamp in the sender calendar, never the '
     'ingestion date. Use anchor=stated and a calendar date for an explicit different day or other '
     'resolved temporal context including a previously established dated occurrence. State the exact '

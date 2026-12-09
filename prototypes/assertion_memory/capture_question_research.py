@@ -494,6 +494,21 @@ def prepare_assertion(engine, event, verified_pair, cycle_factory, *, context_li
         assertion=(draft, tuple(bases), required), origin=origin)
 
 
+def _keeps_verified_event_time(candidate, proposed):
+    """A repeat must not silently discard newly established calendar precision."""
+    return proposed is None or all(
+        (candidate or {}).get(key) == value for key, value in proposed.items() if value is not None
+    )
+
+
+def _keeps_verified_relationships(candidate, proposed_bases):
+    existing = {(basis.get('thought_id'), basis.get('version')) for basis in candidate.bases}
+    return all(
+        basis.get('thought_id') is None or (basis['thought_id'], basis['version']) in existing
+        for basis in proposed_bases
+    )
+
+
 def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                         source_event_id=None, context_limit=8, source_thought=None,
                         assertion=None, origin=None):
@@ -547,12 +562,14 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
         if resolved is not None:
             question = semantic_text(resolved, 'resolved question')
         key = body.pop('reuse_id', None)
+        reviewed_repeat = None
         if key is not None:
             try:
                 candidate = research.existing_answer(key)
             except ModelError:
                 candidate = None
-            if candidate is not None and different_days(assertion_time, candidate.metadata.get('event_time')):
+            if candidate is not None and assertion and different_days(
+                    assertion_time, candidate.metadata.get('event_time')):
                 candidate = None
             if candidate is not None:
                 if not assertion and question in engine.question_texts(candidate):
@@ -573,9 +590,14 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                     **({'event_time': candidate.metadata['event_time']} if candidate.metadata.get('event_time') else {}),
                 }, (body.get('thoughts') or [assertion[0] if assertion else {}])[0], reuse=True,
                     **({'assertion': True} if assertion else {}))
-                if verdict == 'same':
+                if verdict == 'same' and (not assertion or (not body.get('thoughts')
+                        and _keeps_verified_event_time(candidate.metadata.get('event_time'), assertion_time))):
+                    # A reviewed fallback may carry exact newly grounded context that a reuse
+                    # would discard. Bind its support before deciding on that assertion.
                     engine._emit('reuse', thought=engine._basis(candidate), reason='verified paraphrase')
                     return reused(candidate)
+                if verdict == 'same' and assertion:
+                    reviewed_repeat = candidate
         if key is not None and 'thoughts' not in body:
             if assertion:
                 body = {}
@@ -636,8 +658,15 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                     engine._emit('reuse', thought=engine._basis(candidate),
                                  reason='same accepted answer in frozen dialogue evidence')
                     return reused(candidate)
+        if reviewed_repeat is not None:
+            # Fallback support was independently reviewed above; a genuine repeat can stay
+            # unchanged, but a newly evidenced edge must reach the same card.
+            if (_keeps_verified_event_time(reviewed_repeat.metadata.get('event_time'), verified[0][0].get('event_time'))
+                    and _keeps_verified_relationships(reviewed_repeat, verified[0][1])):
+                return reused(reviewed_repeat)
+            target = reviewed_repeat
         if target is not None:
-            verdict = cycle.verify_target(envelope, question, {
+            verdict = 'same' if target is reviewed_repeat else cycle.verify_target(envelope, question, {
                 'id': target.id, 'version': target.version,
                 'question': target.question, 'text': target.text,
                 **({'event_time': target.metadata['event_time']} if target.metadata.get('event_time') else {}),
@@ -648,8 +677,9 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
             if verdict == 'different':
                 target = None
             elif assertion:
-                if (target.text == verified[0][0]['text'] and
-                        not different_days(verified[0][0].get('event_time'), target.metadata.get('event_time'))):
+                if (target.text == verified[0][0]['text']
+                        and _keeps_verified_event_time(target.metadata.get('event_time'), verified[0][0].get('event_time'))
+                        and _keeps_verified_relationships(target, verified[0][1])):
                     return reused(target)
                 if not any(b.get('thought_id') == target.id and b.get('version') == target.version
                            for b in verified[0][1]):

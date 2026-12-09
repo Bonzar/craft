@@ -10,6 +10,7 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
 from uuid import uuid4
 
@@ -134,6 +135,17 @@ class QueryJobs:
                          ON memory_interactive_queries(state,created)""")
             c.execute("""CREATE INDEX IF NOT EXISTS memory_interactive_queries_active_request
                          ON memory_interactive_queries(arguments) WHERE state IN ('queued','running')""")
+            c.execute("""CREATE TABLE IF NOT EXISTS memory_published_question_origins (
+                proposal_key TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                event_question_key TEXT NOT NULL,
+                origin_thought_id TEXT NOT NULL,
+                origin_version INTEGER NOT NULL,
+                job_id TEXT NOT NULL REFERENCES memory_interactive_queries(id) ON DELETE CASCADE,
+                PRIMARY KEY (proposal_key, ordinal)
+            )""")
+            c.execute("""CREATE INDEX IF NOT EXISTS memory_published_question_shared
+                         ON memory_published_question_origins(event_question_key, origin_version)""")
 
     @asynccontextmanager
     async def lifespan(self):
@@ -345,6 +357,53 @@ class QueryJobs:
             db.commit()
             return ids
 
+    def _published_question_jobs(self, key, arguments=None, before_insert=None):
+        # Keep every exact origin version's receipt even when sibling cards reuse
+        # one query. A new version is not a repeat of its predecessor's question.
+        with closing(self._connect()) as db:
+            db.execute('BEGIN IMMEDIATE' if arguments is not None else 'BEGIN')
+            bindings = db.execute(
+                "SELECT q.id FROM memory_published_question_origins o "
+                "JOIN memory_interactive_queries q ON q.id=o.job_id "
+                "WHERE o.proposal_key=? ORDER BY o.ordinal", (key,)).fetchall()
+            if bindings:
+                return [row[0] for row in bindings]
+            # Receipts already issued by old runtimes retain their exact job IDs.
+            prefix = key + '-'
+            start = len(prefix) + 1
+            old = db.execute(
+                "SELECT id FROM memory_interactive_queries WHERE request_key GLOB ? "
+                "AND substr(request_key, ?) NOT GLOB '*[^0-9]*' "
+                "ORDER BY CAST(substr(request_key, ?) AS INTEGER), request_key",
+                (prefix + '[0-9]*', start, start)).fetchall()
+            if old or arguments is None:
+                return [row[0] for row in old]
+            if before_insert is not None:
+                before_insert(db)
+            ids = []
+            for ordinal, args in enumerate(arguments):
+                origin, version = args['source_thought']
+                question = unicodedata.normalize('NFC', ' '.join(args['query'].split())).rstrip('?')
+                shared_key = sha256(self._wire([args['source_event_id'], args['scope'],
+                    args['request_session_id'], args['recorded_as_of'], question]).encode()).hexdigest()
+                shared = db.execute(
+                    "SELECT q.id FROM memory_published_question_origins o "
+                    "JOIN memory_interactive_queries q ON q.id=o.job_id "
+                    "WHERE o.event_question_key=? AND o.origin_version=1 "
+                    "AND o.origin_thought_id<>? ORDER BY q.created,q.id LIMIT 1",
+                    (shared_key, origin)).fetchone() if version == 1 else None
+                job = shared[0] if shared is not None else uuid4().hex
+                if shared is None:
+                    db.execute("INSERT INTO memory_interactive_queries "
+                               "(id,request_key,arguments,state,result,created) "
+                               "VALUES(?,?,?,'queued',NULL,?)",
+                               (job, f'{key}-{ordinal}', self._wire(args), time.time()))
+                db.execute("INSERT INTO memory_published_question_origins VALUES (?,?,?,?,?,?)",
+                           (key, ordinal, shared_key, origin, version, job))
+                ids.append(job)
+            db.commit()
+            return ids
+
     async def submit_capture_questions(self, event_id, *, extract=None, plan=None):
         if extract is not None and plan is not None:
             raise ValueError('Capture handoff can only select one planner')
@@ -488,7 +547,7 @@ async def submit_published_thought_questions(config, thought, event, cycle_facto
     key = PUBLISHED_THOUGHT_PREFIX + sha256(f'{thought.id}:{thought.version}'.encode()).hexdigest()
     jobs = QueryJobs(config.db, None, None)
     await asyncio.to_thread(jobs._init)
-    pending = await asyncio.to_thread(jobs._capture_jobs, key)
+    pending = await asyncio.to_thread(jobs._published_question_jobs, key)
     if not pending:
         def formulate():
             with cycle_factory(event.id) as cycle:
@@ -498,7 +557,7 @@ async def submit_published_thought_questions(config, thought, event, cycle_facto
         args = [dict(query=q, scope=event.scope, request_session_id=event.session_id,
                      recorded_as_of=event.recorded_at, source_event_id=event.id,
                      source_thought=(thought.id, thought.version)) for q in questions]
-        pending = await asyncio.to_thread(jobs._capture_jobs, key, args, before_enqueue)
+        pending = await asyncio.to_thread(jobs._published_question_jobs, key, args, before_enqueue)
     # A restart or lease loss preserves the submitted receipts. The hosted
     # worker polls the same table independently; do not acquire its flock.
     return tuple(pending)

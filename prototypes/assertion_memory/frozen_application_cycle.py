@@ -7,6 +7,7 @@ from . import query_timing as timing
 from .frozen_source_envelope import FrozenObjection
 from .model import ModelError
 from .event_time import RULES as EVENT_TIME_RULES
+from .thought_engine_contract import ATTRIBUTION_AND_SCOPE, OBSERVATION_CONTEXT
 
 
 _DURABLE_UTTERANCE = (
@@ -140,7 +141,8 @@ class FrozenApplicationCycle:
                                'the earlier current decision; do not keep the withdrawn plan as active. '
                                'Cite all exact primary fragments necessary to establish a combined meaning. '
                                'Return thoughts with text, question '
-                               'and support_fragments, and needs_detail=null.' + EVENT_TIME_RULES})
+                               'and support_fragments, and needs_detail=null.' + EVENT_TIME_RULES
+                               + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT})
         finally:
             # Also revoke old dispatch references on failure. No reviewer call
             # or next generator turn can precede this transition.
@@ -165,7 +167,11 @@ class FrozenApplicationCycle:
                 'Cover separately identifiable subjects and the relationships stated between them. '
                 'Ask a standalone identity question for a distinctly named subject whose identity '
                 'or role is not explained by the thought, in addition to asking about its '
-                'particular actions or relationships. Do not turn this into a dictionary question '
+                'particular actions or relationships. If the proper name already identifies the '
+                'subject in the admitted context, ask its general identity using that name alone; '
+                'do not append an episode or relationship merely because it appeared in the source. '
+                'Add a contextual question only if it asks for another independently useful fact '
+                'or the name genuinely needs disambiguation. Do not turn this into a dictionary question '
                 'about a generic word or a label that is only a descriptive modifier. '
                 'If one part of the thought depends on another whose details remain open, ask about '
                 'that part separately: restating what depends on it does not cover the dependency. '
@@ -193,7 +199,10 @@ class FrozenApplicationCycle:
                 'or relationship not covered by the draft. For a distinctly named subject, '
                 'a question about what it did does not cover what it is. When the thought does not '
                 'already explain that identity or role, preserve or add a separate identity question '
-                'without rewriting it as an incident detail. In particular, a question about a '
+                'with the proper name alone when sufficient, without rewriting it as an incident detail. '
+                'If an episode-qualified question asks only the same identity, simplify it rather than '
+                'keeping it instead of the general question. Retain qualifiers needed to distinguish '
+                'people or things with the same name. In particular, a question about a '
                 'statement does not also cover a separate open part on which it depends. '
                 'Do not drop a question just because its answer is absent. If the thought resolves '
                 'such an open question, keep or add that question without including its answer. '
@@ -240,7 +249,7 @@ class FrozenApplicationCycle:
             'When composing a draft, include exact verified source options with any additional grounds. '
             'If no change to the independently verified draft is warranted you may return an empty thoughts '
             'list; the host will retain that input. Return resolved_question=null. Do not turn this into a question. '
-            'Search is closed at submission.'
+            'Search is closed at submission.' + OBSERVATION_CONTEXT
         )
         try:
             decision = self._turn(self._generator, search, {
@@ -302,13 +311,14 @@ class FrozenApplicationCycle:
                     'If there is no relevant admitted source for any part of the question, '
                     'return an empty thoughts array, with both IDs null, instead of publishing a guess. '
                     'For a standalone question about what a named subject is, answer at that scope. '
-                    'Describe the role supported by the admitted records and its connections if grounded; '
-                    'if exact identity is not established, say so while retaining the supported part. '
+                    'Give the supported contextual role as a direct answer. If the question explicitly asks for '
+                    'a more specific identity or relationship, state only that relevant gap. '
                     'Do not replace the identity question with a single action, or reuse an incident '
                     'card that does not answer the requested scope. '
                     'Open relevant prior thoughts when they establish a premise or qualification. '
                     'Cite their support options together with source options when both are used. '
-                    'Do not cite thoughts for thematic similarity alone. Search is closed at submission.')) + duplicate_instructions + EVENT_TIME_RULES,
+                    'Do not cite thoughts for thematic similarity alone. Search is closed at submission.')) + duplicate_instructions + EVENT_TIME_RULES
+                    + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT,
             })
         finally:
             self._seal_generator()
@@ -449,7 +459,7 @@ class FrozenApplicationCycle:
                            'Do not rewrite accepted drafts. Cite the omitted primary option '
                            'and exact additional fragments that its meaning depends on. '
                            'Respect order, corrections and cancellations. Do not invent facts.'
-                           + EVENT_TIME_RULES,
+                           + EVENT_TIME_RULES + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT,
         })
 
     def verify(self, envelope, offered, *, allow_non_durable=False, event_time_checks=None, refresh_causal_options=None):
@@ -494,7 +504,11 @@ class FrozenApplicationCycle:
                            'Use the effective date, zone and period shown in code_validation.event_times '
                            'to judge meaning. Do not require the author to fill these nulls or duplicate '
                            'the effective date in the prose; it is stored in the structured field. '
-                           'A null effective event time means the source clock was unavailable.'
+                           'A null effective event time means the binding evidence may be unavailable. If the '
+                           'proposal omits event_time but a selected temporal phrase and the source message clock '
+                           'with a known speaker timezone establish this specific calendar day, object and cite '
+                           'the exact phrase. Do not require a clock time for a dated event.'
+                           + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT
                            + (' The options in code_validation.refresh_causal_options are current, '
                               'semantic dependency changes. Compare the draft to them independently. '
                               'An old raw statement or a prior version is not proof of the current status '
@@ -677,7 +691,8 @@ class FrozenApplicationCycle:
                            'sealed source, and the reviewer hint identifies what to fix, not new evidence. '
                            'For missing_meaning preserve the supported current meaning and incorporate '
                            'the missing supported clause or qualification. Cite the precise options. '
-                           'Do not fetch, infer or add outside information.' + EVENT_TIME_RULES,
+                           'Do not fetch, infer or add outside information.' + EVENT_TIME_RULES
+                           + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT,
             'objections': [{'slot': item.slot, 'option': item.option, 'reason': item.reason,
                             'repair_hint': item.repair_hint, 'frozen_excerpt': support.get(item.option)}
                            for item in objections]})
