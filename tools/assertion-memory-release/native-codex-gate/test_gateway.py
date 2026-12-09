@@ -1,10 +1,13 @@
 import asyncio
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import stat
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from websockets.asyncio.client import unix_connect
 from websockets.asyncio.server import unix_serve
@@ -105,6 +108,21 @@ class Boundary(unittest.TestCase):
             pending.server(g.encode(complete()))
 
 class Transport(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        g._reported_at.clear()
+
+    def test_diagnostic_rate_per_category_is_bounded(self):
+        out = StringIO()
+        with redirect_stderr(out), patch.object(g.time, 'monotonic', return_value=30):
+            for _ in range(20):
+                g._report('native_to_base', 'receive', 'disconnect')
+            g._report('native_to_base', 'decode_or_policy', 'encoding')
+            g._report('private_identifier', 'receive', 'disconnect')
+        with redirect_stderr(out), patch.object(g.time, 'monotonic', return_value=91):
+            g._report('native_to_base', 'receive', 'disconnect')
+        reports=[json.loads(row)['failure'] for row in out.getvalue().splitlines()]
+        self.assertEqual(reports, ['disconnect','disconnect','encoding','disconnect'])
+
     async def test_native_unix_roundtrip_and_denied_request(self):
         with tempfile.TemporaryDirectory(dir='/tmp') as temp:
             path=Path(temp).resolve()
@@ -161,6 +179,129 @@ class Transport(unittest.IsolatedAsyncioTestCase):
                         with self.assertRaises(ConnectionClosedError):
                             await asyncio.wait_for(base.recv(),5)
             self.assertEqual(seen,['initialize','initialized','thread/start','mcpServerStatus/list','turn/start','tool-result'])
+
+    async def test_sanitized_close_taxonomy_on_unix_gateway(self):
+        marker = 'PRIVATE-fixture-token/thread/path'
+        cases = [
+            ('policy', 'base_to_native', 'decode_or_policy'),
+            ('encoding', 'native_to_base', 'decode_or_policy'),
+            ('disconnect', 'native_to_base', 'receive'),
+            ('upstream_rejected', 'native_to_base', 'decode_or_policy'),
+            ('unexpected_eof', 'native_to_base', 'receive'),
+        ]
+        for failure, direction, stage in cases:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory(dir='/tmp') as temp:
+                path = Path(temp).resolve()
+                upstream, frontend = path/'up', path/'front'
+                received = []
+                async def fixture(conn):
+                    async for raw in conn:
+                        received.append(raw)
+                        if failure == 'encoding':
+                            await conn.send('{"private":"' + marker)
+                        elif failure == 'disconnect':
+                            await conn.close(code=1011, reason=marker)
+                            return
+                        elif failure == 'upstream_rejected':
+                            await conn.send(g.encode({'jsonrpc':'2.0','id':1,
+                                'error':{'code':-32000,'message':marker}}))
+                            return
+                        elif failure == 'unexpected_eof':
+                            await conn.close()
+                            return
+
+                try:
+                    provider = await unix_serve(fixture, str(upstream))
+                except PermissionError:
+                    self.skipTest('local sandbox denies AF_UNIX bind')
+                output = StringIO()
+                async with provider:
+                    upstream.chmod(0o600)
+                    with redirect_stderr(output):
+                        async with unix_serve(lambda ws:g.handler(ws,str(upstream),WORK), str(frontend)):
+                            async with unix_connect(str(frontend), uri='ws://localhost') as base:
+                                if failure == 'policy':
+                                    await base.send(g.encode(req(5, 'getAuthStatus', {'value':marker})))
+                                else:
+                                    await base.send(g.encode(req(1, 'initialize', g.INIT)))
+                                if failure == 'unexpected_eof':
+                                    await asyncio.wait_for(base.wait_closed(), 5)
+                                    self.assertEqual(base.close_code, 1000)
+                                else:
+                                    with self.assertRaises(ConnectionClosedError) as caught:
+                                        await asyncio.wait_for(base.recv(), 5)
+                                    self.assertEqual(caught.exception.rcvd.code, 1008)
+                                    self.assertEqual(caught.exception.rcvd.reason, 'native method scope rejected')
+                self.assertEqual(json.loads(output.getvalue()), {
+                    'event':'native_gate_failure','direction':direction,'stage':stage,'failure':failure})
+                self.assertNotIn(marker, output.getvalue())
+                if failure == 'policy':
+                    self.assertEqual(received, [])
+                else:
+                    self.assertEqual(received, [g.encode(req(1,'initialize',g.INIT))])
+
+    async def test_unix_handshake_failure_and_clean_peer_close(self):
+        for failure in ('protocol', None):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory(dir='/tmp') as temp:
+                path = Path(temp).resolve()
+                upstream, frontend = path/'up', path/'front'
+                async def non_websocket(reader, writer):
+                    try:
+                        await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
+                        writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n')
+                        await writer.drain()
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+                async def ordinary_close(conn):
+                    await conn.close()
+                try:
+                    provider = (await asyncio.start_unix_server(non_websocket, str(upstream)) if failure
+                                else await unix_serve(ordinary_close, str(upstream)))
+                except PermissionError:
+                    self.skipTest('local sandbox denies AF_UNIX bind')
+                output = StringIO()
+                async with provider:
+                    upstream.chmod(0o600)
+                    with redirect_stderr(output):
+                        async with unix_serve(lambda ws:g.handler(ws,str(upstream),WORK), str(frontend)):
+                            async with unix_connect(str(frontend), uri='ws://localhost') as base:
+                                await asyncio.wait_for(base.wait_closed(), 5)
+                                self.assertEqual(base.close_code, 1008 if failure else 1000)
+                if failure:
+                    self.assertEqual(json.loads(output.getvalue()), {
+                        'event':'native_gate_failure','direction':'session',
+                        'stage':'upstream_connect','failure':'protocol'})
+                else:
+                    self.assertEqual(output.getvalue(), '')
+
+    async def test_deadline_and_external_cancellation_remain_distinct(self):
+        class Client:
+            def __init__(self):
+                self.closes=[]
+            async def close(self, *, code, reason):
+                self.closes.append((code,reason))
+        async def blocked(client, upstream, workdir):
+            begun.set()
+            await asyncio.Future()
+
+        for case in ('deadline','cancelled'):
+            with self.subTest(case=case):
+                output, client, begun = StringIO(), Client(), asyncio.Event()
+                with redirect_stderr(output):
+                    if case == 'deadline':
+                        await g._serve_session(client, blocked, 'private-socket', WORK, deadline=.01)
+                        self.assertEqual(client.closes, [(1008,'native gate deadline')])
+                    else:
+                        task=asyncio.create_task(g._serve_session(client, blocked, 'private-socket', WORK))
+                        await begun.wait()
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                        self.assertEqual(client.closes, [])
+                self.assertEqual(json.loads(output.getvalue()), {
+                    'event':'native_gate_failure','direction':'session','stage':'session','failure':case})
+                self.assertNotIn('private-socket', output.getvalue())
 
 if __name__=='__main__':
     unittest.main()
