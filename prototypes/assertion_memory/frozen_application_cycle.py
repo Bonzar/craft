@@ -1,6 +1,9 @@
 """App-owned tool boundary for a continuing frozen source cycle."""
 from contextlib import ExitStack
+from copy import deepcopy
+from hashlib import sha256
 import json
+import re
 from threading import Lock
 from unicodedata import category, normalize
 
@@ -154,6 +157,73 @@ def _answer_coverage(feedback, snapshot, question, text=None, allowed=None):
         if any(not (ch.isspace() or category(ch).startswith('P')) for ch in text[cursor:]):
             raise ModelError('gap-only answer contains unbound prose')
     return audit
+
+
+_ANSWER_EVIDENCE_CONTEXT = (
+    ' Independently review the original question as the sole task. Referent options, if supplied, '
+    'are hints to read admitted excerpts for resolving references, never substitutes for the task '
+    'or proof of relevance. Neither evidence order nor the existence of a stored card certifies '
+    'that it answers this question. If a distinct saved card is needed for a factual premise, '
+    'cite its actual support option. '
+)
+
+
+def _json_sha256(value):
+    return sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'),
+                             allow_nan=False).encode()).hexdigest()
+
+
+def _blind_answer_context(snapshot, resolved):
+    """Project answer evidence without changing the canonical frozen envelope or option IDs."""
+    records = snapshot.get('slots', {}).get('capture-question')
+    if not records or records[0].get('role') != 'question':
+        return None
+    asked = records[0]['text']
+    hidden = {'dialogue_context', 'question_ground_candidate', 'questions', 'question'}
+    raw, material = [], []
+    for row in records:
+        projected = {key: deepcopy(value) for key, value in row.items() if key not in hidden}
+        (material if row.get('role') == 'material' else raw).append(projected)
+
+    def neutral_order(row):
+        # Don't use the producer/shortlist order or the previous question label.
+        content = {key: value for key, value in row.items() if key != 'fragments'}
+        fragments = row.get('fragments', ())
+        return (_json_sha256([content, [f['text'] for f in fragments]]),
+                tuple(f['option'] for f in fragments))
+
+    visible = [*raw, *sorted(material, key=neutral_order)]
+    view = deepcopy(snapshot)
+    view['slots']['capture-question'] = visible
+
+    def terms(text):
+        return set(re.findall(r'[^\W_]+', normalize('NFC', text).casefold()))
+
+    # The resolver may contribute only pointers to grounded admitted context,
+    # not a second (possibly scope-changing) question or newly invented facts.
+    extra = terms(resolved) - terms(asked) if resolved != asked else set()
+    options = []
+    for row in visible:
+        for fragment in row.get('fragments', ()):
+            if extra & terms(fragment['text']):
+                options.append(fragment['option'])
+    return asked, view, options[:8]
+
+
+def _project_answer_request(request, projection):
+    if projection is None:
+        return None
+    asked, view, options = projection
+    request['question'] = asked
+    request['snapshot'] = view
+    request['snapshot_sha256'] = _json_sha256(view)
+    request['referent_options'] = options
+    request['instruction'] += _ANSWER_EVIDENCE_CONTEXT
+    request['code_validation'].pop('exact_question', None)
+    if 'offered' in request:
+        request['offered'] = [(slot, {key: deepcopy(value) for key, value in draft.items() if key != 'question'})
+                              for slot, draft in request['offered']]
+    return _json_sha256(request)
 
 
 class ReadBroker:
@@ -570,6 +640,7 @@ class FrozenApplicationCycle:
         gate.seal()
         reviewer = self._review_session()
         snapshot = json.loads(envelope.payload)
+        projection = _blind_answer_context(snapshot, question) if question is not None else None
         request = {
             'operation': 'verify', 'snapshot': snapshot,
             'snapshot_sha256': envelope.digest, 'offered': offered,
@@ -591,13 +662,14 @@ class FrozenApplicationCycle:
                            'A question can contain a separately asserted fact; keep that supported fact. '
                            'When primary messages explicitly correct or cancel an earlier claim, do not approve '
                            'the earlier claim as current. Preserve the actual change with its exact sources. '
-                           'Do not add external '
-                           'information. When the frozen source contains question_ground_candidate '
-                           'records, check that a distinct saved thought used for a necessary premise '
-                           'is cited by its own option, not only by an equivalent raw excerpt. '
-                           'If that exact dependency is missing, cite its option in a missing_meaning '
-                           'objection and ask to preserve the answer and add the dependency. '
-                           'For an explicit reference to a specific previously described thing or event, '
+                           'Do not add external information. '
+                           + ('When the frozen source contains question_ground_candidate '
+                              'records, check that a distinct saved thought used for a necessary premise '
+                              'is cited by its own option, not only by an equivalent raw excerpt. '
+                              'If that exact dependency is missing, cite its option in a missing_meaning '
+                              'objection and ask to preserve the answer and add the dependency. '
+                              if projection is None else '')
+                           + 'For an explicit reference to a specific previously described thing or event, '
                            'an exact admitted card can establish which referent is meant even if the current '
                            'source alone states the new detail or relationship. Keep both when they play those '
                            'different roles. Require a prior-card option only when it identifies that same '
@@ -646,6 +718,7 @@ class FrozenApplicationCycle:
                          'objections': 'slot, option, reason, repair_hint for every nonaccepted slot',
                          **({'answer_coverage': 'literal positive bindings, otherwise []'}
                             if question is not None else {})}}
+        review_view = _project_answer_request(request, projection)
         feedback = self._turn(reviewer, gate, request)
         if question is not None:
             # Fail closed on malformed coverage without requesting another turn.
@@ -661,9 +734,10 @@ class FrozenApplicationCycle:
                                             draft['text'] if draft else None,
                                             draft['support_fragments'] if draft else None)
             except ModelError:
-                self._audit_answer_coverage(envelope, 'draft', [], disposition='invalid_binding')
+                self._audit_answer_coverage(envelope, 'draft', [], disposition='invalid_binding',
+                                            review_view=review_view)
                 raise
-            self._audit_answer_coverage(envelope, 'draft', coverage)
+            self._audit_answer_coverage(envelope, 'draft', coverage, review_view=review_view)
             return objections
         try:
             return self._validate_review(feedback, offered)
@@ -704,12 +778,13 @@ class FrozenApplicationCycle:
                 raise ModelError('frozen reviewer must dispose each offered slot exactly once')
             return objections
 
-    def _audit_answer_coverage(self, envelope, route, coverage, *, disposition=None):
+    def _audit_answer_coverage(self, envelope, route, coverage, *, disposition=None, review_view=None):
         engine = getattr(getattr(self, '_broker', None), 'engine', None)
         if engine is not None:
             engine._emit('frozen_answer_coverage', route=route, snapshot_sha256=envelope.digest,
                          disposition=disposition or ('bound' if coverage else 'not_accepted'),
-                         bindings=coverage)
+                         bindings=coverage,
+                         **({'review_view_sha256': review_view} if review_view else {}))
 
     def verify_target(self, envelope, question, target, draft, *, reuse=False, assertion=False, exact=False):
         if envelope is not self._envelope:
@@ -756,13 +831,16 @@ class FrozenApplicationCycle:
             )
             checked_target, checked_draft = target, draft
         snapshot = json.loads(envelope.payload)
-        result = self._turn(reviewer, gate, {
+        request = {
             'operation': 'verify_target', 'snapshot': snapshot,
             **({'requires_answer_coverage': True} if answer_reuse else {}),
             'question': question, 'target': checked_target, 'draft': checked_draft,
             'code_validation': {'target_reference': 'admitted', 'exact_question': exact},
             'instruction': instruction,
-        })
+        }
+        projection = _blind_answer_context(snapshot, question) if answer_reuse else None
+        review_view = _project_answer_request(request, projection)
+        result = self._turn(reviewer, gate, request)
         expected = {'verdict', 'answer_coverage'} if answer_reuse else {'verdict'}
         if (type(result) is not dict or set(result) != expected
                 or result['verdict'] not in ('same', 'different', 'ambiguous')):
@@ -772,9 +850,10 @@ class FrozenApplicationCycle:
                 coverage = _answer_coverage(result, snapshot, question,
                                             target['text'] if result['verdict'] == 'same' else None)
             except ModelError:
-                self._audit_answer_coverage(envelope, 'reviewed_reuse', [], disposition='invalid_binding')
+                self._audit_answer_coverage(envelope, 'reviewed_reuse', [], disposition='invalid_binding',
+                                            review_view=review_view)
                 raise
-            self._audit_answer_coverage(envelope, 'reviewed_reuse', coverage)
+            self._audit_answer_coverage(envelope, 'reviewed_reuse', coverage, review_view=review_view)
         return result['verdict']
 
     def revise_assertion(self, envelope, prior, update, new_evidence):
