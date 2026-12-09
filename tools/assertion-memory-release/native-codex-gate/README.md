@@ -24,6 +24,19 @@ status readback, explicit JSON-output turns on that thread, and only its two
 registered native dynamic callback types and matching responses. Other
 client methods and upstream requests abort the connection; unlisted global
 notifications are never forwarded. No payload or credential diagnostics.
+
+For a failed TEST source, first read the existing Base job status for its phase,
+timestamp, and frozen dispatch outcome. The gate does not read or change that
+receipt. Check the TEST service journal around that timestamp, for example
+`journalctl -u craft-codex-base-test.service --since ... --until ...`. A
+`native_gate_failure` record contains only the fixed fields `direction`,
+`stage`, and `failure`: policy rejection, malformed payload encoding,
+protocol/handshake failure, explicit upstream rejection, transport/disconnect,
+upstream EOF while work is pending, deadline/cancellation, or internal failure. There are no frames, identifiers, file paths, tokens,
+close reason text or exception strings. Records are limited to two per
+classification per minute per gateway process; already admitted normal peer
+closures are quiet. A failure trace does not prove the provider turn failed
+or permit automatic redispatch of an unconfirmed frozen job.
 A gate is not a defense against a malicious provider manufacturing normal
 model text; keep the provider under the admitted process/account and OS
 restrictions. An unfiltered upstream mount into the Base container defeats this

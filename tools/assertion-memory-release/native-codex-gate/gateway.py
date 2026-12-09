@@ -1,5 +1,6 @@
 """Opt-in method boundary for one native Base / App Server WebSocket session."""
 import asyncio
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -8,9 +9,11 @@ import socket
 import stat
 import struct
 import sys
+import time
 
 from websockets.asyncio.client import unix_connect
 from websockets.asyncio.server import unix_serve
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, ProtocolError
 
 MAX_FRAME = 1_048_576
 VERSION = '0.172.0-alpha.2'
@@ -38,6 +41,9 @@ ID = re.compile(r'[A-Za-z0-9_.:-]{1,160}\Z')
 
 class Denied(ValueError):
     """Never include request frames, upstream payload or paths in errors."""
+
+class UpstreamRejected(Denied):
+    """A matched native response explicitly rejected the request."""
 
 def require(x):
     if not x:
@@ -153,7 +159,7 @@ class Gate:
             ident, m=self.request
             self.request=None
             if 'error' in f:
-                raise Denied('native upstream rejected request')
+                raise UpstreamRejected('native upstream rejected request')
             r=f['result']
             require(type(r) is dict)
             if m=='initialize':
@@ -254,14 +260,87 @@ def restricted_upstream(raw):
             stat.S_ISSOCK(s.st_mode) and stat.S_IMODE(parent.st_mode)==0o700 and stat.S_IMODE(s.st_mode)==0o600)
     return str(p), (s.st_dev,s.st_ino)
 
+# Do not derive any emitted field from a frame, path, identifier or exception text.
+_DIRECTIONS = frozenset(('base_to_native', 'native_to_base', 'session'))
+_FAILURES = {
+    'receive': frozenset(('transport', 'disconnect', 'protocol', 'unexpected_eof')),
+    'decode_or_policy': frozenset(('encoding', 'policy', 'upstream_rejected', 'internal')),
+    'send': frozenset(('transport', 'disconnect', 'protocol')),
+    'upstream_admission': frozenset(('policy', 'transport', 'internal')),
+    'upstream_connect': frozenset(('transport', 'disconnect', 'protocol', 'internal')),
+    'session': frozenset(('internal', 'deadline', 'cancelled')),
+}
+
+_reported_at = {}
+
+def _report(direction, stage, failure):
+    if direction not in _DIRECTIONS or failure not in _FAILURES.get(stage, ()):
+        return
+    # Bound repeated messages per finite classification; the first occurrence
+    # of another classification isn't suppressed by a noisy peer.
+    key = direction, stage, failure
+    window = _reported_at.setdefault(key, deque(maxlen=2))
+    now = time.monotonic()
+    while window and now - window[0] >= 60:
+        window.popleft()
+    if len(window) == window.maxlen:
+        return
+    window.append(now)
+    try:
+        print(json.dumps({'event':'native_gate_failure', 'direction':direction,
+                          'stage':stage, 'failure':failure}, separators=(',',':')),
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # Reporting cannot affect the gate decision (e.g. a closed stderr).
+        pass
+
+def _transport_class(error):
+    if isinstance(error, ConnectionClosed):
+        return 'disconnect'
+    if isinstance(error, (InvalidHandshake, ProtocolError)):
+        return 'protocol'
+    return 'transport'
+
+async def _relay(src, dst, policy, direction, *, work_pending=None):
+    iterator = aiter(src)
+    while True:
+        try:
+            raw = await anext(iterator)
+        except StopAsyncIteration:
+            if work_pending is not None and work_pending():
+                # Preserve the original normal close on EOF, but record the
+                # loss of an admitted request or turn.
+                _report(direction, 'receive', 'unexpected_eof')
+            return None
+        except Exception as error:
+            return (direction, 'receive', _transport_class(error))
+        try:
+            forwarded = policy(raw)
+        except (json.JSONDecodeError, UnicodeError):
+            return (direction, 'decode_or_policy', 'encoding')
+        except UpstreamRejected:
+            return (direction, 'decode_or_policy', 'upstream_rejected')
+        except Denied:
+            return (direction, 'decode_or_policy', 'policy' if type(raw) is str else 'encoding')
+        except Exception:
+            return (direction, 'decode_or_policy', 'internal')
+        if forwarded is not None:
+            try:
+                await dst.send(forwarded)
+            except Exception as error:
+                return (direction, 'send', _transport_class(error))
+
 async def handler(client, upstream, workdir):
+    stage = 'upstream_admission'
     try:
         gate=Gate(workdir)
         path, identity=restricted_upstream(upstream)
         sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
         sock.setblocking(False)
         try:
+            stage = 'upstream_connect'
             await asyncio.wait_for(asyncio.get_running_loop().sock_connect(sock,path), 5)
+            stage = 'upstream_admission'
             if sys.platform.startswith('linux'):
                 _,uid,_=struct.unpack('3i',sock.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
                 require(uid==os.geteuid())
@@ -269,25 +348,47 @@ async def handler(client, upstream, workdir):
         except BaseException:
             sock.close()
             raise
+        stage = 'upstream_connect'
         async with unix_connect(sock=sock,uri='ws://localhost',
             proxy=None,open_timeout=5,close_timeout=1,compression=None,max_size=MAX_FRAME,max_queue=4) as provider:
-            async def relay(src,dst,policy):
-                async for raw in src:
-                    forwarded=policy(raw)
-                    if forwarded is not None:
-                        await dst.send(forwarded)
-            tasks={asyncio.create_task(relay(client,provider,gate.client)),
-                   asyncio.create_task(relay(provider,client,gate.server))}
+            stage = 'session'
+            tasks=(asyncio.create_task(_relay(client,provider,gate.client,'base_to_native')),
+                   asyncio.create_task(_relay(provider,client,gate.server,'native_to_base',
+                       work_pending=lambda: gate.request is not None or gate.turn is not None)))
             try:
                 await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
             finally:
                 for t in tasks:
                     t.cancel()
                 outcomes=await asyncio.gather(*tasks,return_exceptions=True)
-            if any(isinstance(x,Exception) for x in outcomes):
+            failures = []
+            for outcome in outcomes:
+                if isinstance(outcome, tuple):
+                    failures.append(outcome)
+                elif isinstance(outcome, Exception):
+                    failures.append(('session', 'session', 'internal'))
+            for failure in failures:
+                _report(*failure)
+            if failures:
                 await client.close(code=1008,reason='native method scope rejected')
-    except Exception:
+    except Exception as error:
+        failure = ('policy' if stage == 'upstream_admission' and isinstance(error, Denied)
+                   else _transport_class(error) if stage == 'upstream_connect'
+                   else 'transport' if stage == 'upstream_admission' and isinstance(error, OSError)
+                   else 'internal')
+        _report('session', stage, failure)
         await client.close(code=1008,reason='native method scope rejected')
+
+async def _serve_session(client, handler, upstream, workdir, *, deadline=900):
+    try:
+        async with asyncio.timeout(deadline):
+            await handler(client,upstream,workdir)
+    except TimeoutError:
+        _report('session', 'session', 'deadline')
+        await client.close(code=1008,reason='native gate deadline')
+    except asyncio.CancelledError:
+        _report('session', 'session', 'cancelled')
+        raise
 
 async def run(frontend, upstream, workdir, activated):
     active=0
@@ -298,10 +399,7 @@ async def run(frontend, upstream, workdir, activated):
             return
         active+=1
         try:
-            async with asyncio.timeout(900):
-                await handler(ws,upstream,workdir)
-        except TimeoutError:
-            await ws.close(code=1008,reason='native gate deadline')
+            await _serve_session(ws,handler,upstream,workdir)
         finally:
             active-=1
     require(bool(Path(workdir).is_absolute()) and str(Path(workdir))==workdir)
