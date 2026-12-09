@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.1.1](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.1.0...assertion-memory-visual-v7.1.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* show actually answered questions and improve answer relevance ([#605](https://github.com/Bonzar/craft/issues/605)) ([a992dd4](https://github.com/Bonzar/craft/commit/a992dd4d4ef4fea7004ce038a39d45d509ce1037))
+
 ## [7.1.0](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.0.4...assertion-memory-visual-v7.1.0) (2026-12-08)
 
 
