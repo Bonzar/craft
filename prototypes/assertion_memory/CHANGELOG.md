@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.5](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.4...assertion-memory-v9.2.5) (2026-12-09)
+
+
+### Bug Fixes
+
+* remove worked examples from shared Base prompts ([#608](https://github.com/Bonzar/craft/issues/608)) ([1229ddd](https://github.com/Bonzar/craft/commit/1229dddc491e856223823ac865cf924d3a84efc5))
+
 ## [9.2.4](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.3...assertion-memory-v9.2.4) (2026-12-09)
 
 
