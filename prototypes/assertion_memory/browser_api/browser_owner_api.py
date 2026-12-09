@@ -471,7 +471,7 @@ def configured_browser_api(dashboard, *, clear_profile=None, prod_owner_bridge=N
                 auto_process_fresh_mac=current['auto_process_fresh_mac'])
             value=queue_snapshot(control,identity=identity,database=dashboard.db,
                 interactive_enabled=current['interactive_enabled'],limit=limit,offset=offset,
-                lane=dashboard.stage,can_change=True,session_control=True,batch_cards=True,
+                lane=dashboard.stage,can_change=True,session_control=True,batch_cards=True,owner_card_context=True,
                 batch_remove=native_test_batch_removal,
                 clear_ready=clear_enabled and not ordinary_test_clear and current['generation']==release_pin)
             if 'database_clear' in value and scope_pin is not None and value['database_clear']['scope']!=scope_pin:

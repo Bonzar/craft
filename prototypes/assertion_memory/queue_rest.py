@@ -67,7 +67,7 @@ def exact_database(db):
     return info.st_dev,info.st_ino
 
 
-def snapshot(config, *, identity, database, interactive_enabled, limit, offset, lane='test',can_change=False,session_control=False,batch_cards=False,clear_ready=False,batch_remove=False):
+def snapshot(config, *, identity, database, interactive_enabled, limit, offset, lane='test',can_change=False,session_control=False,batch_cards=False,clear_ready=False,batch_remove=False,owner_card_context=False):
     tag,generation=identity()
     before=exact_database(database)
     with closing(sqlite3.connect(database.as_uri()+'?mode=ro',uri=True,isolation_level=None,timeout=1)) as db:
@@ -84,6 +84,9 @@ def snapshot(config, *, identity, database, interactive_enabled, limit, offset, 
                  processing_session_ids=selected,
                  model_configured=config.provider!='none',interactive_enabled=interactive_enabled,
                  auto_process_fresh_mac=(lane=='prod' and config.auto_process_fresh_mac),limit=limit,offset=offset,batch_cards=batch_cards)
+            if owner_card_context:
+                from .queue_card_context import project_queue_cards
+                project_queue_cards(db, data)
             if lane=='test' or session_control:
                 from .queue_session_control import annotate_source, annotate_maintenance
                 annotate_source(db,data,selected,fresh_only=getattr(config,"auto_process_fresh_mac",False))

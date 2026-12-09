@@ -13,7 +13,7 @@ import socket
 import time
 import stat
 from threading import BoundedSemaphore
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 PATH = '/memory-visual-test-read'
 ROOT = Path('/var/lib/assertion-memory-visual')
@@ -473,6 +473,26 @@ def owner_live_csp_origin(environment, standalone, origin):
     if not ip.is_global or ip.is_multicast or origin != 'https://' + str(ip):
         raise ValueError('invalid owner live HTTPS origin')
     return ' ' + origin
+
+
+def portable_visual_entry(target):
+    path, sep, q = target.partition('?')
+    if not sep:
+        return target
+    if path not in ('/visual','/visual/'):
+        return ''
+    if q in ('view=kaeru','layout=connections'):
+        return path
+    m=re.fullmatch(r'kind=node&id=thought-version%3A((?:[\w.~\-]|%7E|%25[0-9A-F]{2}){1,2000})%3A([1-9][0-9]{0,15})&mode=current(?:&history=1)?(?:&layout=connections|&view=kaeru)?',q,re.ASCII)
+    if m and int(m[2])<=9007199254740991:
+        escaped=unquote(m[1])
+        try:
+            identity=unquote(escaped,errors='strict')
+            if all(32<=ord(x)!=127 for x in identity) and quote(identity,safe='')==escaped:
+                return path
+        except UnicodeError:
+            pass
+    return ''
 
 
 def visual_bind_address(host, portable_static):
@@ -949,6 +969,7 @@ def make_server(root, token, port=8829, *, environment='test', queue_origin=None
         def portable_static(self, path):
             if self.command not in ('GET', 'HEAD') or self.headers.get_all('Transfer-Encoding') or self.headers.get_all('Content-Length'):
                 return self.respond(405)
+            path=portable_visual_entry(path)
             match=re.fullmatch(r'/visual/([a-f0-9]{64})/(.*)',path)
             entry=path in ('/visual','/visual/')
             if not (entry or match or path=='/healthz'):
