@@ -18,5 +18,11 @@ gh api "repos/Bonzar/craft/releases/$DRAFT_RELEASE_ID" |
 # Recheck the tag without creating or moving a remote ref.
 remote=$(git ls-remote --exit-code origin "refs/tags/$RELEASE_TAG") && exit 1
 [[ $? == 2 && -z "$remote" ]]
-gh api --method PATCH "repos/Bonzar/craft/releases/$DRAFT_RELEASE_ID" -F draft=false >/dev/null
+latest_args=()
+case "${KEEP_GITHUB_LATEST:-false}" in
+  true) latest_args=(-f make_latest=false) ;;
+  false) ;;
+  *) exit 1 ;;
+esac
+gh api --method PATCH "repos/Bonzar/craft/releases/$DRAFT_RELEASE_ID" -F draft=false ${latest_args[@]+"${latest_args[@]}"} >/dev/null
 bash "$(dirname "$0")/verify-final-release.sh" "$RELEASE_TAG" "$SOURCE_SHA" "$receipt" "$DRAFT_RELEASE_ID"

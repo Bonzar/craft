@@ -22,6 +22,26 @@ on:
         type: string
         default: ''
         required: false
+      recover_product_before_draft_pr:
+        description: Recover an exact merged Base/Visual release that failed before drafting
+        type: string
+        default: ''
+      recover_failed_run:
+        description: Original protected pull-request closure run ID
+        type: string
+        default: ''
+      recover_validator_head:
+        description: Exact successful generated release PR head (40 hex characters)
+        type: string
+        default: ''
+      recover_source_sha:
+        description: Exact protected squash commit of the merged release PR (40 hex characters)
+        type: string
+        default: ''
+      recover_existing_draft_id:
+        description: Optional exact recovery draft ID after an interrupted recovery (never creates a second draft)
+        type: string
+        default: ''
 permissions: {}
 
 jobs:
@@ -43,14 +63,22 @@ jobs:
           python3 tools/assertion-memory-release/oci/test-release-service-matrix.py
           python3 tools/assertion-memory-release/oci/test-public-latest.py
           python3 -B tools/assertion-memory-release/oci/test-manager-release-archive.py
+          python3 -B tools/assertion-memory-release/oci/test-release-product-gate.py
+          python3 -B tools/assertion-memory-release/oci/test-verify-predraft-run.py
 
   discover:
     if: >-
       github.repository == 'Bonzar/craft' &&
       (github.event_name != 'workflow_dispatch' ||
         (!inputs.probe_coolify &&
-         ((inputs.propose_release_prs && inputs.resume_product_draft_pr == '') ||
-          (!inputs.propose_release_prs && inputs.resume_product_draft_pr != '' &&
+         ((inputs.recover_product_before_draft_pr == '' && inputs.recover_failed_run == '' &&
+           inputs.recover_validator_head == '' && inputs.recover_source_sha == '' && inputs.recover_existing_draft_id == '' &&
+           ((inputs.propose_release_prs && inputs.resume_product_draft_pr == '') ||
+            (!inputs.propose_release_prs && inputs.resume_product_draft_pr != '' &&
+             github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1))) ||
+          (!inputs.propose_release_prs && inputs.resume_product_draft_pr == '' &&
+           inputs.recover_product_before_draft_pr != '' && inputs.recover_failed_run != '' &&
+           inputs.recover_validator_head != '' && inputs.recover_source_sha != '' &&
            github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1)))) &&
       (github.event_name != 'pull_request' ||
         (github.event.pull_request.head.repo.full_name == github.repository &&
@@ -66,6 +94,8 @@ jobs:
       resume_pr: ${{ steps.resume.outputs.pr }}
       resume_pr_head: ${{ steps.resume.outputs.head }}
       resume_source_sha: ${{ steps.resume.outputs.source }}
+      recover_failed_run: ${{ steps.resume.outputs.failed_run }}
+      recover_existing_draft_id: ${{ steps.resume.outputs.existing_draft_id }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -99,12 +129,16 @@ jobs:
               break
             fi
           done
-      - name: Identify one existing release draft by its merged bot PR
+      - name: Identify one exact merged product release PR
         id: resume
-        if: github.event_name == 'workflow_dispatch' && inputs.resume_product_draft_pr != ''
+        if: github.event_name == 'workflow_dispatch' && (inputs.resume_product_draft_pr != '' || inputs.recover_product_before_draft_pr != '')
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ inputs.resume_product_draft_pr }}
+          PR_NUMBER: ${{ inputs.resume_product_draft_pr || inputs.recover_product_before_draft_pr }}
+          FAILED_RUN: ${{ inputs.recover_failed_run }}
+          EXPECTED_HEAD: ${{ inputs.recover_validator_head }}
+          EXPECTED_SOURCE: ${{ inputs.recover_source_sha }}
+          EXISTING_DRAFT_ID: ${{ inputs.recover_existing_draft_id }}
         shell: bash
         run: |
           set -euo pipefail
@@ -112,7 +146,16 @@ jobs:
           response="$(mktemp)"
           trap 'rm -f "$response"' EXIT
           gh api "repos/Bonzar/craft/pulls/$PR_NUMBER" > "$response"
-          python3 -B tools/assertion-memory-release/oci/release-service-matrix.py --resume-product "$PR_NUMBER" "$response"
+          if [[ -n "$FAILED_RUN" ]]; then
+            [[ "$FAILED_RUN" =~ ^[1-9][0-9]{0,15}$ && "$EXPECTED_HEAD" =~ ^[a-f0-9]{40}$ && "$EXPECTED_SOURCE" =~ ^[a-f0-9]{40}$ ]]
+            jq -e --arg head "$EXPECTED_HEAD" --arg source "$EXPECTED_SOURCE" \
+              '.head.sha == $head and .merge_commit_sha == $source' "$response" >/dev/null
+            python3 -B tools/assertion-memory-release/oci/release-service-matrix.py --recover-product "$PR_NUMBER" "$response"
+            [[ -z "$EXISTING_DRAFT_ID" || "$EXISTING_DRAFT_ID" =~ ^[1-9][0-9]{0,15}$ ]]
+            printf 'failed_run=%s\nexisting_draft_id=%s\n' "$FAILED_RUN" "$EXISTING_DRAFT_ID" >> "$GITHUB_OUTPUT"
+          else
+            python3 -B tools/assertion-memory-release/oci/release-service-matrix.py --resume-product "$PR_NUMBER" "$response"
+          fi
       - id: services
         env:
           RELEASE_HEAD: ${{ steps.resume.outputs.branch || github.event.pull_request.head.ref }}
@@ -147,13 +190,17 @@ jobs:
       resume_pr: ${{ needs.discover.outputs.resume_pr }}
       resume_pr_head: ${{ needs.discover.outputs.resume_pr_head }}
       resume_source_sha: ${{ needs.discover.outputs.resume_source_sha }}
+      recover_failed_run: ${{ needs.discover.outputs.recover_failed_run }}
+      recover_existing_draft_id: ${{ needs.discover.outputs.recover_existing_draft_id }}
 
   probe_coolify:
     if: >-
       github.repository == 'Bonzar/craft' &&
       github.ref == 'refs/heads/main' &&
       github.ref_protected &&
-      inputs.probe_coolify && !inputs.propose_release_prs && inputs.resume_product_draft_pr == ''
+      inputs.probe_coolify && !inputs.propose_release_prs && inputs.resume_product_draft_pr == '' &&
+      inputs.recover_product_before_draft_pr == '' && inputs.recover_failed_run == '' &&
+      inputs.recover_validator_head == '' && inputs.recover_source_sha == '' && inputs.recover_existing_draft_id == ''
     runs-on: ubuntu-latest
     environment: configured-release-visual-test
     permissions: {}
