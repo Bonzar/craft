@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.2.1](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.2.0...assertion-memory-visual-v7.2.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* make portable Visual card and queue navigation reliable ([#616](https://github.com/Bonzar/craft/issues/616)) ([998c296](https://github.com/Bonzar/craft/commit/998c296fc93bf16a3f8e0004be7fbc8a7bec51c3))
+
 ## [7.2.0](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.1.1...assertion-memory-visual-v7.2.0) (2026-12-09)
 
 
