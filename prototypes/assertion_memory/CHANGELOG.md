@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.11](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.10...assertion-memory-v9.2.11) (2026-12-09)
+
+
+### Bug Fixes
+
+* **assertion-memory:** blind answer verification to candidate question labels ([#626](https://github.com/Bonzar/craft/issues/626)) ([5581e83](https://github.com/Bonzar/craft/commit/5581e8377fde1b957fba40ff206bc5b8561ad070))
+
 ## [9.2.10](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.9...assertion-memory-v9.2.10) (2026-12-09)
 
 
