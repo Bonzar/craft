@@ -15,6 +15,39 @@ from prototypes.assertion_memory.thought_store import ThoughtStore
 
 
 class CanonicalThoughtProjection(unittest.TestCase):
+    def test_card_projection_preserves_exact_answer_for_each_version_not_applicability(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory); path=root/'memory.sqlite'
+            memory=MemoryStore(path)
+            self.addCleanup(memory.close)
+            thoughts=ThoughtStore(memory)
+            source=thoughts.publish('Jon lost his banking job.', question='What did Jon plan to do after losing his banking job?',
+                origin={'kind':'source_interpretation'}, metadata={'verification':'accepted'})
+            old=thoughts.publish('Jon is a dancer.', question='Who is Jon?',
+                origin={'kind':'inference'}, metadata={'verification':'accepted'}, thought_id='jon')
+            thoughts.publish('Summary with old basis.', bases=[{'thought_id':'jon','version':old.version}])
+            live=thoughts.publish('Jon is a former banker and dancer.', question='What did Jon do?',
+                origin={'kind':'inference'}, metadata={'verification':'accepted'},
+                thought_id='jon', expected_version=old.version)
+            thoughts.save_question_check(live,'Where did he dance?','applicable-not-answered')
+            thoughts.connect(live.id, source.id, 'Generated from that thought',
+                source_version=live.version, target_version=source.version,
+                metadata={'kind':'generated_question_origin'})
+            with memory.transaction(write=True) as c:
+                c.execute('CREATE TABLE memory_thought_runtime(singleton INTEGER PRIMARY KEY)')
+                c.execute('INSERT INTO memory_thought_runtime VALUES(1)')
+            provider=source_for_path(path,root/'state'); self.addCleanup(provider.close)
+            graph=prepare(provider,root/'cache',selector({}))
+            with graph.connect() as c:
+                cards={r['id']:node_card(c,graph,r,{}) for r in c.execute('SELECT * FROM nodes')}
+            self.assertEqual(cards['thought-version:jon:1']['answered_question'],'Who is Jon?')
+            self.assertFalse(cards['thought-version:jon:1']['is_current'])
+            self.assertEqual(cards['thought-version:jon:2']['answered_question'],'What did Jon do?')
+            self.assertIn('Where did he dance?',cards['thought-version:jon:2']['questions'])
+            source_card=cards[f'thought-version:{source.id}:1']
+            self.assertIn('What did Jon plan to do after losing his banking job?',source_card['questions'])
+            self.assertIsNone(source_card['answered_question'])
+
     def test_canonical_only_exact_bases_unknown_link_time_sessions_and_readonly(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory); path=root/'memory.sqlite'

@@ -47,7 +47,7 @@ def populate(connection, doc, fingerprint):
                                   for r in node.get('evidence_refs', [])]}
         if doc['schema'] == 'canonical-thought-graph/v1':
             meta['canonical_thought'] = {key: node.get(key) for key in (
-                'entity_type', 'thought_ref', 'thought', 'questions', 'origin', 'bases',
+                'entity_type', 'thought_ref', 'thought', 'questions', 'answered_question', 'origin', 'bases',
                 'is_current', 'session_ids', 'session_membership', 'label', 'full_title')}
         if node.get('episode_id') is not None:
             meta['event_id'] = node['episode_id']

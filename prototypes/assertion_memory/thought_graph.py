@@ -172,6 +172,12 @@ def _node(row, current, sessions, unresolved, raw, session_id, questions, repeat
     return {'id': version_node_id(row.id, row.version), 'label': label, 'full_title': title,
             'label_method': 'semantic_title' if named == title else 'content_excerpt', 'entity_type': 'thought',
             'thought_ref': _reference(row), 'text': row.text, 'questions': questions,
+            # Native answer publication stores its exact question independently
+            # of later applicability checks. Source interpretations can also
+            # have a question-like label, but are not published answers.
+            'answered_question': (row.question if row.origin.get('kind') == 'inference'
+                                  and row.metadata.get('verification') == 'accepted'
+                                  and isinstance(row.question, str) and row.question.strip() else None),
             'kind': None, 'actor': row.origin.get('actor'), 'source': row.origin.get('source'),
             'scope': row.origin.get('scope'), 'recorded_at': row.created_at,
             'episode_id': refs[0]['episode_id'] if refs else None, 'evidence_refs': refs,

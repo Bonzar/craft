@@ -627,7 +627,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
             if assertion and len(body['thoughts']) != 1:
                 raise ModelError('assertion processing requires one draft')
             verified = adapter.review(cycle, envelope, research.catalog(), draft,
-                                      question=None if assertion else question)
+                                      question=None if assertion else question, answer_scope=not assertion)
         if assertion:
             if len(verified) != 1:
                 raise ModelError('assertion review did not retain exactly one grounded draft')

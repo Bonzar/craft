@@ -124,7 +124,7 @@ class UnifiedProcessingTest(TestCase):
                                          'support_fragments': sorted(set(options))}],
                             'needs_detail': None}, research.envelope()
 
-                def verify(self, envelope, offered):
+                def verify(self, envelope, offered, *, question=None):
                     return ()
 
             yield Session()
@@ -184,7 +184,7 @@ class UnifiedProcessingTest(TestCase):
                     return {'thoughts': [{'text': 'Paper arrives on 3 December.', 'question': None,
                                           'support_fragments': [option]}], 'needs_detail': None}
 
-                def verify(self, envelope, offered):
+                def verify(self, envelope, offered, *, question=None):
                     calls.append('review')
                     return ()
             yield Session()
