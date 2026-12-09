@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.4](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.3...assertion-memory-v9.2.4) (2026-12-09)
+
+
+### Bug Fixes
+
+* **base:** answer supported requested details without topic rules ([#606](https://github.com/Bonzar/craft/issues/606)) ([66bb1dc](https://github.com/Bonzar/craft/commit/66bb1dc1b4ca9cad7c94c4ab30266d79c914edfe))
+
 ## [9.2.3](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.2...assertion-memory-v9.2.3) (2026-12-09)
 
 
