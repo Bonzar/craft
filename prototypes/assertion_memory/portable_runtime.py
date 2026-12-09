@@ -1,6 +1,6 @@
 """Portable Base entry point: private MCP and owner Graph share one Base DB."""
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fcntl
 import json
 import os
@@ -33,6 +33,7 @@ class Settings:
     owner_state: Path
     private_token_file: Path | None
     browser_service_host: str | None = None
+    sites_tokens: tuple[str, str] | None = field(default=None, repr=False)
 
     @classmethod
     def load(cls, environ):
@@ -48,7 +49,7 @@ class Settings:
             raise ValueError('oversized Base runtime config')
         value = json.loads(raw, object_pairs_hook=_distinct)
         required = {'stage', 'state_directory', 'public_origin', 'browser_port', 'private_port', 'service'}
-        optional = {'private_operations', 'private_token_file', 'browser_service_host'}
+        optional = {'private_operations', 'private_token_file', 'browser_service_host', 'hosted_sites'}
         if type(value) is not dict or not required <= set(value) <= required | optional:
             raise ValueError('invalid Base runtime config')
         if value['stage'] not in ('test', 'prod'):
@@ -98,8 +99,20 @@ class Settings:
                     or config_stat.st_nlink != 1):
                 raise ValueError('expected one protected Base token source')
             token_file = expected
+        sites_tokens = None
+        if 'hosted_sites' in value:
+            sites = value['hosted_sites']
+            if (private_binding is not None or type(sites) is not dict
+                    or set(sites) != {'read_token', 'effects_token'}
+                    or config_stat.st_uid not in (0, os.geteuid()) or config_stat.st_nlink != 1
+                    or config_stat.st_mode & 0o077 or browser_host is None
+                    or any(type(v) is not str or not re.fullmatch(r'[a-f0-9]{64}',v) for v in sites.values())
+                    or sites['read_token']==sites['effects_token']):
+                raise ValueError('Invalid protected hosted Sites settings')
+            sites_tokens=(sites['read_token'],sites['effects_token'])
         return cls(value['stage'], state, origin, *ports,
-                   ServiceConfig(db=str(database), **service), (release, digest), private_binding, owner_state, token_file, browser_host)
+                   ServiceConfig(db=str(database), **service), (release, digest), private_binding,
+                   owner_state, token_file, browser_host, sites_tokens)
 
 
 @contextmanager
@@ -159,6 +172,9 @@ def main():
             from .private_http_binding import portable_neutral_factory
             factory = portable_neutral_factory(settings.stage,*settings.private_binding,
                                                database,token,artifact=settings.identity)
+        if settings.sites_tokens is not None:
+            from .private_http_binding import oci_sites_factory
+            factory = oci_sites_factory(settings.stage,database,token,settings.identity,settings.sites_tokens)
         identity = factory.release_identity if factory is not None else lambda: settings.identity
         parent = None
         failed = False
@@ -193,7 +209,11 @@ def main():
             graph = create_app(database, state,
                 password=password if first_owner else None, public_origin=settings.origin,
                 browser_owner_api=browser, owner_snapshot_events=True, discover_legacy_dashboard=False)
-            return browser_listener(browser_surface(graph), settings.browser_port,
+            surface = browser_surface(graph)
+            if settings.sites_tokens is not None:
+                from .sites_browser_lane import attach_hosted_sites
+                surface = attach_hosted_sites(surface, app, settings.stage)
+            return browser_listener(surface, settings.browser_port,
                                     on_failure=stop_parent, service_host=settings.browser_service_host)
 
         app = create_http_app(settings.service, token, urlsplit(settings.origin).netloc,

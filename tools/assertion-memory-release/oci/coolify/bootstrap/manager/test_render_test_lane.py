@@ -169,6 +169,24 @@ class RenderTests(unittest.TestCase):
                 private.unlink()
                 self.assertIn('location = /api/v1/admin { return 404; }', ngx)
                 self.assertIn('location / { return 404; }', ngx)
+                self.assertNotIn('memory-mcp-', ngx)
+                settings_original = settings.read_text()
+                settings_data = json.loads(settings_original)
+                settings_data['hosted_sites'] = {'read_token':'a'*64,'effects_token':'b'*64}
+                settings.write_text(json.dumps(settings_data))
+                _, sites = lane.render(config)
+                settings.write_text(settings_original)
+                for part, cap in (('tools','read'),('effects','effects')):
+                    route = 'location = /memory-mcp-test-'+part+' {'
+                    self.assertEqual(sites.count(route),1)
+                    block = sites.split(route,1)[1].split('proxy_buffering off;',1)[0]
+                    self.assertIn('proxy_pass_request_headers off;',block)
+                    self.assertIn('X-Memory-MCP-test-'+cap+'-Auth',block)
+                    self.assertNotIn('proxy_set_header Cookie',block)
+                    self.assertNotIn('Authorization',block)
+                self.assertNotIn('/memory-mcp-prod-',sites)
+                self.assertNotIn('a'*64,sites)
+                self.assertNotIn('b'*64,sites)
                 staged = root/'rendered.conf'
                 staged.write_text(ngx)
                 with patch.object(os, 'fchown') as owner:

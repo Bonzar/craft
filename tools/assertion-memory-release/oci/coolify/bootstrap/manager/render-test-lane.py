@@ -178,6 +178,7 @@ def render(config, stage='test'):
                'gateway-only', 'gateway-key', 'gateway-origin-host'}
     if not {x.name for x in tls_root.iterdir()} <= allowed:
         raise ValueError('expected dedicated TLS bundle')
+    hosted_sites = False
     if gateway is not None:
         with base_config.open('rb') as stream:
             raw = stream.read(65537)
@@ -187,6 +188,7 @@ def render(config, stage='test'):
         if (runtime.get('stage') != stage or runtime.get('state_directory') != '/state'
                 or runtime.get('public_origin') != 'https://' + name):
             raise ValueError('gateway requires the same exact lane browser origin in Base')
+        hosted_sites = 'hosted_sites' in runtime
     exact_path(tls_root / 'chain.pem', directory=False)
     base_ca = tls_root / 'base-ca.pem'
     if base_ca.exists() or base_ca.is_symlink():
@@ -294,6 +296,31 @@ def render(config, stage='test'):
     locations = ''.join(f'location {match} {{\n        set $upstream {destination};\n'
                         f'        proxy_pass $upstream$request_uri;{headers}{extra}}}\n'
                         for match, destination, extra in blocks)
+    if hosted_sites:
+        # Same protected TLS/vhost as the existing gateway. Each new exact
+        # POST forwards only its own bearer, never a browser cookie, the
+        # generic MCP key, or the private gateway proof.
+        for suffix, capability in (('tools', 'read'), ('effects', 'effects')):
+            route = f'/memory-mcp-{stage}-{suffix}'
+            header = f'X-Memory-MCP-{stage}-{capability}-Auth'
+            variable = header.lower().replace('-', '_')
+            locations += f'''location = {route} {{
+        if ($request_method != POST) {{ return 404; }}
+        client_max_body_size 100000;
+        set $upstream {base.geturl()};
+        proxy_pass $upstream$request_uri;
+        proxy_http_version 1.1;
+        proxy_pass_request_headers off;
+        proxy_set_header Host {name};
+        proxy_set_header Connection "";
+        proxy_set_header Content-Type $http_content_type;
+        proxy_set_header Accept $http_accept;
+        proxy_set_header {header} $http_{variable};
+        proxy_buffering off;
+        proxy_redirect off;
+        {tls}
+    }}
+    '''
     ingress = f'''pid /tmp/nginx.pid;
 error_log stderr warn;
 events {{}}

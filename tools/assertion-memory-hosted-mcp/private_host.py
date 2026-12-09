@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import fcntl
 from hashlib import sha256
 import hmac
@@ -188,22 +189,40 @@ def private_sites_profile(stage, tag, caps, catalog):
             'catalog_sha256':catalog['catalog_sha256'],'require_catalog_identity':True,
             'sites_full_catalog':'intake_process' in caps}
 
-def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected_artifact=None):
+def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected_artifact=None,
+            oci_sites_tokens=None):
     from compile_functional_release import compile_release
     from policy import digest
     from vm_relay import make_app
     from prototypes.assertion_memory.operation_registry import create_operations
-    release,revision,archive=active(root)
+    if oci_sites_tokens is None:
+        release,revision,archive=active(root)
+        files=manifest_files(release)
+    else:
+        if (stage not in SCOPES or config_dir is not None or portable_database is None
+                or expected_artifact is None or len(oci_sites_tokens)!=2
+                or any(type(value) is not str or not HEX.fullmatch(value) for value in oci_sites_tokens)
+                or oci_sites_tokens[0]==oci_sites_tokens[1]):
+            raise ValueError('Invalid scoped Sites binding')
+        release=Path(root)
+        files=manifest_files(release)
+        revision=files['REVISION'].decode('ascii').strip()
+        archive=expected_artifact[1]
+        if not re.fullmatch(r'[a-f0-9]{40}',revision) or not HEX.fullmatch(archive):
+            raise ValueError('Invalid OCI release identity')
     if Path(__file__).resolve().parent!=release/'tools/assertion-memory-hosted-mcp':
         raise ValueError('Launcher is not the current release source')
-    files=manifest_files(release)
     tag=files['BASE_RELEASE_TAG'].decode('ascii').strip()
     if (not TAG.fullmatch(tag) or files['REVISION'].decode('ascii').strip()!=revision
             or portable_database is not None and expected_artifact!=(tag,archive)):
         raise ValueError('Tag/source pointer mismatch')
     source=json.loads(files['mcp-tool-schema.json'])
     pins=catalog_pins(revision,files,source)
-    caps,read,effect,machine,personal_mac=configured(stage,root,config_dir)
+    if oci_sites_tokens is None:
+        caps,read,effect,machine,personal_mac=configured(stage,root,config_dir)
+    else:
+        read,effect=oci_sites_tokens
+        caps,machine,personal_mac=['baseline_read','intake_process','generate'],(),None
     if legacy_token in (read,effect) or sha256(legacy_token.encode('ascii')).hexdigest() in machine:
         raise ValueError('Legacy credential cannot authorize private operations')
     reserved={sha256(v.encode('ascii')).hexdigest() for v in (legacy_token,read,effect) if v is not None}
@@ -217,7 +236,7 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
     generation=release_generation(revision,archive,tag,stage)
 
     def live_identity():
-        if active(root)!=(release,revision,archive):
+        if oci_sites_tokens is None and active(root)!=(release,revision,archive):
             raise ValueError('Private process is no longer the active release')
         return tag,generation
 
@@ -229,7 +248,8 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
         native_pause_config=None
     if native_pause_config is not None:
         reserved.update(sha256(v.encode('ascii')).hexdigest() for v in native_pause_config)
-    managed_devices=configured_machine_registry(stage,root,config_dir,machine,reserved)
+    managed_devices=(configured_machine_registry(stage,root,config_dir,machine,reserved)
+                     if oci_sites_tokens is None else None)
     machine_resolver=managed_devices.machine_digests if managed_devices is not None else None
     paths={f'/memory-mcp-{stage}-tools'}
     if native_pause_config is not None:
@@ -266,9 +286,15 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
             from prototypes.assertion_memory.capture_app_server_entry import configured_capture_cycle
             question_cycle = configured_capture_cycle(config)
 
-        def query_locked(*, source_event_id=None, **args):
-            # The HTTP connection no longer owns this lock while generation runs.
+        @contextmanager
+        def release_lease():
             live_identity()
+            if oci_sites_tokens is not None:
+                # The immutable image cannot switch in place; portable_runtime
+                # owns an exclusive instance lock for the entire server lifespan.
+                exact_database(portable_database)
+                yield
+                return
             fd = os.open(root/'deploy.lock', os.O_RDONLY | os.O_NOFOLLOW)
             try:
                 with timing.span('release_lease'):
@@ -277,6 +303,12 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
                         raise ValueError('Untrusted release lock')
                     fcntl.flock(fd,fcntl.LOCK_SH | fcntl.LOCK_NB)
                     live_identity()
+                yield
+            finally:
+                os.close(fd)
+
+        def query_locked(*, source_event_id=None, **args):
+            with release_lease():
                 try:
                     if source_event_id is not None and question_cycle is None:
                         raise RuntimeError('Automatic question requires the configured App Server agent')
@@ -286,8 +318,6 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
                 finally:
                     if background:
                         WorkerLauncher(config).start()
-            finally:
-                os.close(fd)
 
         def ready_query(**args):
             if question_cycle is not None:
@@ -302,7 +332,8 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
         operations=create_operations(config,store,background=background,service=service,query_jobs=jobs)
         app=make_app(profile,catalog,read,live_identity,effect_token=effect,operations=operations,machine_digests=machine,
             fresh_mac_digest=personal_mac if config.auto_process_fresh_mac else None,machine_resolver=machine_resolver)
-        handler = effect_lock(app,root,stage,effect,machine,machine_resolver=machine_resolver)
+        handler = (effect_lock(app,root,stage,effect,machine,machine_resolver=machine_resolver)
+                   if oci_sites_tokens is None else app)
         if native_pause_config is not None:
             from prototypes.assertion_memory.browser_api.queue_dashboard import HostedQueueDashboard
             from prototypes.assertion_memory.dashboard_projection import projection_path
