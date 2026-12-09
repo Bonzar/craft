@@ -2,7 +2,7 @@
 from contextlib import ExitStack
 import json
 from threading import Lock
-from unicodedata import normalize
+from unicodedata import category, normalize
 
 from . import query_timing as timing
 from .frozen_source_envelope import FrozenObjection
@@ -81,14 +81,19 @@ def frozen_validate_tool():
 _ANSWER_COVERAGE_RECEIPT = (
     ' For a positive disposition, return answer_coverage: an array of literal coverage bindings. '
     'Select each requested facet from the ORIGINAL question before considering the answer. '
-    'Every binding gives mode (supported or explicit_gap), request_quote (exact words naming '
-    'the requested facet), answer_quote (exact responsive text), and basis_options (frozen options). '
+    'Every binding gives mode (supported or explicit_gap), request_quote (the exact requested '
+    'dimension in the original question), answer_quote (the exact responsive clause), basis_options '
+    '(frozen options), evidence_role, and one source_option and literal source_quote from it. '
     'For supported, those options must establish the requested information supplied by answer_quote, '
-    'not merely its subject or a nearby fact. For explicit_gap, the request_quote must literally '
-    'name the specific missing detail, not imply it through an invitation to describe the subject. '
-    'The options must independently ground the referent and any factual premises. An explicit gap '
-    'supports only reporting that exact missing detail. Do not approve additional off-topic facts '
-    'or unasked unknowns even if one binding is valid. Preserve each supported requested facet; '
+    'not merely its subject or a nearby fact. Use evidence_role=requested_value and quote what '
+    'actually supports the requested information. For explicit_gap, the original question must '
+    'ask for that missing information, with no requirement on how narrowly it is phrased. Use '
+    'evidence_role=referent_anchor and quote what identifies the same referent in the admitted '
+    'context; merely sharing a label does not resolve ambiguity. The anchor does not establish '
+    'the requested value. If all the bindings are gaps, approve only the exact standalone gap '
+    'clauses. Do not repeat the evidence of the referent as a new assertion or append any '
+    'unrequested context. Do not approve additional off-topic facts or unasked unknowns even if '
+    'one binding is valid. Preserve each supported requested facet; '
     'unresolved facets do not invalidate supported ones. For non-positive decisions return []. '
 )
 
@@ -99,32 +104,56 @@ def _answer_coverage(feedback, snapshot, question, text=None, allowed=None):
     if type(matches) is not list or bool(matches) != (text is not None):
         raise ModelError('missing or unexpected answer coverage')
     if not matches:
-        return
+        return []
     records = snapshot.get('slots', {}).get('capture-question', ())
     original = next((row['text'] for row in records if row.get('role') == 'question'), question)
-    admitted = {fragment['option'] for row in records for fragment in row.get('fragments', ())}
-    options = admitted if allowed is None else admitted.intersection(allowed)
+    admitted = {fragment['option']: fragment['text']
+                for row in records for fragment in row.get('fragments', ())}
+    options = set(admitted) if allowed is None else set(admitted).intersection(allowed)
     def rendered(value):
         # Canonical equivalence and layout only: punctuation, case, negation and words stay exact.
         return ' '.join(normalize('NFC', value).split())
     original, text = rendered(original), rendered(text)
-    seen = set()
+    seen, gap_requests, gaps, audit = set(), set(), [], []
+    roles = {'supported': 'requested_value', 'explicit_gap': 'referent_anchor'}
     for item in matches:
-        if type(item) is not dict or set(item) != {'mode', 'request_quote', 'answer_quote', 'basis_options'}:
+        if type(item) is not dict or set(item) != {
+                'mode', 'request_quote', 'answer_quote', 'basis_options',
+                'evidence_role', 'source_option', 'source_quote'}:
             raise ModelError('invalid answer coverage binding')
         mode, requested, supplied, bases = (item[x] for x in ('mode', 'request_quote', 'answer_quote', 'basis_options'))
-        if type(requested) is not str or type(supplied) is not str:
+        picked, excerpt, role = (item[x] for x in ('source_option', 'source_quote', 'evidence_role'))
+        if type(requested) is not str or type(supplied) is not str or type(excerpt) is not str:
             raise ModelError('invalid answer coverage quote')
-        requested, supplied = rendered(requested), rendered(supplied)
-        if (mode not in ('supported', 'explicit_gap')
+        requested, supplied, excerpt = rendered(requested), rendered(supplied), rendered(excerpt)
+        if (type(mode) is not str or mode not in roles or role != roles[mode]
                 or not requested or requested not in original
                 or not supplied or supplied not in text
                 or type(bases) is not list or not bases
                 or any(type(i) is not int or i not in options for i in bases)
                 or len(set(bases)) != len(bases)
+                or type(picked) is not int or picked not in bases
+                or not excerpt or excerpt not in rendered(admitted[picked])
                 or (requested, supplied) in seen):
             raise ModelError('unbound answer coverage')
         seen.add((requested, supplied))
+        audit.append({'mode': mode, 'evidence_role': role, 'options': bases, 'source_option': picked})
+        if mode == 'explicit_gap':
+            if requested in gap_requests:
+                raise ModelError('duplicate gap dimension')
+            gap_requests.add(requested)
+            start = text.index(supplied)
+            gaps.append((start, start + len(supplied)))
+    if len(gaps) == len(matches):
+        cursor = 0
+        for start, end in sorted(gaps):
+            if start < cursor or any(not (ch.isspace() or category(ch).startswith('P'))
+                                    for ch in text[cursor:start]):
+                raise ModelError('gap-only answer contains unbound prose')
+            cursor = end
+        if any(not (ch.isspace() or category(ch).startswith('P')) for ch in text[cursor:]):
+            raise ModelError('gap-only answer contains unbound prose')
+    return audit
 
 
 class ReadBroker:
@@ -627,9 +656,14 @@ class FrozenApplicationCycle:
             if len(approved) > 1:
                 raise ModelError('answer review approved multiple drafts')
             draft = approved[0] if approved else None
-            _answer_coverage(feedback, snapshot, question,
-                             draft['text'] if draft else None,
-                             draft['support_fragments'] if draft else None)
+            try:
+                coverage = _answer_coverage(feedback, snapshot, question,
+                                            draft['text'] if draft else None,
+                                            draft['support_fragments'] if draft else None)
+            except ModelError:
+                self._audit_answer_coverage(envelope, 'draft', [], disposition='invalid_binding')
+                raise
+            self._audit_answer_coverage(envelope, 'draft', coverage)
             return objections
         try:
             return self._validate_review(feedback, offered)
@@ -669,6 +703,13 @@ class FrozenApplicationCycle:
             if sorted(observed) != sorted(slot for slot, _ in offered):
                 raise ModelError('frozen reviewer must dispose each offered slot exactly once')
             return objections
+
+    def _audit_answer_coverage(self, envelope, route, coverage, *, disposition=None):
+        engine = getattr(getattr(self, '_broker', None), 'engine', None)
+        if engine is not None:
+            engine._emit('frozen_answer_coverage', route=route, snapshot_sha256=envelope.digest,
+                         disposition=disposition or ('bound' if coverage else 'not_accepted'),
+                         bindings=coverage)
 
     def verify_target(self, envelope, question, target, draft, *, reuse=False, assertion=False, exact=False):
         if envelope is not self._envelope:
@@ -727,7 +768,13 @@ class FrozenApplicationCycle:
                 or result['verdict'] not in ('same', 'different', 'ambiguous')):
             raise ModelError('invalid target review verdict')
         if answer_reuse:
-            _answer_coverage(result, snapshot, question, target['text'] if result['verdict'] == 'same' else None)
+            try:
+                coverage = _answer_coverage(result, snapshot, question,
+                                            target['text'] if result['verdict'] == 'same' else None)
+            except ModelError:
+                self._audit_answer_coverage(envelope, 'reviewed_reuse', [], disposition='invalid_binding')
+                raise
+            self._audit_answer_coverage(envelope, 'reviewed_reuse', coverage)
         return result['verdict']
 
     def revise_assertion(self, envelope, prior, update, new_evidence):

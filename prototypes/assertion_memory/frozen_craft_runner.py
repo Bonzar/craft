@@ -90,8 +90,12 @@ ANSWER_COVERAGE_SCHEMA = {'type': 'array', 'items': {
         'mode': {'type': 'string', 'enum': ['supported', 'explicit_gap']},
         'request_quote': {'type': 'string'}, 'answer_quote': {'type': 'string'},
         'basis_options': {'type': 'array', 'items': {'type': 'integer'}},
+        'evidence_role': {'type': 'string', 'enum': ['requested_value', 'referent_anchor']},
+        'source_option': {'type': 'integer'},
+        'source_quote': {'type': 'string'},
     },
-    'required': ['mode', 'request_quote', 'answer_quote', 'basis_options'],
+    'required': ['mode', 'request_quote', 'answer_quote', 'basis_options',
+                 'evidence_role', 'source_option', 'source_quote'],
 }}
 
 

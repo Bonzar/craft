@@ -231,8 +231,18 @@ class QuestionResearch:
                 # An extracted statement can already answer the question despite no question label.
                 add((parent,), self.reuse_candidates, 1)
         if for_reuse:
+            seeded = len(self.reuse_candidates)
+            budget = 2 + seeded
             add(self.selection.search_text(self.question, limit=10, eligible_ids=for_reuse),
-                self.reuse_candidates, 2 + len(self.reuse_candidates))
+                self.reuse_candidates, budget)
+            # A deictic query can share no words with its answer. Keep the fallback
+            # within the already admitted dialogue and source-anchored candidates.
+            if len(self.reuse_candidates) == seeded:
+                context = '\n'.join(fragment['text'] for row in self.initial_context
+                                    for fragment in row.get('fragments', ()))
+                if context:
+                    add(self.selection.search_text(context, limit=10, eligible_ids=for_reuse),
+                        self.reuse_candidates, budget)
         if for_update:
             # A fresh question can share only a paraphrase with the earlier question.
             # Reserve a second retrieval lane for the trigger's exact source text.
@@ -524,7 +534,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                         source_event_id=None, context_limit=8, source_thought=None,
                         assertion=None, origin=None):
     asked = question
-    question = semantic_text(question, 'question')
+    asked_question = question = semantic_text(question, 'question')
     research = QuestionResearch(engine, question, assertion=assertion)
     origin = origin or {'kind': 'inference'}
     if source_thought is not None:
@@ -762,6 +772,10 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
         if same is not None:
             engine._emit('reuse', thought=engine._basis(same), reason='exact grounded sibling answer')
             return reused(same)
+    if not assertion and target is None:
+        # Contextual resolution can guide research and reuse, not change what
+        # was asked on a newly published answer.
+        verified = [(dict(draft, question=asked_question), bases) for draft, bases in verified]
     if assertion and target is not None:
         # The original ownership remains discoverable after a version update;
         # the new utterance is carried as exact, versioned evidence.

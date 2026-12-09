@@ -9,6 +9,13 @@ from ..frozen_source_envelope import FrozenObjection, FrozenSourceEnvelope
 from ..model import ModelError, SemanticUnavailable
 
 
+def coverage(mode, request, answer, option, source):
+    role = 'referent_anchor' if mode == 'explicit_gap' else 'requested_value'
+    return {'mode': mode, 'request_quote': request, 'answer_quote': answer,
+            'basis_options': [option], 'evidence_role': role,
+            'source_option': option, 'source_quote': source}
+
+
 class FrozenAnswerScope(unittest.TestCase):
     def test_question_and_answer_scope_reach_existing_native_roles_only(self):
         question = 'What is the missing serial number?'
@@ -27,8 +34,8 @@ class FrozenAnswerScope(unittest.TestCase):
         def reviewer(request, *, tools, dispatch):
             self.assertEqual(tools, ())
             checked.append(request)
-            receipt = [{'mode': 'explicit_gap', 'request_quote': 'serial number',
-                        'answer_quote': draft['thoughts'][0]['text'], 'basis_options': [0]}]
+            receipt = [coverage('explicit_gap', 'serial number', draft['thoughts'][0]['text'],
+                                0, 'The verified record identifies the item.')]
             return {'accepted': [0], 'objections': [],
                     **({'answer_coverage': receipt} if request.get('requires_answer_coverage') else {})}
 
@@ -179,50 +186,67 @@ class FrozenAnswerScope(unittest.TestCase):
             self.assertIn('previous answer exactly as it would be returned', request['instruction'])
             self.assertNotIn('same subject, including a paraphrase', request['instruction'])
 
-    def test_mira_new_card_rejected_and_same_source_open_question_remains_responsive(self):
+    def test_anchored_identity_gap_and_dated_open_answer_bind_but_blended_gap_cannot(self):
         fact = '18 ноября 2026 года Аркадий обсуждал с Мирой подсветку зала.'
-        narrow, broad = 'Кто такая Мира?', 'Что известно про Миру?'
-        adjacent = fact + ' Какую роль Мира занимала, не уточняется.'
+        narrow, broad, ungrounded = 'Кто такая Мира?', 'Что известно про Миру?', 'Кто такая Рада?'
+        gap = 'В источниках не сказано, кто такая Мира.'
+        blended = fact + ' ' + gap
         calls = []
         outer = self
-
-        for question, answer in ((narrow, adjacent), (broad, fact)):
-            catalog = SimpleNamespace(
-                records=[{'role': 'question', 'text': question}, {'role': 'source', 'text': fact}],
-                bases=[{}, {}], fragments=[SimpleNamespace(option=0, record_index=1)])
+        cases = (
+            ('automatic', narrow, gap, 'explicit_gap'),
+            ('direct', narrow, gap, 'explicit_gap'),
+            ('direct', broad, fact, 'supported'),
+            ('automatic', narrow, blended, 'reject_unbound_extra'),
+            ('direct', narrow, blended, 'reject_unbound_extra'),
+            ('direct', ungrounded, 'Не сказано, кто такая Рада.', 'no_grounded_referent'),
+        )
+        for path, question, answer, expected in cases:
+            catalog = SimpleNamespace(records=[{'role': 'question', 'text': question},
+                                              {'role': 'source', 'text': fact}],
+                                      bases=[{}, {}], fragments=[SimpleNamespace(option=0, record_index=1)])
             packet = [{'role': 'question', 'text': question},
                       {'role': 'source', 'fragments': [{'option': 0, 'text': fact}]}]
             envelope = FrozenSourceEnvelope.bind('fixture', [('capture-question', packet)])
             draft = {'text': answer, 'question': None, 'support_fragments': [0]}
 
             def review(request, **_):
-                calls.append(request['operation'])
+                calls.append((path, request['operation']))
                 outer.assertEqual(request['snapshot']['slots']['capture-question'][0]['text'], question)
-                if question == narrow:
+                if expected == 'no_grounded_referent':
                     return {'accepted': [], 'answer_coverage': [], 'objections': [
                         {'slot': 0, 'option': 0, 'reason': 'no_requested_evidence',
-                         'repair_hint': 'The dated interaction does not establish who Mira is.'}]}
-                return {'accepted': [0], 'objections': [], 'answer_coverage': [
-                    {'mode': 'supported', 'request_quote': 'Что известно', 'answer_quote': fact,
-                     'basis_options': [0]}]}
+                         'repair_hint': 'The only cited person is not the requested referent.'}]}
+                bound = (coverage('supported', 'Что известно', fact, 0, fact) if expected == 'supported'
+                         else coverage('explicit_gap', 'Кто такая Мира', gap, 0, 'с Мирой'))
+                return {'accepted': [0], 'objections': [], 'answer_coverage': [bound]}
 
-            published = []
-            engine = SimpleNamespace(_emit=lambda *a, **kw: None,
-                                     _bind_constructed_drafts=lambda rows, *a, **kw: (published.extend(rows) or rows,))
-            with FrozenApplicationCycle(lambda: nullcontext(SimpleNamespace()),
-                                        lambda: nullcontext(SimpleNamespace(turn=review))) as cycle:
+            bound, audits = [], []
+            engine = SimpleNamespace(_emit=lambda stage, **details: audits.append((stage, details)),
+                                     _bind_constructed_drafts=lambda rows, *a, **kw: (bound.extend(rows) or rows,))
+            with self.subTest(path=path, expected=expected), FrozenApplicationCycle(
+                    lambda: nullcontext(SimpleNamespace()),
+                    lambda: nullcontext(SimpleNamespace(turn=review))) as cycle:
                 cycle._envelope = envelope
+                cycle._broker = SimpleNamespace(engine=engine, seal=lambda: None)
                 action = lambda: FrozenSingleSource(engine, None).review(
                     cycle, envelope, catalog, {'thoughts': [draft], 'needs_detail': None},
                     question=question, answer_scope=True)
-                if question == narrow:
+                if expected == 'reject_unbound_extra':
+                    with self.assertRaisesRegex(ModelError, 'gap-only answer contains unbound prose'):
+                        action()
+                    self.assertEqual(bound, [])
+                elif expected == 'no_grounded_referent':
                     with self.assertRaises(SemanticUnavailable):
                         action()
-                    self.assertEqual(published, [])
+                    self.assertEqual(bound, [])
                 else:
                     self.assertEqual(action(), [draft])
-                    self.assertEqual(published, [draft])
-        self.assertEqual(calls, ['verify', 'verify'])
+                    self.assertEqual(bound, [draft])
+                self.assertNotIn(fact, str(audits))
+                self.assertNotIn(gap, str(audits))
+                self.assertNotIn(question, str(audits))
+        self.assertEqual(calls, [(path, 'verify') for path, *_ in cases])
 
     def test_positive_coverage_binds_exact_original_quote_answer_and_selected_basis(self):
         from ..frozen_application_cycle import _answer_coverage
@@ -230,15 +254,19 @@ class FrozenAnswerScope(unittest.TestCase):
         original = 'What is stated about the time and location?'
         answer = 'It opens at seven.'
         records = [{'role': 'question', 'text': original},
-                   {'role': 'source', 'fragments': [{'option': 1}, {'option': 2}]}]
+                   {'role': 'source', 'fragments': [{'option': 1, 'text': 'Opening time: seven.'},
+                                                    {'option': 2, 'text': 'An unrelated source.'}]}]
         snapshot = {'slots': {'capture-question': records}}
-        kept = {'mode': 'supported', 'request_quote': 'time', 'answer_quote': answer, 'basis_options': [1]}
+        kept = coverage('supported', 'time', answer, 1, 'seven')
         _answer_coverage({'answer_coverage': [kept]}, snapshot, 'What is its full schedule?', answer, [1])
         for malformed in ([], [kept, kept], [{**kept, 'mode': 'unknown'}],
                           [{**kept, 'request_quote': 'full schedule'}],
                           [{**kept, 'answer_quote': 'It opens at eight.'}],
                           [{**kept, 'basis_options': [2]}], [{**kept, 'basis_options': [True]}],
-                          [{**kept, 'basis_options': [1, 1]}]):
+                          [{**kept, 'basis_options': [1, 1]}],
+                          [{**kept, 'evidence_role': 'referent_anchor'}],
+                          [{**kept, 'source_option': 2}],
+                          [{**kept, 'source_quote': 'An unrelated source.'}]):
             with self.subTest(malformed=malformed), self.assertRaises(ModelError):
                 _answer_coverage({'answer_coverage': malformed}, snapshot,
                                  'What is its full schedule?', answer, [1])
@@ -252,8 +280,7 @@ class FrozenAnswerScope(unittest.TestCase):
         returned = [
             {'verdict': 'same'},
             {'verdict': 'same', 'answer_coverage': [
-                {'mode': 'supported', 'request_quote': 'When', 'answer_quote': 'at seven',
-                 'basis_options': [0]}]},
+                coverage('supported', 'When', 'at seven', 0, 'at seven')]},
         ]
         calls = []
 
@@ -273,11 +300,11 @@ class FrozenAnswerScope(unittest.TestCase):
         from ..frozen_application_cycle import _answer_coverage
         snapshot = {'slots': {'capture-question': [
             {'role': 'question', 'text': 'Quand se réunit le café ?'},
-            {'role': 'source', 'fragments': [{'option': 0}]},
+            {'role': 'source', 'fragments': [{'option': 0, 'text': 'Le café se réunit lundi.'}]},
         ]}}
         answer = 'Café « Élan » : lundi, à 18 h.'
-        received = {'mode': 'supported', 'request_quote': 'Quand se réunit',
-                    'answer_quote': 'lundi, à 18 h', 'basis_options': [0]}
+        received = coverage('supported', 'Quand se re\u0301unit', 'lundi, à 18 h',
+                            0, 'lundi')
         _answer_coverage({'answer_coverage': [received]}, snapshot, 'When?', answer, [0])
         with self.assertRaises(ModelError):
             _answer_coverage({'answer_coverage': [{**received, 'answer_quote': 'lundi; à 18 h'}]},
@@ -299,7 +326,7 @@ class FrozenAnswerScope(unittest.TestCase):
         for question, answer, quote, refs, mode in cases:
             snapshot = {'slots': {'capture-question': [
                 {'role': 'question', 'text': question}, {'role': 'source', 'fragments': options}]}}
-            binding = {'mode': mode, 'request_quote': quote, 'answer_quote': answer, 'basis_options': refs}
+            binding = coverage(mode, quote, answer, refs[0], options[refs[0]]['text'])
             with self.subTest(mode=mode, question=question):
                 _answer_coverage({'answer_coverage': [binding]}, snapshot, question, answer, refs)
 
