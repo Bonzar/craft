@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.6](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.5...assertion-memory-v9.2.6) (2026-12-09)
+
+
+### Bug Fixes
+
+* **base:** abstain when evidence does not answer the question ([#611](https://github.com/Bonzar/craft/issues/611)) ([91fa833](https://github.com/Bonzar/craft/commit/91fa833dcf932acf36b5237d4fce687d9afaf506))
+
 ## [9.2.5](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.4...assertion-memory-v9.2.5) (2026-12-09)
 
 
