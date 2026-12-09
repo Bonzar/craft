@@ -11,6 +11,11 @@ import time
 READY = pathlib.Path("/run/craft-engine/egress.ready")
 DEVICE = "craftvless"
 MANAGER_NS = pathlib.Path("/proc/self/ns/net")
+# Only explicit non-public ingress return networks can bypass the tunnel.
+# 198.19/16 is the API Gateway VPC source range documented by Yandex.
+PRIVATE_GATEWAYS = tuple(map(ipaddress.IPv4Network, (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "198.19.0.0/16",
+)))
 
 def ip(family, *args):
     return subprocess.check_output(["ip", family, *args], stderr=subprocess.DEVNULL)
@@ -19,7 +24,7 @@ def routes(family, *args):
     return json.loads(ip(family, "-j", "route", *args))
 
 def single_outbound(egress):
-    if not isinstance(egress, dict) or set(egress) != {"vless_outbound"}:
+    if not isinstance(egress, dict) or not {"vless_outbound"} <= set(egress) <= {"vless_outbound", "gateway_return_cidrs"}:
         raise ValueError("manager egress schema")
     outer = egress["vless_outbound"]
     if (not isinstance(outer, dict) or outer.get("protocol") != "vless"
@@ -33,6 +38,33 @@ def single_outbound(egress):
             or type(port) is not int or not 1 <= port <= 65535):
         raise ValueError("invalid VLESS endpoint")
     return outer, servers[0], retry_address, port
+
+def gateway_return_networks(egress):
+    values = egress.get("gateway_return_cidrs", [])
+    if type(values) is not list or len(values) > 8:
+        raise ValueError("manager gateway return CIDR list")
+    result = []
+    for value in values:
+        if type(value) is not str or len(value) > 32:
+            raise ValueError("invalid manager gateway return CIDR")
+        network = ipaddress.IPv4Network(value, strict=True)
+        if (str(network) != value or network.prefixlen < 16
+                or not any(network.subnet_of(approved) for approved in PRIVATE_GATEWAYS)
+                or any(network.overlaps(prior) for prior in result)):
+            raise ValueError("unsafe or overlapping manager gateway return CIDR")
+        result.append(network)
+    return tuple(result)
+
+
+def pin_gateway_return(networks, gateway):
+    for network in networks:
+        probe = str(network.network_address + (1 if network.num_addresses > 1 else 0))
+        before = routes("-4", "get", probe)[0]
+        if before.get("dev") != "eth0" or before.get("gateway") != gateway:
+            raise ValueError("return network would overlap a directly connected Docker route")
+    for network in networks:
+        ip("-4", "route", "replace", str(network), "via", gateway, "dev", "eth0")
+
 
 def pin(endpoint, family):
     before = routes(family, "get", str(endpoint))[0]
@@ -58,6 +90,7 @@ def stop(*_):
 def main():
     cfg = json.loads(pathlib.Path("/run/craft-manager.json").read_text())
     outbound, endpoint, address, port = single_outbound(cfg["egress"])
+    return_networks = gateway_return_networks(cfg["egress"])
     # Compose uses a private bridge with separate PID/network namespaces.
     # Never touch live host networking in a host-network or host-PID invocation.
     if pathlib.Path("/proc/1/comm").read_text().strip() not in ("docker-init", "tini", "craft-manager"):
@@ -87,6 +120,7 @@ def main():
         addr = ipaddress.ip_address(server)
         fam = "-4" if addr.version == 4 else "-6"
         pinned.append((server,fam,pin(addr,fam)))
+    pin_gateway_return(return_networks, defaults[0]["gateway"])
     ready=READY
     remove_defaults("-6")
     remove_defaults("-4")
@@ -115,6 +149,10 @@ def main():
         for dest, fam, dev in pinned:
             if routes(fam,"get",dest)[0].get("dev") != dev:
                 raise ValueError("manager upstream route changed")
+        for network in return_networks:
+            probe = str(network.network_address + (1 if network.num_addresses > 1 else 0))
+            if routes("-4", "get", probe)[0].get("dev") != "eth0":
+                raise ValueError("manager gateway return route has changed")
         ready.write_text("ready\n")
         raise SystemExit(1 if p.wait()!=0 else 0)
     finally:

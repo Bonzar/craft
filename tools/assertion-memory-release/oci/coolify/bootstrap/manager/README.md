@@ -155,6 +155,17 @@ to a public IPv4 endpoint. Provide existing private DNS addresses in
 `inner_dns` when they must remain reachable directly. Do not use host networking.
 The old path remains unchanged if `egress` is omitted.
 
+The optional `egress.gateway_return_cidrs` list pins only explicit private
+IPv4 return networks to the existing container bridge, even with the public
+default routed through VLESS. Set the private origin subnet of the deployment
+and the managed API Gateway's documented VPC source range (for Yandex API
+Gateway, `198.19.0.0/16`). For example,
+`["10.128.0.0/24", "198.19.0.0/16"]`; replace the first entry on a VM move if
+the origin subnet changes. It never opens a port or authorizes requests:
+the pinned TLS origin and separate gateway proof still apply. Public traffic,
+including GHCR, remains on VLESS. No host routes are changed. Do not add Docker
+bridge subnets, broad RFC1918 blocks or arbitrary public addresses.
+
 The manager pins its transport endpoint and the configured private resolvers
 before changing any defaults inside its own network namespace. Its public
 IPv4 and IPv6 defaults are attached to TUN only; no direct default remains
