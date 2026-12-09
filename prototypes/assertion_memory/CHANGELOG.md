@@ -1,5 +1,13 @@
 # Changelog
 
+## [9.2.7](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.6...assertion-memory-v9.2.7) (2026-12-09)
+
+
+### Bug Fixes
+
+* **base:** preserve grounded answers and explicitly requested gaps ([#614](https://github.com/Bonzar/craft/issues/614)) ([8f640b1](https://github.com/Bonzar/craft/commit/8f640b17e7919d9d507706c288e7e243b7bc0d7b))
+* make portable Visual card and queue navigation reliable ([#616](https://github.com/Bonzar/craft/issues/616)) ([998c296](https://github.com/Bonzar/craft/commit/998c296fc93bf16a3f8e0004be7fbc8a7bec51c3))
+
 ## [9.2.6](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.5...assertion-memory-v9.2.6) (2026-12-09)
 
 
