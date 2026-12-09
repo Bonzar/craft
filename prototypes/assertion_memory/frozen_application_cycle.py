@@ -47,6 +47,19 @@ _ANSWER_SCOPE = (
     'grounded gap can be reported.'
 )
 
+_ANSWER_RESPONSIVENESS_REVIEW = (
+    ' Check answer responsiveness independently of factual support. First identify the requested '
+    'information from the original request, the first record marked question in the frozen '
+    'capture-question slot. A resolved question can disambiguate referents, but it must not change '
+    'which information is requested. Use the original request for scope, before considering a draft, '
+    'any related fact, or a stored question label. Then check what the proposed text itself supplies. '
+    'A fully supported statement can still supply none of the requested information. Neither its '
+    'truth, an identical stored question, nor agreement between two proposed texts establishes that '
+    'it answers this request. Do not silently reinterpret a narrower question as an open request '
+    'for anything that is known about its subject. A gap is responsive only when it directly '
+    'addresses specifically requested information with an independently grounded referent.'
+)
+
 
 def frozen_capture_tool():
     return {'name': 'frozen_capture', 'description': 'Read admitted frozen capture context.',
@@ -519,7 +532,7 @@ class FrozenApplicationCycle:
                            'with a known speaker timezone establish this specific calendar day, object and cite '
                            'the exact phrase. Do not require a clock time for a dated event.'
                            + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT
-                           + (_ANSWER_SCOPE
+                           + (_ANSWER_RESPONSIVENESS_REVIEW + _ANSWER_SCOPE
                               + ' If the draft omits a supported detail needed to answer a requested facet, use missing_meaning '
                                 'and cite the omitted support. Use scope_mismatch for adjacent details or unasked gaps; '
                                 'for an invented value use unsupported_claim. A grounded explicitly requested gap '
@@ -597,29 +610,48 @@ class FrozenApplicationCycle:
         gate = ReadBroker(envelope.payload)
         gate.seal()
         reviewer = self._review_session()
+        if reuse and not assertion:
+            instruction = (
+                'Judge the previous answer exactly as it would be returned, without adding information '
+                'from the draft or the frozen snapshot to its text. Return same only if it directly '
+                'supplies the supported parts of the current request, preserves their qualifications '
+                'and is not superseded. Return different if it supplies only a neighboring fact or '
+                'would omit supported requested information; ambiguous if the judgment cannot be '
+                'established. Use the snapshot to confirm support, not to make an incomplete answer '
+                'appear complete. Reject a candidate that only mentions the subject or gives adjacent '
+                'material, even if the saved question is identical.'
+                + _ANSWER_RESPONSIVENESS_REVIEW + _ANSWER_SCOPE
+            )
+            # Stored question labels are discoverability hints, not semantic evidence.
+            checked_target = {key: value for key, value in target.items() if key != 'question'}
+            checked_draft = {key: value for key, value in draft.items() if key != 'question'}
+        else:
+            instruction = (
+                'Compare the specific entity, event, parameter and scope of the proposed '
+                'question and prior answer. Return same only if this is an update to '
+                'the same subject, including a paraphrase. Use different for a distinct '
+                'subject, and ambiguous if the evidence cannot distinguish them. Distinct dated '
+                'occurrences are separate even with identical wording. Treat a changed date as '
+                'an update only when admitted evidence explicitly establishes continuity with the same occurrence.'
+                + (' The code found an exact contextual question match. If the admitted previous answer '
+                   'is current and answers the question as posed, return same without a separate paraphrase analysis.' if exact else '')
+                + (' Here the candidate is for reuse without modification. Return same '
+                   'only if it also answers this question fully as posed and is not '
+                   'superseded by the available evidence. Reject a candidate that only '
+                   'mentions the subject or gives adjacent material, even if the saved question is identical. '
+                   'If the fallback draft contains '
+                   'additional grounded information needed to answer as posed, do not reuse.' if reuse else '')
+                + (' The input is a verified assertion, not a request for an answer. '
+                   'For reuse require the same supported assertion with no material change. '
+                   'For update require the same claim or information slot and a material, '
+                   'source-supported change. A related subject is not a match.' if assertion else '')
+            )
+            checked_target, checked_draft = target, draft
         result = self._turn(reviewer, gate, {
             'operation': 'verify_target', 'snapshot': json.loads(envelope.payload),
-            'question': question, 'target': target, 'draft': draft,
+            'question': question, 'target': checked_target, 'draft': checked_draft,
             'code_validation': {'target_reference': 'admitted', 'exact_question': exact},
-            'instruction': 'Compare the specific entity, event, parameter and scope of the proposed '
-                           'question and prior answer. Return same only if this is an update to '
-                           'the same subject, including a paraphrase. Use different for a distinct '
-                           'subject, and ambiguous if the evidence cannot distinguish them. Distinct dated '
-                           'occurrences are separate even with identical wording. Treat a changed date as '
-                           'an update only when admitted evidence explicitly establishes continuity with the same occurrence.'
-                           + (' The code found an exact contextual question match. If the admitted previous answer '
-                              'is current and answers the question as posed, return same without a separate paraphrase analysis.' if exact else '')
-                           + (' Here the candidate is for reuse without modification. Return same '
-                              'only if it also answers this question fully as posed and is not '
-                              'superseded by the available evidence. Reject a candidate that only '
-                              'mentions the subject or gives adjacent material, even if the saved question is identical. '
-                              'If the fallback draft contains '
-                               'additional grounded information needed to answer as posed, do not reuse.' if reuse else '')
-                           + (_ANSWER_SCOPE if reuse and not assertion else '')
-                           + (' The input is a verified assertion, not a request for an answer. '
-                              'For reuse require the same supported assertion with no material change. '
-                              'For update require the same claim or information slot and a material, '
-                              'source-supported change. A related subject is not a match.' if assertion else ''),
+            'instruction': instruction,
         })
         if (type(result) is not dict or set(result) != {'verdict'}
                 or result['verdict'] not in ('same', 'different', 'ambiguous')):

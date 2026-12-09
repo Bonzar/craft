@@ -513,6 +513,13 @@ def _keeps_verified_relationships(candidate, proposed_bases):
     )
 
 
+def _keeps_current_answer_review(candidate, draft, draft_bases):
+    """An already mapped label is only a route to text checked in this run."""
+    return (candidate.text == draft['text']
+            and _keeps_verified_event_time(candidate.metadata.get('event_time'), draft.get('event_time'))
+            and _keeps_verified_relationships(candidate, draft_bases))
+
+
 def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                         source_event_id=None, context_limit=8, source_thought=None,
                         assertion=None, origin=None):
@@ -655,15 +662,26 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                                 (candidate.id, candidate.version) == tuple(source_thought))
                 if not parent_match and not (research.raw_anchors(candidate.bases) & basis_ids):
                     continue
-                if (not parent_match and question in engine.question_texts(candidate) and candidate.text == verified[0][0]['text']
-                        or cycle.verify_target(envelope, question, {
+                draft, draft_bases = verified[0]
+                if (not parent_match and question in engine.question_texts(candidate)
+                        and candidate.text == draft['text']):
+                    # The saved wording locates the target; it never certifies it.
+                    # Exact reuse without another review only returns the very text
+                    # independently approved above for this question, with its bases.
+                    if not _keeps_current_answer_review(candidate, draft, draft_bases):
+                        continue
+                    admission = 'same_currently_reviewed_answer'
+                elif cycle.verify_target(envelope, question, {
                             'id': candidate.id, 'version': candidate.version,
                             'question': candidate.question, 'text': candidate.text,
                     **({'event_time': candidate.metadata['event_time']} if candidate.metadata.get('event_time') else {}),
-                        }, verified[0][0], reuse=True) == 'same'):
-                    engine._emit('reuse', thought=engine._basis(candidate),
-                                 reason='same accepted answer in frozen dialogue evidence')
-                    return reused(candidate)
+                        }, draft, reuse=True) == 'same':
+                    admission = 'target_answer_review'
+                else:
+                    continue
+                engine._emit('reuse', thought=engine._basis(candidate),
+                             reason='same accepted answer in frozen dialogue evidence', admission=admission)
+                return reused(candidate)
         if reviewed_repeat is not None:
             # Fallback support was independently reviewed above; a genuine repeat can stay
             # unchanged, but a newly evidenced edge must reach the same card.
