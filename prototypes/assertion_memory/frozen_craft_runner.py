@@ -84,6 +84,17 @@ VERIFY_SCHEMA = {
     'required': ['accepted', 'objections'],
     'additionalProperties': False,
 }
+ANSWER_COVERAGE_SCHEMA = {'type': 'array', 'items': {
+    'type': 'object', 'additionalProperties': False,
+    'properties': {
+        'mode': {'type': 'string', 'enum': ['supported', 'explicit_gap']},
+        'request_quote': {'type': 'string'}, 'answer_quote': {'type': 'string'},
+        'basis_options': {'type': 'array', 'items': {'type': 'integer'}},
+    },
+    'required': ['mode', 'request_quote', 'answer_quote', 'basis_options'],
+}}
+
+
 DUPLICATE_CANDIDATES_SCHEMA = {
     'type': 'array', 'items': {'type': 'array', 'items': {
         'type': 'object', 'properties': {'id': {'type':'string'}, 'version': {'type':'integer'}},
@@ -277,6 +288,12 @@ class NativeSession:
                 operation = request['operation']
                 schema = (repair_schema(request['objections']) if operation == 'repair'
                           else OUTPUT_SCHEMAS.get(operation, SCHEMA))
+                if request.get('requires_answer_coverage') is True:
+                    if operation not in ('verify', 'verify_target'):
+                        raise ModelError('unexpected answer coverage contract')
+                    schema = {**schema, 'properties': {**schema['properties'],
+                              'answer_coverage': ANSWER_COVERAGE_SCHEMA},
+                              'required': [*schema['required'], 'answer_coverage']}
                 raw = session.turn(request, schema, error_counts=error_counts,
                                    transport_observation=observation,
                                    **({'on_turn_started': started} if self.external else {}))

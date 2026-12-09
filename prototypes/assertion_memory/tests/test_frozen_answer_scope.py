@@ -12,7 +12,10 @@ from ..model import ModelError, SemanticUnavailable
 class FrozenAnswerScope(unittest.TestCase):
     def test_question_and_answer_scope_reach_existing_native_roles_only(self):
         question = 'What is the missing serial number?'
-        envelope = FrozenSourceEnvelope.bind('fixture', [('capture-question', [])])
+        envelope = FrozenSourceEnvelope.bind('fixture', [('capture-question', [
+            {'role': 'question', 'text': question},
+            {'role': 'source', 'fragments': [{'option': 0, 'text': 'The verified record identifies the item.'}]},
+        ])])
         draft = {'thoughts': [{'text': 'The supplied evidence does not state the serial number.',
                                'question': None, 'support_fragments': [0]}], 'needs_detail': None}
         generated, checked = [], []
@@ -24,7 +27,10 @@ class FrozenAnswerScope(unittest.TestCase):
         def reviewer(request, *, tools, dispatch):
             self.assertEqual(tools, ())
             checked.append(request)
-            return {'accepted': [0], 'objections': []}
+            receipt = [{'mode': 'explicit_gap', 'request_quote': 'serial number',
+                        'answer_quote': draft['thoughts'][0]['text'], 'basis_options': [0]}]
+            return {'accepted': [0], 'objections': [],
+                    **({'answer_coverage': receipt} if request.get('requires_answer_coverage') else {})}
 
         search = SimpleNamespace(question=question, envelope=lambda: envelope, seal=lambda: None,
                                  dispatch=lambda _: {'result': {'tools': []}})
@@ -157,7 +163,7 @@ class FrozenAnswerScope(unittest.TestCase):
         verified = []
         def reject(request, *, tools, dispatch):
             verified.append(request)
-            return {'verdict': 'different'}
+            return {'verdict': 'different', 'answer_coverage': []}
         with FrozenApplicationCycle(lambda: nullcontext(SimpleNamespace(turn=lambda *a, **kw: None)),
                                     lambda: nullcontext(SimpleNamespace(turn=reject))) as cycle:
             cycle._envelope = envelope
@@ -172,6 +178,130 @@ class FrozenAnswerScope(unittest.TestCase):
             self.assertIn('mentions the subject or gives adjacent material', request['instruction'])
             self.assertIn('previous answer exactly as it would be returned', request['instruction'])
             self.assertNotIn('same subject, including a paraphrase', request['instruction'])
+
+    def test_mira_new_card_rejected_and_same_source_open_question_remains_responsive(self):
+        fact = '18 ноября 2026 года Аркадий обсуждал с Мирой подсветку зала.'
+        narrow, broad = 'Кто такая Мира?', 'Что известно про Миру?'
+        adjacent = fact + ' Какую роль Мира занимала, не уточняется.'
+        calls = []
+        outer = self
+
+        for question, answer in ((narrow, adjacent), (broad, fact)):
+            catalog = SimpleNamespace(
+                records=[{'role': 'question', 'text': question}, {'role': 'source', 'text': fact}],
+                bases=[{}, {}], fragments=[SimpleNamespace(option=0, record_index=1)])
+            packet = [{'role': 'question', 'text': question},
+                      {'role': 'source', 'fragments': [{'option': 0, 'text': fact}]}]
+            envelope = FrozenSourceEnvelope.bind('fixture', [('capture-question', packet)])
+            draft = {'text': answer, 'question': None, 'support_fragments': [0]}
+
+            def review(request, **_):
+                calls.append(request['operation'])
+                outer.assertEqual(request['snapshot']['slots']['capture-question'][0]['text'], question)
+                if question == narrow:
+                    return {'accepted': [], 'answer_coverage': [], 'objections': [
+                        {'slot': 0, 'option': 0, 'reason': 'no_requested_evidence',
+                         'repair_hint': 'The dated interaction does not establish who Mira is.'}]}
+                return {'accepted': [0], 'objections': [], 'answer_coverage': [
+                    {'mode': 'supported', 'request_quote': 'Что известно', 'answer_quote': fact,
+                     'basis_options': [0]}]}
+
+            published = []
+            engine = SimpleNamespace(_emit=lambda *a, **kw: None,
+                                     _bind_constructed_drafts=lambda rows, *a, **kw: (published.extend(rows) or rows,))
+            with FrozenApplicationCycle(lambda: nullcontext(SimpleNamespace()),
+                                        lambda: nullcontext(SimpleNamespace(turn=review))) as cycle:
+                cycle._envelope = envelope
+                action = lambda: FrozenSingleSource(engine, None).review(
+                    cycle, envelope, catalog, {'thoughts': [draft], 'needs_detail': None},
+                    question=question, answer_scope=True)
+                if question == narrow:
+                    with self.assertRaises(SemanticUnavailable):
+                        action()
+                    self.assertEqual(published, [])
+                else:
+                    self.assertEqual(action(), [draft])
+                    self.assertEqual(published, [draft])
+        self.assertEqual(calls, ['verify', 'verify'])
+
+    def test_positive_coverage_binds_exact_original_quote_answer_and_selected_basis(self):
+        from ..frozen_application_cycle import _answer_coverage
+
+        original = 'What is stated about the time and location?'
+        answer = 'It opens at seven.'
+        records = [{'role': 'question', 'text': original},
+                   {'role': 'source', 'fragments': [{'option': 1}, {'option': 2}]}]
+        snapshot = {'slots': {'capture-question': records}}
+        kept = {'mode': 'supported', 'request_quote': 'time', 'answer_quote': answer, 'basis_options': [1]}
+        _answer_coverage({'answer_coverage': [kept]}, snapshot, 'What is its full schedule?', answer, [1])
+        for malformed in ([], [kept, kept], [{**kept, 'mode': 'unknown'}],
+                          [{**kept, 'request_quote': 'full schedule'}],
+                          [{**kept, 'answer_quote': 'It opens at eight.'}],
+                          [{**kept, 'basis_options': [2]}], [{**kept, 'basis_options': [True]}],
+                          [{**kept, 'basis_options': [1, 1]}]):
+            with self.subTest(malformed=malformed), self.assertRaises(ModelError):
+                _answer_coverage({'answer_coverage': malformed}, snapshot,
+                                 'What is its full schedule?', answer, [1])
+
+    def test_answer_reuse_requires_own_coverage_without_extra_turn(self):
+        question, text = 'When can I get through the gate?', 'The gate opens at seven.'
+        packet = [{'role': 'question', 'text': question},
+                  {'role': 'source', 'fragments': [{'option': 0, 'text': text}]}]
+        envelope = FrozenSourceEnvelope.bind('fixture', [('capture-question', packet)])
+        target = {'text': text, 'id': 'prior', 'version': 1, 'question': 'When does the gate open?'}
+        returned = [
+            {'verdict': 'same'},
+            {'verdict': 'same', 'answer_coverage': [
+                {'mode': 'supported', 'request_quote': 'When', 'answer_quote': 'at seven',
+                 'basis_options': [0]}]},
+        ]
+        calls = []
+
+        def review(request, **_):
+            calls.append(request['operation'])
+            return returned.pop(0)
+
+        with FrozenApplicationCycle(lambda: nullcontext(SimpleNamespace()),
+                                    lambda: nullcontext(SimpleNamespace(turn=review))) as cycle:
+            cycle._envelope = envelope
+            with self.assertRaises(ModelError):
+                cycle.verify_exact_reuse(envelope, question, target)
+            self.assertEqual(cycle.verify_target(envelope, question, target, {}, reuse=True), 'same')
+        self.assertEqual(calls, ['verify_target', 'verify_target'])
+
+    def test_literal_bindings_allow_unicode_and_layout_not_punctuation_rewrites(self):
+        from ..frozen_application_cycle import _answer_coverage
+        snapshot = {'slots': {'capture-question': [
+            {'role': 'question', 'text': 'Quand se réunit le café ?'},
+            {'role': 'source', 'fragments': [{'option': 0}]},
+        ]}}
+        answer = 'Café « Élan » : lundi, à 18 h.'
+        received = {'mode': 'supported', 'request_quote': 'Quand se réunit',
+                    'answer_quote': 'lundi, à 18 h', 'basis_options': [0]}
+        _answer_coverage({'answer_coverage': [received]}, snapshot, 'When?', answer, [0])
+        with self.assertRaises(ModelError):
+            _answer_coverage({'answer_coverage': [{**received, 'answer_quote': 'lundi; à 18 h'}]},
+                             snapshot, 'When?', answer, [0])
+
+    def test_one_off_recurrence_partial_and_explicit_gap_are_independent_bindings(self):
+        from ..frozen_application_cycle import _answer_coverage
+        one_time = 'Le 3 juin, Sana et Luc ont préparé le jardin commun.'
+        repeating = 'Le collectif entretient le jardin tous les samedis.'
+        options = [{'option': 0, 'text': one_time}, {'option': 1, 'text': repeating}]
+        cases = (
+            ('Quand Sana et Luc ont-ils préparé le jardin et avec quel outil ?',
+             'Le 3 juin.', 'Quand', [0], 'supported'),
+            ('À quelle fréquence le collectif entretient-il le jardin ?',
+             'Tous les samedis.', 'À quelle fréquence', [1], 'supported'),
+            ('Quel outil Sana et Luc ont-ils utilisé ?',
+             "L’outil utilisé n’est pas indiqué.", 'outil', [0], 'explicit_gap'),
+        )
+        for question, answer, quote, refs, mode in cases:
+            snapshot = {'slots': {'capture-question': [
+                {'role': 'question', 'text': question}, {'role': 'source', 'fragments': options}]}}
+            binding = {'mode': mode, 'request_quote': quote, 'answer_quote': answer, 'basis_options': refs}
+            with self.subTest(mode=mode, question=question):
+                _answer_coverage({'answer_coverage': [binding]}, snapshot, question, answer, refs)
 
     def test_exact_same_reviewed_prose_must_keep_dependencies_and_event_time(self):
         from ..capture_question_research import _keeps_current_answer_review

@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 import json
 from threading import Lock
+from unicodedata import normalize
 
 from . import query_timing as timing
 from .frozen_source_envelope import FrozenObjection
@@ -75,6 +76,55 @@ def frozen_validate_tool():
             'description':'Check draft shape and already disclosed reference IDs; no new facts or writes.',
             'inputSchema':{'type':'object','properties':{'proposal':{'type':'object'}},
                            'required':['proposal'],'additionalProperties':False}}
+
+
+_ANSWER_COVERAGE_RECEIPT = (
+    ' For a positive disposition, return answer_coverage: an array of literal coverage bindings. '
+    'Select each requested facet from the ORIGINAL question before considering the answer. '
+    'Every binding gives mode (supported or explicit_gap), request_quote (exact words naming '
+    'the requested facet), answer_quote (exact responsive text), and basis_options (frozen options). '
+    'For supported, those options must establish the requested information supplied by answer_quote, '
+    'not merely its subject or a nearby fact. For explicit_gap, the request_quote must literally '
+    'name the specific missing detail, not imply it through an invitation to describe the subject. '
+    'The options must independently ground the referent and any factual premises. An explicit gap '
+    'supports only reporting that exact missing detail. Do not approve additional off-topic facts '
+    'or unasked unknowns even if one binding is valid. Preserve each supported requested facet; '
+    'unresolved facets do not invalidate supported ones. For non-positive decisions return []. '
+)
+
+
+def _answer_coverage(feedback, snapshot, question, text=None, allowed=None):
+    # Validate exact bindings; the independent verifier still judges entailment.
+    matches = feedback.get('answer_coverage')
+    if type(matches) is not list or bool(matches) != (text is not None):
+        raise ModelError('missing or unexpected answer coverage')
+    if not matches:
+        return
+    records = snapshot.get('slots', {}).get('capture-question', ())
+    original = next((row['text'] for row in records if row.get('role') == 'question'), question)
+    admitted = {fragment['option'] for row in records for fragment in row.get('fragments', ())}
+    options = admitted if allowed is None else admitted.intersection(allowed)
+    def rendered(value):
+        # Canonical equivalence and layout only: punctuation, case, negation and words stay exact.
+        return ' '.join(normalize('NFC', value).split())
+    original, text = rendered(original), rendered(text)
+    seen = set()
+    for item in matches:
+        if type(item) is not dict or set(item) != {'mode', 'request_quote', 'answer_quote', 'basis_options'}:
+            raise ModelError('invalid answer coverage binding')
+        mode, requested, supplied, bases = (item[x] for x in ('mode', 'request_quote', 'answer_quote', 'basis_options'))
+        if type(requested) is not str or type(supplied) is not str:
+            raise ModelError('invalid answer coverage quote')
+        requested, supplied = rendered(requested), rendered(supplied)
+        if (mode not in ('supported', 'explicit_gap')
+                or not requested or requested not in original
+                or not supplied or supplied not in text
+                or type(bases) is not list or not bases
+                or any(type(i) is not int or i not in options for i in bases)
+                or len(set(bases)) != len(bases)
+                or (requested, supplied) in seen):
+            raise ModelError('unbound answer coverage')
+        seen.add((requested, supplied))
 
 
 class ReadBroker:
@@ -490,10 +540,11 @@ class FrozenApplicationCycle:
         gate = ReadBroker(envelope.payload)
         gate.seal()
         reviewer = self._review_session()
+        snapshot = json.loads(envelope.payload)
         request = {
-            'operation': 'verify', 'snapshot': json.loads(envelope.payload),
+            'operation': 'verify', 'snapshot': snapshot,
             'snapshot_sha256': envelope.digest, 'offered': offered,
-            **({'question': question} if question is not None else {}),
+            **({'question': question, 'requires_answer_coverage': True} if question is not None else {}),
             'code_validation': {'draft_shape': 'valid', 'references': 'admitted',
                                 **({'event_times': event_time_checks} if event_time_checks else {}),
                                 **({'refresh_causal_options': refresh_causal_options} if refresh_causal_options else {})},
@@ -547,7 +598,7 @@ class FrozenApplicationCycle:
                                 'without repair. If any requested facet can be supported, or if a relevant read '
                                 'or unresolved need remains, do not use this disposition. Preserve supported '
                                 'meaning and use the normal objection when a revision can help.'
-                              if question is not None else '')
+                              + _ANSWER_COVERAGE_RECEIPT if question is not None else '')
                            + (' The options in code_validation.refresh_causal_options are current, '
                               'semantic dependency changes. Compare the draft to them independently. '
                               'An old raw statement or a prior version is not proof of the current status '
@@ -563,8 +614,23 @@ class FrozenApplicationCycle:
                               'scope_mismatch and request retaining that claim instead.'
                               if allow_non_durable else ''),
             'response': {'accepted': 'slot identifiers',
-                         'objections': 'slot, option, reason, repair_hint for every nonaccepted slot'}}
+                         'objections': 'slot, option, reason, repair_hint for every nonaccepted slot',
+                         **({'answer_coverage': 'literal positive bindings, otherwise []'}
+                            if question is not None else {})}}
         feedback = self._turn(reviewer, gate, request)
+        if question is not None:
+            # Fail closed on malformed coverage without requesting another turn.
+            if type(feedback) is not dict or set(feedback) != {'accepted', 'objections', 'answer_coverage'}:
+                raise ModelError('invalid answer review shape')
+            objections = self._validate_review({k: feedback[k] for k in ('accepted', 'objections')}, offered)
+            approved = [draft for slot, draft in offered if slot in feedback['accepted']]
+            if len(approved) > 1:
+                raise ModelError('answer review approved multiple drafts')
+            draft = approved[0] if approved else None
+            _answer_coverage(feedback, snapshot, question,
+                             draft['text'] if draft else None,
+                             draft['support_fragments'] if draft else None)
+            return objections
         try:
             return self._validate_review(feedback, offered)
         except ModelError as error:
@@ -610,7 +676,8 @@ class FrozenApplicationCycle:
         gate = ReadBroker(envelope.payload)
         gate.seal()
         reviewer = self._review_session()
-        if reuse and not assertion:
+        answer_reuse = reuse and not assertion
+        if answer_reuse:
             instruction = (
                 'Judge the previous answer exactly as it would be returned, without adding information '
                 'from the draft or the frozen snapshot to its text. Return same only if it directly '
@@ -618,9 +685,9 @@ class FrozenApplicationCycle:
                 'and is not superseded. Return different if it supplies only a neighboring fact or '
                 'would omit supported requested information; ambiguous if the judgment cannot be '
                 'established. Use the snapshot to confirm support, not to make an incomplete answer '
-                'appear complete. Reject a candidate that only mentions the subject or gives adjacent '
+                'appear complete. An admitted current card can supply evidence, but its own stored question never proves responsiveness. Reject a candidate that only mentions the subject or gives adjacent '
                 'material, even if the saved question is identical.'
-                + _ANSWER_RESPONSIVENESS_REVIEW + _ANSWER_SCOPE
+                + _ANSWER_RESPONSIVENESS_REVIEW + _ANSWER_SCOPE + _ANSWER_COVERAGE_RECEIPT
             )
             # Stored question labels are discoverability hints, not semantic evidence.
             checked_target = {key: value for key, value in target.items() if key != 'question'}
@@ -647,15 +714,20 @@ class FrozenApplicationCycle:
                    'source-supported change. A related subject is not a match.' if assertion else '')
             )
             checked_target, checked_draft = target, draft
+        snapshot = json.loads(envelope.payload)
         result = self._turn(reviewer, gate, {
-            'operation': 'verify_target', 'snapshot': json.loads(envelope.payload),
+            'operation': 'verify_target', 'snapshot': snapshot,
+            **({'requires_answer_coverage': True} if answer_reuse else {}),
             'question': question, 'target': checked_target, 'draft': checked_draft,
             'code_validation': {'target_reference': 'admitted', 'exact_question': exact},
             'instruction': instruction,
         })
-        if (type(result) is not dict or set(result) != {'verdict'}
+        expected = {'verdict', 'answer_coverage'} if answer_reuse else {'verdict'}
+        if (type(result) is not dict or set(result) != expected
                 or result['verdict'] not in ('same', 'different', 'ambiguous')):
             raise ModelError('invalid target review verdict')
+        if answer_reuse:
+            _answer_coverage(result, snapshot, question, target['text'] if result['verdict'] == 'same' else None)
         return result['verdict']
 
     def revise_assertion(self, envelope, prior, update, new_evidence):

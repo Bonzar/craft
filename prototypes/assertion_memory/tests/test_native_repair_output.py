@@ -11,7 +11,7 @@ from ..model import ModelError
 class NativeRepairOutputTest(unittest.TestCase):
     draft = {'text': 'A delivery is due.', 'question': None, 'support_fragments': [0]}
 
-    def exchange(self, response):
+    def exchange(self, response, request=None):
         seen = []
         def fake_turn(session, request, schema, **kwargs):
             seen.append(schema)
@@ -20,7 +20,7 @@ class NativeRepairOutputTest(unittest.TestCase):
         stats = {'operations': [], 'turn_ids': {'t': []}, 'tool_results': []}
         session = NativeSession(wire, 't', stats, 'generator')
         with patch.object(Session, 'turn', fake_turn):
-            reply = session.turn({'operation': 'repair', 'objections': [{'slot': 0}, {'slot': 3}]},
+            reply = session.turn(request or {'operation': 'repair', 'objections': [{'slot': 0}, {'slot': 3}]},
                                  tools=(), dispatch=lambda _: self.fail('unexpected tool'))
         return reply, seen[0]
 
@@ -39,3 +39,16 @@ class NativeRepairOutputTest(unittest.TestCase):
                          {'0': [self.draft, self.draft], '3': self.draft}):
             with self.subTest(response=response), self.assertRaises(ModelError):
                 self.exchange(response)
+
+
+    def test_answer_only_wire_contract_requires_coverage_without_changing_other_operations(self):
+        standard = {'accepted': [0], 'objections': []}
+        for operation, plain in (('verify', standard), ('verify_target', {'verdict':'same'})):
+            with self.subTest(operation=operation):
+                returned = {**plain, 'answer_coverage': []}
+                actual, schema = self.exchange(returned, {'operation': operation, 'requires_answer_coverage': True})
+                self.assertEqual(actual, returned)
+                self.assertIn('answer_coverage', schema['required'])
+                self.assertFalse(schema['properties']['answer_coverage']['items']['additionalProperties'])
+                _, old = self.exchange(plain, {'operation': operation})
+                self.assertNotIn('answer_coverage', old['properties'])
