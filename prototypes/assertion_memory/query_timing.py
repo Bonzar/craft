@@ -5,12 +5,18 @@ from functools import wraps
 import json
 import os
 import re
+import sqlite3
 from time import monotonic
 
 from . import genai_traces, query_log_export
 
 _CONTEXT = ContextVar('query_timing', default={})
 _TRANSPORT = ContextVar('query_transport_trace', default=None)
+_ANSWER_CHECKPOINT = ContextVar('answer_checkpoint', default=None)
+_ANSWER_PHASES = frozenset(('post_bind_reuse', 'post_bind_target', 'post_bind_finalize',
+                            'commit_version_guard', 'commit_reuse', 'commit_publish', 'commit_links_or_finish',
+                            'target_review_turn', 'target_review_response'))
+_FAILURE_CATEGORIES = frozenset(('contract', 'storage', 'connection', 'invalid_state', 'invariant', 'unexpected'))
 _ID = re.compile(r'(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\Z')
 STAGES = frozenset(('submission', 'ready_probe', 'queue_wait', 'job_total', 'result_persist',
     'query_total', 'release_lease', 'service_setup', 'snapshot', 'search', 'raw_search',
@@ -86,7 +92,7 @@ def _write_line(line):
     os.write(2, line)
 
 
-def emit(stage, status, duration_ms=None, *, signal_count=None):
+def emit(stage, status, duration_ms=None, *, signal_count=None, _failure=None):
     context = _CONTEXT.get()
     if 'trace_id' not in context or stage not in STAGES or status not in _STATUSES:
         return
@@ -102,6 +108,9 @@ def emit(stage, status, duration_ms=None, *, signal_count=None):
         event['duration_ms'] = duration_ms
     if type(signal_count) is int and 0 < signal_count < 2**31:
         event['signal_count'] = signal_count
+    if (stage == 'answer' and status == 'failed' and _failure
+            and _failure[0] in _ANSWER_PHASES and _failure[1] in _FAILURE_CATEGORIES):
+        event['failure_phase'], event['failure_category'] = _failure
     query_log_export.record(event)
     # One bounded newline-terminated write to the journal stream; never log arbitrary user
     # strings, exceptions, stdout/stderr, paths, caller IDs, or contents of the query.
@@ -116,6 +125,51 @@ def begin_otel(stage, *, queue_wait_ms=None):
                               backdate_ms=queue_wait_ms or 0)
 
 
+def answer_checkpoint(phase):
+    # Only the existing timed answer can opt in; no change to other worker paths.
+    if _ANSWER_CHECKPOINT.get() is not None and phase in _ANSWER_PHASES:
+        _ANSWER_CHECKPOINT.set(phase)
+
+
+@contextmanager
+def answer_target_review():
+    previous = _ANSWER_CHECKPOINT.get()
+    if previous not in ('post_bind_reuse', 'post_bind_target'):
+        yield
+        return
+    token = _ANSWER_CHECKPOINT.set('target_review_turn')
+    try:
+        yield
+    except BaseException:
+        # Keep the failing sub-phase until the surrounding answer span emits.
+        raise
+    else:
+        _ANSWER_CHECKPOINT.reset(token)
+
+
+def target_review_response():
+    if _ANSWER_CHECKPOINT.get() == 'target_review_turn':
+        _ANSWER_CHECKPOINT.set('target_review_response')
+
+
+def _failure_category(error):
+    from .model import ModelError
+    # Exact known types only; subclass/module names and messages are never emitted.
+    cls = type(error)
+    if cls is ModelError:
+        return 'contract'
+    if cls in (sqlite3.OperationalError, sqlite3.IntegrityError, sqlite3.ProgrammingError,
+               sqlite3.DatabaseError):
+        return 'storage'
+    if cls in (ConnectionError, ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
+        return 'connection'
+    if cls in (KeyError, IndexError, AttributeError, TypeError, ValueError):
+        return 'invalid_state'
+    if cls is AssertionError:
+        return 'invariant'
+    return 'unexpected'
+
+
 @contextmanager
 def span(stage, *, start=False):
     if not active():
@@ -124,6 +178,8 @@ def span(stage, *, start=False):
     begun = monotonic()
     otel = begin_otel(stage)
     status = 'ok'
+    failure = None
+    checkpoint = _ANSWER_CHECKPOINT.set('') if stage == 'answer' else None
     if start:
         emit(stage, 'start')
     try:
@@ -139,10 +195,16 @@ def span(stage, *, start=False):
                   else 'unavailable' if name == 'ModelProviderUnavailable'
                   else 'partial' if name == 'PartialMemoryAnswer'
                   else 'miss' if name == 'SemanticUnavailable' else 'failed')
+        if checkpoint is not None and status == 'failed' and isinstance(error, Exception):
+            phase = _ANSWER_CHECKPOINT.get()
+            if phase in _ANSWER_PHASES and name != 'ThoughtConflict':
+                failure = phase, _failure_category(error)
         raise
     finally:
+        if checkpoint is not None:
+            _ANSWER_CHECKPOINT.reset(checkpoint)
         genai_traces.end(otel, status)
-        emit(stage, status, elapsed(begun))
+        emit(stage, status, elapsed(begun), _failure=failure)
 
 
 def timed(stage):

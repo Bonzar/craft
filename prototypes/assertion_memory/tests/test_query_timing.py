@@ -83,6 +83,28 @@ class QueryTimingTest(unittest.TestCase):
             ('provider_retry_signal','connection_signal'),('provider_retry_signal','retry_signal')])
         self.assertEqual(rows[3]['signal_count'],2)
 
+    def test_post_bind_failure_classification_is_closed_and_request_local(self):
+        marker = 'PRIVATE_DYNAMIC_ERROR_CLASS'
+        private_type = type(marker, (ValueError,), {})
+        logs = []
+        with patch.object(timing, '_write_line', logs.append), timing.bind(trace_id='a'*32):
+            with self.assertRaises(private_type), timing.span('answer'):
+                timing.answer_checkpoint('post_bind_target')
+                raise private_type(marker)
+            with self.assertRaises(ValueError), timing.span('answer'):
+                # Do not inherit a prior checkpoint or emit untrusted labels.
+                timing.answer_checkpoint(marker)
+                raise ValueError(marker)
+            with timing.span('answer'):
+                timing.answer_checkpoint('commit_reuse')
+        self.assertNotIn(marker.encode(), b''.join(logs))
+        diagnostic, pre_bind, success = [json.loads(row) for row in logs]
+        self.assertEqual(diagnostic['failure_category'], 'unexpected')
+        self.assertEqual(diagnostic['failure_phase'], 'post_bind_target')
+        self.assertNotIn('failure_category', pre_bind)
+        self.assertNotIn('failure_category', success)
+        self.assertEqual(success['status'], 'ok')
+
     def test_telemetry_scanner_cannot_break_a_successful_response(self):
         model = SubprocessModel(['fixture'], usage_protocol='codex')
         complete = subprocess.CompletedProcess(['fixture'], 0, 'answer', '')

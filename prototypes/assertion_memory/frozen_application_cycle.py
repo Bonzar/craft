@@ -840,21 +840,23 @@ class FrozenApplicationCycle:
         }
         projection = _blind_answer_context(snapshot, question) if answer_reuse else None
         review_view = _project_answer_request(request, projection)
-        result = self._turn(reviewer, gate, request)
-        expected = {'verdict', 'answer_coverage'} if answer_reuse else {'verdict'}
-        if (type(result) is not dict or set(result) != expected
-                or result['verdict'] not in ('same', 'different', 'ambiguous')):
-            raise ModelError('invalid target review verdict')
-        if answer_reuse:
-            try:
-                coverage = _answer_coverage(result, snapshot, question,
-                                            target['text'] if result['verdict'] == 'same' else None)
-            except ModelError:
-                self._audit_answer_coverage(envelope, 'reviewed_reuse', [], disposition='invalid_binding',
-                                            review_view=review_view)
-                raise
-            self._audit_answer_coverage(envelope, 'reviewed_reuse', coverage, review_view=review_view)
-        return result['verdict']
+        with timing.answer_target_review():
+            result = self._turn(reviewer, gate, request)
+            timing.target_review_response()
+            expected = {'verdict', 'answer_coverage'} if answer_reuse else {'verdict'}
+            if (type(result) is not dict or set(result) != expected
+                    or result['verdict'] not in ('same', 'different', 'ambiguous')):
+                raise ModelError('invalid target review verdict')
+            if answer_reuse:
+                try:
+                    coverage = _answer_coverage(result, snapshot, question,
+                                                target['text'] if result['verdict'] == 'same' else None)
+                except ModelError:
+                    self._audit_answer_coverage(envelope, 'reviewed_reuse', [], disposition='invalid_binding',
+                                                review_view=review_view)
+                    raise
+                self._audit_answer_coverage(envelope, 'reviewed_reuse', coverage, review_view=review_view)
+            return result['verdict']
 
     def revise_assertion(self, envelope, prior, update, new_evidence):
         """One replay-safe checked revision, using only the admitted prior and new support."""
