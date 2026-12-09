@@ -248,6 +248,100 @@ class FrozenAnswerScope(unittest.TestCase):
                 self.assertNotIn(question, str(audits))
         self.assertEqual(calls, [(path, 'verify') for path, *_ in cases])
 
+    def test_answer_projection_blinds_parent_order_and_labels_without_shifting_options(self):
+        import copy
+        import json
+        from hashlib import sha256
+
+        asked = 'Who is she?'
+        resolved = 'Who is Mira, the named coauthor?'
+        gap = 'The available record does not identify who she is.'
+        chronology = [
+            {'role':'source', 'dialogue_context':'preceding',
+             'fragments':[{'option':0, 'text':'Mira and Arkady discussed lighting.'}]},
+            {'role':'context', 'dialogue_context':'trigger',
+             'fragments':[{'option':1, 'text':'The publication lists Mira as a coauthor.'}]},
+        ]
+        cards = [
+            {'role':'material', 'questions':['This is the answer'], 'question_ground_candidate':True,
+             'fragments':[{'option':7, 'text':'The exhibition lighting was discussed.'}]},
+            {'role':'material', 'questions':['Secondary label'],
+             'fragments':[{'option':8, 'text':'The publication lists Mira as a coauthor.'}]},
+        ]
+        first = [{'role':'question','text':asked}, chronology[0], cards[0], chronology[1], cards[1]]
+        swapped = copy.deepcopy([{'role':'question','text':asked}, chronology[0], cards[1], chronology[1], cards[0]])
+        swapped[1]['dialogue_context'], swapped[3]['dialogue_context'] = 'trigger', 'preceding'
+        swapped[2]['questions'] = ['Different derived answer']
+        swapped[2]['question_ground_candidate'] = True
+        swapped[4].pop('question_ground_candidate')
+        requests, audits, canonical = [], [], []
+
+        def digest(obj):
+            return sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(',', ':'),
+                                     allow_nan=False).encode()).hexdigest()
+
+        def reviewer(request, **_):
+            requests.append(request)
+            claim = coverage('explicit_gap', asked, gap, 1, 'Mira')
+            if request['operation'] == 'verify_target':
+                return {'verdict': 'same', 'answer_coverage': [claim]}
+            return {'accepted':[0], 'objections':[], 'answer_coverage':[claim]}
+
+        owner = SimpleNamespace(_emit=lambda stage, **fields: audits.append((stage, fields)))
+        for records in (first, swapped):
+            envelope = FrozenSourceEnvelope.bind('fixture', [('capture-question', records)])
+            canonical.append(envelope)
+            with FrozenApplicationCycle(lambda: nullcontext(SimpleNamespace()),
+                                        lambda: nullcontext(SimpleNamespace(turn=reviewer))) as cycle:
+                cycle._envelope = envelope
+                cycle._broker = SimpleNamespace(engine=owner, seal=lambda: None)
+                draft = {'question': resolved, 'text': gap, 'support_fragments': [1]}
+                self.assertEqual(cycle.verify(envelope, [(0, draft)], question=resolved), [])
+                self.assertEqual(cycle.verify_target(envelope, resolved,
+                    {'id':'prior','version':1,'text':gap,'question':resolved}, draft, reuse=True), 'same')
+            self.assertEqual(json.loads(envelope.payload)['slots']['capture-question'], records)
+        self.assertNotEqual(canonical[0].digest, canonical[1].digest)
+        self.assertEqual(requests[0], requests[2])
+        self.assertEqual(requests[1], requests[3])
+        for index, request in enumerate(requests):
+            self.assertEqual(request['question'], asked)
+            self.assertNotIn(resolved, str(request))
+            self.assertNotIn('dialogue_context', str(request))
+            self.assertNotIn('question_ground_candidate', str(request))
+            self.assertNotIn('This is the answer', str(request))
+            self.assertNotIn('exact_question', request['code_validation'])
+            shown = request['snapshot']['slots']['capture-question']
+            self.assertEqual([row['fragments'][0]['option'] for row in shown[1:3]], [0, 1])
+            self.assertEqual({f['option']: f['text'] for row in shown for f in row.get('fragments', ())},
+                             {f['option']: f['text'] for row in first for f in row.get('fragments', ())})
+            self.assertIn(1, request['referent_options'])
+            self.assertEqual(request['snapshot_sha256'], digest(request['snapshot']))
+            fields = audits[index][1]
+            self.assertEqual(fields['snapshot_sha256'], canonical[index//2].digest)
+            self.assertEqual(fields['review_view_sha256'], digest(request))
+            self.assertNotIn(gap, str(fields))
+
+    def test_assertion_target_review_keeps_existing_packet_and_question(self):
+        import json
+
+        question = 'An assertion for review.'
+        record = {'role':'verified_assertion', 'text':question, 'dialogue_context':'verified_assertion_basis'}
+        envelope = FrozenSourceEnvelope.bind('fixture', [('capture-question', [record])])
+        requests = []
+        def reviewer(request, **_):
+            requests.append(request)
+            return {'verdict':'same'}
+
+        with FrozenApplicationCycle(lambda: nullcontext(SimpleNamespace()),
+                                    lambda: nullcontext(SimpleNamespace(turn=reviewer))) as cycle:
+            cycle._envelope = envelope
+            self.assertEqual(cycle.verify_target(envelope, question, {'question':question,'text':question},
+                                                 {}, reuse=True, assertion=True), 'same')
+        request, = requests
+        self.assertEqual(request['snapshot'], json.loads(envelope.payload))
+        self.assertEqual(request['target']['question'], question)
+        self.assertNotIn('referent_options', request)
+
     def test_positive_coverage_binds_exact_original_quote_answer_and_selected_basis(self):
         from ..frozen_application_cycle import _answer_coverage
 

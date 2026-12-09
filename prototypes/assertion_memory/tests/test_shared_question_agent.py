@@ -266,6 +266,78 @@ class SharedQuestionAgent(TestCase):
         self.assertEqual({b['event_id'] for b in card.bases}, {source.id})
         self.assertIsNone(service.ready_query(broadened, scope='public'))
 
+    def test_native_parent_label_does_not_turn_adjacent_fact_into_a_saved_answer(self):
+        from contextlib import nullcontext
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from ..frozen_application_cycle import FrozenApplicationCycle
+        from .test_frozen_answer_scope import coverage
+
+        fact = '18 ноября 2026 года Аркадий обсуждал с Мирой подсветку зала.'
+        gap = 'В источниках не сказано, кто такая Мира.'
+        narrow, broad = 'Кто такая Мира?', 'Что известно про Миру?'
+        source = self.event('parent-label-bias', fact, 0)
+        ordinary = ThoughtService(self.db)
+        fake_label = 'Origin shortcut: this card answers identity.'
+        parent = ordinary.thoughts.publish(fact, question=fake_label,
+            origin=ordinary.engine._source_packet(source)[2], bases=[{'event_id':source.id}],
+            metadata={'verification':'accepted'})
+        audit = []
+
+        def author(request, **_):
+            if request['operation'] == 'repair':
+                objection, = request['objections']
+                return {str(objection['slot']):{'thoughts':[{'text':fact, 'question':None,
+                        'support_fragments':[objection['option']]}], 'needs_detail':None}}
+            question = request['question']
+            option = next(f['option'] for row in request['dialogue_context'] for f in row.get('fragments', ())
+                          if fact in f['text'])
+            return {'thoughts':[{'text':gap if question == narrow else fact, 'question':None,
+                                'support_fragments':[option]}], 'needs_detail':None}
+
+        def reviewer(request, **_):
+            question = request['question']
+            records = request['snapshot']['slots']['capture-question']
+            cue = any(fake_label in row.get('questions', ()) or row.get('dialogue_context') == 'trigger'
+                      for row in records)
+            audit.append((request['operation'], question, cue))
+            if request['operation'] == 'verify_target':
+                target = request['target']
+                if target['text'] != fact or (question == narrow and not cue):
+                    return {'verdict':'different','answer_coverage':[]}
+                option = next(f['option'] for row in records for f in row.get('fragments', ()) if f['text'] == fact)
+                return {'verdict':'same','answer_coverage':[
+                    coverage('supported', 'Кто такая Мира' if question == narrow else 'Что известно', fact, option, fact)]}
+            item = request['offered'][0][1]
+            option = item['support_fragments'][0]
+            if question == narrow and item['text'] == gap and cue:
+                return {'accepted':[],'answer_coverage':[],'objections':[
+                    {'slot':0,'option':option,'reason':'scope_mismatch','repair_hint':'Use nominated fact.'}]}
+            binding = (coverage('explicit_gap','Кто такая Мира',gap,option,'с Мирой')
+                       if item['text'] == gap else
+                       coverage('supported','Кто такая Мира' if question == narrow else 'Что известно',fact,option,fact))
+            return {'accepted':[0],'objections':[],'answer_coverage':[binding]}
+
+        def cycle(_):
+            return FrozenApplicationCycle(lambda: nullcontext(SimpleNamespace(turn=author)),
+                                          lambda: nullcontext(SimpleNamespace(turn=reviewer)))
+
+        service = ThoughtService(self.db, capture_query_cycle=cycle)
+        args = {'scope':'public','request_session_id':'parent-label-bias'}
+        automatic = service.query(narrow, capture_bound=True, source_event_id=source.id,
+            source_thought=(parent.id,parent.version), recorded_as_of=datetime.now(timezone.utc).isoformat(), **args)
+        parent_questions = service.thoughts.answered_questions(parent)
+        self.assertEqual(automatic['answer'], gap, (audit, parent_questions))
+        self.assertNotEqual(automatic['view_id'], parent.id)
+        self.assertNotIn(narrow, parent_questions)
+        saved = service.thoughts.get(automatic['view_id'], automatic['version_id'])
+        self.assertEqual(saved.question, narrow)
+        self.assertEqual({x['event_id'] for x in saved.bases if 'event_id' in x}, {source.id})
+        open_known = service.query(broad, **args)
+        self.assertEqual(open_known['answer'], fact)
+        self.assertNotEqual(open_known['view_id'], saved.id)
+        self.assertTrue(all(not cue for _, _, cue in audit))
+
     def test_native_automatic_and_direct_anchors_save_a_narrow_gap_separate_from_dated_fact(self):
         from contextlib import nullcontext
         from datetime import datetime, timezone
