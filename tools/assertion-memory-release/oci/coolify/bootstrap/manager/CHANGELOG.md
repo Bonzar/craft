@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.3](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.9.2...craft-platform-manager-v1.9.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* **manager:** preserve private gateway return routes with VLESS ([c12fbc9](https://github.com/Bonzar/craft/commit/c12fbc9ce9f14f299ce68a02ad167b1d6710eeb9))
+
 ## [1.9.2](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.9.1...craft-platform-manager-v1.9.2) (2026-12-09)
 
 
