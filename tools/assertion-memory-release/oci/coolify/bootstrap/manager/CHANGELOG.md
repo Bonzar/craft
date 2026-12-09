@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.1](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.9.0...craft-platform-manager-v1.9.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **manager:** expire stale owner cookies on Visual TEST landing ([#593](https://github.com/Bonzar/craft/issues/593)) ([dd2f80e](https://github.com/Bonzar/craft/commit/dd2f80ecd7f9d3be7239f54b32f2d9d6d2cbb538))
+
 ## [1.9.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.8.2...craft-platform-manager-v1.9.0) (2026-12-08)
 
 
