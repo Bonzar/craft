@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.2](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.1...assertion-memory-v9.2.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **base:** restore scoped hosted Sites ingress in Docker ([#596](https://github.com/Bonzar/craft/issues/596)) ([152fc48](https://github.com/Bonzar/craft/commit/152fc48aa5c8410cba5778cfda55f8228c28735b))
+
 ## [9.2.1](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.0...assertion-memory-v9.2.1) (2026-12-09)
 
 
