@@ -155,7 +155,7 @@ def _display_text(row, limit=80):
     return title[:boundary if boundary > 0 else limit].rstrip() + '…', title
 
 
-def _node(row, current, sessions, unresolved, raw, session_id, questions, repeats):
+def _node(row, current, sessions, unresolved, raw, session_id, questions, answered_questions, repeats):
     from .event_time import project as project_event_time
     refs = []
     for basis in row.bases:
@@ -172,6 +172,7 @@ def _node(row, current, sessions, unresolved, raw, session_id, questions, repeat
     return {'id': version_node_id(row.id, row.version), 'label': label, 'full_title': title,
             'label_method': 'semantic_title' if named == title else 'content_excerpt', 'entity_type': 'thought',
             'thought_ref': _reference(row), 'text': row.text, 'questions': questions,
+            'answered_questions': answered_questions,
             'kind': None, 'actor': row.origin.get('actor'), 'source': row.origin.get('source'),
             'scope': row.origin.get('scope'), 'recorded_at': row.created_at,
             'episode_id': refs[0]['episode_id'] if refs else None, 'evidence_refs': refs,
@@ -258,7 +259,8 @@ def export_graph(thought_store, *, session_id=None, include_history=False, provi
         members, unresolved = _sessions(thoughts, raw)
         selected = _selected(thoughts, members, session_id)
         nodes = [_node(thoughts[key], key in current, members[key], unresolved[key], raw, session_id,
-                       thought_store.questions(thoughts[key]), repeats.get(key, ()))
+                       thought_store.questions(thoughts[key]), thought_store.answered_questions(thoughts[key]),
+                       repeats.get(key, ()))
                  for key in sorted(selected)]
         event_ids = {ref['episode_id'] for node in nodes
                      for field in ('evidence_refs', 'repeat_source_refs') for ref in node[field]}

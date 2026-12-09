@@ -28,6 +28,20 @@ _DURABLE_UTTERANCE = (
 )
 
 
+_ANSWER_SCOPE = (
+    ' Answer the question as posed. Give sufficient grounded detail for its requested facets, '
+    'not a catalogue of everything about the subject. For a general identity question, '
+    'combine materially informative, supported roles, background and sustained work or practice '
+    'that characterize that same subject. Preserve the distinction between past and current '
+    'roles and concrete details that make the main practice meaningful. If only a contextual '
+    'role is known, give that role directly without reducing identity to an incidental action. '
+    'Leave out nearby conversations, events and relationships unless they help answer what was asked. '
+    'Do not volunteer which other attributes are unknown. When the question explicitly asks '
+    'for a field that admitted material does not establish, say that narrowly instead of '
+    'guessing or claiming the information does not exist.'
+)
+
+
 def frozen_capture_tool():
     return {'name': 'frozen_capture', 'description': 'Read admitted frozen capture context.',
             'inputSchema': {'type': 'object', 'properties': {
@@ -310,14 +324,10 @@ class FrozenApplicationCycle:
                     'merely because you could not confirm it. Never invent support. '
                     'If there is no relevant admitted source for any part of the question, '
                     'return an empty thoughts array, with both IDs null, instead of publishing a guess. '
-                    'For a standalone question about what a named subject is, answer at that scope. '
-                    'Give the supported contextual role as a direct answer. If the question explicitly asks for '
-                    'a more specific identity or relationship, state only that relevant gap. '
-                    'Do not replace the identity question with a single action, or reuse an incident '
-                    'card that does not answer the requested scope. '
                     'Open relevant prior thoughts when they establish a premise or qualification. '
                     'Cite their support options together with source options when both are used. '
-                    'Do not cite thoughts for thematic similarity alone. Search is closed at submission.')) + duplicate_instructions + EVENT_TIME_RULES
+                    'Do not cite thoughts for thematic similarity alone. Search is closed at submission.'
+                    + _ANSWER_SCOPE)) + duplicate_instructions + EVENT_TIME_RULES
                     + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT,
             })
         finally:
@@ -365,7 +375,8 @@ class FrozenApplicationCycle:
             'operation': 'research', 'question': question, 'snapshot': json.loads(envelope.payload),
             'instruction': 'A prior answer was rejected. Make one fresh draft from these already disclosed '
                            'materials without tools, citing exact support options. Use neither reuse_id nor '
-                           'target_id. If none of the material supports any part, return an empty thoughts list.',
+                           'target_id. If none of the material supports any part, return an empty thoughts list.'
+                           + _ANSWER_SCOPE,
         })
 
     def _seal_generator(self):
@@ -462,7 +473,8 @@ class FrozenApplicationCycle:
                            + EVENT_TIME_RULES + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT,
         })
 
-    def verify(self, envelope, offered, *, allow_non_durable=False, event_time_checks=None, refresh_causal_options=None):
+    def verify(self, envelope, offered, *, allow_non_durable=False, event_time_checks=None,
+               refresh_causal_options=None, question=None):
         if envelope is not self._envelope:
             raise ModelError('review source changed after freeze')
         gate = ReadBroker(envelope.payload)
@@ -471,6 +483,7 @@ class FrozenApplicationCycle:
         request = {
             'operation': 'verify', 'snapshot': json.loads(envelope.payload),
             'snapshot_sha256': envelope.digest, 'offered': offered,
+            **({'question': question} if question is not None else {}),
             'code_validation': {'draft_shape': 'valid', 'references': 'admitted',
                                 **({'event_times': event_time_checks} if event_time_checks else {}),
                                 **({'refresh_causal_options': refresh_causal_options} if refresh_causal_options else {})},
@@ -509,6 +522,12 @@ class FrozenApplicationCycle:
                            'with a known speaker timezone establish this specific calendar day, object and cite '
                            'the exact phrase. Do not require a clock time for a dated event.'
                            + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT
+                           + (_ANSWER_SCOPE
+                              + ' For a missing supported requested facet or material identity detail, use missing_meaning '
+                                'and cite the omitted support. Use scope_mismatch for adjacent details or unasked gaps; '
+                                'for an invented value use unsupported_claim. Do not mark an honest requested gap '
+                                'as an omission merely because its value is unavailable.'
+                              if question is not None else '')
                            + (' The options in code_validation.refresh_causal_options are current, '
                               'semantic dependency changes. Compare the draft to them independently. '
                               'An old raw statement or a prior version is not proof of the current status '
@@ -588,6 +607,7 @@ class FrozenApplicationCycle:
                               'only if it also answers this question fully as posed and is not '
                               'superseded by the available evidence. If the fallback draft contains '
                                'additional grounded information needed to answer as posed, do not reuse.' if reuse else '')
+                           + (_ANSWER_SCOPE if reuse and not assertion else '')
                            + (' The input is a verified assertion, not a request for an answer. '
                               'For reuse require the same supported assertion with no material change. '
                               'For update require the same claim or information slot and a material, '

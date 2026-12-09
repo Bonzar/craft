@@ -115,6 +115,16 @@ class CanonicalThoughtSource(JsonSnapshotSource):
                 '(SELECT coalesce(max(rowid),0) FROM memory_thought_links),'
                 '(SELECT count(*) FROM memory_thought_links),'
                 '(SELECT coalesce(sum(length(question)),0) FROM memory_thought_fts)').fetchone())
+            # Answer delivery can certify a question already indexed for
+            # applicability, without changing the FTS bytes or thought version.
+            if any(row[1]=='proofs' for row in self._watch.execute(
+                    'PRAGMA table_info(memory_thought_reuse_checks)')):
+                stamp += tuple(self._watch.execute(
+                    "SELECT count(*),coalesce(max(json_extract(p.value,'$.answered_at')),'') "
+                    'FROM memory_thought_reuse_checks AS r,json_each(r.proofs) AS p '
+                    "WHERE json_extract(p.value,'$.kind')='answer_receipt'").fetchone())
+            else:
+                stamp += (0, '')
             if stamp == self._semantic_stamp:
                 self._dirty = dirty
                 return self._revision

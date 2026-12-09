@@ -38,6 +38,7 @@ class SharedQuestionAgent(TestCase):
         def open_cycle(identity):
             class TestAgent:
                 def research(self, search):
+                    self.question = search.question
                     calls.append((identity, search.initial_context, search.selection.context))
                     if not search.initial_context:
                         candidates = search.read({'action': 'search', 'query': 'gate opens at seven'})
@@ -49,7 +50,8 @@ class SharedQuestionAgent(TestCase):
                     return {'thoughts': [{'text': 'The gate opens at seven.', 'question': None,
                                           'support_fragments': [selected]}], 'needs_detail': None}, search.envelope()
 
-                def verify(self, envelope, offered):
+                def verify(self, envelope, offered, *, question=None):
+                    self_outer.assertEqual(question, self.question)
                     self_outer.assertIn('at seven', str(envelope.payload))
                     self_outer.assertEqual(len(offered), 1)
                     return ()
@@ -141,7 +143,7 @@ class SharedQuestionAgent(TestCase):
                     search.seal()
                     return body, search.envelope()
 
-                def verify(self, envelope, offered):
+                def verify(self, envelope, offered, *, question=None):
                     return ()
 
             yield Cycle()
@@ -196,7 +198,7 @@ class SharedQuestionAgent(TestCase):
                     decisions.append(question)
                     return 'same' if question == paraphrase else 'different'
 
-                def verify(self, envelope, offered):
+                def verify(self, envelope, offered, *, question=None):
                     return ()
 
             yield Cycle()
@@ -204,13 +206,17 @@ class SharedQuestionAgent(TestCase):
         service = ThoughtService(self.db, capture_query_cycle=checked, conversation_context_limit=2)
         args = dict(scope='public', recorded_as_of=self.excluded.recorded_at)
         first = service.query('When does it open?', request_session_id='chat-a', **args)
-        second = service.query(paraphrase, request_session_id='chat-a', **args)
+        second_asked = 'And what time would that be?'
+        second = service.query(second_asked, request_session_id='chat-a', **args)
         other = service.query('What time?', request_session_id='chat-b', **args)
         self.assertEqual(decisions, [paraphrase, b])
         self.assertEqual(first['answer'], second['answer'])
         self.assertNotEqual(first['answer'], other['answer'])
         self.assertEqual((first['view_id'], first['version_id']), (second['view_id'], second['version_id']))
         self.assertNotEqual(first['view_id'], other['view_id'])
+        exact = service.thoughts.get(first['view_id'], first['version_id'])
+        self.assertEqual(service.thoughts.answered_questions(exact), sorted([a, second_asked]))
+        self.assertEqual(len(service.thoughts.versions(exact.id)), 1)
 
     def test_automatic_successor_keeps_prior_id_outside_recent_dialogue(self):
         from ..frozen_craft_runner import OUTPUT_SCHEMAS
@@ -241,7 +247,7 @@ class SharedQuestionAgent(TestCase):
                     return {'thoughts': [{'text': answer, 'question': None, 'support_fragments': [option]}],
                             'needs_detail': None}, search.envelope()
 
-                def verify(self, envelope, offered):
+                def verify(self, envelope, offered, *, question=None):
                     return ()
 
                 def verify_successor(self, envelope, question, draft, candidates, source, excerpt):

@@ -431,6 +431,7 @@ class PreparedProcessing:
     repeated_sources: tuple = ()
     question_origin: tuple | None = None
     whole_refresh: tuple | None = None
+    answered_question: tuple | None = None
 
     def commit(self):
         from .processing_provenance import attach_repeat_source, publish_grounded_links
@@ -454,6 +455,9 @@ class PreparedProcessing:
                 thought = self.reused
                 for basis in self.repeated_sources:
                     attach_repeat_source(canonical, thought, basis)
+                if self.answered_question is not None:
+                    canonical.save_answer_receipt(thought, *self.answered_question,
+                                                   scopes=self.research.selection.context['scopes'])
             else:
                 thought = engine._publish(self.verified, origin=self.origin,
                                           target=self.target, rebuild=False,
@@ -512,6 +516,7 @@ def _keeps_verified_relationships(candidate, proposed_bases):
 def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                         source_event_id=None, context_limit=8, source_thought=None,
                         assertion=None, origin=None):
+    asked = question
     question = semantic_text(question, 'question')
     research = QuestionResearch(engine, question, assertion=assertion)
     origin = origin or {'kind': 'inference'}
@@ -532,7 +537,9 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
 
     def reused(row):
         return PreparedProcessing(research, origin, reused=row,
-            repeated_sources=assertion[2] if assertion else (), question_origin=source_thought)
+            repeated_sources=assertion[2] if assertion else (), question_origin=source_thought,
+            answered_question=(asked, question) if not assertion and asked.strip() not in
+                              engine.question_texts(row) else None)
     research.seed_context(session_id, source_event_id, context_limit)
     if assertion:
         exact = research.offer([({'role': 'source', 'text': b['meaning'],
@@ -627,7 +634,7 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
             if assertion and len(body['thoughts']) != 1:
                 raise ModelError('assertion processing requires one draft')
             verified = adapter.review(cycle, envelope, research.catalog(), draft,
-                                      question=None if assertion else question)
+                                      question=None if assertion else question, answer_scope=not assertion)
         if assertion:
             if len(verified) != 1:
                 raise ModelError('assertion review did not retain exactly one grounded draft')

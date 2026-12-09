@@ -124,7 +124,7 @@ class UnifiedProcessingTest(TestCase):
                                          'support_fragments': sorted(set(options))}],
                             'needs_detail': None}, research.envelope()
 
-                def verify(self, envelope, offered):
+                def verify(self, envelope, offered, *, question=None):
                     return ()
 
             yield Session()
@@ -184,7 +184,7 @@ class UnifiedProcessingTest(TestCase):
                     return {'thoughts': [{'text': 'Paper arrives on 3 December.', 'question': None,
                                           'support_fragments': [option]}], 'needs_detail': None}
 
-                def verify(self, envelope, offered):
+                def verify(self, envelope, offered, *, question=None):
                     calls.append('review')
                     return ()
             yield Session()
@@ -214,15 +214,70 @@ class UnifiedProcessingTest(TestCase):
             yield Session()
 
         self.service.capture_query_cycle = cycle
-        for _ in range(2):
-            response = self.service.query(question, scope='public', capture_bound=True,
+        alias = 'Already checked delivery wording?'
+        from unittest.mock import patch
+        with patch('prototypes.assertion_memory.thought_questions._now',return_value=first.recorded_at):
+            self.service.thoughts.save_question_check(saved, alias, 'previous-check')
+        with self.db.transaction() as db:
+            before = db.execute('SELECT question,frontier,proofs FROM memory_thought_reuse_checks').fetchall()
+        for exact in (question, alias):
+            response = self.service.query(exact, scope='public', capture_bound=True,
                 source_event_id=referring.id, source_thought=(origin.id, origin.version),
                 request_session_id='chat', recorded_as_of=referring.recorded_at)
             self.assertTrue(response['answer_accepted'])
+        with self.db.transaction() as db:
+            self.assertEqual(db.execute('SELECT question,frontier,proofs FROM memory_thought_reuse_checks').fetchall(), before)
         links = self.service.thoughts.links(saved.id)
         self.assertEqual([(edge['target_id'], edge['target_version'], edge['metadata']['kind'])
                            for edge in links], [(origin.id, 1, 'generated_question_origin')])
         self.assertEqual(self.service.thoughts.direct_dependents(origin.id), [])
+
+    def test_new_automatic_alias_records_exact_answer_without_creating_a_thought(self):
+        first = self.event('The order is confirmed, but its delivery date is unknown.')
+        saved = self.publish_seed(first.prompt, first, inference=True)
+        referring = self.event('The first order is pending delivery.')
+        origin = self.publish_seed(referring.prompt, referring)
+        asked = 'Has anyone given a delivery date for the first order?'
+        test = self
+
+        @contextmanager
+        def cycle(_identity):
+            class Session:
+                def research(self, research):
+                    research.thought_ids.add(saved.id)
+                    research.read({'action': 'thought', 'id': saved.id})
+                    option = next(f.option for f in research.catalog().fragments if 'delivery date is unknown' in f.text)
+                    research.seal()
+                    return {'reuse_id': saved.id, 'needs_detail': None, 'thoughts': [
+                        {'text': saved.text, 'question': None, 'support_fragments': [option]}
+                    ]}, research.envelope()
+
+                def verify_target(self, envelope, question, target, draft, **kwargs):
+                    test.assertEqual((question,target['id'],target['version']),(asked,saved.id,saved.version))
+                    return 'same'
+
+                def verify(self, envelope, offered, *, question=None):
+                    return ()
+            yield Session()
+
+        self.service.capture_query_cycle = cycle
+        for _ in range(2):
+            answer = self.service.query(asked, scope='public', capture_bound=True,
+                source_event_id=referring.id, source_thought=(origin.id,origin.version),
+                request_session_id='chat', recorded_as_of=referring.recorded_at)
+            self.assertTrue(answer['answer_accepted'])
+            self.assertEqual((answer['view_id'],answer['version_id']),(saved.id,saved.version))
+        self.assertEqual(len(self.service.thoughts.versions(saved.id)), 1)
+        expected_questions=sorted([asked,saved.question])
+        self.assertEqual(self.service.thoughts.answered_questions(saved),expected_questions)
+        from ..thought_graph import export_graph, version_node_id
+        nodes={n['id']:n for n in export_graph(self.service.thoughts)['nodes']}
+        self.assertEqual(nodes[version_node_id(saved.id,saved.version)]['answered_questions'],expected_questions)
+        self.assertEqual(nodes[version_node_id(origin.id,origin.version)]['answered_questions'],[])
+        self.assertEqual({x.id for x in self.service.thoughts.list_thoughts()},{saved.id,origin.id})
+        links = self.service.thoughts.links(saved.id)
+        self.assertEqual([(edge['target_id'],edge['target_version'],edge['metadata']['kind']) for edge in links],
+                         [(origin.id,origin.version,'generated_question_origin')])
 
     def test_refresh_uses_frozen_material_and_keeps_target_identity(self):
         from ..processing_refresh import refresh_in_common_processing
