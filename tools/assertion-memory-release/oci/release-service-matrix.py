@@ -68,15 +68,17 @@ def manager_release_head(associated_prs, source_sha):
     return matches[0] if matches else ""
 
 
-def resume_product_pr(pr, number, records):
-    """Take identity only from a closed, merge-verified, tagged release-bot PR."""
+def resume_product_pr(pr, number, records, *, before_draft=False):
+    """Take identity only from the exact merged release-bot PR in its expected stage."""
+    expected_label = "autorelease: pending" if before_draft else "autorelease: tagged"
     if not re.fullmatch(r"[1-9][0-9]{0,8}", number) or not isinstance(pr, dict):
         raise ValueError("invalid requested product release PR")
     if (pr.get("number") != int(number) or pr.get("merged") is not True
             or pr.get("state") != "closed" or not pr.get("merged_at")
             or (pr.get("user") or {}).get("login") != "bonzar-craft-release[bot]"
-            or not any(label.get("name") == "autorelease: tagged" for label in pr.get("labels", []))):
-        raise ValueError("expected one merged and tagged release-bot PR")
+            or not any(label.get("name") == expected_label for label in pr.get("labels", []))
+            or (before_draft and any(label.get("name") == "autorelease: tagged" for label in pr.get("labels", [])))):
+        raise ValueError("expected one merged release-bot PR in the required release stage")
     base, head = (pr.get("base") or {}), (pr.get("head") or {})
     branch, source, gate = head.get("ref"), pr.get("merge_commit_sha"), head.get("sha")
     repo = "Bonzar/craft"
@@ -96,9 +98,12 @@ def resume_product_pr(pr, number, records):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--resume-product":
+    if len(sys.argv) == 4 and sys.argv[1] in {"--resume-product", "--recover-product"}:
         records = json.loads((ROOT / "catalog.json").read_text())
-        resolved = resume_product_pr(json.loads(Path(sys.argv[3]).read_text()), sys.argv[2], records)
+        resolved = resume_product_pr(
+            json.loads(Path(sys.argv[3]).read_text()), sys.argv[2], records,
+            before_draft=sys.argv[1] == "--recover-product",
+        )
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             for key, value in resolved.items():
                 print(f"{key}={value}", file=output)

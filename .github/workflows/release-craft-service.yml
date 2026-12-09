@@ -31,6 +31,12 @@ on:
       resume_source_sha:
         type: string
         default: ''
+      recover_failed_run:
+        type: string
+        default: ''
+      recover_existing_draft_id:
+        type: string
+        default: ''
 permissions: {}
 concurrency:
   group: craft-standalone-release-${{ inputs.product }}
@@ -175,11 +181,13 @@ jobs:
 
   manager_immutable_policy:
     if: >-
-      inputs.product == 'manager' &&
       github.repository == 'Bonzar/craft' && github.event.repository.private == false &&
-      github.event_name == 'push' &&
       github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 &&
-      inputs.manager_pr_head != '' && inputs.manager_source_sha == github.sha
+      ((inputs.product == 'manager' && github.event_name == 'push' &&
+        inputs.manager_pr_head != '' && inputs.manager_source_sha == github.sha) ||
+       ((inputs.product == 'base' || inputs.product == 'visual') && github.event_name == 'workflow_dispatch' &&
+        inputs.resume_pr != '' && inputs.resume_pr_head != '' && inputs.resume_source_sha != '' &&
+        inputs.recover_failed_run != ''))
     runs-on: ubuntu-latest
     timeout-minutes: 3
     environment: configured-release-pr-proposal
@@ -215,9 +223,9 @@ jobs:
     needs: manager_immutable_policy
     if: >-
       always() && !cancelled() &&
-      ((inputs.product == 'manager' && needs.manager_immutable_policy.result == 'success' &&
-        needs.manager_immutable_policy.outputs.verified == 'true') ||
-       (inputs.product != 'manager' && needs.manager_immutable_policy.result == 'skipped')) &&
+      (((inputs.product == 'manager' || inputs.recover_failed_run != '') &&
+        needs.manager_immutable_policy.result == 'success' && needs.manager_immutable_policy.outputs.verified == 'true') ||
+       (inputs.product != 'manager' && inputs.recover_failed_run == '' && needs.manager_immutable_policy.result == 'skipped')) &&
       ((inputs.product == 'manager' && github.event_name == 'push' &&
         github.event.repository.private == false &&
         inputs.manager_pr_head != '' && inputs.manager_source_sha == github.sha) ||
@@ -238,11 +246,11 @@ jobs:
       issues: write
       pull-requests: write
     outputs:
-      created: ${{ steps.resume.outputs.created || steps.release.outputs[format('{0}--release_created', inputs.source_path)] }}
-      tag: ${{ steps.resume.outputs.tag || steps.release.outputs[format('{0}--tag_name', inputs.source_path)] }}
-      sha: ${{ steps.resume.outputs.sha || steps.release.outputs[format('{0}--sha', inputs.source_path)] }}
-      id: ${{ steps.resume.outputs.id || steps.release.outputs[format('{0}--id', inputs.source_path)] }}
-      draft: ${{ steps.resume.outputs.draft || steps.release.outputs[format('{0}--draft', inputs.source_path)] }}
+      created: ${{ steps.recover.outputs.created || steps.resume.outputs.created || steps.release.outputs[format('{0}--release_created', inputs.source_path)] }}
+      tag: ${{ steps.recover.outputs.tag || steps.resume.outputs.tag || steps.release.outputs[format('{0}--tag_name', inputs.source_path)] }}
+      sha: ${{ steps.recover.outputs.sha || steps.resume.outputs.sha || steps.release.outputs[format('{0}--sha', inputs.source_path)] }}
+      id: ${{ steps.recover.outputs.id || steps.resume.outputs.id || steps.release.outputs[format('{0}--id', inputs.source_path)] }}
+      draft: ${{ steps.recover.outputs.draft || steps.resume.outputs.draft || steps.release.outputs[format('{0}--draft', inputs.source_path)] }}
     steps:
       - name: Require the successful product gate for the merged PR revision
         env:
@@ -287,9 +295,24 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Admit one exact recovery that failed before drafting
+        id: recover
+        if: inputs.resume_pr != '' && inputs.recover_failed_run != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.resume_pr }}
+          FAILED_RUN: ${{ inputs.recover_failed_run }}
+          EXISTING_DRAFT_ID: ${{ inputs.recover_existing_draft_id }}
+          EXPECTED_HEAD: ${{ inputs.resume_pr_head }}
+          SOURCE_SHA: ${{ inputs.resume_source_sha }}
+          PRODUCT: ${{ inputs.product }}
+          COMPONENT: ${{ inputs.component }}
+          SOURCE_PATH: ${{ inputs.source_path }}
+        run: bash tools/assertion-memory-release/oci/recover-product-before-draft.sh
       - name: Reuse exactly the already verified product draft
         id: resume
-        if: inputs.resume_pr != ''
+        if: inputs.resume_pr != '' && inputs.recover_failed_run == ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -381,9 +404,43 @@ jobs:
           SOURCE_SHA: ${{ needs.draft.outputs.sha }}
           RELEASE_TAG: ${{ needs.draft.outputs.tag }}
           DRAFT_RELEASE_ID: ${{ needs.draft.outputs.id }}
+          KEEP_GITHUB_LATEST: ${{ inputs.recover_failed_run != '' }}
         run: |
           bash tools/assertion-memory-release/oci/seal-draft.sh "$RUNNER_TEMP/craft-oci-receipt.json"
 
+
+  reconcile_recovered_product:
+    needs: [draft, finalize]
+    if: >-
+      !cancelled() && inputs.resume_pr != '' && inputs.recover_failed_run != '' &&
+      needs.draft.result == 'success' && needs.finalize.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      issues: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reconcile only the immutable verified recovery PR status
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.resume_pr }}
+          FAILED_RUN: ${{ inputs.recover_failed_run }}
+          EXPECTED_HEAD: ${{ inputs.resume_pr_head }}
+          SOURCE_SHA: ${{ needs.draft.outputs.sha }}
+          DRAFT_RELEASE_ID: ${{ needs.draft.outputs.id }}
+          RELEASE_TAG: ${{ needs.draft.outputs.tag }}
+          PRODUCT: ${{ inputs.product }}
+          COMPONENT: ${{ inputs.component }}
+          SOURCE_PATH: ${{ inputs.source_path }}
+        run: bash tools/assertion-memory-release/oci/reconcile-recovered-product.sh
 
   finalize_manager_archive:
     needs: [draft, prepare, manager_immutable_policy]

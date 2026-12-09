@@ -97,10 +97,13 @@ class ManagerArchive(unittest.TestCase):
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertFalse(effect.exists())
 
-    def test_immutable_policy_token_is_manager_only_and_not_published(self):
+    def test_immutable_policy_token_is_scoped_and_not_published(self):
         workflow = (REPO / ".github/workflows/release-craft-service.yml").read_text()
         policy = workflow.split("  manager_immutable_policy:\n")[1].split("  draft:\n")[0]
         self.assertIn("inputs.product == 'manager'", policy)
+        self.assertIn("github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1", policy)
+        self.assertIn("github.event_name == 'workflow_dispatch'", policy)
+        self.assertIn("inputs.recover_failed_run != ''", policy)
         self.assertIn("repositories: craft", policy)
         self.assertEqual([line.strip() for line in policy.splitlines() if "permission-" in line],
                          ["permission-administration: read"])
@@ -124,22 +127,29 @@ class ManagerArchive(unittest.TestCase):
         # Evaluate the closed dependency prefix of the actual workflow.
         # GitHub's explicit always() disables implicit success() for skipped needs;
         # the remaining event, actor, protected-ref and first-attempt gates stay intact.
-        for product, result, verified, cancelled, expected in (
-            ("base", "skipped", "", False, True),
-            ("visual", "skipped", "", False, True),
-            ("manager", "success", "true", False, True),
-            ("manager", "success", "", False, False),
-            ("manager", "failure", "", False, False),
-            ("manager", "skipped", "true", False, False),
-            ("manager", "cancelled", "true", True, False),
-            ("manager", "success", "true", True, False),
-            ("base", "failure", "", False, False),
-            ("visual", "success", "true", False, False),
-            ("visual", "skipped", "", True, False),
+        for product, result, verified, cancelled, recovery, expected in (
+            ("base", "skipped", "", False, "", True),
+            ("visual", "skipped", "", False, "", True),
+            ("manager", "success", "true", False, "", True),
+            ("manager", "success", "", False, "", False),
+            ("manager", "failure", "", False, "", False),
+            ("manager", "skipped", "true", False, "", False),
+            ("manager", "cancelled", "true", True, "", False),
+            ("manager", "success", "true", True, "", False),
+            ("base", "failure", "", False, "", False),
+            ("visual", "success", "true", False, "", False),
+            ("visual", "skipped", "", True, "", False),
+            ("base", "success", "true", False, "9", True),
+            ("visual", "success", "true", False, "9", True),
+            ("base", "success", "", False, "9", False),
+            ("visual", "failure", "", False, "9", False),
+            ("base", "skipped", "", False, "9", False),
+            ("visual", "success", "true", True, "9", False),
         ):
-            with self.subTest(product=product, result=result, verified=verified, cancelled=cancelled):
+            with self.subTest(product=product, result=result, verified=verified, cancelled=cancelled, recovery=recovery):
                 expr = gate[:-3].replace("always()", "True").replace("!cancelled()", str(not cancelled))
                 expr = expr.replace("inputs.product", repr(product))
+                expr = expr.replace("inputs.recover_failed_run", repr(recovery))
                 expr = expr.replace("needs.manager_immutable_policy.result", repr(result))
                 expr = expr.replace("needs.manager_immutable_policy.outputs.verified", repr(verified))
                 self.assertEqual(eval(expr.replace("&&", "and").replace("||", "or"), {"__builtins__": {}}), expected)
