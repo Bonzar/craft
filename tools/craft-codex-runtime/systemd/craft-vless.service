@@ -1,0 +1,17 @@
+[Unit]
+Description=Craft German VLESS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+NoNewPrivileges=yes
+LoadCredential=xray.json:/etc/craft-codex/xray.json
+ExecStartPre=/opt/craft-codex/bin/xray run -test -config ${CREDENTIALS_DIRECTORY}/xray.json
+ExecStart=/opt/craft-codex/bin/xray run -config ${CREDENTIALS_DIRECTORY}/xray.json
+StandardOutput=null
+StandardError=null
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
