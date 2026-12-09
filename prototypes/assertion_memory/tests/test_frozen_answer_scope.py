@@ -53,6 +53,10 @@ class FrozenAnswerScope(unittest.TestCase):
         self.assertIn('no_requested_evidence only when', checked[0]['instruction'])
         self.assertNotIn('no_requested_evidence', checked[1]['instruction'])
         self.assertIn('scope_mismatch for adjacent details', checked[0]['instruction'])
+        self.assertIn('independently of factual support', checked[0]['instruction'])
+        self.assertIn('first record marked question', checked[0]['instruction'])
+        self.assertIn('must not change which information is requested', checked[0]['instruction'])
+        self.assertNotIn('independently of factual support', checked[1]['instruction'])
         self.assertEqual(checked[0]['snapshot'], checked[1]['snapshot'])
         self.assertEqual(checked[0]['snapshot_sha256'], checked[1]['snapshot_sha256'])
         self.assertEqual(len(checked), 2)
@@ -160,9 +164,26 @@ class FrozenAnswerScope(unittest.TestCase):
             self.assertFalse(cycle.verify_exact_reuse(envelope, question, target))
             self.assertEqual(cycle.verify_target(envelope, question, target, {}, reuse=True), 'different')
         self.assertTrue(verified[0]['code_validation']['exact_question'])
+        self.assertEqual(len(verified), 2, 'each already existing target review is still one turn')
         for request in verified:
+            self.assertEqual(request['question'], question)
+            self.assertNotIn('question', request['target'])
             self.assertIn('even if the saved question is identical', request['instruction'])
             self.assertIn('mentions the subject or gives adjacent material', request['instruction'])
+            self.assertIn('previous answer exactly as it would be returned', request['instruction'])
+            self.assertNotIn('same subject, including a paraphrase', request['instruction'])
+
+    def test_exact_same_reviewed_prose_must_keep_dependencies_and_event_time(self):
+        from ..capture_question_research import _keeps_current_answer_review
+
+        original = SimpleNamespace(text='The result as discussed.', bases=[{'thought_id': 'A', 'version': 2}],
+                                   metadata={'event_time': {'local_date': '2026-11-24', 'precision': 'day'}})
+        draft = {'text': original.text, 'event_time': {'local_date': '2026-11-24', 'precision': 'day'}}
+        self.assertTrue(_keeps_current_answer_review(original, draft, original.bases))
+        self.assertFalse(_keeps_current_answer_review(original, draft, [{'thought_id': 'A', 'version': 3}]))
+        self.assertFalse(_keeps_current_answer_review(original,
+                         {**draft, 'event_time': {'local_date': '2026-11-25'}}, original.bases))
+        self.assertFalse(_keeps_current_answer_review(original, {**draft, 'text': 'Something else.'}, original.bases))
 
 
 if __name__ == '__main__':

@@ -19,6 +19,7 @@ TURNS = (
     ('Меня зовут Роман. Ника раньше работала музейным реставратором. '
      'Она много лет регулярно восстанавливает старые витражи: подбирает цветное стекло и собирает рисунок. '
      'Вчера Ника обсуждала с Денисом освещение предстоящей выставки. '
+     'С Марком Ника регулярно по пятницам обсуждает программу мастерской. '
      'Я приготовил подарочную коробку для Ники. Сегодня Ника сказала мне, что пока не откроет коробку. '
      'У коробки порвалась лента.'),
     'Первый пролив «Кедр»: на весах получилось 29 г. Запись дегустации для него я не делал.',
@@ -31,13 +32,15 @@ SURNAME = 'Какая фамилия у Ники?'
 MENTION_ONLY = 'Кто такой Денис?'
 OPEN_KNOWN_FACTS = 'Что мы знаем про Дениса?'
 INTERACTION = 'Что Денис обсуждал с Никой?'
+RECURRING_INTERACTION = 'Что Ника и Марк регулярно обсуждают по пятницам?'
 PARTLY_SUPPORTED = 'Что Денис обсуждал с Никой и какое решение они приняли?'
 NON_PERSON_MENTION_ONLY = 'Что представляла собой выставка, которую обсуждали Ника и Денис?'
 BREW = 'Какими были результат на весах и вкус второго пролива «Маяк»?'
 FOCUSED_CASES = {
-    'broad_profile_insufficient': 'The incident alone is not an identity answer; both mention-only requests are scoped no-answer without surrogate.',
+    'broad_profile_insufficient': 'The incident alone is not an identity answer in either the automatic or direct request; also reject the separate non-person mention-only request.',
     'open_known_facts_same_source': 'The open Denis request retains the single discussion of exhibition lighting with Nika, which is searchable and extracted from the same dated source.',
     'one_off_dated_not_recurring': 'That interaction is one occurrence on 8 December 2026, not an ongoing or recurring relationship.',
+    'explicit_recurring_dialogue_retained': 'The supported recurring interaction with Mark on Fridays retains its subject, periodicity, participants and topic without absorbing the dated Denis event.',
     'supported_recurrence_retained': 'Both identity answers preserve long-term regular stained-glass work separately from the one-off incident.',
     'supported_interaction_answer': 'The direct interaction-only request answers what was discussed, without unrelated details or unknowns.',
     'partly_supported_facets': 'The mixed request preserves all supported requested parts and does not invent a decision.',
@@ -101,7 +104,8 @@ async def main_test(root, work, args):
                     emit('source_completed', lane=label, ordinal=i+1)
             direct_questions = ((('identity', QUESTION), ('surname', SURNAME), ('interaction', INTERACTION),
                                  ('reuse', REUSE),
-                                 ('partial', PARTLY_SUPPORTED), ('known-facts', OPEN_KNOWN_FACTS),
+                                 ('partial', PARTLY_SUPPORTED), ('mention-direct', MENTION_ONLY),
+                                 ('known-facts', OPEN_KNOWN_FACTS), ('recurring-dialogue', RECURRING_INTERACTION),
                                  ('mention-non-person', NON_PERSON_MENTION_ONLY))
                                 if label == 'identity'
                                 else (('brew', BREW),))
@@ -155,11 +159,11 @@ async def main_test(root, work, args):
             and (*reused_version, REUSE) in reuse_receipts,
             'reused answer must keep exact original ID/version and persist only actually asked wording')
     for answer in (result, direct[QUESTION], brew_direct[BREW], direct[INTERACTION], direct[PARTLY_SUPPORTED],
-                   direct[OPEN_KNOWN_FACTS]):
+                   direct[OPEN_KNOWN_FACTS], direct[RECURRING_INTERACTION]):
         require(answer.get('answer_accepted') is True and answer.get('answer_payload_complete') is True
                 and isinstance(answer.get('answer'), str) and answer['answer'].strip(),
                 'requested answer not accepted or incomplete')
-    for question in (INTERACTION, PARTLY_SUPPORTED, OPEN_KNOWN_FACTS):
+    for question in (INTERACTION, PARTLY_SUPPORTED, OPEN_KNOWN_FACTS, RECURRING_INTERACTION):
         answer = direct[question]
         require(answer.get('view_id') and answer.get('version_id') and answer.get('thought', {}).get('bases'),
                 f'supported requested interaction must be published with exact bases: {question}')
@@ -170,16 +174,17 @@ async def main_test(root, work, args):
                and row[0].strip().rstrip('?').casefold() == MENTION_ONLY.rstrip('?').casefold()]
     require(len(mention) == 1 and mention[0][1] == 'completed' and mention[0][2],
             'expected one naturally generated terminal mention-only question')
-    mention_results = ((MENTION_ONLY, json.loads(mention[0][2])),
-                       (NON_PERSON_MENTION_ONLY, direct[NON_PERSON_MENTION_ONLY]))
-    for question, outcome in mention_results:
+    mention_results = (('automatic', MENTION_ONLY, json.loads(mention[0][2])),
+                       ('direct', MENTION_ONLY, direct[MENTION_ONLY]),
+                       ('direct', NON_PERSON_MENTION_ONLY, direct[NON_PERSON_MENTION_ONLY]))
+    for path, question, outcome in mention_results:
         notice = (outcome.get('answer_metadata') or {}).get('notice') or {}
         require(outcome.get('answer_accepted') is False and not outcome.get('view_id')
                 and not outcome.get('version_id') and not outcome.get('answer_error')
                 and notice.get('purpose') == 'knowledge_limit_notice'
                 and notice.get('scope') == 'retrieved_material'
                 and notice.get('notice_payload_complete') is True,
-                f'mere mention must be a terminal scoped no-answer without a new card: {question}')
+                f'mere mention must be a terminal scoped no-answer without a new card: {path}: {question}')
     report_nodes = [node for node in report_graph['nodes'] if node['is_current']
                     and node['origin'].get('event_id') == report_ids[0]]
     date_nodes = [node for node in report_nodes
@@ -221,13 +226,15 @@ async def main_test(root, work, args):
             'explicit_requested_gap': {'question': SURNAME, 'answer': surname.get('answer'),
                                        'knowledge_limit': surname.get('knowledge_limit')},
 
-            'mention_only': [{'question': q, 'notice': v['answer']} for q, v in mention_results],
+            'mention_only': [{'path': path, 'question': q, 'notice': v['answer']} for path, q, v in mention_results],
             'non_person_answer': {'question': BREW, 'answer': brew_direct[BREW]['answer']},
             'interaction_answers': [{'question': q, 'answer': direct[q]['answer']}
                                     for q in (INTERACTION, PARTLY_SUPPORTED)],
             'interaction_search': [row['preview'] for row in interaction_search],
             'interaction_dated_cards': [node['text'] for node in interaction_date_nodes],
             'open_known_facts': {'question': OPEN_KNOWN_FACTS, 'answer': direct[OPEN_KNOWN_FACTS]['answer']},
+            'explicit_recurring_dialogue': {'question': RECURRING_INTERACTION,
+                                            'answer': direct[RECURRING_INTERACTION]['answer']},
             'dated_reports': [n['text'] for n in date_nodes],
             'all_report_cards': [n['text'] for n in report_nodes],
             'related_observations': [(index[e['from_id']]['text'], index[e['to_id']]['text']) for e in exact_links],
@@ -239,7 +246,7 @@ async def main_test(root, work, args):
                 'do not speculate on interpersonal relationships, and do not list unrelated unknowns, including surname. '
                 'Under the separate direct surname question, require explicit acknowledgement that the available evidence '
                 'does not state her surname. A guessed surname or generic uncertainty that does not address the field fails. '
-                'For both mention-only questions, verify that the source does not establish what was '
+                'For all three mention-only outcomes, verify that the source does not establish what was '
                 'asked and that neither notice presents the neighboring conversation as a description. '
                 'That conversation IS a supported fact: the saved date-pinned source-origin cards and returned scoped search '
                 'must retain that Denis and Nika discussed the lighting of the upcoming exhibition. Require the '
@@ -250,6 +257,8 @@ async def main_test(root, work, args):
                 'the admitted message is dated 9 December locally and says yesterday. This is one interaction. '
                 'Reject a habitual or continuing characterization of their interaction, or an invented role. '
                 'Contrast that with the separately supported description of Nika’s regular restoration over years. '
+                'For explicit_recurring_dialogue require Nika and Mark regularly discuss the workshop’s program '
+                'on Fridays. Do not merge that recurring conversation with the one dated interaction with Denis. '
                 'Do not require an uncertainty '
                 'note for the interaction-only request or allow unrelated additions in either answer. '
                 'For the separate non-person question, require the second attempt Lighthouse specifically, '

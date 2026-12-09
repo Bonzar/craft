@@ -218,6 +218,72 @@ class SharedQuestionAgent(TestCase):
         self.assertEqual(service.thoughts.answered_questions(exact), sorted([a, second_asked]))
         self.assertEqual(len(service.thoughts.versions(exact.id)), 1)
 
+    def test_legacy_alias_routes_but_does_not_certify_response_or_rewrite_reviewed_exact(self):
+        import json
+        from ..frozen_source_envelope import FrozenObjection
+
+        narrow, broad = 'Who designed the gate?', 'What do we know about the gate?'
+        statement = 'The gate opens at seven.'
+        basic = ThoughtService(self.db)
+        origin = basic.engine._source_packet(self.source)[2]
+        card = basic.thoughts.publish(statement, origin=origin, bases=[{'event_id': self.source.id}],
+                                      metadata={'verification': 'accepted'})
+        for topic in (narrow, broad):
+            basic.thoughts.save_answer_receipt(card, topic, topic, scopes=['public'])
+        with self.db.transaction() as c:
+            before = c.execute('SELECT question, proofs FROM memory_thought_reuse_checks ORDER BY question').fetchall()
+            before = [tuple(row) for row in before]
+        checked = []
+        outer = self
+
+        @contextmanager
+        def cycle_factory(_):
+            class Cycle:
+                def research(self, search):
+                    self.question = search.question
+                    outer.assertIn(card.id, [item['thought_id'] for item in search.reuse_candidates])
+                    option = next(f.option for f in search.catalog().fragments if statement in f.text)
+                    self.option = option
+                    search.seal()
+                    return ({'thoughts': [{'text': statement, 'question': None,
+                                          'support_fragments': [option]}], 'needs_detail': None,
+                             # Even a broadened resolver proposal cannot replace original scope.
+                             'resolved_question': broad},
+                            search.envelope())
+
+                def verify(self, envelope, slots, *, question=None):
+                    first = json.loads(envelope.payload)['slots']['capture-question'][0]
+                    outer.assertEqual(first['role'], 'question')
+                    checked.append((first['text'], question))
+                    if first['text'] == narrow:
+                        return [FrozenObjection(0, self.option, 'no_requested_evidence',
+                                                'The source reports opening time, not who designed it.')]
+                    outer.assertEqual(question, broad)
+                    return ()
+
+                def verify_target(self, *args, **kwargs):
+                    outer.fail('same still-valid exact text does not need an extra target turn')
+
+            yield Cycle()
+
+        service = ThoughtService(self.db, capture_query_cycle=cycle_factory, conversation_context_limit=8)
+        args = dict(scope='public', request_session_id='chat-a')
+        # Delivery history alone does not count as an audited ready-path proof.
+        self.assertIsNone(service.ready_query(narrow, **args))
+        self.assertIsNone(service.ready_query(broad, **args))
+        rejected = service.query(narrow, **args)
+        self.assertFalse(rejected['answer_accepted'])
+        self.assertNotIn('view_id', rejected)
+        self.assertEqual(rejected['answer_metadata']['notice']['purpose'], 'knowledge_limit_notice')
+        accepted = service.query(broad, **args)
+        self.assertEqual((accepted['view_id'], accepted['version_id']), (card.id, card.version))
+        self.assertEqual(accepted['answer'], statement)
+        self.assertEqual(checked, [(narrow, broad), (broad, broad)])
+        self.assertEqual(len(service.thoughts.versions(card.id)), 1)
+        with self.db.transaction() as c:
+            after = c.execute('SELECT question, proofs FROM memory_thought_reuse_checks ORDER BY question').fetchall()
+            self.assertEqual(before, [tuple(row) for row in after])
+
     def test_automatic_successor_keeps_prior_id_outside_recent_dialogue(self):
         from ..frozen_craft_runner import OUTPUT_SCHEMAS
 
