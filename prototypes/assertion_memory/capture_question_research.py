@@ -6,7 +6,7 @@ from threading import Lock
 from .frozen_application_cycle import frozen_capture_tool, frozen_validate_tool
 from .frozen_single_source import FrozenSingleSource
 from .frozen_source_envelope import FrozenSourceEnvelope
-from .model import ModelError, SemanticUnavailable
+from .model import ModelError
 from .thought_engine_contract import semantic_text, thought_drafts
 from .thought_support import prepare_support
 
@@ -616,14 +616,13 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                     raise ModelError('sealed completion must produce a draft or explicit lack of evidence')
             else:
                 raise ModelError('selected answer is outside the admitted verified question')
+        target_id = body.pop('target_id', None)
         if assertion and not body.get('thoughts'):
             # The extracted draft has already been independently verified.
             verified = [(dict(assertion[0]), list(assertion[1]))]
-        elif body == {'thoughts': [], 'needs_detail': None}:
-            gap = SemanticUnavailable('No relevant evidence was found in admitted materials.')
-            gap.empty_ground = True
-            raise gap
-        target_id = body.pop('target_id', None)
+        elif target_id is None and body == {'thoughts': [], 'needs_detail': None}:
+            from .thought_engine import empty_material
+            raise empty_material('No relevant evidence was found in admitted materials.')
         if (target_id is not None and target_id == research.question_parent_id
                 and research.historical_origin(research.opened.get(target_id))):
             target_id = None
