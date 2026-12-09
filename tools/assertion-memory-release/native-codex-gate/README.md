@@ -100,3 +100,31 @@ mounted in Base, native initialize succeeds, and an unapproved method
 closes at the gate without reaching upstream. Check that any authorized
 live acceptance uses synthetic input and that its native tool result returns
 in the same turn.
+
+### Install a pinned gate revision for TEST only
+
+1. Select the reviewed full lowercase commit SHA in `Bonzar/craft` and the
+   verified SHA-256 of that revision's `gateway.py`. Fetch
+   `tools/assertion-memory-release/native-codex-gate/gateway.py` from the exact
+   GitHub commit via the approved repository artifact route (not `main` or a
+   local checkout). Verify the downloaded bytes against that SHA-256 before
+   staging anything. Install once, root-owned, non-symlink, without replacing
+   any existing revision, at
+   `/opt/craft-codex-filter/test-revisions/<commit>/gateway.py` with
+   root-owned, non-group-writable parent directories and file mode 0644. Use
+   the existing reviewed Python/WebSockets environment unchanged.
+2. Render the existing TEST settings to a fresh directory, adding
+   `--stage test --gateway-revision "$GATE_REVISION"` to the renderer invocation.
+   Confirm with `systemd-analyze verify`: the TEST socket file is unchanged and
+   the TEST service differs only in the gate script path. The renderer rejects
+   this option for PROD. Preserve the previous TEST service file for rollback.
+3. During an authorized TEST window, install only the rendered TEST service
+   file and reload systemd units. Restart only `craft-codex-base-test.service`;
+   keep its socket unit, Base containers and provider running. Confirm the
+   effective entry path and digest, then verify TEST native initialize,
+   ephemeral sandbox and empty MCP, and the denied method as above, without
+   calling `turn/start`. Check that PROD's entry path, digest and active
+   timestamp are unchanged. If TEST verification fails, restore the previous
+   TEST service file, reload units, restart only the TEST service and repeat
+   the no-model checks. Neither rollback nor the update replaces
+   `/opt/craft-codex-filter/gateway.py` or modifies PROD.
