@@ -64,7 +64,8 @@ class FrozenSingleSource:
             return self.review(cycle, envelope, catalog, body, question=question,
                                allow_non_durable=allow_non_durable)
 
-    def review(self, cycle, envelope, catalog, body, *, question=None, allow_non_durable=False, required_basis=()):
+    def review(self, cycle, envelope, catalog, body, *, question=None, allow_non_durable=False,
+               required_basis=(), answer_scope=False):
         count=len(catalog.fragments)
         # Prior turns may resolve references, but cannot alone establish what
         # was said in this intake. Leave the question path unchanged.
@@ -154,6 +155,8 @@ class FrozenSingleSource:
             offered=tuple((slot, deepcopy(draft)) for slot,draft in current.items())
             drop_allowed = allow_non_durable and question is None and bool(source_options)
             review_args = {'allow_non_durable': True} if drop_allowed else {}
+            if answer_scope:
+                review_args['question'] = question
             event_times = [{
                 'slot': slot,
                 'effective': bind_event_time(draft['event_time'], draft['support_fragments'], catalog),

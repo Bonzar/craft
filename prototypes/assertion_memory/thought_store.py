@@ -211,6 +211,30 @@ class ThoughtStore:
         with self.store.transaction() as c:
             return question_texts(thought,proof_rows(c,thought.id,thought.version),thought.metadata.get('selection_context'))
 
+    def answered_questions(self, thought):
+        """Display actual questions only, never generic applicability checks."""
+        from .thought_questions import answer_receipts,proof_rows
+        if not self._policy_allowed(thought):
+            return []
+        names = ({thought.question} if thought.question and thought.origin.get('kind') == 'inference'
+                 and thought.metadata.get('verification') == 'accepted' else set())
+        with self.store.transaction() as c:
+            if 'proofs' not in {row[1] for row in c.execute('PRAGMA table_info(memory_thought_reuse_checks)')}:
+                return sorted(names)
+            names.update(receipt['asked'] for row in proof_rows(c,thought.id,thought.version)
+                         for receipt in answer_receipts(row))
+        return sorted(names)
+
+    def save_answer_receipt(self, thought, asked, resolved, *, scopes=None):
+        from .thought_questions import save_answer_receipt
+        with self.store.transaction(write=True) as c:
+            if self.get(thought.id) != thought:
+                raise ThoughtConflict('actual answer target changed before recording the question')
+            if save_answer_receipt(c,thought,asked,resolved,scopes):
+                body=json.dumps(self.questions(thought),ensure_ascii=False)
+                c.execute('UPDATE memory_thought_fts SET question=? WHERE thought_id=? AND question!=?',
+                          (body,thought.id,body))
+
     def question_checked(self, thought, question, frontier):
         from .thought_questions import checked,proof_rows
         with self.store.transaction() as c:

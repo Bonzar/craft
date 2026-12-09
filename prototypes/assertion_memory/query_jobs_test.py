@@ -84,6 +84,31 @@ class InteractiveQueryJobs(IsolatedAsyncioTestCase):
             self.assertEqual(calls,['Долгий вопрос?'])
             finish.set()
 
+    async def test_direct_ready_without_request_id_does_not_write_question_receipts(self):
+        from .thought_store import ThoughtStore
+        with MemoryStore(self.db) as memory:
+            thoughts=ThoughtStore(memory)
+            saved=thoughts.publish('Existing answer.',question='Original?',
+                origin={'kind':'inference'},metadata={'verification':'accepted'})
+            thoughts.save_question_check(saved,'Existing alias?','applicability-only')
+            with memory.transaction() as db:
+                before=[tuple(row) for row in db.execute('SELECT * FROM memory_thought_reuse_checks')]
+        def ready(query):
+            return {'answer_accepted':True,'answer':'Existing answer.',
+                    'view_id':saved.id,'version_id':saved.version}
+        def no_model(query):
+            self.fail('ready path must not call generation')
+        jobs=QueryJobs(self.db,no_model,ready)
+        async with jobs.lifespan():
+            for question in ('Original?', 'Existing alias?'):
+                returned=await jobs(query=question)
+                self.assertEqual((returned['view_id'],returned['version_id']),(saved.id,saved.version))
+                self.assertNotIn('query_job_id',returned)
+        with MemoryStore(self.db) as memory:
+            with memory.transaction() as db:
+                self.assertEqual([tuple(r) for r in db.execute('SELECT * FROM memory_thought_reuse_checks')],before)
+                self.assertEqual(tuple(db.execute('SELECT COUNT(*) FROM memory_interactive_queries').fetchone()),(0,))
+
     async def test_version_conflict_reuses_job_id_and_preserves_receipt(self):
         from .thought_store import ThoughtConflict
         invocations = []

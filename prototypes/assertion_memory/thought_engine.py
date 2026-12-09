@@ -173,7 +173,7 @@ class ThoughtEngine:
             return True
         with self.store.transaction() as connection:
             row = connection.execute('SELECT frontier FROM memory_thought_reuse_checks '
-                'WHERE thought_id=? AND version=? AND question=?',
+                "WHERE thought_id=? AND version=? AND question=? AND frontier!=''",
                 (thought.id, thought.version, question)).fetchone()
         return row is None and allow_unrecorded and thought.metadata.get('protocol') != PROTOCOL
 

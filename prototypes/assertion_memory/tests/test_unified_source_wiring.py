@@ -149,11 +149,12 @@ class CurrentUtteranceGroundingTest(unittest.TestCase):
         ]}
 
     @staticmethod
-    def review(cycle, catalog, result, *, question=None):
+    def review(cycle, catalog, result, *, question=None, answer_scope=False):
         from prototypes.assertion_memory.frozen_single_source import FrozenSingleSource
         engine = SimpleNamespace(_emit=lambda *a, **k: None,
                                  _bind_constructed_drafts=lambda drafts, *a, **k: (drafts, None))
-        return FrozenSingleSource(engine, None).review(cycle, object(), catalog, result, question=question)
+        return FrozenSingleSource(engine, None).review(cycle, object(), catalog, result, question=question,
+                                                        answer_scope=answer_scope)
 
     def test_context_only_slot_does_not_reach_reviewer_but_reference_resolution_does(self):
         seen = []
@@ -171,8 +172,11 @@ class CurrentUtteranceGroundingTest(unittest.TestCase):
         self.assertEqual(result[0]['support_fragments'], [0, 2])
 
     def test_question_is_not_subject_to_current_utterance_anchor(self):
-        cycle = SimpleNamespace(verify=lambda *_: ())
-        result = self.review(cycle, self.packet(), self.body((1,)), question='Сколько пачек?')
+        from unittest.mock import Mock
+        verify = Mock(return_value=())
+        cycle = SimpleNamespace(verify=verify)
+        result = self.review(cycle, self.packet(), self.body((1,)), question='Сколько пачек?', answer_scope=True)
+        self.assertEqual(verify.call_args.kwargs, {'question': 'Сколько пачек?'})
         self.assertEqual(result[0]['support_fragments'], [1])
 
     def test_semantic_repair_cannot_replace_a_current_claim_with_old_context(self):

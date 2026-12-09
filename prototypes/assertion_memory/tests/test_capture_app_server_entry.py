@@ -118,7 +118,7 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
                     return {'thoughts': [{'text': 'The gate opens at nine.', 'question': None,
                                           'support_fragments': [0]}], 'needs_detail': None}
 
-                def verify(self, envelope, offered):
+                def verify(self, envelope, offered, *, question=None, allow_non_durable=False):
                     calls.append(('verify', event_id))
                     return ()
 
@@ -165,7 +165,7 @@ class CaptureAppServerEntrypoints(IsolatedAsyncioTestCase):
                     return {'thoughts': [{'text': text, 'question': None,
                                           'support_fragments': [0]}], 'needs_detail': None}
 
-                def verify(self, envelope, offered):
+                def verify(self, envelope, offered, *, question=None, allow_non_durable=False):
                     return ()
 
                 def research(self, snapshot):

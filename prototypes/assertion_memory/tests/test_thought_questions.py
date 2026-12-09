@@ -70,5 +70,44 @@ class ThoughtQuestionsTest(unittest.TestCase):
         self.assertNotIn('Scoped verified formulation?',global_engine.question_texts(thought))
         self.assertEqual(ThoughtEngine(ThoughtSelection(self.store,scope='work'),None).retrieve('Scoped verified formulation?'),[])
 
+    def test_answer_receipt_only_projects_asked_wording_and_keeps_search_in_scope(self):
+        import json
+        from prototypes.assertion_memory.thought_store import ThoughtConflict
+        thought=self.store.publish('Stored verified meaning.',question='Perennial pine?',
+            origin={'kind':'inference','scope':'home'},metadata={'verification':'accepted'})
+        self.store.save_question_check(thought,'Merely applicable?','legacy')
+        self.assertEqual(self.store.answered_questions(thought),['Perennial pine?'])
+        asked='And this one?'
+        resolved='Why is this perennial evergreen?'
+        old = ThoughtSelection(self.store,scope='home')
+        self.store.save_answer_receipt(thought,asked,resolved,scopes=['home'])
+        self.store.save_answer_receipt(thought,asked,resolved,scopes=['home'])
+        self.store.save_answer_receipt(thought,thought.question,thought.question,scopes=['home'])
+        self.assertEqual(self.store.answered_questions(thought),[asked,thought.question])
+        self.assertNotIn(asked,self.store.questions(thought))
+        self.assertNotIn(resolved,self.store.questions(thought))
+        self.assertNotIn(resolved,old.questions(thought))
+        current=ThoughtSelection(self.store,scope='home')
+        self.assertIn(resolved,current.questions(thought))
+        self.assertNotIn(asked,current.questions(thought))
+        self.assertEqual([t.id for t in current.search_text('perennial evergreen')],[thought.id])
+        self.assertEqual(ThoughtSelection(self.store,scope='elsewhere').search_text('perennial evergreen'),[])
+        # Exact scoped/historical context matching never obtains future receipt wording.
+        observed=thought.created_at
+        self.assertNotIn(resolved,ThoughtSelection(self.store,scope='home',recorded_as_of=observed).questions(thought))
+        self.store.save_question_check(thought,resolved,'new-applicability')
+        self.assertTrue(self.store.question_checked(thought,resolved,'new-applicability'))
+        self.assertEqual(self.store.answered_questions(thought),[asked,thought.question])
+        with self.memory.transaction() as db:
+            count=sum(entry.get('kind')=='answer_receipt' for row in
+                db.execute('SELECT proofs FROM memory_thought_reuse_checks') for entry in json.loads(row[0]))
+            self.assertEqual(count,1)
+        later=self.store.publish('New meaning.',question='New meaning?',thought_id=thought.id,
+            expected_version=thought.version)
+        self.assertEqual(self.store.answered_questions(later),[])
+        self.assertEqual(self.store.answered_questions(thought),[asked,thought.question])
+        with self.assertRaises(ThoughtConflict):
+            self.store.save_answer_receipt(thought,'Stale?','Stale?',scopes=['home'])
+
 
 if __name__=='__main__':unittest.main()
