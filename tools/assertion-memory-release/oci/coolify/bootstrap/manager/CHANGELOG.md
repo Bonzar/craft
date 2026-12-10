@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.2](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.10.1...craft-platform-manager-v1.10.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **manager:** guard the first cold TEST native gateway handoff ([2caf199](https://github.com/Bonzar/craft/commit/2caf199ec5501b759c0fd63b6bf4fb4c1da0dc2d))
+
 ## [1.10.1](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.10.0...craft-platform-manager-v1.10.1) (2026-12-10)
 
 
