@@ -1,4 +1,6 @@
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 from pathlib import Path
 import runpy
@@ -101,6 +103,29 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaises(cmd.__globals__["Failure"]) as e:
                 cmd("native.test.initialize-and-deny","exec")
             self.assertEqual((e.exception.step,e.exception.reason),("native.test.initialize-and-deny","deadline"))
+
+
+    def test_runner_identifies_public_transport_failure_without_masking_native_success(self):
+        q=V["run_qualification"]
+        fail=q.__globals__["Failure"]
+        spec={stage+"_lane":{"https_hostname":stage+".example.invalid"} for stage in S}
+        def wire(step,*_args,**_kwargs):
+            if step=="public.test.visual":
+                raise fail(step,"subprocess exit=28")
+            if step.startswith("native."):
+                return ""
+            return "401" if step.endswith(".graph") else "200"
+        out,err=io.StringIO(),io.StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            witness=Path(d)/"snapshot.json"
+            with patch.dict(q.__globals__,{"witness":lambda *x:(spec,(),(),{}),"command":wire}):
+                with redirect_stdout(out),redirect_stderr(err),self.assertRaises(fail):
+                    q(Path(d)/"config.json","legacy","fixture-yandex",witness,True)
+            self.assertFalse(witness.exists())
+        self.assertIn("PASS native.test.initialize-and-deny (no model turn)",out.getvalue())
+        self.assertIn("PASS native.prod.initialize-and-deny (no model turn)",out.getvalue())
+        self.assertIn("PASS ingress.test.visual HTTP 200",out.getvalue())
+        self.assertEqual(err.getvalue().strip(),"FAIL public.test.visual: subprocess exit=28")
 
 
 if __name__=="__main__":
