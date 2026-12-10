@@ -104,23 +104,32 @@ def require_plan(config, plan, expected_sha):
     require(re.fullmatch(r"[0-9a-f]{64}", expected_sha) and hashlib.sha256(raw).hexdigest() == expected_sha,
             "approved rollback plan checksum mismatch")
     obj = json.loads(raw)
+    require(type(obj) is dict and set(obj)=={"name","services","networks","volumes"},
+            "unexpected rollback Compose fields")
     p = obj.get("name", "")
     require(type(p) is str and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", p), "invalid Compose project")
     require(set(obj.get("services", {})) == {"manager"}, "rollback must replay only Manager")
     m = obj["services"]["manager"]
-    require(m.get("image") == LEGACY and m.get("platform") == "linux/amd64"
-            and m.get("pull_policy") == "never" and m.get("privileged") is True
-            and not any(k in m for k in ("build", "entrypoint", "command", "network_mode", "pid", "devices")),
+    service_keys={"image","platform","pull_policy","privileged","init","restart","tmpfs","healthcheck",
+                  "environment","networks","ports","volumes"}
+    require(service_keys <= set(m) <= service_keys|{"command","entrypoint"}
+            and m.get("command") is None and m.get("entrypoint") is None
+            and m.get("image") == LEGACY and m.get("platform") == "linux/amd64"
+            and m.get("pull_policy") == "never" and m.get("privileged") is True and m.get("init") is True
+            and m.get("restart") == "unless-stopped" and m.get("tmpfs")==["/run/craft-engine"]
+            and m.get("healthcheck")==dict(test=["CMD","/usr/local/bin/craft-manager","health"],
+                                         interval="10s", timeout="5s", retries=12),
             "not the admitted immutable legacy Manager")
-    require(set(m.get("networks", {})) == {"default"} and set(obj.get("networks", {})) == {"default"}
-            and obj["networks"]["default"] == {"name": p+"_default"},
+    require(m.get("networks") in ({"default":None},{"default":{}}) and set(obj.get("networks", {})) == {"default"}
+            and obj["networks"]["default"] in ({"name":p+"_default"},{"name":p+"_default","ipam":{}}),
             "rollback requires the existing private Compose bridge")
     require(m.get("environment") == {"CRAFT_MANAGER_PROD_OPT_IN":"1"}, "unexpected rollback Manager environment")
     ports = m.get("ports", [])
     require({(str(a["target"]), str(a["published"]), a["protocol"]) for a in ports}
             == {("8443","8443","tcp"),("8444","8444","tcp")} and len(ports)==2
-            and all(ipaddress.IPv4Address(a["host_ip"]).is_private and a["host_ip"] != "0.0.0.0" for a in ports),
-            "rollback must keep both existing private ingress listeners")
+            and all(set(a)<={"target","published","protocol","host_ip","mode"}
+                    and a.get("mode","ingress")=="ingress" and ipaddress.IPv4Address(a["host_ip"]).is_private
+                    and a["host_ip"] != "0.0.0.0" for a in ports), "rollback must keep both existing private ingress listeners")
     vol = {x["target"]: x for x in m.get("volumes", [])}
     named={"/var/lib/docker":"engine-data","/var/lib/craft-manager":"manager-data"}
     binds={"/run/craft-manager.json": None}
@@ -132,9 +141,12 @@ def require_plan(config, plan, expected_sha):
                       bindroot+"/ingress-tls":root/"ingress-tls"})
     require(set(vol)==set(named)|set(binds) and len(vol)==len(m.get("volumes", [])),
             "rollback mount contract changed")
+    require(set(obj["volumes"])==set(named.values()),"rollback may not provision extra volumes")
     for target, name in named.items():
-        require(vol[target]["type"]=="volume" and vol[target]["source"]==name
-                and obj["volumes"][name]["name"]==p+"_"+name, "rollback persistent volume changed")
+        entry=vol[target]
+        require(entry["type"]=="volume" and entry["source"]==name and set(entry)<={"type","source","target","volume"}
+                and entry.get("volume",{})=={} and obj["volumes"][name]=={"name":p+"_"+name},
+                "rollback persistent volume changed")
     original=private_file(Path(vol["/run/craft-manager.json"]["source"]))
     require(original!=config and original.parent==config.parent, "expected separate original closed input")
     binds["/run/craft-manager.json"]=original
@@ -147,9 +159,36 @@ def require_plan(config, plan, expected_sha):
             "hosted_sites_ingress":proposed["test_lane"]["hosted_sites_ingress"]}
     require(equal_candidate==proposed,"prospective configuration changes unrelated closed settings")
     for dst, path in binds.items():
-        require(vol[dst]["type"]=="bind" and vol[dst]["source"]==str(path) and vol[dst].get("read_only") is True,
+        require(set(vol[dst])=={"type","source","target","read_only","bind"}
+                and vol[dst]["type"]=="bind" and vol[dst]["source"]==str(path)
+                and vol[dst]["read_only"] is True and vol[dst]["bind"]=={"create_host_path":False},
                 "rollback original configuration/legacy mount changed")
-    return p, ports
+    return p, m
+
+
+def bindings(ports):
+    return {(str(p["target"])+"/tcp",str(p["host_ip"]),str(p["published"])) for p in ports}
+
+
+def compare_live_legacy(project, rollback_manager, live):
+    current=(live.get("ImageManifestDescriptor") or {}).get("Digest") or live["Image"]
+    require(current==LEGACY_ID and live["Config"]["Image"]==LEGACY
+            and live["HostConfig"]["NetworkMode"]==project+"_default" and live["HostConfig"]["Privileged"] is True,
+            "active fallback Manager identity or scope does not match the approved plan")
+    actual_ports={(key,v["HostIp"],v["HostPort"])
+                  for key,values in live["HostConfig"]["PortBindings"].items() for v in values}
+    require(actual_ports==bindings(rollback_manager["ports"]),"active private listener bindings differ from approved rollback")
+    actual={m["Destination"]:m for m in live["Mounts"]}
+    intended={m["target"]:m for m in rollback_manager["volumes"]}
+    require(set(actual)==set(intended),"active mounts differ from approved rollback")
+    for target,m in intended.items():
+        present=actual[target]
+        require(present["Type"]==m["type"] and present["RW"]==(not m.get("read_only",False)),
+                "active mount type or mode differs from approved rollback")
+        if m["type"]=="volume":
+            require(present["Name"]==project+"_"+m["source"],"active named volume identity differs")
+        else:
+            require(present["Source"]==m["source"],"active config or legacy bind differs from approved rollback")
 
 
 def quiet(*args, timeout=10):
@@ -157,7 +196,7 @@ def quiet(*args, timeout=10):
 
 
 def recover(config, plan, expected_sha):
-    project, ports = require_plan(config, plan, expected_sha)
+    project, manager = require_plan(config, plan, expected_sha)
     require(quiet("docker","image","inspect","--platform","linux/amd64","-f","{{.Id}}",LEGACY).strip()==LEGACY_ID,
             "verified legacy rollback image unavailable locally")
     for volume in ("engine-data", "manager-data"):
@@ -178,11 +217,7 @@ def recover(config, plan, expected_sha):
             "unexpected active legacy Manager or network mode")
     nets=d["NetworkSettings"]["Networks"]
     require(set(nets)=={project+"_default"}, "unexpected legacy networks")
-    def binding_set(runtime):
-        return {(k, v["HostIp"], v["HostPort"]) for k, values in runtime.items() for v in values}
-    require(binding_set(d["HostConfig"]["PortBindings"])==
-            {(str(x["target"])+"/tcp",str(x["host_ip"]),str(x["published"])) for x in ports},
-            "rollback private listeners did not match the approved plan")
+    compare_live_legacy(project, manager, d)
     gateway=nets[project+"_default"]["Gateway"]
     # Old entrypoint first installs its own tunnel default; do not compete with that initialization.
     until=time.monotonic()+28
@@ -215,10 +250,12 @@ def main():
         else:
             require(a.sha is not None,"expected signed rollback plan checksum")
             if a.action=="preflight":
-                require_plan(a.config,a.target,a.sha)
+                project, manager=require_plan(a.config,a.target,a.sha)
                 require(quiet("docker","image","inspect","--platform","linux/amd64","-f","{{.Id}}",LEGACY).strip()==LEGACY_ID,
                         "verified legacy rollback image unavailable locally")
-                print("PASS preflight.legacy-vpc-rollback")
+                live=json.loads(quiet("docker","inspect",project+"-manager-1"))[0]
+                compare_live_legacy(project,manager,live)
+                print("PASS preflight.legacy-vpc-rollback active bindings, original config and volumes")
             else:
                 recover(a.config,a.target,a.sha)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:

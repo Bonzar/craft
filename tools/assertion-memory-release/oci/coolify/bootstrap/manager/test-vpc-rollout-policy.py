@@ -54,20 +54,23 @@ class PolicyTests(unittest.TestCase):
         orig.write_text(json.dumps(old))
         cfg.write_text(json.dumps(proposed))
         def mount(src,target):
-            return dict(type="bind",source=str(src),target=target,read_only=True)
+            return dict(type="bind",source=str(src),target=target,read_only=True,bind={"create_host_path":False})
         m=[mount(orig,"/run/craft-manager.json"),
-           dict(type="volume",source="engine-data",target="/var/lib/docker"),
-           dict(type="volume",source="manager-data",target="/var/lib/craft-manager")]
+           dict(type="volume",source="engine-data",target="/var/lib/docker",volume={}),
+           dict(type="volume",source="manager-data",target="/var/lib/craft-manager",volume={})]
         for stage in S:
             home=root/f"runtime-{stage}"
             dst=f"/run/craft-runtime/{stage}"
             for x in ("base/settings.json","base/codex","ingress-tls"):
                 m.append(mount(home/x,dst+"/"+x))
-        data=dict(name=project,networks={"default":{"name":project+"_default"}},volumes={
+        data=dict(name=project,networks={"default":{"name":project+"_default","ipam":{}}},volumes={
                 x:{"name":project+"_"+x} for x in ("engine-data","manager-data")},services={
-                "manager":dict(image=P["LEGACY"],platform="linux/amd64",privileged=True,pull_policy="never",
+                 "manager":dict(image=P["LEGACY"],platform="linux/amd64",privileged=True,pull_policy="never",init=True,
+                  command=None,entrypoint=None,tmpfs=["/run/craft-engine"],restart="unless-stopped",
+                  healthcheck=dict(test=["CMD","/usr/local/bin/craft-manager","health"],
+                                   interval="10s",timeout="5s",retries=12),
                   volumes=m,networks={"default":None},environment={"CRAFT_MANAGER_PROD_OPT_IN":"1"},
-                  ports=[dict(target=x,published=str(x),protocol="tcp",host_ip="10.1.0.1") for x in (8443,8444)])})
+                  ports=[dict(target=x,published=str(x),protocol="tcp",host_ip="10.1.0.1",mode="ingress") for x in (8443,8444)])})
         f=root/"rollback.json"
         f.write_text(json.dumps(data))
         return cfg,orig,f,data
@@ -87,10 +90,40 @@ class PolicyTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"unrelated"):
                     require_plan(cfg,f,digest())
                 cfg.write_text(json.dumps(proposed))
+                data["services"]["manager"]["post_start"]=[{"command":["unexpected"]}]
+                f.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError,"immutable legacy Manager"):
+                    require_plan(cfg,f,digest())
+                del data["services"]["manager"]["post_start"]
+                data["volumes"]["engine-data"]["driver_opts"]={"device":"/unexpected"}
+                f.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError,"persistent volume"):
+                    require_plan(cfg,f,digest())
+                del data["volumes"]["engine-data"]["driver_opts"]
                 data["services"]["manager"]["ports"][0]["host_ip"]="0.0.0.0"
                 f.write_text(json.dumps(data))
                 with self.assertRaisesRegex(ValueError,"listeners"):
                     require_plan(cfg,f,digest())
+
+    def test_stale_ports_or_closed_file_fail_before_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg,orig,plan,obj=self.plan(Path(d).resolve())
+            project=obj["name"]; svc=obj["services"]["manager"]
+            live=dict(Image=P["LEGACY_ID"],Config=dict(Image=P["LEGACY"]),
+                      HostConfig=dict(NetworkMode=project+"_default",Privileged=True,PortBindings={
+                         str(p["target"])+"/tcp":[dict(HostIp=p["host_ip"],HostPort=p["published"])] for p in svc["ports"]}),
+                      Mounts=[dict(Destination=x["target"],Type=x["type"],RW=not x.get("read_only",False),
+                                   Name=project+"_"+x["source"],Source=x["source"]) for x in svc["volumes"]])
+            compare=P["compare_live_legacy"]
+            compare(project,svc,live)
+            live["HostConfig"]["PortBindings"]["8443/tcp"][0]["HostIp"]="10.1.0.2"
+            with self.assertRaisesRegex(ValueError,"listener bindings"):
+                compare(project,svc,live)
+            live["HostConfig"]["PortBindings"]["8443/tcp"][0]["HostIp"]="10.1.0.1"
+            bind=next(m for m in live["Mounts"] if m["Destination"]=="/run/craft-manager.json")
+            bind["Source"]=str(cfg)
+            with self.assertRaisesRegex(ValueError,"config or legacy bind"):
+                compare(project,svc,live)
 
     def test_qualification_error_labels_are_static_and_hide_output(self):
         cmd=V["command"]
