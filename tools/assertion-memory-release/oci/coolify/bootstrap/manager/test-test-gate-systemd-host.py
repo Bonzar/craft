@@ -13,6 +13,46 @@ R=runpy.run_path(str(HERE/"test-gate-systemd-host.py"))
 STATE=R["STATE"]
 
 class HostTest(unittest.TestCase):
+    def test_revision_is_traversable_despite_umask_without_adopting_existing_private_or_link(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve(); ok=root/"new"
+            prior=os.umask(0o077)
+            try:
+                R["secure_revision_directory"](ok,_fixture_uid=os.getuid())
+                self.assertEqual(ok.stat().st_mode&0o777,0o755)
+                R["secure_revision_directory"](ok,_fixture_uid=os.getuid())
+                private=root/"old";private.mkdir(mode=0o700)
+                with self.assertRaises(ValueError):
+                    R["secure_revision_directory"](private,_fixture_uid=os.getuid())
+                self.assertEqual(private.stat().st_mode&0o777,0o700)
+                alias=root/"alias";alias.symlink_to(ok)
+                with self.assertRaises(OSError):
+                    R["secure_revision_directory"](alias,_fixture_uid=os.getuid())
+            finally:os.umask(prior)
+
+    def test_known_auto_restart_is_only_a_recovery_witness(self):
+        old=b"old-unit"; new=b"new-unit"; old_gate=b"old-gate"; new_gate=b"new-gate"; sock=b"socket"
+        digest=R["digest"]; base=R["PLAN"]
+        marker=STATE["Marker"](digest(old),digest(new),digest(sock),"outside","restart_intent","cold_bootstrap",digest(old_gate),digest(new_gate))
+        p=dict(front="/fixture/front",old_revision="pre",source="new",gate_sha256=marker.old_gate,
+               service_sha256=marker.old,socket_sha256=marker.socket)
+        h=R["Host"](p,runner=lambda _:None);h.marker=lambda:marker;h.outside=lambda:"outside"
+        h._active_unit=lambda a,b:marker.target
+        S=R["S"];T=R["T"]
+        unit_common=lambda u:dict(Id=u,LoadState="loaded",DropInPaths="",FragmentPath=str(base["UNIT_DIR"]/u),
+                                  NeedDaemonReload="no")
+        svc=unit_common(S)|dict(ActiveState="activating",SubState="auto-restart",Result="exit-code",MainPID="0",ExecStart="")
+        ss=unit_common(T)|dict(ActiveState="active",Listen=p["front"]+" (Stream)",Triggers=S)
+        h.loaded=lambda u,*p:svc if u==S else ss
+        cases={R["Q"]:new,base["UNIT_DIR"]/T:sock,base["REVISION_ROOT"]/"pre"/"gateway.py":old_gate,
+               base["REVISION_ROOT"]/"new"/"gateway.py":new_gate}
+        with patch.dict(h._witness.__globals__,{"read":cases.__getitem__}),patch.dict(base,{"front_socket":lambda _:None}):
+            with self.assertRaisesRegex(ValueError,"Unknown in-flight"): h.witness()
+            w=h.recovery_witness(marker)
+            self.assertIsNone(w.running);self.assertTrue(w.accepting)
+            svc["SubState"]="start-pre"
+            with self.assertRaisesRegex(ValueError,"Unknown in-flight"): h.recovery_witness(marker)
+
     def test_mutation_commands_have_fixed_only_test_targets(self):
         calls=[]
         h=R["Host"]({},runner=lambda argv:calls.append(argv))

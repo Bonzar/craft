@@ -34,6 +34,8 @@ class Host:
         try: yield
         finally: self.lock=False
 
+    def recovery_witness(self,_marker):return self.witness()
+
     def witness(self): return self.w
     def read_durable_marker(self): return self.marker
     def write_durable_marker(self,marker):

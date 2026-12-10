@@ -61,6 +61,34 @@ def atomic_bytes(path, body, mode, *, exclusive=False):
         try: os.unlink(name)
         except FileNotFoundError: pass
 
+def secure_revision_directory(target, *, _fixture_uid=None):
+    """Own creation; never adopt an existing restrictive or redirected tree."""
+    uid=0 if _fixture_uid is None else _fixture_uid
+    parent=target.parent
+    if parent.resolve(strict=True)!=parent or parent.stat().st_uid!=uid or parent.stat().st_mode&0o022:
+        raise ValueError("Untrusted existing TEST revision tree")
+    created=False
+    try:
+        target.mkdir(mode=0o700)
+        created=True
+    except FileExistsError:
+        pass
+    fd=os.open(target,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    try:
+        opened=os.fstat(fd)
+        if not stat.S_ISDIR(opened.st_mode) or opened.st_uid!=uid or (uid==0 and opened.st_gid!=0):
+            raise ValueError("Wrong TEST revision directory owner")
+        if created:
+            os.fchmod(fd,0o755)
+            os.fsync(fd)
+        last=target.lstat()
+        if ((last.st_dev,last.st_ino)!=(opened.st_dev,opened.st_ino)
+                or target.resolve(strict=True)!=target or stat.S_IMODE(last.st_mode)!=0o755):
+            raise ValueError("TEST revision directory must be exactly traversable")
+    finally:
+        os.close(fd)
+    if created:fsync_parent(target)
+
 
 class Host:
     def __init__(self,pins,*,runner=None):
@@ -129,17 +157,27 @@ class Host:
         raise ValueError("Unknown loaded TEST unit generation")
 
     def witness(self):
-        w=self.loaded(S,"ActiveState","ExecStart","MainPID","InvocationID","ExecMainStartTimestampMonotonic")
+        return self._witness()
+
+    def recovery_witness(self, exact_marker):
+        if self.marker()!=exact_marker:
+            raise ValueError("Changed TEST recovery marker")
+        return self._witness(recovery=exact_marker)
+
+    def _witness(self, *, recovery=None):
+        w=self.loaded(S,"ActiveState","SubState","Result","ExecStart","MainPID","InvocationID","ExecMainStartTimestampMonotonic")
         sock=self.loaded(T,"ActiveState","Listen","Triggers")
         for x,n in ((w,S),(sock,T)):
             if (x["Id"],x["LoadState"],x["DropInPaths"],x["FragmentPath"])!=(n,"loaded","",str(PLAN["UNIT_DIR"]/n)):
                 raise ValueError("TEST unit identity drifted")
         if sock["NeedDaemonReload"]!="no" or (sock["Listen"],sock["Triggers"])!=(self.p["front"]+" (Stream)",S):
             raise ValueError("TEST socket identity drifted")
+        auto_retry=(w["ActiveState"],w["SubState"],w["Result"],w["MainPID"],sock["ActiveState"])==(
+            "activating","auto-restart","exit-code","0","active")
         if (w["ActiveState"],sock["ActiveState"]) not in {
             ("active","active"),("inactive","inactive"),("inactive","active"),("active","inactive"),
             ("failed","inactive"),("failed","active")
-        }:
+        } and not (auto_retry and recovery is not None and recovery.phase=="restart_intent" and recovery.mode=="cold_bootstrap"):
             raise ValueError("Unknown in-flight TEST service condition")
         disk=read(Q)
         h=digest(disk)
@@ -152,6 +190,8 @@ class Host:
             if marker.old_gate!=self.p["gate_sha256"] or marker.old!=self.p["service_sha256"] or marker.socket!=self.p["socket_sha256"]:
                 raise ValueError("Recovery pins differ from original transaction")
         loaded=self._active_unit(w["ExecStart"],disk)
+        if auto_retry and (marker!=recovery or h!=recovery.target or loaded!=h):
+            raise ValueError("Restarting TEST process is not the durable exact candidate")
         allowed_reload=("no",) if loaded==h else ("no","yes") if marker else ()
         if w["NeedDaemonReload"] not in allowed_reload:
             raise ValueError("Unexpected TEST unit loaded/disk mismatch")
@@ -304,16 +344,49 @@ class Host:
         self._validate_bootstrap_state()
         fsync_parent(STATE_DIR)
 
+    def require_runtime_candidate_read(self,path,grant):
+        live=self.loaded(S,"MainPID","InvocationID","ActiveState")
+        if self.witness().running!=grant.old or live["ActiveState"]!="active" or not re.fullmatch(r"[1-9][0-9]*",live["MainPID"]):
+            raise ValueError("No exact predecessor runtime account")
+        status=Path("/proc")/live["MainPID"]/"status"
+        rows={k:v.split() for line in status.read_text().splitlines()
+              if ":" in line for k,v in (line.split(":",1),) if k in {"Uid","Gid","Groups"}}
+        u=tuple(map(int,rows["Uid"]));g=tuple(map(int,rows["Gid"]))
+        groups=list(map(int,rows.get("Groups",[])))
+        if len(u)!=4 or len(g)!=4 or len(set(u))!=1 or u[0]<=0 or len(set(g))!=1 or g[0]<=0:
+            raise ValueError("Unexpected predecessor process credentials")
+        child=os.fork()
+        if child==0:
+            try:
+                os.setgroups(groups);os.setgid(g[0]);os.setuid(u[0])
+                fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+                with os.fdopen(fd,"rb") as f:
+                    a=os.fstat(f.fileno())
+                    if (not stat.S_ISREG(a.st_mode) or a.st_uid!=0 or stat.S_IMODE(a.st_mode)!=0o644
+                            or digest(f.read(262145))!=grant.target_gate):os._exit(2)
+                os._exit(0)
+            except BaseException:
+                os._exit(2)
+        deadline=time.monotonic()+3
+        while True:
+            settled,result=os.waitpid(child,os.WNOHANG)
+            if settled:
+                break
+            if time.monotonic()>=deadline:
+                try:os.kill(child,9)
+                except ProcessLookupError:pass
+                os.waitpid(child,0)
+                raise ValueError("TEST runtime read check exceeded local budget")
+            time.sleep(0.025)
+        if result!=0 or self.loaded(S,"MainPID","InvocationID","ActiveState")!=live:
+            raise ValueError("Actual TEST runtime cannot read exact staged candidate")
+
     def validate_activation_authority(self,grant):
         old,new,gate=self._verify_predecessor_authority(grant)
         target=PLAN["REVISION_ROOT"]/self.p["source"]
-        if target.parent.resolve(strict=True)!=target.parent or target.parent.stat().st_uid!=0 or target.parent.stat().st_mode & 0o022:
-            raise ValueError("Untrusted existing TEST revision tree")
-        if not target.exists():
-            target.mkdir(mode=0o755); fsync_parent(target)
-        if target.resolve(strict=True)!=target or target.stat().st_uid!=0 or not target.is_dir() or target.stat().st_mode & 0o022:
-            raise ValueError("Untrusted exact TEST revision directory")
+        secure_revision_directory(target)
         self.retain(target/"gateway.py",gate,0o644)
+        self.require_runtime_candidate_read(target/"gateway.py",grant)
         self.retain(self._backup(grant.old),old,0o600)
         self.retain(self._backup(grant.target),new,0o600)
         self._deadline=grant.deadline
