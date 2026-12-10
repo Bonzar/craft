@@ -450,8 +450,9 @@
   function drawLimits(){
     if(!limitSave)return;
     const proposed=editLimits();
-    for(const input of Object.values(limitInputs))if(input)input.disabled=limitsBusy;
-    limitSave.disabled=limitsBusy||!proposed||limitKeys.every(key=>proposed[key]===limitState.limits[key]);
+    const fixed=limitState&&limitKeys.every(key=>limitState.maximums[key]===50);
+    for(const input of Object.values(limitInputs))if(input)input.disabled=limitsBusy||fixed;
+    limitSave.disabled=limitsBusy||fixed||!proposed||limitKeys.every(key=>proposed[key]===limitState.limits[key]);
   }
   async function loadLimits(){
     if(!limitPanel||limitsProbed)return;
