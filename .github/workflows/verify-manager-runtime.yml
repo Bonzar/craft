@@ -1,0 +1,41 @@
+name: Verify exact Manager runtime
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/verify-manager-runtime.yml'
+      - '.github/workflows/prepare-craft-release-image.yml'
+      - '.github/workflows/release-craft-service.yml'
+      - '.github/release-services/manager/**'
+      - 'tools/assertion-memory-release/oci/**'
+
+permissions:
+  contents: read
+
+jobs:
+  manager_runtime_amd64:
+    name: Manager amd64 image, native lanes and cold bootstrap
+    if: github.repository == 'Bonzar/craft' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Build exact PR head via release packaging and accept both synthetic lanes
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          RELEASE_TAG: craft-platform-manager-v0.0.${{ github.run_id }}
+          IMAGE_TAG: craft-platform-manager:craft-platform-manager-v0.0.${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          oci=tools/assertion-memory-release/oci
+          out="$RUNNER_TEMP/craft-manager-runtime"
+          bash "$oci/pack-image.sh" "$oci/coolify/bootstrap/manager/Dockerfile" "$out" manager
+          python3 -B "$oci/audit-local-image.py" "$out/output/image.tar.gz"

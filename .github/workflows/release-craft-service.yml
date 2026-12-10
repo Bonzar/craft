@@ -463,7 +463,6 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/craft-manager-release
       - name: Verify the exact protected manager archive and prepare its receipt
-        id: manager_capsule
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -479,24 +478,15 @@ jobs:
           bash tools/assertion-memory-release/oci/require-draft.sh >/dev/null
           archive="$RUNNER_TEMP/craft-manager-release"
           mv "$archive/image.tar.gz" "$archive/craft-platform-manager-linux-amd64.tar.gz"
-          capsule=()
-          capsule_path="$archive/craft-native-gate-test-capsule.tar.gz"
-          python3 -B tools/assertion-memory-release/oci/build-manager-test-gate-capsule.py \
-            --repo . --source "$SOURCE_SHA" --stage test --release-tag "$RELEASE_TAG" --out "$capsule_path"
-          if [[ -f "$capsule_path" ]]; then
-            capsule=("$capsule_path")
-            printf 'subject=%s\n' "${capsule[0]}" >> "$GITHUB_OUTPUT"
-          fi
           python3 -B tools/assertion-memory-release/oci/verify-manager-release-archive.py \
             "$archive/craft-platform-manager-linux-amd64.tar.gz" "$SOURCE_SHA" "$RELEASE_TAG" \
-            "$PAYLOAD_SHA256" "$TRANSFER_SHA256" "$DRAFT_RELEASE_ID" "${capsule[@]}" \
+            "$PAYLOAD_SHA256" "$TRANSFER_SHA256" "$DRAFT_RELEASE_ID" \
             > "$archive/craft-oci-receipt.json"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: |
             ${{ runner.temp }}/craft-manager-release/craft-platform-manager-linux-amd64.tar.gz
             ${{ runner.temp }}/craft-manager-release/craft-oci-receipt.json
-            ${{ steps.manager_capsule.outputs.subject }}
       - name: Attach, read back and seal the immutable public manager release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -506,18 +496,6 @@ jobs:
           RELEASE_TAG: ${{ needs.draft.outputs.tag }}
           DRAFT_RELEASE_ID: ${{ needs.draft.outputs.id }}
         run: bash tools/assertion-memory-release/oci/seal-manager-draft.sh "$RUNNER_TEMP/craft-manager-release"
-      - name: Check live signed TEST capsule preverification on the release controller
-        if: steps.manager_capsule.outputs.subject != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ needs.draft.outputs.sha }}
-          RELEASE_TAG: ${{ needs.draft.outputs.tag }}
-          DRAFT_RELEASE_ID: ${{ needs.draft.outputs.id }}
-        run: |
-          set -euo pipefail
-          umask 077
-          python3 -B tools/assertion-memory-release/oci/prepare-verified-manager-host-handoff.py --check-only \
-            "$RUNNER_TEMP/craft-manager-release" "$SOURCE_SHA" "$RELEASE_TAG" "$DRAFT_RELEASE_ID"
 
   promote:
     needs: [draft, prepare, finalize]

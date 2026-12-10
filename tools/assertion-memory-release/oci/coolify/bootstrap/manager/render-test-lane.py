@@ -1,6 +1,7 @@
 """Render the opt-in TEST lane overlays; never copy private settings into output."""
 import ipaddress
 import json
+import runpy
 import os
 from pathlib import Path
 import re
@@ -173,7 +174,14 @@ def render(config, stage='test'):
     base_config = exact_path(inputs / 'settings.json', directory=False, protected=True)
     if base_config.stat().st_uid != 10000:
         raise ValueError('Base runtime config must be readable by its service UID')
-    codex = exact_path(inputs / 'codex', directory=True)
+    managed = 'native_gate' in cfg
+    old_codex = inputs / 'codex'
+    if managed:
+        layout = runpy.run_path(str(Path(__file__).with_name('native-gate-layout.py')))
+        codex, provider_directory = layout['host_inputs'](config, cfg, stage)
+    else:
+        codex = exact_path(old_codex, directory=True)
+
     allowed = {'chain.pem', 'key.pem', 'nginx.conf', 'base-ca.pem',
                'gateway-only', 'gateway-key', 'gateway-origin-host'}
     if not {x.name for x in tls_root.iterdir()} <= allowed:
@@ -210,12 +218,13 @@ def render(config, stage='test'):
                 runtime.get('public_origin') != 'https://' + name or
                 model.get('capture_app_server_socket') != '/run/craft-base-model/app-server.sock'):
             raise ValueError('PROD Base configuration does not match isolated runtime contract')
-        if {entry.name for entry in codex.iterdir()} != {'app-server.sock'}:
-            raise ValueError('PROD requires a dedicated socket-only model directory')
-        sock = codex / 'app-server.sock'
-        meta = sock.lstat()
-        if not stat.S_ISSOCK(meta.st_mode) or meta.st_uid != 10000 or stat.S_IMODE(meta.st_mode) != 0o600:
-            raise ValueError('PROD requires a private native model socket')
+        if not managed:
+            if {entry.name for entry in codex.iterdir()} != {'app-server.sock'}:
+                raise ValueError('PROD requires a dedicated socket-only model directory')
+            sock = codex / 'app-server.sock'
+            meta = sock.lstat()
+            if not stat.S_ISSOCK(meta.st_mode) or meta.st_uid != 10000 or stat.S_IMODE(meta.st_mode) != 0o600:
+                raise ValueError('PROD requires a private native model socket')
         other_key = config.parent/'runtime-test/ingress-tls/key.pem'
         if other_key.exists():
             exact_path(other_key, directory=False, protected=True)
@@ -230,6 +239,9 @@ def render(config, stage='test'):
         (tls_root, f'/run/craft-runtime/{stage}/ingress-tls'),
     ):
         mounts.append(dict(type='bind', source=str(source), target=target,
+                           read_only=not (managed and source == codex), bind={'create_host_path': False}))
+    if managed:
+        mounts.append(dict(type='bind', source=str(provider_directory), target='/run/craft-native-provider',
                            read_only=True, bind={'create_host_path': False}))
     manager = {'volumes': mounts}
     if bind_ip is not None:

@@ -26,12 +26,9 @@ jq -e --arg sha "$SOURCE_SHA" --arg tag "$RELEASE_TAG" --arg id "$DRAFT_RELEASE_
    .repo == "Bonzar/craft" and .product == "manager" and
    .source_sha == $sha and .release_tag == $tag and
    (.draft_release_id | tostring) == $id and .asset == $name and .transfer_sha256 == $hash' "$receipt" >/dev/null
-capsule="$1/craft-native-gate-test-capsule.tar.gz"
-authority="$here/coolify/bootstrap/manager/manager-test-gate-capsule.py"
-mode=$(python3 -B "$authority" local "$1" "$receipt")
+authority="$here/verify-manager-release-inventory.py"
+python3 -B "$authority" local "$1" "$receipt"
 subjects=("$archive" "$receipt")
-[[ "$mode" == legacy || "$mode" == capsule ]] || exit 1
-if [[ "$mode" == capsule ]]; then subjects+=("$capsule"); fi
 for subject in "${subjects[@]}"; do
   gh attestation verify "$subject" --repo Bonzar/craft \
     --signer-workflow Bonzar/craft/.github/workflows/release-craft-service.yml \
@@ -56,16 +53,13 @@ upload() {
   echo "$asset"
 }
 archive_id=$(upload "$archive")
-capsule_id=""
-if [[ "$mode" == capsule ]]; then capsule_id=$(upload "$capsule"); fi
 bash "$here/require-draft.sh" > "$temp/staged"
 python3 -B "$authority" pending "$1" "$receipt" "$temp/staged"
 bash "$here/seal-draft.sh" "$receipt"
 gh api "repos/Bonzar/craft/releases/tags/$RELEASE_TAG" > "$temp/final"
 python3 -B "$authority" final "$1" "$receipt" "$temp/final"
-jq -e --arg archive_id "$archive_id" --arg capsule_id "$capsule_id" '
-    ([.assets[] | select((.id|tostring) == $archive_id and .name == "craft-platform-manager-linux-amd64.tar.gz")] | length == 1) and
-    ($capsule_id == "" or ([.assets[] | select((.id|tostring) == $capsule_id and .name == "craft-native-gate-test-capsule.tar.gz")] | length == 1))' "$temp/final" >/dev/null
+jq -e --arg archive_id "$archive_id" '
+    ([.assets[] | select((.id|tostring) == $archive_id and .name == "craft-platform-manager-linux-amd64.tar.gz")] | length == 1)' "$temp/final" >/dev/null
 # Intentionally no auth/credential config; public identity is verified by bytes.
 for file in "${subjects[@]}"; do
   expected=$(sha256sum "$file" | cut -d ' ' -f1)

@@ -144,36 +144,51 @@ manager ID before changing Compose state. It loads Portainer only through
 the verified private nested engine. It does not retrieve the two archives
 from public links or interpret their signatures; authenticate them first.
 
-### Optional signed TEST Codex gateway companion
+### Native Codex gateway packaged inside Manager
 
-The protected release commit opts in exactly one Manager version through
-[the checked-in capsule policy](/.github/release-services/manager/test-gate-capsule.json).
-Its `tag` must be the exact Manager release tag, its `stage` must be
-`test`, and its `schema` and `files` must match the supported capsule
-schema and SHA-256 of the exact `gateway.py`, `render_systemd.py`, and
-`requirements.txt` Git blobs. There is no repository variable to set.
-An absent policy or one pinned to a different release leaves the ordinary
-Manager archive and receipt unchanged. A matching policy with incorrect
-pins fails before signing or uploading the companion.
+The same immutable Manager image contains both native filter workers; there is
+no second installer, standalone artifact, systemd rollout, or new published
+port. These workers only filter Base's native Unix WebSocket protocol. The host
+native App Server remains the already authorized provider; its authorization
+directory and legacy bridge are never mounted in the Manager, Base, or Visual.
 
-The normal first protected publishing run signs
-`craft-native-gate-test-capsule.tar.gz` with the Manager archive and
-receipt; the receipt binds the capsule to that release, source and TEST.
-Verify its GitHub attestation and hashes against the immutable release.
-Publication never installs or activates the gateway and never touches TEST
-or PROD runtime. Ordinary Manager startup does not consume the companion.
+Add `"native_gate":{"uid":1001,"gid":1001,"rendezvous":"/run/example/app-server.sock"}`
+to the closed Manager JSON, substituting the authorized host provider's actual
+numeric UID/GID and canonical native rendezvous. The approved physical
+`/tmp/codex-daemon-<uid>` directory is mounted **read-only in Manager only**.
+Each lane uses its own Base-enforced socket and provider-side workdir. Set
+`capture_app_server_socket` to `/run/craft-base-model/app-server.sock` and
+`capture_app_server_workdir` to an admitted root-owned 0555 empty directory
+under `/var/lib/craft-codex-base-test-*` or `/var/lib/craft-codex-base-prod-*`,
+as applicable. Workdirs exist on the provider host, not in the image. The
+launcher creates only per-lane `runtime-*/base/manager-codex` directories
+(0700, Base UID/GID 10000); it does not read credentials or provision a host
+provider. Base and Visual image pins, storage, network and public addresses do
+not change.
 
-An operator can explicitly request a **read-only** host plan by running
-the verified release-source launcher with
-`CRAFT_TEST_GATE_PIN_FILE` and `CRAFT_TEST_GATE_RELEASE_DIR` set to the
-protected absolute inputs and invoking
-`bash manager/start.sh --plan-test-gate-capsule`. The planner verifies
-identity, ownership and loaded TEST unit/socket state; even a valid plan
-returns 20 without installing or restarting anything. Activation is not
-implemented by this command. It requires a separately reviewed TEST
-handoff, a confirmed session drain and an explicitly authorized bounded
-TEST service restart with rollback. PROD and the provider keep their
-existing boundaries.
+Run the **normal signed Manager install** with both existing lane flags. The
+launcher rejects an in-place change if the current browser configuration does
+not byte-match the rendered inputs. Neither this gate nor its migration changes
+nginx or DNS. Manager binds its new lane directories over the same logical nested
+mount locations; it leaves the old host systemd sockets and directories untouched.
+Both workers run under the existing provider UID/GID, with no network namespace
+routes, supplementary groups or Linux capabilities. If either worker is not
+ready, Manager does not report ready.
+
+First migration acceptance: drain in-flight work, retain the legacy listeners,
+and verify both mounted front sockets by native initialize, exact ephemeral scope,
+empty MCP status and rejection of an inadmissible method as Base UID 10000. Check
+four application health endpoints, known image pins and both existing browser
+origins. A live model call requires its own authorized synthetic acceptance. The
+shared Docker reload can cause a brief TEST and PROD outage; the live host provider
+is not restarted. On failure restore the exact prior signed Manager and its original
+closed configuration from the deployment's verified rollback, without removing
+volumes, changing app images, or restarting the legacy provider. The previous
+listeners remain valid because Manager never writes their directories. Once
+replacement is confirmed, the obsolete host units can be retired under the same
+migration approval; never retire them while the rollback still needs them.
+Once no prior version depends on the host units, rollback between Manager-owned
+versions switches both gateway workers with the ordinary Manager version.
 
 ### Optional VM-side VLESS egress
 
@@ -354,74 +369,3 @@ cookie Domain. Use only `/visual` and `/api/v1/`; platform admin,
 Portainer and MCP remain unavailable. In a combined manager launch keep
 both existing lane flags; changing an outer published port can recreate
 the manager and is not a zero-interruption PROD operation.
-
-### Controlled first TEST gate handoff
-
-Ordinary Manager publication and startup do not invoke this host path.
-Only use the signed release's extracted TEST planner and host helper in a
-protected root-owned directory; never extract unverified layers to a
-working host or give the running Manager container host systemd access.
-
-When host-local `gh` is unavailable, the same protected release operator
-that supplies the ordinary Manager archive pins may independently verify
-the exact release on its already trusted GitHub-attestation controller.
-On that controller only, use `oci/prepare-verified-manager-host-handoff.py`
-with the three release files and the separately approved source SHA, tag
-and release ID. It verifies each signature, exact signer/source and
-hosted runner, immutable GitHub metadata and tag, and reconstructs the
-receipt from the actual Manager archive and capsule. The existing
-release workflow first performs a check-only invocation after sealing
-an opted-in TEST capsule; it emits no host proof. An operator can produce
-the canonical proof only after the exact first protected push and exact
-Manager post-seal check both completed successfully. An immutable tag
-alone, including a tag left by a failed check, does not suffice. The
-proof is not rollout authorization or a candidate asset.
-
-Use the authenticated archive SHA from that controller to rehash the
-host's staged Manager archive **before extracting/executing any script
-from it**. Through the existing protected operator invocation, pass
-`CRAFT_TEST_GATE_VERIFIED_HANDOFF_FILE` (root-owned 0600, outside the
-candidate asset directory) and
-`CRAFT_TEST_GATE_VERIFIED_HANDOFF_SHA256` (the controller's independently
-pinned proof hash, never a hash discovered from an untrusted candidate)
-together. The host then rehashes all three files, checks exact immutable
-metadata, signer/TEST identity, archive and capsule hashes and holds
-the verified capsule bytes through install. It needs no host GitHub
-credentials or CLI in this explicit mode. Without both pins the old
-independent host-attestation path is unchanged, or a partial option is
-rejected. A compromised preverification controller is not independently
-caught on the host in this mode, the same distinction as ordinary
-Manager preverified archive delivery.
-
-The first predecessor has no coordinated drain. The protected rollout
-operator must supply an exact root-owned 0600 cold grant bound to the
-candidate release/source, approved previous and next unit/script digests,
-same socket config, and unchanged outside-TEST witness. The authorization
-explicitly permits interrupting in-flight **TEST gate** work for at most
-five minutes. No new activation starts in the final 45 seconds of that
-window (reserved for rollback). This is not a warm drain implementation.
-No application queue, open connection count, or elapsed time authorizes
-the handoff.
-
-The explicit `--apply-test-gate-capsule` branch requires
-`CRAFT_TEST_GATE_PIN_FILE`, `CRAFT_TEST_GATE_RELEASE_DIR` and
-`CRAFT_TEST_GATE_COLD_GRANT_FILE`. It verifies the signed release and
-predecessor before persisting rollback intent. On the first approved apply only, if the
-fixed root-owned TEST state directory does not exist, the launcher initializes
-it as 0700 after verifying the candidate, approved predecessor and outside
-witness. Planning and recovery never initialize it; do not create it manually.
-Only then does the launcher stop
-the existing TEST socket **and** service, change only the pinned TEST
-service script path, and restart that same pair. Startup requires the
-fixed FD3-ready journal event from the current TEST process/invocation;
-it does not start a model turn or send a request to the gate. A journal
-owned by the rollout operator survives interruption. The separately
-invoked `--recover-test-gate-capsule` branch uses only the original
-protected pin and that journal; no second candidate or fresh grant can
-turn a recovery into another apply. It restores exact old bytes or
-stops if outside state is no longer known. The old gate's rollback
-witness is process/socket only because it does not emit the new signal.
-
-PROD and the provider are checked by static/load/start fingerprints
-without restart, file edits, new permissions, or extra mounts. No blanket
-permission to run host commands is installed by this package.

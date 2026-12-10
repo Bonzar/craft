@@ -43,6 +43,7 @@ case "$product" in
     PYTHONPATH="$context/portainer-gitops" python3 -B "$manager/test-inner-dns.py"
     python3 -B "$manager/test-manager-egress.py"
     python3 -B "$manager/test_render_test_lane.py"
+    python3 -B "$manager/test-native-gate-layout.py"
     python3 -B "$manager/gitops/test_manager_gitops.py"
     python3 -B -m unittest discover -s "$context/portainer-gitops" -p test_gitops.py
     python3 -B "$manager/verify-release-inputs.py"
@@ -89,7 +90,24 @@ for path in ("compose.base-test-one-call.yaml", "manager/start.sh", "manager/por
 lane = runpy.run_path(str(root / "manager/render-test-lane.py"))
 assert lane["upstream"]("https://test.private.invalid:443", allow_verified_https=True).scheme == "https"
 assert (lane["stage_port"]("test"), lane["stage_port"]("prod")) == (8443, 8444)
+assert (root / "manager/native-gate-layout.py").is_file()
 '
+  docker run --rm --network none --read-only --entrypoint /opt/craft-manager-gate/bin/python "$IMAGE_TAG" -B -c '
+import runpy
+from pathlib import Path
+gateway = Path("/usr/local/lib/craft-manager/native-gate/gateway.py")
+assert gateway.is_file() and not gateway.is_symlink()
+runpy.run_path(str(gateway))
+'
+  # Protocol tests use the gateway shipped in the image and only temporary Unix sockets.
+  docker run --rm -i --network none --read-only --tmpfs /tmp \
+    -e PYTHONPATH=/usr/local/lib/craft-manager/native-gate \
+    --entrypoint /opt/craft-manager-gate/bin/python "$IMAGE_TAG" -B - < "$manager/native-gate/test_gateway.py"
+  # Only a synthetic provider and two Unix clients; no live mounts, network or Docker socket.
+  docker run --rm --network none --privileged \
+    --mount "type=bind,src=$(pwd)/$manager/test-native-gate-container.py,dst=/test-native-gate-container.py,readonly" \
+    --entrypoint /opt/craft-manager-gate/bin/python "$IMAGE_TAG" -B /test-native-gate-container.py isolated-container
+  bash "$manager/test-manager-cold-bootstrap.sh" "$IMAGE_TAG"
 else
   docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c \
     'from pathlib import Path; import runpy; p=runpy.run_path("asset-origin.py"); root=Path("/var/lib/assertion-memory-visual/test"); key=p["current_release"](root); assert p["manifest"](root,key)'
@@ -123,8 +141,5 @@ with implementation["make_server"](root, token, 0) as server:
 '
 fi
 docker save "$IMAGE_TAG" | gzip -n > "$work/output/image.tar.gz"
-if [[ "$product" == manager ]]; then
-  python3 -B "$manager/test-packaged-test-gate-planner.py" "$work/output/image.tar.gz"
-fi
 transfer_sha256=$(sha256sum "$work/output/image.tar.gz" | cut -d ' ' -f1)
 printf 'payload_sha256=%s\ntransfer_sha256=%s\n' "$payload_sha256" "$transfer_sha256" >> "$GITHUB_OUTPUT"

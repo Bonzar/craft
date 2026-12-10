@@ -365,6 +365,24 @@ docker() {
                                      [dict(target=port,published=str(port),host_ip='10.2.3.4',protocol='tcp')])
                     self.assertIn('server_name private.fixture.invalid;',payload)
                     self.assertIn(f'proxy_set_header Host owner.{stage}.invalid;',payload)
+                initial = {stage: lane.render(config, stage) for stage in ('test','prod')}
+                cfg['native_gate'] = {'uid': 43501, 'gid': 43501, 'rendezvous': '/run/fixture/app-server.sock'}
+                config.write_text(json.dumps(cfg))
+                def admitted(_config, _cfg, stage):
+                    return root/f'runtime-{stage}'/'base/manager-codex', root/'private-provider'
+                with patch.object(lane.runpy, 'run_path', return_value={'host_inputs': admitted}):
+                    for stage in ('test','prod'):
+                        live, text = lane.render(config, stage)
+                        mgr = live['services']['manager']
+                        self.assertEqual(mgr['ports'], initial[stage][0]['services']['manager']['ports'])
+                        self.assertEqual(text, initial[stage][1])
+                        self.assertEqual([i['source'] for i in mgr['volumes'] if not i['read_only']],
+                                         [str(root/f'runtime-{stage}'/'base/manager-codex')])
+                        new = [i for i in mgr['volumes'] if i['target']=='/run/craft-native-provider']
+                        self.assertEqual(len(new), 1)
+                        self.assertTrue(new[0]['read_only'])
+                del cfg['native_gate']
+                config.write_text(json.dumps(cfg))
                 secret=root/'runtime-prod'/'ingress-tls'/'gateway-key'
                 secret.write_text('a'*64+'\n')
                 with self.assertRaisesRegex(ValueError,'share TEST gateway proof'):
