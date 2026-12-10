@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.1](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.10.0...craft-platform-manager-v1.10.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **manager:** ship the read-only TEST gate planner dependency closure ([22817bb](https://github.com/Bonzar/craft/commit/22817bb0da750888baef93f2cd8d9d8f1f1e9590))
+
 ## [1.10.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.9.3...craft-platform-manager-v1.10.0) (2026-12-10)
 
 
