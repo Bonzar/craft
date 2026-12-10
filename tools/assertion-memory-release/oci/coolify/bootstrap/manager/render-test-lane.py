@@ -123,9 +123,12 @@ def render(config, stage='test'):
         raise ValueError('TEST GitOps profiles required')
     lane = cfg.get(stage + '_lane')
     required = {'base_browser_upstream', 'visual_upstream', 'https_hostname', 'nginx_image'}
-    if (type(lane) is not dict or not required <= set(lane) <= required | {'host_bind_ip'}
-            or any(type(item) is not str for item in lane.values())):
+    optional = {'host_bind_ip'} | ({'hosted_sites_ingress'} if stage == 'test' else set())
+    if (type(lane) is not dict or not required <= set(lane) <= required | optional
+            or any(type(item) is not (bool if key == 'hosted_sites_ingress' else str)
+                   for key, item in lane.items())):
         raise ValueError('invalid TEST lane settings')
+    sites_policy = lane.get('hosted_sites_ingress')
 
     name = lane['https_hostname']
     if not isinstance(name, str) or len(name) > 253 or not FQDN.fullmatch(name) or not re.search('[a-z]', name):
@@ -197,6 +200,10 @@ def render(config, stage='test'):
                 or runtime.get('public_origin') != 'https://' + name):
             raise ValueError('gateway requires the same exact lane browser origin in Base')
         hosted_sites = 'hosted_sites' in runtime
+    if sites_policy is True and not hosted_sites:
+        raise ValueError('Hosted Sites ingress requires the protected gateway and configured Base capability')
+    if sites_policy is False:
+        hosted_sites = False
     exact_path(tls_root / 'chain.pem', directory=False)
     base_ca = tls_root / 'base-ca.pem'
     if base_ca.exists() or base_ca.is_symlink():

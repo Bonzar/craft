@@ -103,7 +103,10 @@ jq -e '. as $config | type == "object" and
        and (has("prod") == (env.CRAFT_MANAGER_PROD_OPT_IN == "1"))
        and (all(["test","prod"][]; . as $stage |
              if $config | has($stage + "_lane") then ($config | has($stage) and
-                (.[$stage + "_lane"] | type == "object" and ((keys - ["host_bind_ip"]) == ["base_browser_upstream","https_hostname","nginx_image","visual_upstream"]) and all(.[]; type == "string"))) else true end))
+                (.[$stage + "_lane"] | type == "object"
+                 and ((keys - (if $stage == "test" then ["host_bind_ip","hosted_sites_ingress"] else ["host_bind_ip"] end))
+                      == ["base_browser_upstream","https_hostname","nginx_image","visual_upstream"])
+                 and all(to_entries[]; if .key == "hosted_sites_ingress" then (.value | type == "boolean") else (.value | type == "string") end))) else true end))
        and (all(["test","prod"][]; . as $stage | if $config | has($stage) then
            ($config[$stage] | type == "object" and keys == ["base","visual"]
            and all(.[]; type == "object" and all(to_entries[];

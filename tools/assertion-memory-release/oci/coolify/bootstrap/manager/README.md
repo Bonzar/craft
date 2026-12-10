@@ -190,6 +190,21 @@ migration approval; never retire them while the rollback still needs them.
 Once no prior version depends on the host units, rollback between Manager-owned
 versions switches both gateway workers with the ordinary Manager version.
 
+#### Keep existing TEST Hosted Sites routes unchanged
+
+Internal Base `hosted_sites` capability does not require publishing it through
+the browser gateway. Where the active TEST ingress does not currently publish
+the two Hosted Sites MCP routes, provide the full closed Manager configuration
+with `test_lane.hosted_sites_ingress: false` for the Manager-owned socket
+migration. This is a deployment input, not a secret or an edit to an active
+nginx file. Keep the prior closed configuration available for rollback.
+
+Leave the setting absent for an existing installation that already publishes
+these routes; this preserves its previous render. To opt in explicitly for TEST
+with `true`, the Base capability and protected gateway must both be present.
+Changing the intended public ingress is a separate reviewed release change, not
+an automatic side effect of migrating native sockets. PROD behavior is unchanged.
+
 ### Optional VM-side VLESS egress
 
 To send public traffic from the manager and nested stacks through VLESS, set

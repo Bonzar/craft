@@ -175,7 +175,23 @@ class RenderTests(unittest.TestCase):
                 settings_data['hosted_sites'] = {'read_token':'a'*64,'effects_token':'b'*64}
                 settings.write_text(json.dumps(settings_data))
                 _, sites = lane.render(config)
+                doc['test_lane']['hosted_sites_ingress'] = True
+                config.write_text(json.dumps(doc))
+                self.assertEqual(lane.render(config)[1], sites)
+                doc['test_lane']['hosted_sites_ingress'] = False
+                config.write_text(json.dumps(doc))
+                self.assertEqual(lane.render(config)[1], ngx)
+                doc['test_lane']['hosted_sites_ingress'] = 'false'
+                config.write_text(json.dumps(doc))
+                with self.assertRaises(ValueError):
+                    lane.render(config)
                 settings.write_text(settings_original)
+                doc['test_lane']['hosted_sites_ingress'] = True
+                config.write_text(json.dumps(doc))
+                with self.assertRaisesRegex(ValueError, 'Hosted Sites ingress requires'):
+                    lane.render(config)
+                del doc['test_lane']['hosted_sites_ingress']
+                config.write_text(json.dumps(doc))
                 for part, cap in (('tools','read'),('effects','effects')):
                     route = 'location = /memory-mcp-test-'+part+' {'
                     self.assertEqual(sites.count(route),1)
