@@ -144,6 +144,37 @@ manager ID before changing Compose state. It loads Portainer only through
 the verified private nested engine. It does not retrieve the two archives
 from public links or interpret their signatures; authenticate them first.
 
+### Optional signed TEST Codex gateway companion
+
+The protected release commit opts in exactly one Manager version through
+[the checked-in capsule policy](/.github/release-services/manager/test-gate-capsule.json).
+Its `tag` must be the exact Manager release tag, its `stage` must be
+`test`, and its `schema` and `files` must match the supported capsule
+schema and SHA-256 of the exact `gateway.py`, `render_systemd.py`, and
+`requirements.txt` Git blobs. There is no repository variable to set.
+An absent policy or one pinned to a different release leaves the ordinary
+Manager archive and receipt unchanged. A matching policy with incorrect
+pins fails before signing or uploading the companion.
+
+The normal first protected publishing run signs
+`craft-native-gate-test-capsule.tar.gz` with the Manager archive and
+receipt; the receipt binds the capsule to that release, source and TEST.
+Verify its GitHub attestation and hashes against the immutable release.
+Publication never installs or activates the gateway and never touches TEST
+or PROD runtime. Ordinary Manager startup does not consume the companion.
+
+An operator can explicitly request a **read-only** host plan by running
+the verified release-source launcher with
+`CRAFT_TEST_GATE_PIN_FILE` and `CRAFT_TEST_GATE_RELEASE_DIR` set to the
+protected absolute inputs and invoking
+`bash manager/start.sh --plan-test-gate-capsule`. The planner verifies
+identity, ownership and loaded TEST unit/socket state; even a valid plan
+returns 20 without installing or restarting anything. Activation is not
+implemented by this command. It requires a separately reviewed TEST
+handoff, a confirmed session drain and an explicitly authorized bounded
+TEST service restart with rollback. PROD and the provider keep their
+existing boundaries.
+
 ### Optional VM-side VLESS egress
 
 To send public traffic from the manager and nested stacks through VLESS, set
