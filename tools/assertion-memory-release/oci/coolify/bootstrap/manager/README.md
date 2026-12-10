@@ -241,6 +241,56 @@ for the PR associated with the exact push SHA; other pushes do not publish.
 It still verifies the corresponding PR check and the immutable release
 policy before publishing.
 
+### Shared native migration on the existing Yandex VPC gateway
+
+Use the reviewed stock release assets and their matching bootstrap directory.
+The released Manager needs the historically expected private Gateway reply
+prefix explicitly declared in the existing VLESS block, or it is lost when
+Docker recreates Manager. This is not a change to the public egress policy:
+only `198.19.0.0/16` is admitted for this legacy migration, via the existing
+bridge, and unrelated traffic must still select `craftvless`.
+
+Use a protected integrated candidate config as input. It already specifies
+the existing provider's `native_gate`, both lanes, and the explicit
+`test_lane.hosted_sites_ingress: false` where TEST doesn't publish those
+routes. The Git-defined stock launcher emits a separate root-only closed file
+beside that candidate (so the relative lane mounts are unchanged):
+
+```sh
+CRAFT_MANAGER_CONFIG_FILE=/secure/integrated-candidate.json     bash manager/start.sh --prepare-yandex-vpc-config /secure/approved-vpc-candidate.json
+```
+
+This copies the input without exposing credentials and sets only
+`egress.gateway_return_cidrs: ["198.19.0.0/16"]`. A different preexisting
+route policy is rejected; this helper is for the exact documented Yandex
+legacy restoration rather than a general policy editor. Keep the original
+working pre-migration config and its exact verified prior Manager image,
+and the approved Compose replay, separately. Both images must already be
+loaded and source/signature verified before an outage window.
+
+On that specific migration from signed 1.9.2, set the existing exact Compose
+project, the signed prebuilt target refs and the emitted closed configuration
+as in the normal stock install, then use the stock operation:
+
+```sh
+bash manager/start.sh --switch-shared-from-legacy-yandex     /secure/approved-rollback.compose.json <approved-rollback-SHA256>
+```
+
+The launcher first verifies the legacy pin, original shared bindings, both
+live ingress files byte-for-byte, and baseline on both native and Web paths.
+The candidate and fallback each qualify independently named TEST/PROD native
+initialize/deny (no model turn), protected loopback ingress and public HTTP
+paths. App/container IDs and mounts, both named volumes, the existing private
+ports and ingress bytes must match the baseline. Under rollback it replays the
+pinned Compose plan without re-rendering nginx and makes one exact guarded
+compatibility pin inside the prior 1.9.2 Manager namespace. Existing or
+conflicting rules are verified or refused, never silently replaced. There is no
+host route, provider or retired standalone service action. The conditional
+legacy step is obsolete once the rollback version itself honors declarative
+return routes. Use only during the approved shared outage; schedule the
+bounded launcher in a detached operator session so losing SSH doesn't
+interrupt recovery.
+
 ### Opt-in portable TEST lane
 
 Use `manager/start.sh --test-lane` and the absolute

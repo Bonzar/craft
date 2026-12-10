@@ -20,6 +20,8 @@ FILES = (
     "coolify/bootstrap/manager/portainer-manifest.json",
     "coolify/bootstrap/manager/render-test-lane.py",
     "coolify/bootstrap/manager/start.sh",
+    "coolify/bootstrap/manager/verify-vpc-rollout.py",
+    "coolify/bootstrap/manager/vpc-return-policy.py",
     "portainer-gitops/advance.py",
     "portainer-gitops/bootstrap.py",
 )

@@ -41,7 +41,8 @@ class ManagerAudit(unittest.TestCase):
         ] + [(name, (SOURCE / "native-gate-layout.py").read_bytes()) for name in (
             "usr/local/lib/craft-manager/native-gate/layout.py",
             "usr/local/share/craft-manager/bootstrap/manager/native-gate-layout.py",
-        )]
+        )] + [(f"usr/local/share/craft-manager/bootstrap/manager/{name}", (SOURCE / name).read_bytes())
+              for name in ("vpc-return-policy.py", "verify-vpc-rollout.py")]
         cases = {
             "exact": ([good], 0),
             "absent": ([], 2),

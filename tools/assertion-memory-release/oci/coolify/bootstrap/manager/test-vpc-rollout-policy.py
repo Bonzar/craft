@@ -1,0 +1,107 @@
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT=Path(__file__).resolve().parent
+P=runpy.run_path(str(ROOT/"vpc-return-policy.py"))
+V=runpy.run_path(str(ROOT/"verify-vpc-rollout.py"))
+S=("test","prod")
+
+
+class PolicyTests(unittest.TestCase):
+    @staticmethod
+    def hint():
+        return dict(egress=dict(vless_outbound={"protocol":"vless"}),
+                    test_lane={},prod_lane={},native_gate={"uid":1002,"gid":1003})
+
+    def test_prospective_config_is_separate_exact_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d).resolve()
+            src=root/"integrated.json"
+            out=root/"proposed.json"
+            current=self.hint()
+            src.write_text(json.dumps(current))
+            prepare=P["prepare_config"]
+            with patch.dict(prepare.__globals__,{"private_file":lambda p:p}):
+                digest=prepare(src,out)
+                self.assertEqual(digest,prepare(src,out))
+                self.assertEqual(digest,hashlib.sha256(out.read_bytes()).hexdigest())
+                self.assertEqual(json.loads(src.read_text()),current)
+                self.assertEqual(json.loads(out.read_text())["egress"]["gateway_return_cidrs"],[P["YNDX"]])
+                with self.assertRaises(ValueError):
+                    prepare(src,src)
+                current["egress"]["gateway_return_cidrs"]=["198.19.35.132/32"]
+                src.write_text(json.dumps(current))
+                with self.assertRaises(ValueError):
+                    prepare(src,out)
+
+    def plan(self, root):
+        project="fixture-yandex"
+        cfg=root/"new.json"
+        orig=root/"original.json"
+        old=self.hint()
+        old.pop("native_gate")
+        proposed=self.hint()
+        proposed["egress"]["gateway_return_cidrs"]=[P["YNDX"]]
+        proposed["test_lane"]["hosted_sites_ingress"]=False
+        orig.write_text(json.dumps(old))
+        cfg.write_text(json.dumps(proposed))
+        def mount(src,target):
+            return dict(type="bind",source=str(src),target=target,read_only=True)
+        m=[mount(orig,"/run/craft-manager.json"),
+           dict(type="volume",source="engine-data",target="/var/lib/docker"),
+           dict(type="volume",source="manager-data",target="/var/lib/craft-manager")]
+        for stage in S:
+            home=root/f"runtime-{stage}"
+            dst=f"/run/craft-runtime/{stage}"
+            for x in ("base/settings.json","base/codex","ingress-tls"):
+                m.append(mount(home/x,dst+"/"+x))
+        data=dict(name=project,networks={"default":{"name":project+"_default"}},volumes={
+                x:{"name":project+"_"+x} for x in ("engine-data","manager-data")},services={
+                "manager":dict(image=P["LEGACY"],platform="linux/amd64",privileged=True,pull_policy="never",
+                  volumes=m,networks={"default":None},environment={"CRAFT_MANAGER_PROD_OPT_IN":"1"},
+                  ports=[dict(target=x,published=str(x),protocol="tcp",host_ip="10.1.0.1") for x in (8443,8444)])})
+        f=root/"rollback.json"
+        f.write_text(json.dumps(data))
+        return cfg,orig,f,data
+
+    def test_legacy_plan_rejects_mutated_config_and_public_bind(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg,orig,f,data=self.plan(Path(d).resolve())
+            require_plan=P["require_plan"]
+            def digest():
+                return hashlib.sha256(f.read_bytes()).hexdigest()
+            with patch.dict(require_plan.__globals__,{"private_file":lambda p:p}):
+                self.assertEqual(require_plan(cfg,f,digest())[0],"fixture-yandex")
+                with self.assertRaises(ValueError):
+                    require_plan(cfg,f,"0"*64)
+                proposed=json.loads(cfg.read_text())
+                cfg.write_text(json.dumps({**proposed,"unrelated_setting":True}))
+                with self.assertRaisesRegex(ValueError,"unrelated"):
+                    require_plan(cfg,f,digest())
+                cfg.write_text(json.dumps(proposed))
+                data["services"]["manager"]["ports"][0]["host_ip"]="0.0.0.0"
+                f.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError,"listeners"):
+                    require_plan(cfg,f,digest())
+
+    def test_qualification_error_labels_are_static_and_hide_output(self):
+        cmd=V["command"]
+        sample="PRIVATE-FIXTURE-STRING"
+        with patch.object(subprocess,"run",return_value=subprocess.CompletedProcess(["curl"],28,sample,sample)):
+            with self.assertRaises(cmd.__globals__["Failure"]) as e:
+                cmd("public.prod.visual","curl")
+            self.assertEqual((e.exception.step,e.exception.reason),("public.prod.visual","subprocess exit=28"))
+        with patch.object(subprocess,"run",side_effect=subprocess.TimeoutExpired(["cmd",sample],2)):
+            with self.assertRaises(cmd.__globals__["Failure"]) as e:
+                cmd("native.test.initialize-and-deny","exec")
+            self.assertEqual((e.exception.step,e.exception.reason),("native.test.initialize-and-deny","deadline"))
+
+
+if __name__=="__main__":
+    unittest.main()
