@@ -211,12 +211,10 @@ def queue_client(origin, key, *, stage='test', disclose_pause=False, graph_ready
                 for q in value['queues']:
                     for row in q['items']:
                         row.pop('session_id',None)
-                        # TEST legacy dashboard carries opaque optimistic-revision hints only.
-                        # Exact owner controls separately gate any read of text or state change.
+                        # TEST hints are opaque; owner checks gate text reads and writes.
                         if stage!='test':
                             for k in ('remove_revision','preview_revision'): row.pop(k,None)
-            # Local Base readiness never grants direct browser writes or a
-            # mutation capability on the legacy Sites transport.
+            # Readiness never authorizes writes.
             ctl['can_change']=False
             return json.dumps({**value, 'capabilities': capabilities, 'readiness': []},
                               allow_nan=False, separators=(',', ':')).encode('utf-8')
@@ -544,9 +542,7 @@ def make_server(root, token, port=8829, *, environment='test', queue_origin=None
                 or len(set(keys+[read_key,write_key,csrf_key.hex(),pause_ingress,proof_key.hex()]))!=len(keys)+5):
             raise ValueError('pause requires distinct local authorities')
         def graph_clear_ready(scope):
-            # Prove the reader is reset-aware and bound to this exact DB epoch
-            # using its existing authenticated local read channel. Never forward
-            # or expose the opaque scope to any browser/client.
+            # Bind to the DB epoch over the authenticated reader; keep the scope private.
             conn=HTTPConnection('127.0.0.1',graph_port,timeout=2)
             try:
                 conn.request('GET','/api/v1/capabilities?database_clear_scope=1',
@@ -1077,8 +1073,7 @@ def make_server(root, token, port=8829, *, environment='test', queue_origin=None
                         or not isinstance(release, str) or not HEX.fullmatch(release)
                         or not isinstance(name, str) or not ITEM.fullmatch(name)):
                     return self.respond(400)
-                # Even the authenticated legacy asset relay is current-only.
-                # It returns a typed miss; only owner HTML navigation redirects.
+                # Legacy relay serves current assets only; only owner HTML redirects.
                 if release != current_release(root):
                     return self.respond(404)
                 directory, files = manifest(root, release)
@@ -1137,8 +1132,7 @@ if __name__ == '__main__':
         if (not root.is_absolute() or not root.is_dir() or root.resolve(strict=True)!=root
                 or root.stat().st_uid!=os.geteuid() or root.stat().st_mode&0o022):
             raise SystemExit('invalid portable Visual state root')
-        # Visual serves only static assets here. Route browser /api/v1 directly
-        # to Base in the generic same-origin ingress, never through this port.
+        # Static only; same-origin ingress sends /api/v1 directly to Base.
         try:
             server = make_server(root, None, int(port), environment=mode,
                                  portable_static=True, bind_host=bind_host)
