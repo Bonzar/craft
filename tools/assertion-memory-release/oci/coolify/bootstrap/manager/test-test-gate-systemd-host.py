@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import os
+from types import SimpleNamespace
 import runpy
 import subprocess
 import tempfile
@@ -65,6 +66,63 @@ class HostTest(unittest.TestCase):
             with self.assertRaises(TimeoutError): h._call(["fixture"])
             call.assert_not_called()
 
+    def test_absent_state_stays_absent_without_exact_authority(self):
+        h=R["Host"]({},runner=lambda _:None)
+        g=R["Host"].bootstrap_state_if_absent.__globals__
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve()/"state"
+            with patch.dict(g,{"STATE_DIR":root}),patch.object(os,"geteuid",return_value=12345):
+                with self.assertRaisesRegex(ValueError,"rollout authority"):
+                    h.bootstrap_state_if_absent(None)
+            self.assertFalse(root.exists())
+            with patch.dict(g,{"STATE_DIR":root}),patch.object(os,"geteuid",return_value=0), \
+                patch.object(h,"_protected_state_parent",return_value=None), \
+                patch.object(h,"_verify_predecessor_authority",side_effect=ValueError("wrong signed candidate")):
+                with self.assertRaisesRegex(ValueError,"wrong signed candidate"):
+                    h.bootstrap_state_if_absent(None)
+            self.assertFalse(root.exists())
+
+    def test_bootstrap_checks_exact_authority_before_creation_and_is_idempotent(self):
+        h=R["Host"]({},runner=lambda _:None)
+        g=R["Host"].bootstrap_state_if_absent.__globals__
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve()/"state"
+            events=[]
+            lst=Path.lstat
+            def fixture_owner(path):
+                s=lst(path)
+                if path!=root:return s
+                return SimpleNamespace(st_mode=s.st_mode,st_uid=0,st_gid=0)
+            def authority(grant):
+                self.assertFalse(root.exists())
+                self.assertIs(grant,marker)
+                events.append("approved")
+            marker=object()
+            with patch.dict(g,{"STATE_DIR":root,"fsync_parent":lambda p:events.append("fsynced")}), \
+                 patch.object(os,"geteuid",return_value=0),patch.object(Path,"lstat",fixture_owner), \
+                 patch.object(h,"_protected_state_parent",side_effect=lambda:events.append("parent_verified")), \
+                 patch.object(h,"_verify_predecessor_authority",side_effect=authority):
+                h.bootstrap_state_if_absent(marker)
+                h.bootstrap_state_if_absent(marker)
+            self.assertEqual(events,["parent_verified","approved","fsynced"])
+            self.assertEqual(root.stat().st_mode&0o777,0o700)
+            self.assertEqual(list(root.iterdir()),[])
+
+    def test_existing_symlink_is_never_adopted_or_modified(self):
+        h=R["Host"]({},runner=lambda _:None)
+        g=R["Host"].bootstrap_state_if_absent.__globals__
+        with tempfile.TemporaryDirectory() as td:
+            other=Path(td).resolve()/"other"
+            other.mkdir()
+            root=other.parent/"state"
+            root.symlink_to(other)
+            with patch.dict(g,{"STATE_DIR":root}), \
+                 patch.object(h,"_verify_predecessor_authority",side_effect=AssertionError("must not verify or alter target")):
+                with self.assertRaisesRegex(ValueError,"Unexpected first TEST activation state"):
+                    h.bootstrap_state_if_absent(None)
+            self.assertTrue(root.is_symlink())
+            self.assertEqual(list(other.iterdir()),[])
+
     def test_launcher_modes_never_fall_through_to_docker(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td); helper=root/"python3"
@@ -72,6 +130,12 @@ class HostTest(unittest.TestCase):
             helper.chmod(0o700)
             env=dict(PATH=f"{root}:{os.defpath}",CRAFT_TEST_GATE_PIN_FILE="/fixture/pin",
                      CRAFT_TEST_GATE_RELEASE_DIR="/fixture/release",CRAFT_TEST_GATE_COLD_GRANT_FILE="/fixture/grant")
+            plan=subprocess.run(["bash",str(HERE/"start.sh"),"--plan-test-gate-capsule"],env=env,capture_output=True,text=True)
+            self.assertEqual(plan.stdout.strip(),"-B manager/plan-test-gate-capsule.py /fixture/pin /fixture/release")
+            self.assertEqual(plan.returncode,0)
+            default=subprocess.run(["bash",str(HERE/"start.sh")],env=env,capture_output=True,text=True)
+            self.assertNotEqual(default.returncode,0)
+            self.assertFalse(default.stdout)
             for mode,args in (("apply","apply /fixture/pin /fixture/release /fixture/grant"),("recover","recover /fixture/pin")):
                 command=["bash",str(HERE/"start.sh"),f"--{mode}-test-gate-capsule"]
                 got=subprocess.run(command,env=env,capture_output=True,text=True)

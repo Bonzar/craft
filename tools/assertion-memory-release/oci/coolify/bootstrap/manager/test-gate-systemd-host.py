@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import stat
 import subprocess
 import tempfile
 import time
@@ -235,17 +236,20 @@ class Host:
     def attach_release(self,assets,operator_grant):
         self._data=(Path(assets),operator_grant)
 
-    def validate_activation_authority(self,grant):
-        if self._data is None or grant.mode!="cold_bootstrap": raise ValueError("No autonomous/warm activation supported")
+    def _verify_predecessor_authority(self,grant):
+        if self._data is None or grant.mode!="cold_bootstrap":
+            raise ValueError("No autonomous/warm activation supported")
         directory,operator_grant=self._data
         if grant!=AUTH["admission"](operator_grant,self.p,wall_now=self._wall,monotonic_now=self._mono,grant_type=STATE["Grant"]):
             raise ValueError("Changed TEST activation permit")
+        if time.monotonic()>=grant.deadline:
+            raise ValueError("TEST rollout deadline elapsed")
         PLAN["verify_release"](directory,self.p)
         PLAN["check_installed"](self.p)
         old=read(Q)
         new=AUTH["candidate_unit"](old,self.p)
-        if (digest(old),digest(new))!=(grant.old,grant.target):
-            raise ValueError("Candidate or previous unit bytes not approved")
+        if (digest(old),digest(new))!=(grant.old,grant.target) or self.outside()!=grant.outside:
+            raise ValueError("Candidate, previous unit, or outside bytes not approved")
         import io
         import tarfile
         capsule=read(directory/PLAN["AUTH"]["ASSET"],modes=(0o600,0o644),limit=PLAN["AUTH"]["ARCHIVE_LIMIT"])
@@ -258,6 +262,48 @@ class Host:
         receipt=PLAN["AUTH"]["json_bytes"](read(directory/PLAN["AUTH"]["RECEIPT"],modes=(0o600,0o644),limit=65536))
         if manifest!=receipt["gate_test_capsule"] or digest(capsule)!=manifest["transfer_sha256"]:
             raise ValueError("Candidate capsule drifted")
+        if time.monotonic()>=grant.deadline:
+            raise ValueError("TEST rollout deadline elapsed after signed predecessor and candidate checks")
+        return old,new,gate
+
+    @staticmethod
+    def _protected_state_parent():
+        parent=STATE_DIR.parent
+        if parent.resolve(strict=True)!=parent:
+            raise ValueError("Untrusted TEST activation state parent")
+        for entry in (parent,*parent.parents):
+            m=entry.lstat()
+            if not stat.S_ISDIR(m.st_mode) or (m.st_uid,m.st_gid)!=(0,0) or stat.S_IMODE(m.st_mode)&0o022:
+                raise ValueError("Untrusted TEST activation state ancestry")
+
+    @staticmethod
+    def _validate_bootstrap_state():
+        m=STATE_DIR.lstat()
+        if (not stat.S_ISDIR(m.st_mode) or (m.st_uid,m.st_gid)!=(0,0)
+            or stat.S_IMODE(m.st_mode)!=0o700 or STATE_DIR.resolve(strict=True)!=STATE_DIR):
+            raise ValueError("Unexpected first TEST activation state directory")
+
+    def bootstrap_state_if_absent(self,grant):
+        # Only the packaged apply CLI calls this, after parsing its explicit
+        # cold grant. Neither a read-only plan nor recovery initializes state.
+        if os.path.lexists(STATE_DIR):
+            self._validate_bootstrap_state()
+            return
+        if os.geteuid()!=0:
+            raise ValueError("Existing root Manager rollout authority required")
+        self._protected_state_parent()
+        self._verify_predecessor_authority(grant)
+        try:
+            STATE_DIR.mkdir(mode=0o700)
+        except FileExistsError:
+            # A simultaneous, independently authorized launch may win mkdir.
+            # Both subsequent operations still take the same Journal lock.
+            pass
+        self._validate_bootstrap_state()
+        fsync_parent(STATE_DIR)
+
+    def validate_activation_authority(self,grant):
+        old,new,gate=self._verify_predecessor_authority(grant)
         target=PLAN["REVISION_ROOT"]/self.p["source"]
         if target.parent.resolve(strict=True)!=target.parent or target.parent.stat().st_uid!=0 or target.parent.stat().st_mode & 0o022:
             raise ValueError("Untrusted existing TEST revision tree")
@@ -295,6 +341,7 @@ def main():
             grant=AUTH["admission"](raw,pins,wall_now=wall,monotonic_now=mono,grant_type=STATE["Grant"])
             host.attach_release(sys.argv[3],raw)
             host.set_clock(wall,mono)
+            host.bootstrap_state_if_absent(grant)
             outcome=STATE["activate"](host,grant)
         print(json.dumps({"stage":"test","activation":outcome},sort_keys=True))
         return 0

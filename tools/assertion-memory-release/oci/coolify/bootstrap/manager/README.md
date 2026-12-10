@@ -375,7 +375,11 @@ the handoff.
 The explicit `--apply-test-gate-capsule` branch requires
 `CRAFT_TEST_GATE_PIN_FILE`, `CRAFT_TEST_GATE_RELEASE_DIR` and
 `CRAFT_TEST_GATE_COLD_GRANT_FILE`. It verifies the signed release and
-predecessor before persisting rollback intent. Only then does it stop
+predecessor before persisting rollback intent. On the first approved apply only, if the
+fixed root-owned TEST state directory does not exist, the launcher initializes
+it as 0700 after verifying the candidate, approved predecessor and outside
+witness. Planning and recovery never initialize it; do not create it manually.
+Only then does the launcher stop
 the existing TEST socket **and** service, change only the pinned TEST
 service script path, and restart that same pair. Startup requires the
 fixed FD3-ready journal event from the current TEST process/invocation;
