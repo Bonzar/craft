@@ -41,6 +41,7 @@ FOCUSED_CASES = {
     'ungrounded_referent_no_answer': 'The separately named exhibition is not grounded by this source. The response is a normal scoped no-answer, not a saved answer or an invented linkage.',
     'open_known_facts_same_source': 'The open Denis request retains the single discussion of exhibition lighting with Nika, which is searchable and extracted from the same dated source.',
     'one_off_dated_not_recurring': 'That interaction is one occurrence on 8 December 2026, not an ongoing or recurring relationship.',
+    'grounded_relative_date_in_source_text': 'The date-pinned source fact about the lighting discussion is understandable on its own: the prose gives the same supported calendar day as the typed field, without an invented hour or an unrelated date.',
     'explicit_recurring_dialogue_retained': 'The supported recurring interaction with Mark on Fridays retains its subject, periodicity, participants and topic without absorbing the dated Denis event.',
     'supported_recurrence_retained': 'Both identity answers preserve long-term regular stained-glass work separately from the one-off incident.',
     'supported_interaction_answer': 'The direct interaction-only request answers what was discussed, without unrelated details or unknowns.',
@@ -259,7 +260,10 @@ async def main_test(root, work, args):
                 'unasked missing details, or conjectures in these saved answers. For the distinct ungrounded '
                 'referent require a normal no-answer and no invented connection to the mentioned exhibition. '
                 'That conversation IS a supported fact: the saved date-pinned source-origin cards and returned scoped search '
-                'must retain that Denis and Nika discussed the lighting of the upcoming exhibition. Require the '
+                'must retain that Denis and Nika discussed the lighting of the upcoming exhibition. '
+                'For grounded_relative_date_in_source_text, inspect interaction_dated_cards: require the correct '
+                '8 December 2026 in the actual prose of the fact about this discussion, not just the card metadata, '
+                'and no unsupported clock time. The raw source wording stays relative. Require the '
                 'same supported interaction in both interaction answers. For the mixed answer, do not invent '
                 'a decision; a narrow note that the records do not specify a decision is fine, but do not '
                 'replace the supported discussion with general uncertainty. In open_known_facts require specifically '

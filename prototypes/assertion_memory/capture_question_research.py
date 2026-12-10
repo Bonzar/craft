@@ -166,20 +166,16 @@ class QuestionResearch:
                 or source_event_id not in self.raw_anchors(bases)):
             return None
 
-        def stable(basis):
-            # Publication computes the fragment hash and drops the observed-head guard.
-            # Immutable identity/version, coordinates and exact meaning still have to match.
-            return {k: v for k, v in basis.items()
-                    if k not in ('observed_head_version', 'content_hash')}
-
-        expected = [stable(basis) for basis in bases]
+        expected = [_stable_reviewed_basis(basis) for basis in bases]
         for row in self.selection.list_thoughts():
             if (row.id == self.question_parent_id or row.id in excluded
-                    or row.origin.get('kind') != 'inference'
-                    or row.text != draft['text'] or question not in self.engine.question_texts(row)):
+                    or row.origin.get('kind') != 'inference' or row.text != draft['text']):
                 continue
-            present = [stable(basis) for basis in row.bases]
-            if not all(basis in present for basis in expected):
+            if question in self.engine.question_texts(row):
+                present = [_stable_reviewed_basis(basis) for basis in row.bases]
+                if not all(basis in present for basis in expected):
+                    continue
+            elif not _same_frozen_answer_material(row, draft, bases):
                 continue
             self.opened[row.id] = row
             try:
@@ -528,6 +524,23 @@ def _keeps_verified_relationships(candidate, proposed_bases):
     )
 
 
+def _stable_reviewed_basis(basis):
+    # Publication computes the fragment hash and drops the observed-head guard.
+    # Preserve immutable source identity, exact version, coordinates, text and roles.
+    return {k: v for k, v in basis.items() if k not in ('observed_head_version', 'content_hash')}
+
+
+def _same_frozen_answer_material(candidate, draft, draft_bases):
+    """Use the text independently verified now only with its exact admitted evidence."""
+    if (candidate.text != draft['text'] or not draft_bases
+            or candidate.metadata.get('event_time') != draft.get('event_time')):
+        return False
+    def exact(bases):
+        return {json.dumps(_stable_reviewed_basis(basis), sort_keys=True, ensure_ascii=False,
+                           separators=(',', ':')) for basis in bases}
+    return exact(candidate.bases) == exact(draft_bases)
+
+
 def _keeps_current_answer_review(candidate, draft, draft_bases):
     """An already mapped label is only a route to text checked in this run."""
     return (candidate.text == draft['text']
@@ -654,6 +667,10 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
         if not assertion or body.get('thoughts'):
             if assertion and len(body['thoughts']) != 1:
                 raise ModelError('assertion processing requires one draft')
+            if assertion and target is None and reviewed_repeat is None:
+                scope_new_source = getattr(cycle, 'scope_new_source_assertion', None)
+                if scope_new_source is not None:
+                    scope_new_source()
             verified = adapter.review(cycle, envelope, research.catalog(), draft,
                                       question=None if assertion else question, answer_scope=not assertion)
         if assertion:

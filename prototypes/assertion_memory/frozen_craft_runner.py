@@ -18,6 +18,7 @@ from threading import Thread
 import tomllib
 
 from . import query_timing as timing
+from .frozen_source_claims import SCHEMA as SOURCE_CLAIMS_SCHEMA
 from .app_server_transcript import record_native_turn
 from .serial_app_server_audit import record_serial_turn
 from .frozen_application_cycle import FrozenApplicationCycle, frozen_capture_tool, frozen_validate_tool
@@ -298,6 +299,12 @@ class NativeSession:
                     schema = {**schema, 'properties': {**schema['properties'],
                               'answer_coverage': ANSWER_COVERAGE_SCHEMA},
                               'required': [*schema['required'], 'answer_coverage']}
+                if request.get('requires_source_claims') is True:
+                    if operation != 'verify' or request.get('requires_answer_coverage') is True:
+                        raise ModelError('unexpected source claim receipt contract')
+                    schema = {**schema, 'properties': {**schema['properties'],
+                              'source_claims': SOURCE_CLAIMS_SCHEMA},
+                              'required': [*schema['required'], 'source_claims']}
                 raw = session.turn(request, schema, error_counts=error_counts,
                                    transport_observation=observation,
                                    **({'on_turn_started': started} if self.external else {}))
