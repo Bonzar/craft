@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.10.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.9.3...craft-platform-manager-v1.10.0) (2026-12-10)
+
+
+### Features
+
+* **manager:** sign optional TEST gate capsule and add read-only host preflight ([#631](https://github.com/Bonzar/craft/issues/631)) ([3defc19](https://github.com/Bonzar/craft/commit/3defc19e5bec9d5a848e154b90c6181c77076a6a))
+
+
+### Bug Fixes
+
+* **manager:** document the exact TEST gateway release and read-only plan ([c9aae9e](https://github.com/Bonzar/craft/commit/c9aae9eb677c30705c8fbdc0d9aaa0d4bd364eb2))
+
 ## [1.9.3](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.9.2...craft-platform-manager-v1.9.3) (2026-12-09)
 
 
