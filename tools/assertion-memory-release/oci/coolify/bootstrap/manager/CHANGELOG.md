@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.5](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.10.4...craft-platform-manager-v1.10.5) (2026-12-10)
+
+
+### Bug Fixes
+
+* **manager:** preflight TEST gateway permissions and recover known restart backoff ([#643](https://github.com/Bonzar/craft/issues/643)) ([fcf370d](https://github.com/Bonzar/craft/commit/fcf370d26dd7a5f7de9b9da33b453db5cf65d145))
+
 ## [1.10.4](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.10.3...craft-platform-manager-v1.10.4) (2026-12-10)
 
 
