@@ -300,8 +300,154 @@ class Transport(unittest.IsolatedAsyncioTestCase):
                             await task
                         self.assertEqual(client.closes, [])
                 self.assertEqual(json.loads(output.getvalue()), {
-                    'event':'native_gate_failure','direction':'session','stage':'session','failure':case})
+                    'event':'native_gate_failure','direction':'session','stage':'session','failure':case,
+                    **({'waiting_for':'upstream_not_ready'} if case=='deadline' else {})})
                 self.assertNotIn('private-socket', output.getvalue())
+
+    async def test_deadline_reports_finite_wait_from_active_relay(self):
+        for wanted in ('initialize_response','client_initialized','thread_start_response',
+                       'mcp_status_response','turn_start_response','turn_completion',
+                       'tool_callback','idle','upstream_closing'):
+            with self.subTest(waiting_for=wanted):
+                g._reported_at.clear()
+                logged = StringIO()
+
+                class Client:
+                    closed = []
+                    async def close(self, *, code, reason):
+                        self.closed.append((code,reason))
+                client = Client()
+
+                async def no_connect(*args):
+                    pass
+
+                class FakeUpstream:
+                    async def __aenter__(self):
+                        return object()
+                    async def __aexit__(self, *exc):
+                        if wanted == 'upstream_closing':
+                            await asyncio.Future()
+
+                async def relay(src,dst,policy,direction,**kwargs):
+                    if direction=='native_to_base':
+                        await asyncio.Future()
+                    gate=policy.__self__
+                    def request(i, m, p):
+                        gate.client(g.encode(req(i,m,p)))
+                    def respond(i, value):
+                        gate.server(g.encode(g.result(i,value)))
+                    request(1,'initialize',g.INIT)
+                    if wanted!='initialize_response':
+                        respond(1,{'userAgent':'test/'+g.VERSION})
+                    if wanted not in ('initialize_response','client_initialized'):
+                        gate.client(g.encode(g.message('initialized',{})))
+                        request(2,'thread/start',thread())
+                    if wanted not in ('initialize_response','client_initialized','thread_start_response'):
+                        respond(2,opened())
+                        request(3,'mcpServerStatus/list',{'threadId':THREAD,'limit':1,'detail':'toolsAndAuthOnly'})
+                    if wanted in ('turn_start_response','turn_completion','tool_callback','idle','upstream_closing'):
+                        respond(3,{'data':[],'nextCursor':None})
+                        request(4,'turn/start',turn())
+                    if wanted in ('turn_completion','tool_callback','idle','upstream_closing'):
+                        respond(4,{'turn':{'id':TURN}})
+                    if wanted=='tool_callback':
+                        gate.server(g.encode(callback()))
+                    if wanted=='idle':
+                        gate.server(g.encode(complete()))
+                    if wanted=='upstream_closing':
+                        # Old turn is retained in Gate while relay ended. Teardown must
+                        # not report this as an active turn.
+                        return None
+                    await asyncio.Future()
+
+                # Test the actual handler/deadline path and real Gate state transitions;
+                # no Unix socket, model, conversation, or upstream service is involved.
+                with redirect_stderr(logged), patch.object(g,'restricted_upstream',return_value=('/private/sock',1)), \
+                     patch.object(g.sys, 'platform', 'fake'), patch.object(g,'_relay',side_effect=relay), \
+                     patch.object(asyncio.get_running_loop(),'sock_connect',side_effect=no_connect), \
+                     patch.object(g,'unix_connect',return_value=FakeUpstream()), \
+                     patch.object(g.socket,'socket'):
+                    await g._serve_session(client,g.handler,'/private/sock',WORK,deadline=.025)
+                self.assertEqual(client.closed,[(1008,'native gate deadline')])
+                self.assertEqual(json.loads(logged.getvalue()), {
+                    'event':'native_gate_failure','direction':'session','stage':'session',
+                    'failure':'deadline','waiting_for':wanted})
+                self.assertTrue(all(x not in logged.getvalue() for x in (TEXT,THREAD,TURN,WORK,'/private/sock')))
+
+    async def test_unix_deadline_after_turn_ack_reports_completion_wait(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+            path=Path(temp).resolve()
+            upstream,frontend=path/'up',path/'front'
+            seen=[]
+            async def fake_provider(conn):
+                async for raw in conn:
+                    f=g.decode(raw)
+                    method=f['method']
+                    seen.append(method)
+                    if method=='initialized':
+                        continue
+                    replies={'initialize':{'userAgent':'test/'+g.VERSION},'thread/start':opened(),
+                             'mcpServerStatus/list':{'data':[],'nextCursor':None},'turn/start':{'turn':{'id':TURN}}}
+                    await conn.send(g.encode(g.result(f['id'],replies[method])))
+                    # Do not emit completion: the actual outer timer must close.
+            try:
+                provider=await unix_serve(fake_provider,str(upstream))
+            except PermissionError:
+                self.skipTest('local sandbox denies AF_UNIX bind')
+            output=StringIO()
+            async with provider:
+                upstream.chmod(0o600)
+                async def served(ws):
+                    await g._serve_session(ws,g.handler,str(upstream),WORK,deadline=.4)
+                with redirect_stderr(output):
+                    async with unix_serve(served,str(frontend)):
+                        async with unix_connect(str(frontend),uri='ws://localhost') as base:
+                            async def call(ident,method,params):
+                                await base.send(g.encode(req(ident,method,params)))
+                                return g.decode(await asyncio.wait_for(base.recv(),2))
+                            await call(1,'initialize',g.INIT)
+                            await base.send(g.encode(g.message('initialized',{})))
+                            await call(2,'thread/start',thread())
+                            await call(3,'mcpServerStatus/list',{'threadId':THREAD,'limit':1,'detail':'toolsAndAuthOnly'})
+                            self.assertEqual((await call(4,'turn/start',turn()))['result'],{'turn':{'id':TURN}})
+                            with self.assertRaises(ConnectionClosedError) as closed:
+                                await asyncio.wait_for(base.recv(),2)
+                            self.assertEqual((closed.exception.rcvd.code,closed.exception.rcvd.reason),
+                                             (1008,'native gate deadline'))
+            self.assertEqual(seen, ['initialize','initialized','thread/start','mcpServerStatus/list','turn/start'])
+            self.assertEqual(json.loads(output.getvalue()),{
+                'event':'native_gate_failure','direction':'session','stage':'session',
+                'failure':'deadline','waiting_for':'turn_completion'})
+            self.assertTrue(all(x not in output.getvalue() for x in (TEXT,THREAD,TURN,str(upstream))))
+
+    async def test_unrelated_inner_timeout_is_not_given_a_deadline_wait_state(self):
+        closes=[]
+        async def close(*, code, reason):
+            closes.append((code,reason))
+        class Client:
+            @staticmethod
+            async def close(**kwargs):
+                await close(**kwargs)
+        async def inner(*_):
+            raise TimeoutError('SECRET_INTERNAL_EXCEPTION')
+        logged=StringIO()
+        with redirect_stderr(logged):
+            await g._serve_session(Client(),inner,'/private/sock',WORK)
+        self.assertEqual(closes,[(1008,'native gate deadline')])
+        self.assertEqual(json.loads(logged.getvalue()),{
+            'event':'native_gate_failure','direction':'session','stage':'session','failure':'deadline'})
+
+    def test_different_deadline_waits_share_existing_rate_limit(self):
+        out=StringIO()
+        with redirect_stderr(out), patch.object(g.time,'monotonic',return_value=30):
+            g._report('session','session','deadline',waiting_for='SECRET_STALE_PROSE')
+            g._report('session','session','deadline',waiting_for='idle')
+            g._report('session','session','deadline',waiting_for='turn_completion')
+        rows=[json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(len(rows),2)
+        self.assertNotIn('waiting_for',rows[0])
+        self.assertEqual(rows[1]['waiting_for'],'idle')
+        self.assertNotIn('SECRET',out.getvalue())
 
 if __name__=='__main__':
     unittest.main()

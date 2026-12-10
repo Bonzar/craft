@@ -1,6 +1,7 @@
 """Opt-in method boundary for one native Base / App Server WebSocket session."""
 import asyncio
 from collections import deque
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
@@ -83,6 +84,28 @@ def message(method, params, **fields):
 
 def result(ident, obj):
     return {'jsonrpc':'2.0','id':ident,'result':obj}
+
+_DEADLINE_WAIT = ContextVar('native_gate_deadline_wait', default=None)
+_REQUEST_WAIT = {
+    'initialize': 'initialize_response',
+    'thread/start': 'thread_start_response',
+    'mcpServerStatus/list': 'mcp_status_response',
+    'turn/start': 'turn_start_response',
+}
+_DEADLINE_REASONS = frozenset((*_REQUEST_WAIT.values(), 'upstream_not_ready',
+    'upstream_closing', 'client_initialized', 'tool_callback', 'turn_completion', 'idle'))
+
+
+def _deadline_waiting_for(gate):
+    if gate.request is not None:
+        return _REQUEST_WAIT[gate.request[1]]
+    if gate.callback:
+        return 'tool_callback'
+    if gate.turn is not None:
+        return 'turn_completion'
+    if gate.phase == 'init-reply':
+        return 'client_initialized'
+    return 'idle'
 
 class Gate:
     def __init__(self, workdir):
@@ -273,7 +296,7 @@ _FAILURES = {
 
 _reported_at = {}
 
-def _report(direction, stage, failure):
+def _report(direction, stage, failure, *, waiting_for=None):
     if direction not in _DIRECTIONS or failure not in _FAILURES.get(stage, ()):
         return
     # Bound repeated messages per finite classification; the first occurrence
@@ -288,7 +311,10 @@ def _report(direction, stage, failure):
     window.append(now)
     try:
         print(json.dumps({'event':'native_gate_failure', 'direction':direction,
-                          'stage':stage, 'failure':failure}, separators=(',',':')),
+                          'stage':stage, 'failure':failure,
+                          **({'waiting_for':waiting_for}
+                             if failure=='deadline' and waiting_for in _DEADLINE_REASONS else {})},
+                         separators=(',',':')),
               file=sys.stderr, flush=True)
     except (OSError, ValueError):
         # Reporting cannot affect the gate decision (e.g. a closed stderr).
@@ -332,6 +358,7 @@ async def _relay(src, dst, policy, direction, *, work_pending=None):
 
 async def handler(client, upstream, workdir):
     stage = 'upstream_admission'
+    wait = _DEADLINE_WAIT.get()
     try:
         gate=Gate(workdir)
         path, identity=restricted_upstream(upstream)
@@ -357,6 +384,15 @@ async def handler(client, upstream, workdir):
                        work_pending=lambda: gate.request is not None or gate.turn is not None)))
             try:
                 await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
+            except asyncio.CancelledError:
+                if wait is not None:
+                    # Record before cancelling relays, while the session's last admitted
+                    # state is still current. Do not read stale state during teardown.
+                    wait[0] = 'upstream_closing' if any(t.done() for t in tasks) else _deadline_waiting_for(gate)
+                raise
+            else:
+                if wait is not None:
+                    wait[0] = 'upstream_closing'
             finally:
                 for t in tasks:
                     t.cancel()
@@ -380,15 +416,22 @@ async def handler(client, upstream, workdir):
         await client.close(code=1008,reason='native method scope rejected')
 
 async def _serve_session(client, handler, upstream, workdir, *, deadline=900):
+    wait = ['upstream_not_ready']
+    token = _DEADLINE_WAIT.set(wait)
+    timer = asyncio.timeout(deadline)
     try:
-        async with asyncio.timeout(deadline):
+        async with timer:
             await handler(client,upstream,workdir)
     except TimeoutError:
-        _report('session', 'session', 'deadline')
+        # Preserve existing close behavior, but only describe the session state
+        # for expiration of this timer, not an unrelated inner TimeoutError.
+        _report('session', 'session', 'deadline', waiting_for=wait[0] if timer.expired() else None)
         await client.close(code=1008,reason='native gate deadline')
     except asyncio.CancelledError:
         _report('session', 'session', 'cancelled')
         raise
+    finally:
+        _DEADLINE_WAIT.reset(token)
 
 async def run(frontend, upstream, workdir, activated):
     active=0
