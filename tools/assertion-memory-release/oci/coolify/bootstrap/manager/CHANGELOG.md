@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.11.1](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.11.0...craft-platform-manager-v1.11.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **manager:** preserve Gateway reply routing on rollout and rollback ([#647](https://github.com/Bonzar/craft/issues/647)) ([9b28781](https://github.com/Bonzar/craft/commit/9b28781206e72c7d912516ef14f884b01f996945))
+
 ## [1.11.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.10.5...craft-platform-manager-v1.11.0) (2026-12-10)
 
 
