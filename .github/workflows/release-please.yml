@@ -66,6 +66,11 @@ jobs:
           python3 -B tools/assertion-memory-release/oci/test-build-manager-test-gate-capsule.py
           python3 -B tools/assertion-memory-release/oci/test-manager-test-gate-capsule.py
           python3 -B tools/assertion-memory-release/oci/coolify/bootstrap/manager/test-plan-test-gate-capsule.py
+          python3 -B tools/assertion-memory-release/oci/coolify/bootstrap/manager/test-test-gate-activation-state.py
+          python3 -B tools/assertion-memory-release/oci/coolify/bootstrap/manager/test-test-gate-activation-journal.py
+          python3 -B tools/assertion-memory-release/oci/coolify/bootstrap/manager/test-test-gate-cold-authority.py
+          python3 -B tools/assertion-memory-release/oci/coolify/bootstrap/manager/test-test-gate-systemd-host.py
+          python3 -B tools/assertion-memory-release/oci/coolify/bootstrap/manager/test-cold-gate-linux-systemd.py
           python3 -B tools/assertion-memory-release/oci/test-release-product-gate.py
           python3 -B tools/assertion-memory-release/oci/test-verify-predraft-run.py
 

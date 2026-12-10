@@ -8,6 +8,16 @@ if [[ ${1:-} == --plan-test-gate-capsule ]]; then
     : "${CRAFT_TEST_GATE_RELEASE_DIR:?verified release asset directory}"
     exec python3 -B manager/plan-test-gate-capsule.py "$CRAFT_TEST_GATE_PIN_FILE" "$CRAFT_TEST_GATE_RELEASE_DIR"
 fi
+if [[ ${1:-} == --apply-test-gate-capsule || ${1:-} == --recover-test-gate-capsule ]]; then
+    [[ $# == 1 ]] || exit 2
+    : "${CRAFT_TEST_GATE_PIN_FILE:?protected TEST gate pin file}"
+    if [[ $1 == --recover-test-gate-capsule ]]; then
+        exec python3 -I -B manager/test-gate-systemd-host.py recover "$CRAFT_TEST_GATE_PIN_FILE"
+    fi
+    : "${CRAFT_TEST_GATE_RELEASE_DIR:?verified release asset directory}"
+    : "${CRAFT_TEST_GATE_COLD_GRANT_FILE:?protected explicit TEST cold rollout grant}"
+    exec python3 -I -B manager/test-gate-systemd-host.py apply "$CRAFT_TEST_GATE_PIN_FILE" "$CRAFT_TEST_GATE_RELEASE_DIR" "$CRAFT_TEST_GATE_COLD_GRANT_FILE"
+fi
 : "${CRAFT_MANAGER_CONFIG_FILE:?path to the closed manager JSON}"
 digest=0896b627101b651102f4890968a39f6c245f05bf64f028f4723258cc831e2b3e
 id=sha256:61c85c01de8f04200a01a42dadf9a23ff9961ee37bb12fdb6d6634034e4cb902

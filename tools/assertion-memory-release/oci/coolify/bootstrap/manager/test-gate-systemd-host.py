@@ -1,0 +1,306 @@
+"""Fixed, root-only host capabilities for the Manager cold TEST gate installer."""
+from hashlib import sha256
+import json
+import sys
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import tempfile
+import time
+
+HERE=Path(__file__).resolve().parent
+PLAN=runpy.run_path(str(HERE/"plan-test-gate-capsule.py"))
+STATE=runpy.run_path(str(HERE/"test-gate-activation-state.py"))
+AUTH=runpy.run_path(str(HERE/"test-gate-cold-authority.py"))
+DB=runpy.run_path(str(HERE/"test-gate-activation-journal.py"))
+S,T=PLAN["SERVICE"],PLAN["SOCKET"]
+Q=PLAN["UNIT_DIR"]/S
+OUTSIDE=("craft-codex-base-prod.service","craft-codex-base-prod.socket","craft-codex.service")
+ALLOWED=(S,T,*OUTSIDE)
+STATE_DIR=PLAN["PENDING"].parent
+READY="CRAFT_TEST_NATIVE_GATE_READY_V1"
+SYS="/usr/bin/systemctl"
+LOG="/usr/bin/journalctl"
+PINNED_REQUIREMENTS="e860178e835770a7c017f2254b491ec1a4e6d5d2fe31978336ebdda6fd01714d"
+HEX=re.compile(r"[0-9a-f]{64}\Z")
+INV=re.compile(r"[0-9a-f]{32}\Z")
+
+class StartingProcess(ValueError):
+    pass
+
+
+def digest(data): return sha256(data).hexdigest()
+
+
+def read(path, **kw): return PLAN["guarded_bytes"](path,**kw)
+
+
+def fsync_parent(path):
+    fd=os.open(path.parent,os.O_DIRECTORY|os.O_RDONLY|os.O_NOFOLLOW)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+
+def atomic_bytes(path, body, mode, *, exclusive=False):
+    path=Path(path)
+    fd,name=tempfile.mkstemp(prefix=".craft-gate.",dir=path.parent)
+    try:
+        os.fchmod(fd,mode)
+        with os.fdopen(fd,"wb") as f:
+            f.write(body); f.flush(); os.fsync(f.fileno())
+        if exclusive:
+            os.link(name,path,follow_symlinks=False)
+            os.unlink(name)
+        else:
+            os.replace(name,path)
+        fsync_parent(path)
+    finally:
+        try: os.unlink(name)
+        except FileNotFoundError: pass
+
+
+class Host:
+    def __init__(self,pins,*,runner=None):
+        if os.geteuid()!=0 and runner is None: raise ValueError("Existing root Manager rollout authority required")
+        self.p=pins
+        self._runner=runner or self._call
+        self._data=None
+        self._deadline=None
+        self._fixture=runner is not None
+
+    def _call(self,args):
+        left=15 if self._deadline is None else self._deadline-time.monotonic()
+        if left<=0:
+            raise TimeoutError("TEST subprocess budget elapsed")
+        return subprocess.check_output(args,timeout=min(15,left),stderr=subprocess.DEVNULL,
+                                       env={"PATH":"/usr/bin:/bin","LANG":"C","LC_ALL":"C"})
+
+    def _show(self,unit,properties):
+        if unit not in ALLOWED: raise ValueError("Unknown systemd unit")
+        raw=self._runner([SYS,"show","--no-pager",*("--property="+p for p in properties),unit])
+        rows=[line.split("=",1) for line in raw.decode("ascii").splitlines()]
+        values=dict(rows)
+        if len(rows)!=len(properties) or set(values)!=set(properties):
+            raise ValueError("Unexpected systemd witness")
+        return values
+
+    def _mutate(self, operation):
+        method={"stop": [SYS,"stop",T,S],
+                "start": [SYS,"start",T,S],
+                "reload": [SYS,"daemon-reload"]}.get(operation)
+        if method is None: raise ValueError("Unsupported TEST gate operation")
+        return self._runner(method)
+
+    def loaded(self,unit,*props):
+        return self._show(unit,("Id","LoadState","DropInPaths","FragmentPath","NeedDaemonReload",*props))
+
+    def outside(self):
+        rows=[]
+        for unit in OUTSIDE:
+            specific=("Listen","Triggers") if unit.endswith(".socket") else ("MainPID","ExecMainStartTimestampMonotonic","InvocationID")
+            x=self.loaded(unit,"ActiveState",*specific)
+            if x["Id"]!=unit or x["LoadState"]!="loaded" or x["NeedDaemonReload"]!="no" or x["DropInPaths"]:
+                raise ValueError("Outside TEST boundary uncertain")
+            f=Path(x["FragmentPath"])
+            if f.parent not in (Path("/etc/systemd/system"),Path("/usr/lib/systemd/system"),Path("/lib/systemd/system")):
+                raise ValueError("Unexpected outside unit witness path")
+            rows.append([unit,x,digest(read(f))])
+        return digest(json.dumps(rows,sort_keys=True,separators=(",",":")).encode("ascii"))
+
+    def _backup(self,h):
+        if not HEX.fullmatch(h): raise ValueError("Unknown exact TEST unit witness")
+        return STATE_DIR/("test-unit-"+h)
+
+    @staticmethod
+    def _line(data):
+        return PLAN["_one"](data.decode("ascii").splitlines(),"ExecStart=")
+
+    def _active_unit(self,cmd,disk):
+        choices={digest(disk):disk}
+        if self.marker():
+            mark=self.marker()
+            choices|={h:read(self._backup(h), modes=(0o600,)) for h in (mark.old,mark.target)}
+        for sha,blob in choices.items():
+            if f" ; argv[]={self._line(blob)} ; " in cmd and cmd.count("argv[]=")==1 and sha==digest(blob):
+                return sha
+        raise ValueError("Unknown loaded TEST unit generation")
+
+    def witness(self):
+        w=self.loaded(S,"ActiveState","ExecStart","MainPID","InvocationID","ExecMainStartTimestampMonotonic")
+        sock=self.loaded(T,"ActiveState","Listen","Triggers")
+        for x,n in ((w,S),(sock,T)):
+            if (x["Id"],x["LoadState"],x["DropInPaths"],x["FragmentPath"])!=(n,"loaded","",str(PLAN["UNIT_DIR"]/n)):
+                raise ValueError("TEST unit identity drifted")
+        if sock["NeedDaemonReload"]!="no" or (sock["Listen"],sock["Triggers"])!=(self.p["front"]+" (Stream)",S):
+            raise ValueError("TEST socket identity drifted")
+        if (w["ActiveState"],sock["ActiveState"]) not in {
+            ("active","active"),("inactive","inactive"),("inactive","active"),("active","inactive"),
+            ("failed","inactive"),("failed","active")
+        }:
+            raise ValueError("Unknown in-flight TEST service condition")
+        disk=read(Q)
+        h=digest(disk)
+        marker=self.marker()
+        if marker:
+            prior=PLAN["OLD_GATE"] if self.p["old_revision"] is None else PLAN["REVISION_ROOT"]/self.p["old_revision"]/"gateway.py"
+            next_gate=PLAN["REVISION_ROOT"]/self.p["source"]/"gateway.py"
+            if digest(read(prior))!=marker.old_gate or digest(read(next_gate))!=marker.target_gate:
+                raise ValueError("Frozen predecessor or candidate gate bytes drifted")
+            if marker.old_gate!=self.p["gate_sha256"] or marker.old!=self.p["service_sha256"] or marker.socket!=self.p["socket_sha256"]:
+                raise ValueError("Recovery pins differ from original transaction")
+        loaded=self._active_unit(w["ExecStart"],disk)
+        allowed_reload=("no",) if loaded==h else ("no","yes") if marker else ()
+        if w["NeedDaemonReload"] not in allowed_reload:
+            raise ValueError("Unexpected TEST unit loaded/disk mismatch")
+        started=w["ActiveState"]=="active"
+        accepting=sock["ActiveState"]=="active"
+        if accepting: PLAN["front_socket"](self.p["front"])
+        if bool(int(w["MainPID"]))!=started:
+            raise ValueError("Unexpected TEST process witness")
+        # Running identity is checked against the effective process, not merely
+        # relabeled with the currently loaded unit after daemon-reload.
+        effective=None
+        if started:
+            pid=int(w["MainPID"])
+            argv=Path(f"/proc/{pid}/cmdline").read_bytes()
+            for sh in {h,loaded,*self.generations()}:
+                body=disk if sh==h else read(self._backup(sh),modes=(0o600,))
+                if argv.rstrip(b"\0").split(b"\0")==self._line(body).encode("ascii").split():
+                    effective=sh; break
+            if effective is None: raise StartingProcess("Unknown running TEST process generation")
+        return STATE["Witness"](h,loaded,effective,accepting,digest(read(PLAN["UNIT_DIR"]/T)),self.outside())
+
+    def marker(self): return self.journal.read_durable_marker()
+    def generations(self):
+        m=self.marker()
+        return (m.old,m.target) if m is not None else ()
+    def read_durable_marker(self): return self.marker()
+    def write_durable_marker(self,m): return self.journal.write_durable_marker(m)
+    def clear_durable_marker(self): return self.journal.clear_durable_marker()
+    def test_activation_lock(self):
+        self.journal=DB["Journal"](STATE_DIR,STATE["Marker"])
+        return self.journal.test_activation_lock()
+    def begin_recovery_budget(self): self._deadline=time.monotonic()+35
+    def stop_test_socket_and_service(self): self._mutate("stop")
+    def reload_exact_test_unit(self): self._mutate("reload")
+    def start_existing_test_socket_and_service(self): self._mutate("start")
+
+    def install_exact_unit(self,h):
+        body=read(self._backup(h),modes=(0o600,))
+        if digest(body)!=h or h not in self.generations(): raise ValueError("Rollback unit is unrecognized")
+        existing=digest(read(Q))
+        if existing not in self.generations():
+            raise ValueError("Unexpected TEST disk bytes")
+        atomic_bytes(Q,body,0o644)
+
+    def require_read_only_health(self,h):
+        mark=self.marker()
+        end=time.monotonic()+8
+        while time.monotonic()<end:
+            main=self.loaded(S,"MainPID","InvocationID","ActiveState")
+            if main["ActiveState"]!="active" or not (re.fullmatch(r"[1-9][0-9]*",main["MainPID"]) and INV.fullmatch(main["InvocationID"])):
+                time.sleep(0.15)
+                continue
+            if mark is not None and h==mark.target:
+                query=[LOG,"--no-pager","--quiet","--lines=1","--output=json","--output-fields=MESSAGE",
+                       "_SYSTEMD_UNIT="+S,"_SYSTEMD_INVOCATION_ID="+main["InvocationID"],"_PID="+main["MainPID"],
+                       "MESSAGE="+READY]
+                reports=self._runner(query).splitlines()
+                if len(reports)!=1 or json.loads(reports[0]).get("MESSAGE")!=READY:
+                    time.sleep(0.15)
+                    continue
+            # Type=simple starts before the candidate is known to own FD3. The
+            # candidate must first emit READY from the actual invocation.
+            if self.loaded(S,"MainPID","InvocationID","ActiveState")!=main:
+                time.sleep(0.15)
+                continue
+            try:
+                w=self.witness()
+            except (StartingProcess,FileNotFoundError):
+                time.sleep(0.15)
+                continue
+            if w.running!=h or not w.accepting:
+                raise ValueError("TEST process is not the expected generation")
+            return
+        raise ValueError("Exact TEST gate readiness signal not observed")
+
+    def retain(self,path,blob,mode):
+        if os.path.lexists(path):
+            if read(path,modes=(mode,))!=blob: raise ValueError("Existing activated material does not match")
+        else:
+            atomic_bytes(path,blob,mode,exclusive=True)
+
+    def attach_release(self,assets,operator_grant):
+        self._data=(Path(assets),operator_grant)
+
+    def validate_activation_authority(self,grant):
+        if self._data is None or grant.mode!="cold_bootstrap": raise ValueError("No autonomous/warm activation supported")
+        directory,operator_grant=self._data
+        if grant!=AUTH["admission"](operator_grant,self.p,wall_now=self._wall,monotonic_now=self._mono,grant_type=STATE["Grant"]):
+            raise ValueError("Changed TEST activation permit")
+        PLAN["verify_release"](directory,self.p)
+        PLAN["check_installed"](self.p)
+        old=read(Q)
+        new=AUTH["candidate_unit"](old,self.p)
+        if (digest(old),digest(new))!=(grant.old,grant.target):
+            raise ValueError("Candidate or previous unit bytes not approved")
+        import io
+        import tarfile
+        capsule=read(directory/PLAN["AUTH"]["ASSET"],modes=(0o600,0o644),limit=PLAN["AUTH"]["ARCHIVE_LIMIT"])
+        with tarfile.open(fileobj=io.BytesIO(capsule),mode="r:gz") as t:
+            gate=t.extractfile("gateway.py").read()
+            deps=t.extractfile("requirements.txt").read()
+        if digest(gate)!=grant.target_gate or digest(deps)!=PINNED_REQUIREMENTS:
+            raise ValueError("Unapproved candidate gateway bytes or dependency change")
+        manifest=PLAN["AUTH"]["inspect"](directory/PLAN["AUTH"]["ASSET"],self.p["source"])
+        receipt=PLAN["AUTH"]["json_bytes"](read(directory/PLAN["AUTH"]["RECEIPT"],modes=(0o600,0o644),limit=65536))
+        if manifest!=receipt["gate_test_capsule"] or digest(capsule)!=manifest["transfer_sha256"]:
+            raise ValueError("Candidate capsule drifted")
+        target=PLAN["REVISION_ROOT"]/self.p["source"]
+        if target.parent.resolve(strict=True)!=target.parent or target.parent.stat().st_uid!=0 or target.parent.stat().st_mode & 0o022:
+            raise ValueError("Untrusted existing TEST revision tree")
+        if not target.exists():
+            target.mkdir(mode=0o755); fsync_parent(target)
+        if target.resolve(strict=True)!=target or target.stat().st_uid!=0 or not target.is_dir() or target.stat().st_mode & 0o022:
+            raise ValueError("Untrusted exact TEST revision directory")
+        self.retain(target/"gateway.py",gate,0o644)
+        self.retain(self._backup(grant.old),old,0o600)
+        self.retain(self._backup(grant.target),new,0o600)
+        self._deadline=grant.deadline
+
+    def set_clock(self,wall,mono): self._wall,self._mono=wall,mono
+
+
+def main():
+    try:
+        if os.geteuid()!=0 or len(sys.argv) not in (3,5) or sys.argv[1] not in ("apply","recover"):
+            raise ValueError("Exact protected Manager rollout invocation required")
+        pins=PLAN["pins"](read(Path(sys.argv[2]),modes=(0o600,),limit=4096))
+        host=Host(pins)
+        if sys.argv[1]=="recover":
+            if len(sys.argv)!=3:
+                raise ValueError("Recovery takes no new release or authorization")
+            with host.test_activation_lock():
+                pending=host.marker()
+                if not pending:
+                    raise ValueError("No interrupted TEST activation to recover")
+                outcome=STATE["restore"](host,pending)
+        else:
+            if len(sys.argv)!=5:
+                raise ValueError("Expected exact pin, signed release and operator grant")
+            raw=PLAN["AUTH"]["json_bytes"](read(Path(sys.argv[4]),modes=(0o600,),limit=4096))
+            wall,mono=time.time(),time.monotonic()
+            grant=AUTH["admission"](raw,pins,wall_now=wall,monotonic_now=mono,grant_type=STATE["Grant"])
+            host.attach_release(sys.argv[3],raw)
+            host.set_clock(wall,mono)
+            outcome=STATE["activate"](host,grant)
+        print(json.dumps({"stage":"test","activation":outcome},sort_keys=True))
+        return 0
+    except (ValueError,OSError,TypeError,KeyError,RuntimeError,subprocess.SubprocessError):
+        print(json.dumps({"stage":"test","activation":"blocked_review_exact_host_state"}),file=sys.stderr)
+        return 2
+
+
+if __name__=="__main__": raise SystemExit(main())

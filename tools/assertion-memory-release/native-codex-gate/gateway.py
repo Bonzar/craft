@@ -433,7 +433,14 @@ async def _serve_session(client, handler, upstream, workdir, *, deadline=900):
     finally:
         _DEADLINE_WAIT.reset(token)
 
+def _manager_test_ready_path(frontend, activated):
+    return activated and tuple(Path(frontend).parts[-4:]) == (
+        "runtime-test", "base", "codex", "app-server.sock")
+
+
 async def run(frontend, upstream, workdir, activated):
+    # Capture the exact approved TEST path before socket activation nulls it.
+    test_ready = _manager_test_ready_path(frontend, activated)
     active=0
     async def serve(ws):
         nonlocal active
@@ -465,6 +472,10 @@ async def run(frontend, upstream, workdir, activated):
                 path.parent.stat().st_uid==os.geteuid() and stat.S_IMODE(path.parent.stat().st_mode)==0o700)
         os.umask(0o177)
     async with unix_serve(serve,frontend,**options) as server:
+        if test_ready:
+            # Fixed no-content signal; the host reads only this systemd
+            # invocation's exact journal message after the listener is installed.
+            print("CRAFT_TEST_NATIVE_GATE_READY_V1", flush=True)
         await server.serve_forever()
 
 if __name__=='__main__':

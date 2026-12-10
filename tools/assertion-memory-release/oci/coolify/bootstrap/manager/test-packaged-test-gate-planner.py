@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import os
 import runpy
+import runpy
 import shlex
 import subprocess
 import sys
@@ -11,7 +12,8 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 PREFIX = "usr/local/share/craft-manager/bootstrap/manager/"
-FILES = ("start.sh", "plan-test-gate-capsule.py", "manager-test-gate-capsule.py")
+ACTIVATION = ("test-gate-activation-journal.py", "test-gate-activation-state.py", "test-gate-cold-authority.py", "test-gate-systemd-host.py")
+FILES = ("start.sh", "plan-test-gate-capsule.py", "manager-test-gate-capsule.py", *ACTIVATION)
 
 
 def copy_closure(archive, root):
@@ -77,5 +79,25 @@ def exercise(target, temp):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
         temp = Path(td)
-        exercise(copy_closure(Path(sys.argv[1]), temp), temp)
+        target=copy_closure(Path(sys.argv[1]), temp)
+        exercise(target,temp)
+        for name in ACTIVATION:
+            loaded=runpy.run_path(str(target/name))
+            if not loaded:
+                raise ValueError("Missing TEST activator support")
+        # The extracted entrypoint cannot silently fall back to the regular
+        # Manager path or invent authorization if the protected inputs do not exist.
+        binaries=temp/"trusted-interpreter"
+        binaries.mkdir()
+        (binaries/"python3").symlink_to(Path(sys.executable).resolve())
+        env=dict(PATH=str(binaries)+":"+os.defpath,
+                 CRAFT_TEST_GATE_PIN_FILE=str(temp/"absent.pin"),
+                 CRAFT_TEST_GATE_RELEASE_DIR=str(temp/"absent.release"),
+                 CRAFT_TEST_GATE_COLD_GRANT_FILE=str(temp/"absent.grant"))
+        for operation in ("apply","recover"):
+            denied=subprocess.run(["bash",str(target/"start.sh"),f"--{operation}-test-gate-capsule"],
+                                  env=env,capture_output=True,timeout=10)
+            if denied.returncode!=2 or json.loads(denied.stderr)!={"stage":"test","activation":"blocked_review_exact_host_state"}:
+                raise ValueError("Packaged TEST host activator did not reject missing authority")
+
     print("Packaged TEST planner: exact closure and fail-closed read-only launch verified")
