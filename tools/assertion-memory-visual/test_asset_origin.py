@@ -27,6 +27,19 @@ ORIGINAL = {
 }
 
 
+class QueueCapacityReceiptTest(unittest.TestCase):
+    def test_exact_current_and_legacy_limits_no_invented_ceiling(self):
+        for stage in ('test', 'prod'):
+            for maximums in (origin.LIMIT_MAXIMUMS, origin.LEGACY_LIMIT_MAXIMUMS):
+                receipt = {'stage': stage, 'revision': 'a'*32,
+                           'limits': dict(maximums), 'maximums': dict(maximums)}
+                self.assertEqual(origin.parallelism_state(receipt, stage), receipt)
+                with self.assertRaises(ValueError):
+                    origin.parallelism_state(dict(receipt, limits=dict(maximums, links=51)), stage)
+                with self.assertRaises(ValueError):
+                    origin.parallelism_state(dict(receipt, maximums=dict(maximums, links=49)), stage)
+
+
 class BatchSnapshotTest(unittest.TestCase):
     def test_nested_members_require_exact_control_free_shape(self):
         result=dict(id='source',status='active',ordering='batch_fifo_then_available_at_then_id',

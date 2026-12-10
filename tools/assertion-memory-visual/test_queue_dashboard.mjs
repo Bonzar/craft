@@ -652,6 +652,24 @@ for(const stage of ['test','prod'])test(stage+' owner UI respects explicit nativ
   assert.equal(h.urls.filter(x=>x.endsWith('/processing/sessions/prepare')).length,1);
 });
 
+test('current native capacity is visible and cannot be lowered',async()=>{
+  const limits={questions:50,utterances:50,links:50};
+  const app=harness({limitsState:{stage:'test',revision:'b'.repeat(32),limits,maximums:limits}});
+  await app.open();await app.delay();
+  assert.equal(app.limitNode('parallelism').hidden,false);
+  for(const key of Object.keys(limits)){
+    const node=app.limitNode('limit-'+key);
+    assert.equal(node.value,'50');
+    assert.equal(node.max,'50');
+    assert.equal(node.disabled,true);
+    node.value='1';node.listeners.input();
+  }
+  const save=app.limitNode('parallelism-save');
+  assert.equal(save.disabled,true);
+  await save.listeners.click();
+  assert.deepEqual(app.limitsCalls,[]);
+});
+
 test('owner edits concurrency independently for each queue',async()=>{
   const app=harness({limitsState:{stage:'test',revision:'b'.repeat(32),
     limits:{questions:4,utterances:2,links:1},maximums:{questions:8,utterances:4,links:4}}});
@@ -660,6 +678,7 @@ test('owner edits concurrency independently for each queue',async()=>{
   const save=app.limitNode('parallelism-save');
   assert.equal(panel.hidden,false);
   assert.equal(questions.value,'4');
+  assert.equal(questions.max,'8');
   questions.value='9';questions.listeners.input();assert.equal(save.disabled,true);
   questions.value='3';questions.listeners.input();assert.equal(save.disabled,false);
   await save.listeners.click();
