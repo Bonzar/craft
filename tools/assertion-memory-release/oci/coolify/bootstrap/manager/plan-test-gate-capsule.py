@@ -1,5 +1,6 @@
 """Explicit read-only TEST gate host preflight. This tool cannot apply or recover."""
 from pathlib import Path
+from hashlib import sha256
 import json
 import os
 import re
@@ -83,7 +84,104 @@ def pins(data):
     return p
 
 
-def verify_release(root,p):
+def verified_handoff_args():
+    path=os.environ.get("CRAFT_TEST_GATE_VERIFIED_HANDOFF_FILE")
+    pin=os.environ.get("CRAFT_TEST_GATE_VERIFIED_HANDOFF_SHA256")
+    if path is None and pin is None:
+        return None
+    require(type(path) is str and Path(path).is_absolute() and type(pin) is str and HASH.fullmatch(pin),
+            "operator handoff requires separate exact root-file and SHA")
+    return Path(path),pin
+
+
+def _digest_archive(path, size):
+    require(path.is_absolute() and path.resolve(strict=True)==path,"untrusted archive path")
+    for directory in path.parents:
+        m=directory.lstat()
+        require(stat.S_ISDIR(m.st_mode) and m.st_uid==0 and not (stat.S_IMODE(m.st_mode)&0o022),
+                "untrusted archive parent")
+    intro=path.lstat()
+    require(stat.S_ISREG(intro.st_mode) and intro.st_uid==0 and intro.st_nlink==1
+            and stat.S_IMODE(intro.st_mode) in (0o600,0o644)
+            and type(size) is int and 0<size<2*1024**3 and intro.st_size==size,
+            "unexpected archive identity or size")
+    signature=lambda m:(m.st_dev,m.st_ino,m.st_mode,m.st_uid,m.st_nlink,m.st_size,m.st_mtime_ns,m.st_ctime_ns)
+    digest=sha256()
+    total=0
+    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as stream:
+        require(signature(os.fstat(stream.fileno()))==signature(intro),"archive exchanged before rehash")
+        while block:=stream.read(1<<20):
+            digest.update(block)
+            total+=len(block)
+            require(total<=size,"archive grew during verification")
+        require(total==size and signature(os.fstat(stream.fileno()))==signature(intro),"archive changed during rehash")
+    require(signature(path.lstat())==signature(intro),"archive changed during verification")
+    return digest.hexdigest()
+
+
+def _preverified_release(root,p,proof):
+    handoff_path,wanted=proof
+    # A candidate cannot bring its own operator handoff inside its asset tree.
+    require(HASH.fullmatch(wanted) and root.resolve(strict=True)==root
+            and handoff_path!=root and root not in handoff_path.parents,
+            "operator proof must be separate from candidate storage")
+    handoff_data=guarded_bytes(handoff_path,modes=(0o600,),limit=16384)
+    require(AUTH["sha"](handoff_data)==wanted,"operator handoff SHA mismatch")
+    h=AUTH["json_bytes"](handoff_data)
+    required={"schema","repo","stage","source_sha","release_tag","release_id","signer",
+              "immutable_release","tag_target","capsule_manifest_sha256","publisher"}
+    require(isinstance(h,dict) and set(h)==required
+            and (h["schema"],h["repo"],h["stage"],h["source_sha"],h["release_tag"],h["release_id"])
+            == ("craft.manager-verified-release-handoff/v1","Bonzar/craft","test",p["source"],p["tag"],p["release_id"])
+            and type(h["release_id"]) is int,"unexpected operator handoff identity")
+    require(h["signer"]==dict(workflow="Bonzar/craft/.github/workflows/release-craft-service.yml",
+                    signer_digest=p["source"],source_digest=p["source"],source_ref="refs/heads/main",runner="github-hosted")
+            and h["tag_target"]==dict(ref="refs/tags/"+p["tag"],type="commit",sha=p["source"]),
+            "unexpected verified signer or tag proof")
+    pub=h["publisher"]
+    require(isinstance(pub,dict) and set(pub)=={"run_id","job_id","run_attempt","source_sha","check"}
+            and all(type(pub[k]) is int and pub[k]>0 for k in ("run_id","job_id","run_attempt"))
+            and (pub["run_attempt"],pub["source_sha"],pub["check"])==
+                (1,p["source"],"Check live signed TEST capsule preverification on the release controller"),
+            "missing protected successful Manager publisher witness")
+    rel=h["immutable_release"]
+    expected={"id","tag_name","target_commitish","draft","prerelease","immutable","published_at","assets"}
+    require(isinstance(rel,dict) and set(rel)==expected and isinstance(rel["assets"],list) and
+            all(isinstance(x,dict) and set(x)=={"id","name","state","digest","size"} for x in rel["assets"]),
+            "invalid canonical immutable release metadata")
+    receipt_path=root/AUTH["RECEIPT"]
+    capsule_path=root/AUTH["ASSET"]
+    rb=guarded_bytes(receipt_path,modes=(0o600,0o644),limit=65536)
+    cb=guarded_bytes(capsule_path,modes=(0o600,0o644),limit=AUTH["ARCHIVE_LIMIT"])
+    facts={x["name"]:(x["digest"],x["size"]) for x in rel["assets"]}
+    require(len(rel["assets"])==3 and set(facts)=={AUTH["ARCHIVE"],AUTH["RECEIPT"],AUTH["ASSET"]},
+            "unexpected canonical Manager asset identity")
+    require(all(type(facts[name][1]) is int and facts[name]==("sha256:"+AUTH["sha"](data),len(data))
+                for name,data in ((AUTH["RECEIPT"],rb),(AUTH["ASSET"],cb))),
+            "receipt or capsule changed against protected operator proof")
+    receipt=AUTH["json_bytes"](rb)
+    require((receipt.get("repo"),receipt.get("product"),receipt.get("source_sha"),receipt.get("release_tag"),
+             receipt.get("draft_release_id"),receipt.get("platform"),receipt.get("asset"),receipt.get("schema_version"),
+             receipt.get("image_tag"))
+            ==("Bonzar/craft","manager",p["source"],p["tag"],p["release_id"],"linux/amd64",AUTH["ARCHIVE"],
+               1,"craft-platform-manager:"+p["tag"])
+            and type(receipt["schema_version"]) is int,"unexpected verified Manager receipt")
+    cap=AUTH["inspect_bytes"](cb,p["source"])
+    require(cap==receipt["gate_test_capsule"] and cap["manifest_sha256"]==h["capsule_manifest_sha256"],
+            "mismatched signed TEST capsule manifest")
+    AUTH["final_assets"](rel,receipt,AUTH["sha"](rb))
+    require(_digest_archive(root/AUTH["ARCHIVE"],facts[AUTH["ARCHIVE"]][1])==receipt["transfer_sha256"],
+            "verified Manager archive does not match pinned asset inventory")
+    require(guarded_bytes(handoff_path,modes=(0o600,),limit=16384)==handoff_data
+            and guarded_bytes(receipt_path,modes=(0o600,0o644),limit=65536)==rb
+            and guarded_bytes(capsule_path,modes=(0o600,0o644),limit=AUTH["ARCHIVE_LIMIT"])==cb,
+            "release or handoff bytes changed during verification")
+    return rb,cb
+
+
+def verify_release(root,p,*,handoff=None):
+    if handoff is not None:
+        return _preverified_release(root,p,handoff)
     receipt_path=root/AUTH["RECEIPT"]
     capsule_path=root/AUTH["ASSET"]
     rb=guarded_bytes(receipt_path, modes=(0o600,0o644),limit=65536)
@@ -116,6 +214,7 @@ def verify_release(root,p):
     require(guarded_bytes(receipt_path,modes=(0o600,0o644),limit=65536)==rb and
             guarded_bytes(capsule_path,modes=(0o600,0o644),limit=AUTH["ARCHIVE_LIMIT"])==cb,
             'release files changed during attestation')
+    return rb,cb
 
 
 def _one(lines,prefix):
@@ -164,7 +263,11 @@ def check_installed(p, *, read=guarded_bytes, loaded=show, marker=os.path.lexist
 
 def plan(pin_file, asset_dir):
     p=pins(guarded_bytes(pin_file,modes=(0o600,),limit=4096))
-    verify_release(Path(asset_dir),p)
+    proof=verified_handoff_args()
+    if proof is None:
+        verify_release(Path(asset_dir),p)
+    else:
+        verify_release(Path(asset_dir),p,handoff=proof)
     check_installed(p)
     # No authoritative drain/admission token exists for the running gate.
     # Do not infer a race-free idle window from process, SQLite or socket snapshots.

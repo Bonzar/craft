@@ -506,6 +506,18 @@ jobs:
           RELEASE_TAG: ${{ needs.draft.outputs.tag }}
           DRAFT_RELEASE_ID: ${{ needs.draft.outputs.id }}
         run: bash tools/assertion-memory-release/oci/seal-manager-draft.sh "$RUNNER_TEMP/craft-manager-release"
+      - name: Check live signed TEST capsule preverification on the release controller
+        if: steps.manager_capsule.outputs.subject != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.draft.outputs.sha }}
+          RELEASE_TAG: ${{ needs.draft.outputs.tag }}
+          DRAFT_RELEASE_ID: ${{ needs.draft.outputs.id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -B tools/assertion-memory-release/oci/prepare-verified-manager-host-handoff.py --check-only \
+            "$RUNNER_TEMP/craft-manager-release" "$SOURCE_SHA" "$RELEASE_TAG" "$DRAFT_RELEASE_ID"
 
   promote:
     needs: [draft, prepare, finalize]
