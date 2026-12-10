@@ -362,6 +362,37 @@ Only use the signed release's extracted TEST planner and host helper in a
 protected root-owned directory; never extract unverified layers to a
 working host or give the running Manager container host systemd access.
 
+When host-local `gh` is unavailable, the same protected release operator
+that supplies the ordinary Manager archive pins may independently verify
+the exact release on its already trusted GitHub-attestation controller.
+On that controller only, use `oci/prepare-verified-manager-host-handoff.py`
+with the three release files and the separately approved source SHA, tag
+and release ID. It verifies each signature, exact signer/source and
+hosted runner, immutable GitHub metadata and tag, and reconstructs the
+receipt from the actual Manager archive and capsule. The existing
+release workflow first performs a check-only invocation after sealing
+an opted-in TEST capsule; it emits no host proof. An operator can produce
+the canonical proof only after the exact first protected push and exact
+Manager post-seal check both completed successfully. An immutable tag
+alone, including a tag left by a failed check, does not suffice. The
+proof is not rollout authorization or a candidate asset.
+
+Use the authenticated archive SHA from that controller to rehash the
+host's staged Manager archive **before extracting/executing any script
+from it**. Through the existing protected operator invocation, pass
+`CRAFT_TEST_GATE_VERIFIED_HANDOFF_FILE` (root-owned 0600, outside the
+candidate asset directory) and
+`CRAFT_TEST_GATE_VERIFIED_HANDOFF_SHA256` (the controller's independently
+pinned proof hash, never a hash discovered from an untrusted candidate)
+together. The host then rehashes all three files, checks exact immutable
+metadata, signer/TEST identity, archive and capsule hashes and holds
+the verified capsule bytes through install. It needs no host GitHub
+credentials or CLI in this explicit mode. Without both pins the old
+independent host-attestation path is unchanged, or a partial option is
+rejected. A compromised preverification controller is not independently
+caught on the host in this mode, the same distinction as ordinary
+Manager preverified archive delivery.
+
 The first predecessor has no coordinated drain. The protected rollout
 operator must supply an exact root-owned 0600 cold grant bound to the
 candidate release/source, approved previous and next unit/script digests,

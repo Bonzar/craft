@@ -45,7 +45,12 @@ def inspect(path, source):
             and 0 < path.stat().st_size <= ARCHIVE_LIMIT)
     with path.open("rb") as f:
         compressed = f.read(ARCHIVE_LIMIT + 1)
-    require(len(compressed) <= ARCHIVE_LIMIT)
+    return inspect_bytes(compressed, source)
+
+
+def inspect_bytes(compressed, source):
+    require(type(source) is str and re.fullmatch(r"[a-f0-9]{40}", source))
+    require(type(compressed) is bytes and 0 < len(compressed) <= ARCHIVE_LIMIT)
     with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as f:
         raw = f.read(ARCHIVE_LIMIT + 1)
     require(len(raw) <= ARCHIVE_LIMIT)

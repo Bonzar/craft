@@ -233,18 +233,21 @@ class Host:
         else:
             atomic_bytes(path,blob,mode,exclusive=True)
 
-    def attach_release(self,assets,operator_grant):
-        self._data=(Path(assets),operator_grant)
+    def attach_release(self,assets,operator_grant,*,handoff=None):
+        self._data=(Path(assets),operator_grant,handoff)
 
     def _verify_predecessor_authority(self,grant):
         if self._data is None or grant.mode!="cold_bootstrap":
             raise ValueError("No autonomous/warm activation supported")
-        directory,operator_grant=self._data
+        directory,operator_grant,handoff=self._data
         if grant!=AUTH["admission"](operator_grant,self.p,wall_now=self._wall,monotonic_now=self._mono,grant_type=STATE["Grant"]):
             raise ValueError("Changed TEST activation permit")
         if time.monotonic()>=grant.deadline:
             raise ValueError("TEST rollout deadline elapsed")
-        PLAN["verify_release"](directory,self.p)
+        if handoff is None:
+            receipt_data,capsule=PLAN["verify_release"](directory,self.p)
+        else:
+            receipt_data,capsule=PLAN["verify_release"](directory,self.p,handoff=handoff)
         PLAN["check_installed"](self.p)
         old=read(Q)
         new=AUTH["candidate_unit"](old,self.p)
@@ -252,14 +255,13 @@ class Host:
             raise ValueError("Candidate, previous unit, or outside bytes not approved")
         import io
         import tarfile
-        capsule=read(directory/PLAN["AUTH"]["ASSET"],modes=(0o600,0o644),limit=PLAN["AUTH"]["ARCHIVE_LIMIT"])
         with tarfile.open(fileobj=io.BytesIO(capsule),mode="r:gz") as t:
             gate=t.extractfile("gateway.py").read()
             deps=t.extractfile("requirements.txt").read()
         if digest(gate)!=grant.target_gate or digest(deps)!=PINNED_REQUIREMENTS:
             raise ValueError("Unapproved candidate gateway bytes or dependency change")
-        manifest=PLAN["AUTH"]["inspect"](directory/PLAN["AUTH"]["ASSET"],self.p["source"])
-        receipt=PLAN["AUTH"]["json_bytes"](read(directory/PLAN["AUTH"]["RECEIPT"],modes=(0o600,0o644),limit=65536))
+        manifest=PLAN["AUTH"]["inspect_bytes"](capsule,self.p["source"])
+        receipt=PLAN["AUTH"]["json_bytes"](receipt_data)
         if manifest!=receipt["gate_test_capsule"] or digest(capsule)!=manifest["transfer_sha256"]:
             raise ValueError("Candidate capsule drifted")
         if time.monotonic()>=grant.deadline:
@@ -339,7 +341,7 @@ def main():
             raw=PLAN["AUTH"]["json_bytes"](read(Path(sys.argv[4]),modes=(0o600,),limit=4096))
             wall,mono=time.time(),time.monotonic()
             grant=AUTH["admission"](raw,pins,wall_now=wall,monotonic_now=mono,grant_type=STATE["Grant"])
-            host.attach_release(sys.argv[3],raw)
+            host.attach_release(sys.argv[3],raw,handoff=PLAN["verified_handoff_args"]())
             host.set_clock(wall,mono)
             host.bootstrap_state_if_absent(grant)
             outcome=STATE["activate"](host,grant)
