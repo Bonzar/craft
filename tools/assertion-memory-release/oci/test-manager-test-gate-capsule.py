@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
-A = runpy.run_path(str(HERE / "manager-test-gate-capsule.py"))
+A = runpy.run_path(str(HERE / "coolify/bootstrap/manager/manager-test-gate-capsule.py"))
 M = runpy.run_path(str(HERE / "test-manager-release-archive.py"))
 SOURCE=M["SOURCE"]
 TAG=M["TAG"]

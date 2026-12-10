@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 HERE=Path(__file__).resolve().parent
-AUTH=runpy.run_path(str(HERE.parents[2]/"manager-test-gate-capsule.py"))
+AUTH=runpy.run_path(str(HERE/"manager-test-gate-capsule.py"))
 SERVICE="craft-codex-base-test.service"
 SOCKET="craft-codex-base-test.socket"
 UNIT_DIR=Path("/etc/systemd/system")

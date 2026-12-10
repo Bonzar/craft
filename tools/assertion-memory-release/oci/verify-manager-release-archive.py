@@ -75,7 +75,7 @@ def verify(archive, source, tag, payload, transfer, draft, capsule=None):
                 asset=archive.name, transfer_sha256=transfer, payload_sha256=payload,
                 manifest_digest=descriptor["digest"], config_digest=manifest["config"]["digest"])
     if capsule is not None:
-        authority = runpy.run_path(str(Path(__file__).with_name("manager-test-gate-capsule.py")))
+        authority = runpy.run_path(str(Path(__file__).with_name("coolify") / "bootstrap/manager/manager-test-gate-capsule.py"))
         receipt["gate_test_capsule"] = authority["inspect"](capsule, source)
     return receipt
 

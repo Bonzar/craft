@@ -123,5 +123,8 @@ with implementation["make_server"](root, token, 0) as server:
 '
 fi
 docker save "$IMAGE_TAG" | gzip -n > "$work/output/image.tar.gz"
+if [[ "$product" == manager ]]; then
+  python3 -B "$manager/test-packaged-test-gate-planner.py" "$work/output/image.tar.gz"
+fi
 transfer_sha256=$(sha256sum "$work/output/image.tar.gz" | cut -d ' ' -f1)
 printf 'payload_sha256=%s\ntransfer_sha256=%s\n' "$payload_sha256" "$transfer_sha256" >> "$GITHUB_OUTPUT"

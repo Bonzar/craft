@@ -14,3 +14,5 @@
 !coolify/bootstrap/manager/start.sh
 !coolify/bootstrap/manager/render-test-lane.py
 !coolify/bootstrap/manager/portainer-manifest.json
+!coolify/bootstrap/manager/plan-test-gate-capsule.py
+!coolify/bootstrap/manager/manager-test-gate-capsule.py
