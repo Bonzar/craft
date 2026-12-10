@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.4](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.10.3...craft-platform-manager-v1.10.4) (2026-12-10)
+
+
+### Bug Fixes
+
+* **manager:** use protected preverified TEST gate release handoff ([#641](https://github.com/Bonzar/craft/issues/641)) ([291c6d4](https://github.com/Bonzar/craft/commit/291c6d41f6f04fd1eeba4a3620336e730516e9fa))
+
 ## [1.10.3](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.10.2...craft-platform-manager-v1.10.3) (2026-12-10)
 
 
