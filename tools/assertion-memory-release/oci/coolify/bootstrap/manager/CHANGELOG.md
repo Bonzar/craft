@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.3](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.10.2...craft-platform-manager-v1.10.3) (2026-12-10)
+
+
+### Bug Fixes
+
+* **manager:** initialize cold TEST rollback journal after exact authorization ([31172ec](https://github.com/Bonzar/craft/commit/31172ec3fed10de4193ee8473d986e2a7e1d8325))
+
 ## [1.10.2](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.10.1...craft-platform-manager-v1.10.2) (2026-12-10)
 
 
