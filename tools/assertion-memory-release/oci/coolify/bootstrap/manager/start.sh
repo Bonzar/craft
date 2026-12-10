@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Explicit read-only host preflight; never an ordinary Manager update hook.
+if [[ ${1:-} == --plan-test-gate-capsule ]]; then
+    [[ $# == 1 ]] || exit 2
+    : "${CRAFT_TEST_GATE_PIN_FILE:?protected TEST gate pin file}"
+    : "${CRAFT_TEST_GATE_RELEASE_DIR:?verified release asset directory}"
+    exec python3 -B manager/plan-test-gate-capsule.py "$CRAFT_TEST_GATE_PIN_FILE" "$CRAFT_TEST_GATE_RELEASE_DIR"
+fi
 : "${CRAFT_MANAGER_CONFIG_FILE:?path to the closed manager JSON}"
 digest=0896b627101b651102f4890968a39f6c245f05bf64f028f4723258cc831e2b3e
 id=sha256:61c85c01de8f04200a01a42dadf9a23ff9961ee37bb12fdb6d6634034e4cb902
