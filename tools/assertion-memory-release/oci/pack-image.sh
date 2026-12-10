@@ -44,6 +44,7 @@ case "$product" in
     python3 -B "$manager/test-manager-egress.py"
     python3 -B "$manager/test_render_test_lane.py"
     python3 -B "$manager/test-native-gate-layout.py"
+    python3 -B "$manager/test-vpc-rollout-policy.py"
     python3 -B "$manager/gitops/test_manager_gitops.py"
     python3 -B -m unittest discover -s "$context/portainer-gitops" -p test_gitops.py
     python3 -B "$manager/verify-release-inputs.py"
@@ -107,6 +108,11 @@ runpy.run_path(str(gateway))
   docker run --rm --network none --privileged \
     --mount "type=bind,src=$(pwd)/$manager/test-native-gate-container.py,dst=/test-native-gate-container.py,readonly" \
     --entrypoint /opt/craft-manager-gate/bin/python "$IMAGE_TAG" -B /test-native-gate-container.py isolated-container
+  # Real local IPv4 reply paths with a synthetic Gateway and both installed native lanes.
+  docker run --rm --network none --privileged \
+    --mount "type=bind,src=$(pwd)/$manager,dst=/proof-source,readonly" \
+    --entrypoint python3 "$IMAGE_TAG" -I -B /proof-source/test-vpc-release-topology.py \
+    --native-fixture /proof-source/test-native-gate-container.py
   bash "$manager/test-manager-cold-bootstrap.sh" "$IMAGE_TAG"
 else
   docker run --rm --network none --read-only --entrypoint python3 "$IMAGE_TAG" -c \

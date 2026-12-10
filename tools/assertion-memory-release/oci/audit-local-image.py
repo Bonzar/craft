@@ -15,6 +15,8 @@ gate_sources = {
        for name in ("gateway.py", "supervisor.py")},
     "usr/local/lib/craft-manager/native-gate/layout.py": manager_source / "native-gate-layout.py",
     "usr/local/share/craft-manager/bootstrap/manager/native-gate-layout.py": manager_source / "native-gate-layout.py",
+    **{f"usr/local/share/craft-manager/bootstrap/manager/{name}": manager_source / name
+       for name in ("vpc-return-policy.py", "verify-vpc-rollout.py")},
 }
 removed_host_launchers = {"manager-test-gate-capsule.py", "plan-test-gate-capsule.py", "test-gate-systemd-host.py"}
 pattern = re.compile(rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----\s+[A-Za-z0-9+/]{24}|\b(?:gh[pousr]_[a-zA-Z0-9]{30,}|github_pat_[A-Za-z0-9_]{35,}|AKIA[A-Z0-9]{16}|sk-(?:proj-)?[a-zA-Z0-9_-]{35,})\b")

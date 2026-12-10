@@ -19,3 +19,5 @@
 !coolify/bootstrap/manager/native-gate/gateway.py
 !coolify/bootstrap/manager/native-gate/supervisor.py
 !coolify/bootstrap/manager/native-gate/requirements.txt
+!coolify/bootstrap/manager/vpc-return-policy.py
+!coolify/bootstrap/manager/verify-vpc-rollout.py
