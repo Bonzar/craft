@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.2.2](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.2.1...assertion-memory-visual-v7.2.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **visual:** display authoritative fixed queue capacity ([#650](https://github.com/Bonzar/craft/issues/650)) ([7402bb6](https://github.com/Bonzar/craft/commit/7402bb64fc11e94c4edc37032edefcb2af5e51cb))
+
 ## [7.2.1](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.2.0...assertion-memory-visual-v7.2.1) (2026-12-09)
 
 
