@@ -10,7 +10,7 @@ import runpy
 import subprocess
 import tarfile
 
-AUTH = runpy.run_path(str(Path(__file__).with_name("manager-test-gate-capsule.py")))
+AUTH = runpy.run_path(str(Path(__file__).with_name("coolify") / "bootstrap/manager/manager-test-gate-capsule.py"))
 POLICY_PATH = ".github/release-services/manager/test-gate-capsule.json"
 FILES = ("gateway.py", "render_systemd.py", "requirements.txt")
 TAG = re.compile(r"craft-platform-manager-v(?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)")

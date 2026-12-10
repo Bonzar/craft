@@ -27,7 +27,7 @@ jq -e --arg sha "$SOURCE_SHA" --arg tag "$RELEASE_TAG" --arg id "$DRAFT_RELEASE_
    .source_sha == $sha and .release_tag == $tag and
    (.draft_release_id | tostring) == $id and .asset == $name and .transfer_sha256 == $hash' "$receipt" >/dev/null
 capsule="$1/craft-native-gate-test-capsule.tar.gz"
-authority="$here/manager-test-gate-capsule.py"
+authority="$here/coolify/bootstrap/manager/manager-test-gate-capsule.py"
 mode=$(python3 -B "$authority" local "$1" "$receipt")
 subjects=("$archive" "$receipt")
 [[ "$mode" == legacy || "$mode" == capsule ]] || exit 1
