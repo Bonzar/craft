@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.11.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.10.5...craft-platform-manager-v1.11.0) (2026-12-10)
+
+
+### Features
+
+* **manager:** ship both native Codex gateways in the shared Manager release ([#645](https://github.com/Bonzar/craft/issues/645)) ([b419781](https://github.com/Bonzar/craft/commit/b4197817f415990ec48dd10c22097266215ba8ec))
+
 ## [1.10.5](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.10.4...craft-platform-manager-v1.10.5) (2026-12-10)
 
 
