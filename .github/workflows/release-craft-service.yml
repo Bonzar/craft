@@ -22,6 +22,9 @@ on:
         required: false
         type: string
         default: ''
+      manager_test_gate_capsule_source:
+        type: string
+        default: ''
       resume_pr:
         type: string
         default: ''
@@ -463,6 +466,7 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/craft-manager-release
       - name: Verify the exact protected manager archive and prepare its receipt
+        id: manager_capsule
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -472,21 +476,34 @@ jobs:
           DRAFT_RELEASE_ID: ${{ needs.draft.outputs.id }}
           PAYLOAD_SHA256: ${{ needs.prepare.outputs.payload_sha256 }}
           TRANSFER_SHA256: ${{ needs.prepare.outputs.transfer_sha256 }}
+          TEST_GATE_CAPSULE_SOURCE: ${{ inputs.manager_test_gate_capsule_source }}
         run: |
           set -euo pipefail
           [[ "$(gh api repos/Bonzar/craft --jq .private)" == false ]]
           bash tools/assertion-memory-release/oci/require-draft.sh >/dev/null
           archive="$RUNNER_TEMP/craft-manager-release"
           mv "$archive/image.tar.gz" "$archive/craft-platform-manager-linux-amd64.tar.gz"
+          capsule=()
+          if [[ -n "$TEST_GATE_CAPSULE_SOURCE" ]]; then
+            [[ "$PRODUCT" == manager && "$GITHUB_EVENT_NAME" == push &&
+               "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true &&
+               "$GITHUB_RUN_ATTEMPT" == 1 && "$TEST_GATE_CAPSULE_SOURCE" == "$SOURCE_SHA" &&
+               "$GITHUB_SHA" == "$SOURCE_SHA" && "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]] || exit 1
+            capsule=("$archive/craft-native-gate-test-capsule.tar.gz")
+            python3 -B tools/assertion-memory-release/oci/build-manager-test-gate-capsule.py \
+              --repo . --source "$SOURCE_SHA" --stage test --out "${capsule[0]}"
+            printf 'subject=%s\n' "${capsule[0]}" >> "$GITHUB_OUTPUT"
+          fi
           python3 -B tools/assertion-memory-release/oci/verify-manager-release-archive.py \
             "$archive/craft-platform-manager-linux-amd64.tar.gz" "$SOURCE_SHA" "$RELEASE_TAG" \
-            "$PAYLOAD_SHA256" "$TRANSFER_SHA256" "$DRAFT_RELEASE_ID" \
+            "$PAYLOAD_SHA256" "$TRANSFER_SHA256" "$DRAFT_RELEASE_ID" "${capsule[@]}" \
             > "$archive/craft-oci-receipt.json"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: |
             ${{ runner.temp }}/craft-manager-release/craft-platform-manager-linux-amd64.tar.gz
             ${{ runner.temp }}/craft-manager-release/craft-oci-receipt.json
+            ${{ steps.manager_capsule.outputs.subject }}
       - name: Attach, read back and seal the immutable public manager release
         env:
           GH_TOKEN: ${{ github.token }}

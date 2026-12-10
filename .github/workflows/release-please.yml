@@ -63,6 +63,9 @@ jobs:
           python3 tools/assertion-memory-release/oci/test-release-service-matrix.py
           python3 tools/assertion-memory-release/oci/test-public-latest.py
           python3 -B tools/assertion-memory-release/oci/test-manager-release-archive.py
+          python3 -B tools/assertion-memory-release/oci/test-build-manager-test-gate-capsule.py
+          python3 -B tools/assertion-memory-release/oci/test-manager-test-gate-capsule.py
+          python3 -B tools/assertion-memory-release/oci/coolify/bootstrap/manager/test-plan-test-gate-capsule.py
           python3 -B tools/assertion-memory-release/oci/test-release-product-gate.py
           python3 -B tools/assertion-memory-release/oci/test-verify-predraft-run.py
 
@@ -187,6 +190,8 @@ jobs:
       source_path: ${{ matrix.service.path }}
       manager_pr_head: ${{ matrix.service.product == 'manager' && needs.discover.outputs.manager_pr_head || '' }}
       manager_source_sha: ${{ matrix.service.product == 'manager' && needs.discover.outputs.manager_source_sha || '' }}
+      # A repository setting is optional and pinned to one exact protected Manager source.
+      manager_test_gate_capsule_source: ${{ matrix.service.product == 'manager' && needs.discover.outputs.manager_source_sha != '' && vars.CRAFT_MANAGER_TEST_GATE_CAPSULE_SOURCE_SHA == needs.discover.outputs.manager_source_sha && needs.discover.outputs.manager_source_sha || '' }}
       resume_pr: ${{ needs.discover.outputs.resume_pr }}
       resume_pr_head: ${{ needs.discover.outputs.resume_pr_head }}
       resume_source_sha: ${{ needs.discover.outputs.resume_source_sha }}
