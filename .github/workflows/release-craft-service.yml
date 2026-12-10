@@ -22,9 +22,6 @@ on:
         required: false
         type: string
         default: ''
-      manager_test_gate_capsule_source:
-        type: string
-        default: ''
       resume_pr:
         type: string
         default: ''
@@ -476,7 +473,6 @@ jobs:
           DRAFT_RELEASE_ID: ${{ needs.draft.outputs.id }}
           PAYLOAD_SHA256: ${{ needs.prepare.outputs.payload_sha256 }}
           TRANSFER_SHA256: ${{ needs.prepare.outputs.transfer_sha256 }}
-          TEST_GATE_CAPSULE_SOURCE: ${{ inputs.manager_test_gate_capsule_source }}
         run: |
           set -euo pipefail
           [[ "$(gh api repos/Bonzar/craft --jq .private)" == false ]]
@@ -484,14 +480,11 @@ jobs:
           archive="$RUNNER_TEMP/craft-manager-release"
           mv "$archive/image.tar.gz" "$archive/craft-platform-manager-linux-amd64.tar.gz"
           capsule=()
-          if [[ -n "$TEST_GATE_CAPSULE_SOURCE" ]]; then
-            [[ "$PRODUCT" == manager && "$GITHUB_EVENT_NAME" == push &&
-               "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true &&
-               "$GITHUB_RUN_ATTEMPT" == 1 && "$TEST_GATE_CAPSULE_SOURCE" == "$SOURCE_SHA" &&
-               "$GITHUB_SHA" == "$SOURCE_SHA" && "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]] || exit 1
-            capsule=("$archive/craft-native-gate-test-capsule.tar.gz")
-            python3 -B tools/assertion-memory-release/oci/build-manager-test-gate-capsule.py \
-              --repo . --source "$SOURCE_SHA" --stage test --out "${capsule[0]}"
+          capsule_path="$archive/craft-native-gate-test-capsule.tar.gz"
+          python3 -B tools/assertion-memory-release/oci/build-manager-test-gate-capsule.py \
+            --repo . --source "$SOURCE_SHA" --stage test --release-tag "$RELEASE_TAG" --out "$capsule_path"
+          if [[ -f "$capsule_path" ]]; then
+            capsule=("$capsule_path")
             printf 'subject=%s\n' "${capsule[0]}" >> "$GITHUB_OUTPUT"
           fi
           python3 -B tools/assertion-memory-release/oci/verify-manager-release-archive.py \
