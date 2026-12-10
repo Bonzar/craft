@@ -14,6 +14,7 @@ RUN chmod 0755 /usr/local/bin/craft-manager
 COPY coolify/bootstrap/compose.base-test-one-call.yaml /usr/local/share/craft-manager/bootstrap/
 COPY coolify/bootstrap/manager/start.sh coolify/bootstrap/manager/render-test-lane.py coolify/bootstrap/manager/portainer-manifest.json /usr/local/share/craft-manager/bootstrap/manager/
 COPY coolify/bootstrap/manager/plan-test-gate-capsule.py coolify/bootstrap/manager/manager-test-gate-capsule.py /usr/local/share/craft-manager/bootstrap/manager/
+COPY coolify/bootstrap/manager/test-gate-activation-journal.py coolify/bootstrap/manager/test-gate-activation-state.py coolify/bootstrap/manager/test-gate-cold-authority.py coolify/bootstrap/manager/test-gate-systemd-host.py /usr/local/share/craft-manager/bootstrap/manager/
 LABEL io.github.bonzar.craft.test-lane-contract="1" \
       io.github.bonzar.craft.prod-lane-contract="1"
 ENTRYPOINT ["/usr/local/bin/craft-manager"]

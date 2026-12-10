@@ -354,3 +354,39 @@ cookie Domain. Use only `/visual` and `/api/v1/`; platform admin,
 Portainer and MCP remain unavailable. In a combined manager launch keep
 both existing lane flags; changing an outer published port can recreate
 the manager and is not a zero-interruption PROD operation.
+
+### Controlled first TEST gate handoff
+
+Ordinary Manager publication and startup do not invoke this host path.
+Only use the signed release's extracted TEST planner and host helper in a
+protected root-owned directory; never extract unverified layers to a
+working host or give the running Manager container host systemd access.
+
+The first predecessor has no coordinated drain. The protected rollout
+operator must supply an exact root-owned 0600 cold grant bound to the
+candidate release/source, approved previous and next unit/script digests,
+same socket config, and unchanged outside-TEST witness. The authorization
+explicitly permits interrupting in-flight **TEST gate** work for at most
+five minutes. No new activation starts in the final 45 seconds of that
+window (reserved for rollback). This is not a warm drain implementation.
+No application queue, open connection count, or elapsed time authorizes
+the handoff.
+
+The explicit `--apply-test-gate-capsule` branch requires
+`CRAFT_TEST_GATE_PIN_FILE`, `CRAFT_TEST_GATE_RELEASE_DIR` and
+`CRAFT_TEST_GATE_COLD_GRANT_FILE`. It verifies the signed release and
+predecessor before persisting rollback intent. Only then does it stop
+the existing TEST socket **and** service, change only the pinned TEST
+service script path, and restart that same pair. Startup requires the
+fixed FD3-ready journal event from the current TEST process/invocation;
+it does not start a model turn or send a request to the gate. A journal
+owned by the rollout operator survives interruption. The separately
+invoked `--recover-test-gate-capsule` branch uses only the original
+protected pin and that journal; no second candidate or fresh grant can
+turn a recovery into another apply. It restores exact old bytes or
+stops if outside state is no longer known. The old gate's rollback
+witness is process/socket only because it does not emit the new signal.
+
+PROD and the provider are checked by static/load/start fingerprints
+without restart, file edits, new permissions, or extra mounts. No blanket
+permission to run host commands is installed by this package.

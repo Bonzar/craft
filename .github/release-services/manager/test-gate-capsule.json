@@ -1,10 +1,10 @@
 {
   "files": {
-    "gateway.py": "612eddd1309786ecf1677fa2433b0b28782150875eb5f2d127db0b68a5f5971e",
+    "gateway.py": "6ae04c87ac02d6dff1fbe3309327519e04ccabc3c2d182433422d87f6aa05ff6",
     "render_systemd.py": "57c4c61ca8bdd0713ef050650092145c85c6d4e10bb4ca7734c6f5f9b6343b78",
     "requirements.txt": "e860178e835770a7c017f2254b491ec1a4e6d5d2fe31978336ebdda6fd01714d"
   },
   "schema": "craft.test-native-gate-capsule/v1",
   "stage": "test",
-  "tag": "craft-platform-manager-v1.10.1"
+  "tag": "craft-platform-manager-v1.10.2"
 }

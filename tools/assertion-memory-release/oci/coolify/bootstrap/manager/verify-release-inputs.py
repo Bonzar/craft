@@ -18,6 +18,10 @@ FILES = (
     "coolify/bootstrap/manager/portainer-manifest.json",
     "coolify/bootstrap/manager/render-test-lane.py",
     "coolify/bootstrap/manager/start.sh",
+    "coolify/bootstrap/manager/test-gate-activation-journal.py",
+    "coolify/bootstrap/manager/test-gate-activation-state.py",
+    "coolify/bootstrap/manager/test-gate-cold-authority.py",
+    "coolify/bootstrap/manager/test-gate-systemd-host.py",
     "portainer-gitops/advance.py",
     "portainer-gitops/bootstrap.py",
 )
