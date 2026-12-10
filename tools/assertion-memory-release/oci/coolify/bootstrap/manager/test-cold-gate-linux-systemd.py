@@ -54,14 +54,22 @@ class LinuxFixture:
         self.calls=[]
 
     def fixture_script(self,name,msg):
-        script=self.temp/(name+".py")
+        root=self.temp
+        if name=="candidate":
+            root=root/"candidate-revision"
+            previous=os.umask(0o077)
+            try: D["secure_revision_directory"](root,_fixture_uid=os.getuid())
+            finally: os.umask(previous)
+            self.expected((root.stat().st_mode&0o777)==0o755)
+        script=root/(name+".py")
         script.write_text("import signal,socket\n"
                           "s=socket.socket(fileno=3)\n"
                           "assert s.family==socket.AF_UNIX and s.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN)==1\n"
                           f"print({msg!r},flush=True)\n"
                           "while True: signal.pause()\n")
+        restart="Restart=always\nRestartSec=6s\n" if name=="candidate" else ""
         return (f"[Service]\nType=simple\nUser={os.getuid()}\nGroup={os.getgid()}\n"
-                f"NoNewPrivileges=yes\nExecStart=/usr/bin/python3 -I -B {script}\n").encode()
+                f"NoNewPrivileges=yes\n{restart}ExecStart=/usr/bin/python3 -I -B {script}\n").encode()
 
     def sudo(self, argv, *, timeout=15):
         return subprocess.check_output(["sudo","--non-interactive","--",*argv],
@@ -145,6 +153,14 @@ class LinuxFixture:
         self.host.start_existing_test_socket_and_service()
         self.checkpoint("started")
 
+    def recovery_witness(self, marker):
+        service=self.host.loaded(LIVE[0],"ActiveState","SubState","Result","MainPID")
+        if service["ActiveState"]=="activating":
+            sock=self.host.loaded(LIVE[1],"ActiveState")
+            self.expected((service["SubState"],service["Result"],service["MainPID"],sock["ActiveState"],marker.phase)
+                          ==("auto-restart","exit-code","0","active","restart_intent"))
+        return self.witness()
+
     def witness(self):
         get=self.host.loaded
         service=get(LIVE[0],"ActiveState","ExecStart","MainPID","InvocationID")
@@ -205,6 +221,24 @@ class LinuxTests(unittest.TestCase):
         self.f.fault=""
         self.assertEqual(S["activate"](self.f,None),"rolled_back")
         self.assertEqual(self.f.witness(),H(self.f.old,self.f.old,self.f.old,True,self.f.sock_sha,OUTSIDE))
+
+    def test_real_candidate_permission_error_enters_auto_restart_and_recovers_exact_old(self):
+        f=self.f
+        # Exact failure shape: non-root runtime cannot open candidate. Original
+        # service bytes remain available and independent of this fixture file.
+        (f.temp/"candidate-revision"/"candidate.py").chmod(0o000)
+        f.fault="started"
+        with self.assertRaises(Crash): S["activate"](f,f.grant())
+        f.fault=""
+        for _ in range(80):
+            x=f.host.loaded(LIVE[0],"ActiveState","SubState","Result","MainPID")
+            if (x["ActiveState"],x["SubState"],x["Result"],x["MainPID"])==("activating","auto-restart","exit-code","0"):
+                break
+            time.sleep(0.05)
+        else: self.fail("Real candidate never entered exact restart-backoff state")
+        self.assertEqual(S["activate"](f,None),"rolled_back")
+        self.assertEqual(f.witness(),H(f.old,f.old,f.old,True,f.sock_sha,OUTSIDE))
+        with f.j.test_activation_lock():self.assertIsNone(f.j.read_durable_marker())
 
     def test_real_delayed_stage_reserves_rollback_without_starting_candidate(self):
         f=self.f; now=[1.0]

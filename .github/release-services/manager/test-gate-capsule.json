@@ -6,5 +6,5 @@
   },
   "schema": "craft.test-native-gate-capsule/v1",
   "stage": "test",
-  "tag": "craft-platform-manager-v1.10.4"
+  "tag": "craft-platform-manager-v1.10.5"
 }

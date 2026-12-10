@@ -61,7 +61,7 @@ def restore(host, m):
     need(m.phase in {"intent", "stopped", "installed", "restart_intent", "committed"}, "unknown durable phase")
     need(m.mode == "cold_bootstrap", "unknown durable activation authority")
     host.begin_recovery_budget()
-    w = host.witness()
+    w = host.recovery_witness(m)
     same_boundary(w, m)
     need(w.unit in {m.old, m.target} and w.loaded in {m.old, m.target}
          and w.running in {None, m.old, m.target}, "TEST generation changed outside managed transaction")
