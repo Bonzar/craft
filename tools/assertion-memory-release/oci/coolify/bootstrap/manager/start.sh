@@ -1,23 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# Explicit read-only host preflight; never an ordinary Manager update hook.
-if [[ ${1:-} == --plan-test-gate-capsule ]]; then
-    [[ $# == 1 ]] || exit 2
-    : "${CRAFT_TEST_GATE_PIN_FILE:?protected TEST gate pin file}"
-    : "${CRAFT_TEST_GATE_RELEASE_DIR:?verified release asset directory}"
-    exec python3 -B manager/plan-test-gate-capsule.py "$CRAFT_TEST_GATE_PIN_FILE" "$CRAFT_TEST_GATE_RELEASE_DIR"
-fi
-if [[ ${1:-} == --apply-test-gate-capsule || ${1:-} == --recover-test-gate-capsule ]]; then
-    [[ $# == 1 ]] || exit 2
-    : "${CRAFT_TEST_GATE_PIN_FILE:?protected TEST gate pin file}"
-    if [[ $1 == --recover-test-gate-capsule ]]; then
-        exec python3 -I -B manager/test-gate-systemd-host.py recover "$CRAFT_TEST_GATE_PIN_FILE"
-    fi
-    : "${CRAFT_TEST_GATE_RELEASE_DIR:?verified release asset directory}"
-    : "${CRAFT_TEST_GATE_COLD_GRANT_FILE:?protected explicit TEST cold rollout grant}"
-    exec python3 -I -B manager/test-gate-systemd-host.py apply "$CRAFT_TEST_GATE_PIN_FILE" "$CRAFT_TEST_GATE_RELEASE_DIR" "$CRAFT_TEST_GATE_COLD_GRANT_FILE"
-fi
 : "${CRAFT_MANAGER_CONFIG_FILE:?path to the closed manager JSON}"
 digest=0896b627101b651102f4890968a39f6c245f05bf64f028f4723258cc831e2b3e
 id=sha256:61c85c01de8f04200a01a42dadf9a23ff9961ee37bb12fdb6d6634034e4cb902
@@ -59,6 +42,9 @@ if [[ -n $archive ]]; then
     [[ $CRAFT_PORTAINER_ARCHIVE_SHA256 =~ ^[a-f0-9]{64}$ ]]
     test "$(sha256sum < "$archive" | cut -d' ' -f1)" = "$CRAFT_PORTAINER_ARCHIVE_SHA256"
 fi
+if ! "$test_enabled" && ! "$prod_enabled"; then
+    python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit("Manager-owned native gateway requires explicit runtime lanes" if "native_gate" in d else None)' "$CRAFT_MANAGER_CONFIG_FILE"
+fi
 if "$test_enabled" || "$prod_enabled"; then
     lane_dir=$(mktemp -d)
     # Validate every explicit lane before touching generated config or Docker.
@@ -66,9 +52,6 @@ if "$test_enabled" || "$prod_enabled"; then
         python3 -B manager/render-test-lane.py --stage "$stage" "$CRAFT_MANAGER_CONFIG_FILE" \
             "$lane_dir/$stage.compose.json" "$lane_dir/$stage.owner-https.conf"
         compose_files+=(-f "$lane_dir/$stage.compose.json")
-    done
-    for stage in "${stages[@]}"; do
-        python3 -B manager/render-test-lane.py --stage "$stage" --publish-ingress "$CRAFT_MANAGER_CONFIG_FILE" "$lane_dir/$stage.owner-https.conf"
     done
 fi
 manager_ref=${CRAFT_MANAGER_PREBUILT_IMAGE:-}
@@ -114,6 +97,29 @@ source_docker() {
         docker "$@"
     fi
 }
+if test -n "$lane_dir"; then
+    # For an in-place upgrade to Manager-owned native sockets, republishing a
+    # different browser ingress must not be part of that same change.
+    existing=false
+    existing_manager=$(compose ps --all -q manager)
+    if test -n "$existing_manager"; then existing=true; fi
+    python3 -B - "$CRAFT_MANAGER_CONFIG_FILE" "$lane_dir" "$existing" "${stages[@]}" <<'PY_GATE'
+from pathlib import Path
+import runpy
+import sys
+prepare = runpy.run_path("manager/native-gate-layout.py")["prepare"]
+try:
+    prepare(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3] == "true", sys.argv[4:])
+except (ValueError, OSError) as error:
+    # Do not print paths/ingress material from filesystem exceptions.
+    message = str(error) if type(error) is ValueError else "Manager native gateway inputs inaccessible"
+    raise SystemExit(message) from None
+PY_GATE
+    for stage in "${stages[@]}"; do
+        if "$existing" && cmp -s "$(dirname "$CRAFT_MANAGER_CONFIG_FILE")/runtime-$stage/ingress-tls/nginx.conf" "$lane_dir/$stage.owner-https.conf"; then continue; fi
+        python3 -B manager/render-test-lane.py --stage "$stage" --publish-ingress "$CRAFT_MANAGER_CONFIG_FILE" "$lane_dir/$stage.owner-https.conf"
+    done
+fi
 compose up -d "${manager_build[@]}"
 if [[ -n $manager_ref ]]; then
     running=$(compose ps -q manager)

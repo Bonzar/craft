@@ -14,9 +14,8 @@
 !coolify/bootstrap/manager/start.sh
 !coolify/bootstrap/manager/render-test-lane.py
 !coolify/bootstrap/manager/portainer-manifest.json
-!coolify/bootstrap/manager/plan-test-gate-capsule.py
-!coolify/bootstrap/manager/manager-test-gate-capsule.py
-!coolify/bootstrap/manager/test-gate-activation-journal.py
-!coolify/bootstrap/manager/test-gate-activation-state.py
-!coolify/bootstrap/manager/test-gate-cold-authority.py
-!coolify/bootstrap/manager/test-gate-systemd-host.py
+!coolify/bootstrap/manager/native-gate-layout.py
+!coolify/bootstrap/manager/native-gate/
+!coolify/bootstrap/manager/native-gate/gateway.py
+!coolify/bootstrap/manager/native-gate/supervisor.py
+!coolify/bootstrap/manager/native-gate/requirements.txt

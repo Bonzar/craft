@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 import re
 import sys
-import runpy
 import tarfile
 
 HEX = re.compile(r"[a-f0-9]{64}")
@@ -23,7 +22,7 @@ def hashed(file):
     return digest.hexdigest()
 
 
-def verify(archive, source, tag, payload, transfer, draft, capsule=None):
+def verify(archive, source, tag, payload, transfer, draft):
     require(re.fullmatch(r"[a-f0-9]{40}", source) and TAG.fullmatch(tag)
             and HEX.fullmatch(payload) and HEX.fullmatch(transfer)
             and re.fullmatch(r"[1-9][0-9]*", draft))
@@ -74,9 +73,6 @@ def verify(archive, source, tag, payload, transfer, draft, capsule=None):
                 source_sha=source, release_tag=tag, platform="linux/amd64", image_tag=image_tag,
                 asset=archive.name, transfer_sha256=transfer, payload_sha256=payload,
                 manifest_digest=descriptor["digest"], config_digest=manifest["config"]["digest"])
-    if capsule is not None:
-        authority = runpy.run_path(str(Path(__file__).with_name("coolify") / "bootstrap/manager/manager-test-gate-capsule.py"))
-        receipt["gate_test_capsule"] = authority["inspect"](capsule, source)
     return receipt
 
 

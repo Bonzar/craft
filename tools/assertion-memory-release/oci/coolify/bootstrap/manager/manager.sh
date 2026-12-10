@@ -5,6 +5,7 @@ export DOCKER_HOST=unix:///run/craft-engine/docker.sock
 config=/run/craft-manager.json
 state=/var/lib/craft-manager
 engine=/var/lib/docker
+native_gate() { /opt/craft-manager-gate/bin/python -I -B /usr/local/lib/craft-manager/native-gate/supervisor.py "$@"; }
 portainer_id=sha256:61c85c01de8f04200a01a42dadf9a23ff9961ee37bb12fdb6d6634034e4cb902
 verified_image() {
     test "$(docker image inspect -f '{{.Id}} {{.Os}}/{{.Architecture}}' "$portainer_id" 2>/dev/null)" = "$portainer_id linux/amd64"
@@ -73,6 +74,7 @@ case "${1:-}" in
     health)
         health
         ingress_health
+        native_gate ready
         exit
         ;;
     engine-ready) docker info >/dev/null; exit ;;
@@ -94,14 +96,17 @@ esac
 
 test "$(stat -c '%a' "$config")" = 600
 jq -e '. as $config | type == "object" and
-       ((keys - ["test","prod","inner_dns","egress","test_lane","prod_lane","docker_hub_mirror"]) == ["admin_password","server_ca","server_chain","server_key"])
+       ((keys - ["test","prod","inner_dns","egress","native_gate","test_lane","prod_lane","docker_hub_mirror"]) == ["admin_password","server_ca","server_chain","server_key"])
        and ([.admin_password,.server_ca,.server_chain,.server_key] | all(.[]; type == "string" and length > 0))
        and (.admin_password | length >= 20)
        and (has("prod") == has("prod_lane"))
        and (has("prod") == (env.CRAFT_MANAGER_PROD_OPT_IN == "1"))
        and (all(["test","prod"][]; . as $stage |
              if $config | has($stage + "_lane") then ($config | has($stage) and
-                (.[$stage + "_lane"] | type == "object" and ((keys - ["host_bind_ip"]) == ["base_browser_upstream","https_hostname","nginx_image","visual_upstream"]) and all(.[]; type == "string"))) else true end))
+                (.[$stage + "_lane"] | type == "object"
+                 and ((keys - (if $stage == "test" then ["host_bind_ip","hosted_sites_ingress"] else ["host_bind_ip"] end))
+                      == ["base_browser_upstream","https_hostname","nginx_image","visual_upstream"])
+                 and all(to_entries[]; if .key == "hosted_sites_ingress" then (.value | type == "boolean") else (.value | type == "string") end))) else true end))
        and (all(["test","prod"][]; . as $stage | if $config | has($stage) then
            ($config[$stage] | type == "object" and keys == ["base","visual"]
            and all(.[]; type == "object" and all(to_entries[];
@@ -162,11 +167,12 @@ stage server_key "$state/tls/key"
 daemon=''
 egress=''
 watchdog=''
+gateway=''
 cleanup() {
-    for pid in "$watchdog" "$daemon" "$egress"; do
+    for pid in "$watchdog" "$daemon" "$egress" "$gateway"; do
         [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || :
     done
-    for pid in "$watchdog" "$daemon" "$egress"; do
+    for pid in "$watchdog" "$daemon" "$egress" "$gateway"; do
         [ -z "$pid" ] || wait "$pid" || :
     done
 }
@@ -181,6 +187,17 @@ if jq -e 'has("egress")' "$config" >/dev/null; then
     egress=$!
     until test -f /run/craft-engine/egress.ready; do
         kill -0 "$egress"
+        sleep 1
+    done
+fi
+if jq -e 'has("native_gate")' "$config" >/dev/null; then
+    native_gate run &
+    gateway=$!
+    tries=0
+    until native_gate ready >/dev/null 2>&1; do
+        kill -0 "$gateway"
+        tries=$((tries + 1))
+        test "$tries" -lt 20
         sleep 1
     done
 fi

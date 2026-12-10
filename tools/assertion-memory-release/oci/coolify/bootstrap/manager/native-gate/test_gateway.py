@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr
 from io import StringIO
 import json
 import os
@@ -450,34 +450,32 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('SECRET',out.getvalue())
 
 class StartupWitness(unittest.IsolatedAsyncioTestCase):
-    async def test_fixed_ready_only_after_test_fd3_listener_is_established(self):
+    async def test_only_exact_prebound_unix_listener_reports_ready_for_each_stage(self):
         class Done(Exception): pass
-        for stage,honest,required in (("test",True,True),("prod",True,False),("test",False,False)):
-            with self.subTest(stage=stage,honest=honest):
-                front=f"/var/lib/craft/runtime-{stage}/base/codex/app-server.sock"
-                capture=StringIO()
-                events=[]
-                class Sock:
-                    family=g.socket.AF_UNIX
-                    type=g.socket.SOCK_STREAM
-                    def getsockopt(self,*a): return 1
-                    def getsockname(self): return front if honest else front+"-wrong"
-                class Serving:
-                    async def __aenter__(self):
-                        events.append("listener established")
-                        assert capture.getvalue()==""
-                        return self
-                    async def __aexit__(self,*a): return False
-                    async def serve_forever(self):
-                        assert events==["listener established"]
-                        raise Done()
-                with patch.dict(os.environ,{"LISTEN_PID":str(os.getpid()),"LISTEN_FDS":"1"}), \
-                     patch.object(g.socket,"socket",lambda *,fileno:Sock()), \
-                     patch.object(g,"restricted_upstream",lambda *_:None), \
-                     patch.object(g,"unix_serve",lambda *a,**kw:Serving()), redirect_stdout(capture):
-                    with self.assertRaises(Done if honest else g.Denied):
-                        await g.run(front,"private-provider",WORK,True)
-                self.assertEqual(capture.getvalue(),"CRAFT_TEST_NATIVE_GATE_READY_V1\n" if required else "")
+        for stage in ("test", "prod"):
+            for honest in (True, False):
+                with self.subTest(stage=stage, honest=honest):
+                    front=f"/run/craft-runtime/{stage}/base/codex/app-server.sock"
+                    events=[]
+                    class Sock:
+                        family=g.socket.AF_UNIX
+                        type=g.socket.SOCK_STREAM
+                        def getsockopt(self,*a): return 1
+                        def getsockname(self): return front if honest else front+"-wrong"
+                    class Serving:
+                        async def __aenter__(self):
+                            events.append("listener")
+                            return self
+                        async def __aexit__(self,*a): return False
+                        async def serve_forever(self):
+                            self.order = list(events)
+                            raise Done()
+                    with patch.object(g,"restricted_upstream",lambda *_:None), \
+                         patch.object(g,"unix_serve",lambda *a,**kw:Serving()):
+                        with self.assertRaises(Done if honest else g.Denied):
+                            await g.run(front,"private-provider",WORK,listener=Sock(),
+                                        ready=lambda: events.append("ready"))
+                    self.assertEqual(events, ["listener","ready"] if honest else [])
 
 
 if __name__=='__main__':

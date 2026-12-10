@@ -1,6 +1,7 @@
 """Render the opt-in TEST lane overlays; never copy private settings into output."""
 import ipaddress
 import json
+import runpy
 import os
 from pathlib import Path
 import re
@@ -122,9 +123,12 @@ def render(config, stage='test'):
         raise ValueError('TEST GitOps profiles required')
     lane = cfg.get(stage + '_lane')
     required = {'base_browser_upstream', 'visual_upstream', 'https_hostname', 'nginx_image'}
-    if (type(lane) is not dict or not required <= set(lane) <= required | {'host_bind_ip'}
-            or any(type(item) is not str for item in lane.values())):
+    optional = {'host_bind_ip'} | ({'hosted_sites_ingress'} if stage == 'test' else set())
+    if (type(lane) is not dict or not required <= set(lane) <= required | optional
+            or any(type(item) is not (bool if key == 'hosted_sites_ingress' else str)
+                   for key, item in lane.items())):
         raise ValueError('invalid TEST lane settings')
+    sites_policy = lane.get('hosted_sites_ingress')
 
     name = lane['https_hostname']
     if not isinstance(name, str) or len(name) > 253 or not FQDN.fullmatch(name) or not re.search('[a-z]', name):
@@ -173,7 +177,14 @@ def render(config, stage='test'):
     base_config = exact_path(inputs / 'settings.json', directory=False, protected=True)
     if base_config.stat().st_uid != 10000:
         raise ValueError('Base runtime config must be readable by its service UID')
-    codex = exact_path(inputs / 'codex', directory=True)
+    managed = 'native_gate' in cfg
+    old_codex = inputs / 'codex'
+    if managed:
+        layout = runpy.run_path(str(Path(__file__).with_name('native-gate-layout.py')))
+        codex, provider_directory = layout['host_inputs'](config, cfg, stage)
+    else:
+        codex = exact_path(old_codex, directory=True)
+
     allowed = {'chain.pem', 'key.pem', 'nginx.conf', 'base-ca.pem',
                'gateway-only', 'gateway-key', 'gateway-origin-host'}
     if not {x.name for x in tls_root.iterdir()} <= allowed:
@@ -189,6 +200,10 @@ def render(config, stage='test'):
                 or runtime.get('public_origin') != 'https://' + name):
             raise ValueError('gateway requires the same exact lane browser origin in Base')
         hosted_sites = 'hosted_sites' in runtime
+    if sites_policy is True and not hosted_sites:
+        raise ValueError('Hosted Sites ingress requires the protected gateway and configured Base capability')
+    if sites_policy is False:
+        hosted_sites = False
     exact_path(tls_root / 'chain.pem', directory=False)
     base_ca = tls_root / 'base-ca.pem'
     if base_ca.exists() or base_ca.is_symlink():
@@ -210,12 +225,13 @@ def render(config, stage='test'):
                 runtime.get('public_origin') != 'https://' + name or
                 model.get('capture_app_server_socket') != '/run/craft-base-model/app-server.sock'):
             raise ValueError('PROD Base configuration does not match isolated runtime contract')
-        if {entry.name for entry in codex.iterdir()} != {'app-server.sock'}:
-            raise ValueError('PROD requires a dedicated socket-only model directory')
-        sock = codex / 'app-server.sock'
-        meta = sock.lstat()
-        if not stat.S_ISSOCK(meta.st_mode) or meta.st_uid != 10000 or stat.S_IMODE(meta.st_mode) != 0o600:
-            raise ValueError('PROD requires a private native model socket')
+        if not managed:
+            if {entry.name for entry in codex.iterdir()} != {'app-server.sock'}:
+                raise ValueError('PROD requires a dedicated socket-only model directory')
+            sock = codex / 'app-server.sock'
+            meta = sock.lstat()
+            if not stat.S_ISSOCK(meta.st_mode) or meta.st_uid != 10000 or stat.S_IMODE(meta.st_mode) != 0o600:
+                raise ValueError('PROD requires a private native model socket')
         other_key = config.parent/'runtime-test/ingress-tls/key.pem'
         if other_key.exists():
             exact_path(other_key, directory=False, protected=True)
@@ -230,6 +246,9 @@ def render(config, stage='test'):
         (tls_root, f'/run/craft-runtime/{stage}/ingress-tls'),
     ):
         mounts.append(dict(type='bind', source=str(source), target=target,
+                           read_only=not (managed and source == codex), bind={'create_host_path': False}))
+    if managed:
+        mounts.append(dict(type='bind', source=str(provider_directory), target='/run/craft-native-provider',
                            read_only=True, bind={'create_host_path': False}))
     manager = {'volumes': mounts}
     if bind_ip is not None:
