@@ -491,23 +491,9 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
                     return
                 continue
             remaining = limit-completed if limit else 0
-            if config.capture_app_server_roles:
-                from contextlib import closing
-                from pathlib import Path
-                from .queue_parallelism import INITIAL, MAXIMUMS, read_limits
+            from .queue_parallelism import processing_capacity
 
-                def lane_limit(lane):
-                    with closing(sqlite3.connect(Path(config.db).resolve().as_uri()+'?mode=ro',
-                                                 uri=True, timeout=.1)) as reader:
-                        limits=read_limits(reader)
-                    if lane == 'source':
-                        return config.source_workers if limits['revision']==INITIAL else limits['utterances']
-                    return limits['links']
-
-                capacity=dict(source_workers=MAXIMUMS['utterances'],
-                              maintenance_workers=MAXIMUMS['links'], lane_limits=lane_limit)
-            else:
-                capacity=dict(source_workers=config.source_workers)
+            capacity = processing_capacity(config)
             pool = ProcessingPool(factory, limit=remaining,
                 idle_seconds=min(config.worker_idle_seconds,1.0) if config.auto_process_fresh_mac else config.worker_idle_seconds,
                 claims=claims, heartbeat=heartbeat, is_pausing=is_pausing, **capacity)

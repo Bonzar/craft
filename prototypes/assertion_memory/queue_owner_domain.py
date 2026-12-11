@@ -57,10 +57,12 @@ def owner_operations(*, database, release_lease, identity, stage='test', fresh_o
                         run=policy.describe if action=='policy_prepare' else policy.update
                         result=run(db,stage=stage,baseline=baseline,fresh_only=fresh_only,**args)
                     elif action in ('parallelism_prepare','parallelism_set'):
-                        from .queue_parallelism import read_limits, set_limits, MAXIMUMS
-                        state=read_limits(db) if action=='parallelism_prepare' else set_limits(db,**args)
+                        from .queue_parallelism import read_limits, set_limits, validate_limits, MAXIMUMS
+                        state=(read_limits(db) if action=='parallelism_prepare' else set_limits(
+                            db, limits=validate_limits(args['limits']),
+                            expected_revision=args['expected_revision']))
                         result={'stage':stage,'revision':state.pop('revision'),'limits':state,
-                                'maximums':dict(MAXIMUMS)}
+                                'maximums':MAXIMUMS}
                     elif action=='pause_prepare':
                         from .processing_control import read_control
                         paused,revision=read_control(db)

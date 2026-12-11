@@ -16,7 +16,7 @@ from prototypes.assertion_memory.queue_item_removal import PATH as REMOVE, PREVI
 from prototypes.assertion_memory.queue_pause_proof import ENVELOPE, HEX, PATH as PAUSE, TTL, ProvenOwner, canonical
 from prototypes.assertion_memory.queue_pause_rest import unique
 from prototypes.assertion_memory.queue_processing_policy import PATH as POLICY
-from prototypes.assertion_memory.queue_parallelism import PATH as PARALLELISM, MAXIMUMS, validate_limits
+from prototypes.assertion_memory.queue_parallelism import PATH as PARALLELISM, validate_limits, validate_wire_maximums
 from prototypes.assertion_memory.queue_session_control import PATH as SESSIONS
 
 from .common import APIError
@@ -158,10 +158,9 @@ class ProdOwnerBridge:
         if path==PARALLELISM:
             try:
                 validate_limits(value['limits'])
+                validate_wire_maximums(value['maximums'],value['limits'])
             except ValueError as error:
                 raise APIError('queue_unavailable','Invalid queue limits',503) from error
-            if value['maximums']!=MAXIMUMS:
-                raise APIError('queue_unavailable','Invalid queue maximums',503)
         return value
 
     def queue_snapshot(self, *, limit, offset):
