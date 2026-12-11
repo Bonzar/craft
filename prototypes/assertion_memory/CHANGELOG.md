@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.19](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.18...assertion-memory-v9.2.19) (2026-12-11)
+
+
+### Bug Fixes
+
+* **base:** check complete verified basis before native creation ([#683](https://github.com/Bonzar/craft/issues/683)) ([3e52364](https://github.com/Bonzar/craft/commit/3e52364e7979d94252bc21eac0fc0656565649ab))
+
 ## [9.2.18](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.17...assertion-memory-v9.2.18) (2026-12-11)
 
 
