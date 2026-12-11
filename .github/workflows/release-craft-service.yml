@@ -540,16 +540,6 @@ jobs:
       contents: write
       attestations: read
     steps:
-      - name: Check Base TEST readiness before delivery
-        if: inputs.product == 'base'
-        shell: bash
-        env:
-          BASE_TEST_READY: ${{ vars.PORTAINER_TEST_GITOPS_READY }}
-        run: |
-          if [[ "$BASE_TEST_READY" != true ]]; then
-            echo "::error::Base TEST delivery is disabled. Verify the target; once readiness is restored, re-run only this job."
-            exit 1
-          fi
       - name: Check Visual TEST readiness before delivery
         if: inputs.product == 'visual'
         shell: bash
@@ -564,8 +554,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Check the sealed Base release against the original job outputs
-        if: inputs.product == 'base' && github.run_attempt != '1'
+      - name: Check the sealed Base release and fixed protected TEST target
+        if: inputs.product == 'base'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -573,7 +563,12 @@ jobs:
           ORIGINAL_RELEASE_ID: ${{ needs.draft.outputs.id }}
           SOURCE_SHA: ${{ needs.draft.outputs.sha }}
           IMAGE: ${{ needs.prepare.outputs.image }}
-        run: bash tools/assertion-memory-release/oci/portainer-gitops/check-base-retry.sh
+        run: |
+          set -euo pipefail
+          tuple=$(bash tools/assertion-memory-release/oci/portainer-gitops/admit-base-test.sh "$RELEASE_TAG")
+          IFS=$'\t' read -r release source image receipt <<< "$tuple"
+          [[ "$release" == "$ORIGINAL_RELEASE_ID" && "$source" == "$SOURCE_SHA" &&
+             "$source" == "$GITHUB_SHA" && "$image" == "$IMAGE" ]]
       - name: Check the sealed Visual release against the original job outputs
         if: inputs.product == 'visual' && github.run_attempt != '1'
         shell: bash
