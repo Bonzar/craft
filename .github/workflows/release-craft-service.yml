@@ -530,7 +530,8 @@ jobs:
       github.sha == github.event.pull_request.merge_commit_sha &&
       github.event.pull_request.head.repo.full_name == 'Bonzar/craft' &&
       github.event.pull_request.head.ref == format('release-please--branches--main--components--{0}', inputs.component) &&
-      vars.PORTAINER_TEST_GITOPS_READY == 'true'
+      ((inputs.product == 'base' && vars.PORTAINER_TEST_GITOPS_READY == 'true') ||
+       (inputs.product == 'visual' && (vars.PORTAINER_VISUAL_TEST_GITOPS_READY || vars.PORTAINER_TEST_GITOPS_READY) == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
