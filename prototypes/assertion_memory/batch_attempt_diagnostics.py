@@ -13,9 +13,23 @@ _ADMISSIONS=frozenset(('checked_disabled','not_single','dated','nonlocal_span','
 _STEPS=frozenset(('plan_selected','ordinary_source_binding','ordinary_prepare','ordinary_research',
     'ordinary_reviewer','ordinary_result','native_slot_admission','native_snapshot','native_main_wire',
     'native_checker_wire','native_checker_envelope','native_checker_snapshot','native_repair_unchanged',
-    'native_slot_result','native_missing_approval','wire_ack_without_terminal','atomic_publish'))
+    'native_slot_result','native_missing_approval','native_source_draft_revision',
+    'source_revision_empty','source_revision_many','source_revision_dated','source_revision_nonlocal_span',
+    'source_revision_fixed_question_changed','source_revision_unchanged_text',
+    'source_revision_fixed_label_contract','source_revision_repair_draft_contract',
+    'source_revision_repair_cardinality','source_revision_repair_missing_primary',
+    'source_revision_repair_wire','source_revision_structure_wire','source_revision_verify_contract',
+    'source_revision_verify_unresolved','source_revision_coverage_wire','source_revision_coverage_exhausted',
+    'wire_ack_without_terminal','atomic_publish'))
 _VERDICT_CATEGORIES=frozenset(('root_shape','expected_object','enum','yes_fields','no_fields',
     'expected_string_or_null','over_limit','not_printable_text','yes_mechanically_disallowed'))
+_MECHANICAL=frozenset(('ready','assertion_candidate_unexpected','assertion_candidate_unavailable',
+    'assertion_cause_unavailable','assertion_snapshot_stale','source_create_incomplete_basis',
+    'source_question_repeat_label_unusable','source_question_repeat_target_changed',
+    'source_question_repeat_incomplete_basis'))
+_CHECK_OUTCOMES=frozenset(('yes','no','invalid','stale_after','packet_changed'))
+_CHECK_DISPOSITIONS=frozenset(('approved','checker_no','no_feedback','catalog_changed_before_repair',
+    'repair_unchanged','draft_revision_required','lease_changed_after_yes','cause_not_member_after_yes','basis_mismatch_after_yes'))
 _BOUNDED_CODE=re.compile(r'[a-zA-Z0-9_]{1,90}\Z')
 
 
@@ -30,6 +44,7 @@ class Attempt:
     terminal: str = 'terminal_write_unconfirmed'
     code: str | None = None
     checker_category: str | None = None
+    checks: list = field(default_factory=list, repr=False)
     plans: dict = field(default_factory=dict, repr=False)
 
     def finish(self,state,code):
@@ -50,7 +65,7 @@ def capture_attempt(batch):
         logging.getLogger(__name__).log(
             logging.WARNING if attempt.terminal!='completed' else logging.INFO,
             'Base batch attempt: %s',json.dumps({key:getattr(attempt,key) for key in
-                ('id','batch','slot','route','admission','step','terminal','code','checker_category')},separators=(',',':'),sort_keys=True))
+                ('id','batch','slot','route','admission','step','terminal','code','checker_category','checks')},separators=(',',':'),sort_keys=True))
 
 
 def plan(slot,route,admission):
@@ -58,6 +73,7 @@ def plan(slot,route,admission):
     if (active is not None and type(slot) is int and 0<=slot<128
             and route in _ROUTES and admission in _ADMISSIONS):
         active.plans[slot]=(route,admission)
+        active.checks=[]
         active.slot=slot;active.route=route;active.admission=admission;active.step='plan_selected';active.checker_category=None
 
 
@@ -66,12 +82,14 @@ def publication(slot=None):
     if active is not None:
         active.slot=slot
         active.route,active.admission=active.plans.get(slot,(None,None))
-        active.step='atomic_publish';active.checker_category=None
+        active.step='atomic_publish';active.checker_category=None;active.checks=[]
 
 
 def boundary(label):
     active=_current.get()
     if active is not None and label in _STEPS:
+        if active.step=='wire_ack_without_terminal' and label.startswith('source_revision_'):
+            return
         if label=='native_missing_approval' and active.step in (
                 'native_checker_envelope','native_checker_snapshot','wire_ack_without_terminal'):
             return
@@ -84,3 +102,26 @@ def checker_envelope(category):
     if active is not None:
         active.step='native_checker_envelope'
         active.checker_category=category if category in _VERDICT_CATEGORIES else None
+
+
+def checker_started(action, mechanical):
+    active=_current.get()
+    if active is None or active.route!='native_checked' or len(active.checks)>=2:
+        return None
+    row={'action':action if action in ('new','repeat') else None,
+         'mechanical':mechanical if mechanical in _MECHANICAL else None,
+         'outcome':None,'disposition':None}
+    active.checks.append(row)
+    return row
+
+
+def checker_outcome(row, outcome):
+    if row is not None and outcome in _CHECK_OUTCOMES:
+        row['outcome']=outcome
+
+
+def checker_disposition(disposition):
+    active=_current.get()
+    if (active is not None and active.route=='native_checked' and active.checks
+            and disposition in _CHECK_DISPOSITIONS):
+        active.checks[-1]['disposition']=disposition
