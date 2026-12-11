@@ -276,7 +276,9 @@ class WorkerLauncher:
             try:
                 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:
-                return {'scheduled':False,'reason':'processing lock already owned; raw events remain durable'}
+                from .processing_control import WORKER_LEASE_BUSY
+                return {'scheduled':False,'reason_code':WORKER_LEASE_BUSY,
+                        'reason':'processing lock already owned; raw events remain durable'}
         # Probe after releasing flock: an intake committed during this probe can
         # acquire the same lock and launch its own worker, preserving idle handoff.
         if not _eligible_processing_work(self.config,include_batches=limit is None):

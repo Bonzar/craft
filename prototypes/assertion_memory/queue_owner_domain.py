@@ -25,8 +25,11 @@ def owner_operations(*, database, release_lease, identity, stage='test', fresh_o
         with ExitStack() as leases:
             leases.enter_context(release_lease())
             if action=='clear_commit':
-                leases.enter_context(database_clear.database_lease(path,exclusive=True))
-                leases.enter_context(database_clear.database_lease(path,exclusive=True,worker=True))
+                try:
+                    leases.enter_context(database_clear.database_lease(path,exclusive=True))
+                    leases.enter_context(database_clear.database_lease(path,exclusive=True,worker=True))
+                except BlockingIOError:
+                    raise Conflict('Database clear leases are busy') from None
             before=exact_database(path)
             if identity()!=expected:
                 raise Conflict('Deployment release changed')

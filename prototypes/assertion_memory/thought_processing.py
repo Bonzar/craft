@@ -443,8 +443,21 @@ def run_pool(config, lock, idle_handoff, *, limit=0):
     """Called only after the MCP supervisor acquired db+'.worker.lock'."""
     with _worker_signals() as (is_pausing, is_cancelling):
         from .queue_session_control import worker_selection_changed
-        return _run_pool(config, lock, idle_handoff, limit,
-                         lambda: is_pausing() or worker_selection_changed(config), is_cancelling)
+        from .processing_control import read_from_path
+        owner_pause_seen = threading.Event()
+
+        def stop_claiming():
+            if owner_pause_seen.is_set() or is_pausing() or worker_selection_changed(config):
+                return True
+            if read_from_path(config.db)[0]:
+                # A paused epoch never resumes in place. Its admitted work
+                # drains while the supervisor still owns the worker lease.
+                owner_pause_seen.set()
+                return True
+            return False
+
+        if not stop_claiming():
+            return _run_pool(config, lock, idle_handoff, limit, stop_claiming, is_cancelling)
 
 
 def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):

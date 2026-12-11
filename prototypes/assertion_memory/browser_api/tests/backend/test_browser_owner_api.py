@@ -155,6 +155,20 @@ class BrowserOwnerBoundaryTest(unittest.TestCase):
             self.assertEqual(response.status_code,200,response.text)
             self.assertEqual(stream.get('/api/v1/events-direct',headers=direct).status_code,401)
 
+    def test_clear_while_worker_still_drains_returns_conflict_without_deleting(self):
+        from prototypes.assertion_memory.database_clear import database_lease
+        c=self.make(clear=True)
+        self.login(c)
+        ready=c.get('/api/v1/capabilities?queue_status=1').json()['database_clear']
+        req={'stage':'test','expected_revision':ready['revision']}
+        prep=self.prepare(c,CLEAR,req|{'confirmation':'ОЧИСТИТЬ TEST'})
+        with database_lease(self.db,exclusive=True,worker=True):
+            result=c.put(CLEAR,headers=BROWSER|{'x-csrf-token':prep['csrf_token']},json=req)
+            self.assertEqual(result.status_code,409,result.text)
+        self.assertEqual(c.get('/api/v1/capabilities?queue_status=1').json()['database_clear']['revision'],req['expected_revision'])
+        with self.store.transaction() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM memory_raw_events').fetchone()[0],1)
+
     def test_late_recorder_and_expired_proof_never_clear(self):
         c=self.make(clear=True)
         self.login(c)
