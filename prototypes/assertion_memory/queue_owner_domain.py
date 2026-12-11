@@ -20,13 +20,18 @@ def owner_operations(*, database, release_lease, identity, stage='test', fresh_o
         if action=='graph_node_remove' and not callable(authorize):
             from .queue_pause_proof import ProofRejected
             raise ProofRejected()
-        writing=action not in ('sessions_prepare','policy_prepare','clear_prepare','pause_prepare','parallelism_prepare','graph_node_preview')
+        if action in ('batch_retry_prepare','batch_retry_commit') and (stage!='test' or not callable(authorize)):
+            raise Conflict('Bound TEST owner authorization required')
+        writing=action not in ('sessions_prepare','policy_prepare','clear_prepare','pause_prepare','parallelism_prepare','graph_node_preview','batch_retry_prepare')
         from . import database_clear
         with ExitStack() as leases:
             leases.enter_context(release_lease())
-            if action=='clear_commit':
-                leases.enter_context(database_clear.database_lease(path,exclusive=True))
-                leases.enter_context(database_clear.database_lease(path,exclusive=True,worker=True))
+            if action in ('clear_commit','batch_retry_commit'):
+                try:
+                    leases.enter_context(database_clear.database_lease(path,exclusive=True))
+                    leases.enter_context(database_clear.database_lease(path,exclusive=True,worker=True))
+                except BlockingIOError:
+                    raise Conflict('Database owner operation leases are busy') from None
             before=exact_database(path)
             if identity()!=expected:
                 raise Conflict('Deployment release changed')
@@ -80,6 +85,10 @@ def owner_operations(*, database, release_lease, identity, stage='test', fresh_o
                         db.row_factory=sqlite3.Row
                         operation=nodes.preview if action=='graph_node_preview' else nodes.remove
                         result=operation(db,stage=stage,binding=[before,expected],**args)
+                    elif action in ('batch_retry_prepare','batch_retry_commit'):
+                        from . import capture_batch_recovery as recovery
+                        chosen=recovery.prepare if action=='batch_retry_prepare' else recovery.commit
+                        result=chosen(db,stage=stage,binding=[before,expected],**args)
                     elif action=='item_remove':
                         result=items.remove(db,stage=stage,**args,
                             now=datetime.now(timezone.utc).isoformat(timespec='microseconds'))

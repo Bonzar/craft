@@ -1,6 +1,6 @@
 """Portable Base entry point: private MCP and owner Graph share one Base DB."""
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import MISSING, dataclass, field, fields
 import fcntl
 import json
 import os
@@ -19,6 +19,46 @@ def _distinct(pairs):
     if len(value) != len(pairs):
         raise ValueError('duplicate Base setting')
     return value
+
+
+_MANAGED_CONNECTIONS = frozenset({'capture_app_server_socket','capture_app_server_workdir'})
+_MANAGED_ROLE_POLICY = {
+    'provider':'codex','model':'gpt-6.2-sol','capture_app_server_roles':True,
+    'reasoning_effort':'low','timeout':None,'codex_job_timeout':None,
+}
+_MANAGED_OBSOLETE = frozenset({
+    'provider','capture_app_server_roles','capture_app_server_session',
+    'auto_process_fresh_mac','processing_session_ids','source_event_ids','queue_sessions_revision',
+})
+
+
+def managed_service_connections(service):
+    """Admit old stock JSON on upgrade; only binding fields survive normalization."""
+    if type(service) is not dict or not _MANAGED_CONNECTIONS <= service.keys():
+        raise ValueError('Managed Base requires its stock App Server connection')
+    defaults = {field.name:field.default for field in fields(ServiceConfig)
+                if field.default is not MISSING}
+    defaults.update(_MANAGED_ROLE_POLICY)
+    for name,value in service.items():
+        if name in _MANAGED_CONNECTIONS or name in _MANAGED_OBSOLETE:
+            continue
+        if name in ('db','_deployment_stage') or name not in defaults:
+            raise ValueError('Invalid managed Base service setting')
+        if name=='source_workers':
+            if type(value) is int and value>0:
+                continue # Legacy launcher number was already superseded by owner policy.
+        else:
+            expected=defaults[name]
+            if type(expected) is tuple and type(value) is list:
+                value=tuple(value)
+            if type(value) is type(expected) and value==expected:
+                continue
+        # Do not silently change an explicitly different model/deadline/effort
+        # nor any other effective tuning policy when admitting an old file.
+        raise ValueError(f'Managed Base service setting differs from stock policy: {name}')
+    if any(type(service[name]) is not str or not service[name] for name in _MANAGED_CONNECTIONS):
+        raise ValueError('Managed Base requires its stock App Server connection')
+    return {name:service[name] for name in sorted(_MANAGED_CONNECTIONS)}
 
 
 @dataclass(frozen=True)
@@ -73,14 +113,17 @@ class Settings:
         service = value['service']
         if type(service) is not dict or {'db','_deployment_stage'} & set(service):
             raise ValueError('Base state determines the only database')
-        # The managed Base owner policy is the sole live capacity setting.
-        # Old VM files may contain a launcher-only count; continue validating
-        # it, but do not let it diverge from the live API default. Standalone
-        # CLI ServiceConfig keeps its explicit worker count.
-        legacy_workers = service.get('source_workers', DEFAULTS['utterances'])
-        if type(legacy_workers) is not int or legacy_workers < 1:
-            raise ValueError('source_workers outside admitted range')
-        service = {**service, 'source_workers': DEFAULTS['utterances']}
+        if browser_host is not None:
+            service={**managed_service_connections(service),**_MANAGED_ROLE_POLICY}
+        else:
+            # The managed Base owner policy is the sole live capacity setting.
+            # Old VM files may contain a launcher-only count; continue validating
+            # it, but do not let it diverge from the live API default. Standalone
+            # CLI ServiceConfig keeps its explicit worker count.
+            legacy_workers = service.get('source_workers', DEFAULTS['utterances'])
+            if type(legacy_workers) is not int or legacy_workers < 1:
+                raise ValueError('source_workers outside admitted range')
+            service = {**service, 'source_workers': DEFAULTS['utterances']}
         release = environ['ASSERTION_RUNTIME_RELEASE']
         digest = environ['ASSERTION_RUNTIME_GENERATION']
         if not re.fullmatch(r'assertion-memory-v[0-9]+\.[0-9]+\.[0-9]+', release) or not re.fullmatch(r'[0-9a-f]{64}', digest):
@@ -88,6 +131,8 @@ class Settings:
         database, owner_state = state/'memory.sqlite3', state/'graph-state'
         private_binding = None
         if 'private_operations' in value:
+            if browser_host is not None:
+                raise ValueError('legacy private authority is not a managed OCI runtime setting')
             binding = value['private_operations']
             if (config_stat.st_uid != 0 or type(binding) is not dict
                     or set(binding) != {'release_root','authority_directory','database_path','owner_state_directory'}):
@@ -181,9 +226,12 @@ def main():
             from .private_http_binding import portable_neutral_factory
             factory = portable_neutral_factory(settings.stage,*settings.private_binding,
                                                database,token,artifact=settings.identity)
-        if settings.sites_tokens is not None:
-            from .private_http_binding import oci_sites_factory
-            factory = oci_sites_factory(settings.stage,database,token,settings.identity,settings.sites_tokens)
+        elif settings.browser_service_host is not None:
+            # The stock managed OCI layout uses one Base factory. Sites
+            # credential presence binds Sites only; machine authorization is
+            # independently verified against the lane's existing registry.
+            from .private_http_binding import oci_factory
+            factory = oci_factory(settings.stage,database,token,settings.identity,settings.sites_tokens)
         identity = factory.release_identity if factory is not None else lambda: settings.identity
         parent = None
         failed = False

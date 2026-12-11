@@ -229,7 +229,8 @@ def create_http_app(config: ServiceConfig, token: str, public_host: str, *, port
         if neutral is not None:
             routes, handler = neutral
             if not isinstance(routes, frozenset) or not callable(handler) or not any(
-                f'/memory-mcp-{lane}-tools' in routes
+                (f'/memory-mcp-{lane}-tools' in routes
+                 or (config._deployment_stage==lane and routes=={f'/memory-api-{lane}'}))
                 and routes <= ({f'/memory-mcp-{lane}-tools',f'/memory-mcp-{lane}-effects',f'/memory-api-{lane}'}
                                | ({'/memory-visual-test-pause'} if lane=='test' else set()))
                 for lane in ('test','prod')):

@@ -29,7 +29,8 @@ from .device_owner_http import PATH as DEVICE_PATH, DeviceOwnerHTTP
 
 PREFIX = '/api/v1/processing/'
 GRAPH_NODE_CONTROL='graph-nodes/remove'
-CONTROLS = ('pause','sessions','items/source-preview','items/remove','database/clear-v2',GRAPH_NODE_CONTROL)
+BATCH_RETRY_CONTROL='items/retry-batch'
+CONTROLS = ('pause','sessions','items/source-preview','items/remove','database/clear-v2',GRAPH_NODE_CONTROL,BATCH_RETRY_CONTROL)
 DIRECT = '/api/v1/events-direct'
 EXACT = frozenset(PREFIX+c+s for c in CONTROLS for s in ('','/prepare')) | {DEVICE_PATH,DEVICE_PATH+'/prepare'}
 FORBIDDEN = {b'authorization', b'forwarded', b'x-real-ip', b'x-memory-environment', b'x-memory-lane'}
@@ -118,9 +119,10 @@ class Tickets:
         del self.pending[token]
 
 class BrowserOwnerAPI:
-    def __init__(self, *, stage, perform, queue_snapshot, clear_enabled=False, dashboard_live=True, clock=time.time, node_removal=None, single_clear=False, clear_ready=None, node_removal_ready=None):
+    def __init__(self, *, stage, perform, queue_snapshot, clear_enabled=False, dashboard_live=True, clock=time.time, node_removal=None, single_clear=False, clear_ready=None, node_removal_ready=None, batch_retry=False):
         if stage not in ('test','prod') or not callable(perform) or not callable(queue_snapshot) or type(dashboard_live) is not bool:
             raise ValueError('Expected explicit Base browser API lane')
+        self.batch_retry=stage=='test' and batch_retry is True
         self.stage,self.perform,self.queue_snapshot=stage,perform,queue_snapshot
         self.clear_enabled=clear_enabled is True
         self.single_clear=self.clear_enabled and single_clear is True
@@ -167,6 +169,7 @@ class BrowserOwnerAPI:
     def routes(self):
         routes = [Route(PREFIX+k+suffix, self.control,methods=[method], name=k+suffix)
                 for k in CONTROLS if (k!='database/clear-v2' or self.stage=='test' or self.clear_enabled)
+                and (k!=BATCH_RETRY_CONTROL or self.batch_retry)
                 and (k!=GRAPH_NODE_CONTROL or self.node_removal is not None)
                 and not (k=='database/clear-v2' and self.single_clear)
                 for suffix,method in (('/prepare','POST'),('','PUT'))]
@@ -236,6 +239,8 @@ class BrowserOwnerAPI:
                 return JSONResponse({'error':'control_changed'},status_code=409)
         if name=='database/clear-v2' and not self.clear_enabled:
             raise APIError('not_found','Unknown API resource',404)
+        if name==BATCH_RETRY_CONTROL and not self.batch_retry:
+            raise APIError('not_found','Unknown API resource',404)
         if name==GRAPH_NODE_CONTROL:
             if self.node_removal is None:
                 raise APIError('not_found','Unknown API resource',404)
@@ -261,6 +266,22 @@ class BrowserOwnerAPI:
                 if prepare and data['confirmation']!='ОЧИСТИТЬ '+self.stage.upper():
                     raise ValueError()
                 command='clear_commit'
+            elif kind==BATCH_RETRY_CONTROL:
+                from ..capture_batch_recovery import BATCH, LEGACY_CONFIRMATION
+                batch_id=data.get('batch_id')
+                if type(batch_id) is not str or not BATCH.fullmatch(batch_id):
+                    raise ValueError()
+                if data.get('stage')!=self.stage:
+                    raise processing_control.Conflict('Wrong deployment stage')
+                if prepare:
+                    if set(data)!={'stage','batch_id'}:
+                        raise ValueError()
+                    state=await asyncio.to_thread(self.perform,'batch_retry_prepare',{'batch_id':batch_id})
+                    revision=state['revision']
+                elif set(data)!=fields|{'batch_id','confirmation'} or data['confirmation']!=LEGACY_CONFIRMATION:
+                    raise ValueError()
+                binding=batch_id
+                command='batch_retry_commit'
             elif kind in ('items/remove','items/source-preview'):
                 if set(data)!=fields|{'queue_id','item_id'}:
                     raise ValueError()
@@ -303,7 +324,9 @@ class BrowserOwnerAPI:
                 raise APIError('owner_required','Owner session required',401)
             # Same event loop atomically consumes once before handing the write to its existing Base transaction.
             self.tickets.consume(token_headers[0],key)
-            args={k:v for k,v in data.items() if k!='stage'}
+            args={k:v for k,v in data.items() if k!='stage' and not (kind==BATCH_RETRY_CONTROL and k=='confirmation')}
+            if kind==BATCH_RETRY_CONTROL:
+                args['acknowledge_legacy_unknown']=True
             result=await asyncio.to_thread(self.perform,command,args)
             return JSONResponse(result)
         except processing_control.Conflict:

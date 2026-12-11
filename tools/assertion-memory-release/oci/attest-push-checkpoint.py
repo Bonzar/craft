@@ -1,8 +1,10 @@
 """Validate only this protected run's successful OCI publication checkpoint."""
+import hashlib
 import json
 import os
 import re
 import subprocess
+import sys
 import time
 
 ROOT = "Bonzar/craft"
@@ -13,6 +15,15 @@ NONCE = r"[1-9][0-9]{0,15}"
 PACKAGE = {"base": ("assertion-memory", "prototypes/assertion_memory"),
            "visual": ("assertion-memory-visual", "tools/assertion-memory-visual")}
 MAX_AGE = 86400
+ORIGINAL = {
+    "verify_draft": ("success", {"Recheck the exact draft before publishing": "success"}),
+    "publish": ("success", {"Publish only the already verified image": "success"}),
+    "admit_attestation": ("success", {"Revalidate the exact unpublished draft for this attempt": "success"}),
+    "attest": ("failure", {
+        "Verify current draft admission and exact immutable image": "success",
+        "Attest the published immutable image through GitHub": "failure",
+    }),
+}
 
 
 def demand(value):
@@ -31,19 +42,22 @@ def job_history(product, run, get=None):
     prefix = f"service ({product}, {package}, {path}) / prepare / "
     if get is None:
         get = lambda: json.loads(subprocess.check_output(["gh", "api",
-            f"repos/{ROOT}/actions/runs/{run}/attempts/1/jobs?per_page=100"]))
+            f"repos/{ROOT}/actions/runs/{run}/attempts/1/jobs?per_page=100"], timeout=30),
+                                 object_pairs_hook=unique)
     page = get()
     jobs = page["jobs"]
-    demand(type(jobs) is list and page["total_count"] == len(jobs))
-    for label, conclusion in (("publish", "success"), ("attest", "failure")):
+    demand(type(jobs) is list and type(page["total_count"]) is int and page["total_count"] == len(jobs))
+    for label, (conclusion, required_steps) in ORIGINAL.items():
         matching = [j for j in jobs if j["name"] == prefix + label]
-        demand(len(matching) == 1 and matching[0]["run_id"] == run
-               and matching[0]["status"] == "completed"
+        demand(len(matching) == 1 and type(matching[0]["run_id"]) is int
+               and matching[0]["run_id"] == run and matching[0]["status"] == "completed"
                and matching[0]["conclusion"] == conclusion)
-        if label == "attest":
-            steps = [s for s in matching[0]["steps"]
-                     if s["name"] == "Attest the published immutable image through GitHub"]
-            demand(len(steps) == 1 and steps[0]["conclusion"] == "failure")
+        steps = matching[0]["steps"]
+        demand(type(steps) is list)
+        for name, result in required_steps.items():
+            matches = [step for step in steps if step["name"] == name]
+            demand(len(matches) == 1 and matches[0]["status"] == "completed"
+                   and matches[0]["conclusion"] == result)
 
 
 def validate(env, *, now, retry=job_history):
@@ -79,10 +93,31 @@ def validate(env, *, now, retry=job_history):
     return image_name, digest
 
 
+def owner_ticket(env):
+    # Authenticity comes from the protected owner job's direct needs
+    # output. The hash binds that output to exactly this execution attempt.
+    binding = "craft-attest-draft-v1\n" + env["GITHUB_RUN_ID"] + "\n" + env["GITHUB_RUN_ATTEMPT"] + "\n" + env["PUSH_CHECKPOINT"]
+    return hashlib.sha256(binding.encode("utf8")).hexdigest()
+
+
 if __name__ == "__main__":
     try:
+        args = sys.argv[1:]
+        promoting = args == ["--verify-retry-promotion"]
+        owner = args == ["--record-owner-admission"]
+        demand(not args or owner or promoting)
+        if promoting:
+            demand(os.environ["GITHUB_RUN_ATTEMPT"] == "2" and
+                   os.environ["GITHUB_EVENT_NAME"] == "pull_request")
         image_name, digest = validate(os.environ, now=int(time.time()))
-        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            print(f"image_name={image_name}\nimage_digest={digest}", file=out)
+        if not promoting:
+            ticket = owner_ticket(os.environ)
+            if not owner:
+                demand(os.environ.get("OWNER_TICKET") == ticket)
+            with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                if owner:
+                    print(f"owner_ticket={ticket}", file=out)
+                else:
+                    print(f"image_name={image_name}\nimage_digest={digest}", file=out)
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         raise SystemExit("Attestation checkpoint refused; no signing attempted.") from None

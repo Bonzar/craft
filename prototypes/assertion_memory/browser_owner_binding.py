@@ -53,6 +53,7 @@ def base_owner_browser(*, stage, config, verified_identity, release_lease, inter
         raise ValueError('Expected exact bound owner writer authority')
     clear_granted=authority is not None and authority.clear
     batch_granted=authority is not None and authority.batch
+    retry_granted=stage=='test' and batch_granted
     node_granted=authority is not None and authority.node
     scheduler_config=scheduler_config or (lambda:config)
 
@@ -69,18 +70,19 @@ def base_owner_browser(*, stage, config, verified_identity, release_lease, inter
     # Capture actual identity per request, not while the receiver may hold its
     # exclusive deployment lease while starting the process.
     def perform(action, args):
+        retry_action=action in ('batch_retry_prepare','batch_retry_commit')
         clear_action=action in ('clear_prepare','clear_commit')
         batch_action=(action=='item_remove' and args.get('queue_id')=='source'
                       and args.get('item_id','').startswith('batch:'))
         if batch_action and not batch_granted:
             raise Conflict('Current Base batch writer authority not ready')
-        if action not in _ACTIONS and not (clear_action and clear_granted):
+        if action not in _ACTIONS and not (clear_action and clear_granted) and not (retry_action and retry_granted):
             raise ValueError('unsupported Base browser owner action')
         active=scheduler_config()
         operations=owner_operations(database=database,release_lease=release_lease,
             identity=verified_identity,stage=stage,fresh_only=active.auto_process_fresh_mac,
             baseline=active.processing_session_ids)
-        if clear_action or batch_action:
+        if clear_action or batch_action or retry_action:
             require_current()
             return operations(action,args,authorize=require_current)
         return operations(action,args)
@@ -99,7 +101,7 @@ def base_owner_browser(*, stage, config, verified_identity, release_lease, inter
         release_lease=release_lease,require_current=require_current) if node_granted else None
     browser=BrowserOwnerAPI(stage=stage,perform=perform,queue_snapshot=project,clear_enabled=clear_granted,
         dashboard_live=False,single_clear=clear_granted,clear_ready=writer_ready if clear_granted else None,
-        node_removal=node_writer,node_removal_ready=writer_ready if node_granted else None)
+        batch_retry=retry_granted,node_removal=node_writer,node_removal_ready=writer_ready if node_granted else None)
     if machine_devices is not None:
         browser.attach_machine_devices(machine_devices,release_lease,verified_identity)
     return browser

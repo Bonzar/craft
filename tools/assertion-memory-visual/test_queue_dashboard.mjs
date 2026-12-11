@@ -12,7 +12,7 @@ assert.notEqual(overlayStart,-1,'stock bundled Visual must contain the exact que
 assert.equal(bundle.indexOf(checkedOverlay,overlayStart+1),-1);
 const script=bundle.slice(overlayStart,overlayStart+checkedOverlay.length);
 
-function harness({stage='test',control=null,session={authenticated:true},prepare,put,standalone=false,sessionPolicy=null,processingPolicy=null,observe=false,clear=null,clearWrite,legacyClearToken,legacyClearTransport=false,nativeProcessing=false,sourceEpoch,startupPacked=false,limitsState,nodeCard}={}){
+function harness({stage='test',control=null,session={authenticated:true},prepare,put,standalone=false,sessionPolicy=null,processingPolicy=null,observe=false,clear=null,clearWrite,legacyClearToken,legacyClearTransport=false,nativeProcessing=false,sourceEpoch,startupPacked=false,limitsState,nodeCard,retryHandler}={}){
   class Element {
     constructor(tag=''){this.tag=tag;this.items=[];this.listeners={};this.open=false;this.dataset={};this.isConnected=true;}
     addEventListener(name,fn){this.listeners[name]=fn;}
@@ -39,7 +39,8 @@ function harness({stage='test',control=null,session={authenticated:true},prepare
 
   const limitsCalls=[];
   const limitsDOM=limitsState?Object.fromEntries(['parallelism','parallelism-feedback','parallelism-save','limit-questions','limit-utterances','limit-links'].map(k=>['#queue-'+k,new Element()])):{};
-  const mapping={...clearDom,...limitsDOM,'#queue-item-feedback':itemFeedback,'#queue-session-policy':sessionPanel,'#queue-session-options':sessionOptions,'#queue-session-feedback':sessionFeedback,'#queue-session-save':sessionSave,'#queue-processing':controlPanel,'#queue-processing-toggle':controlButton,
+  const retryDOM=Object.fromEntries(['batch-retry','batch-retry-id','batch-retry-preview','batch-retry-info','batch-retry-confirmation','batch-retry-typed','batch-retry-commit'].map(k=>['#queue-'+k,new Element()]));
+  const mapping={...clearDom,...limitsDOM,...retryDOM,'#queue-item-feedback':itemFeedback,'#queue-session-policy':sessionPanel,'#queue-session-options':sessionOptions,'#queue-session-feedback':sessionFeedback,'#queue-session-save':sessionSave,'#queue-processing':controlPanel,'#queue-processing-toggle':controlButton,
     '#queue-processing-state':controlState,'#queue-processing-feedback':controlFeedback,'#visual-queue':panel,'#visual-queue-open':launcher,'.queue-meta':status,
     '.queue-items':container,'.queue-copy-status':copyStatus,'#visual-queue-close':closer};
   const doc={querySelector:k=>mapping[k],createElement:t=>new Element(t)};
@@ -69,6 +70,7 @@ function harness({stage='test',control=null,session={authenticated:true},prepare
       urls.push(url);
       if(url==='/api/v1/graph?mode=current&history=1'&&nodeCard)return Response.json({revision:'stock-history-revision'});
       if(url.startsWith('/api/v1/nodes/')&&nodeCard)return nodeCard(url);
+      if(url.startsWith('/api/v1/processing/items/retry-batch'))return retryHandler(url,options);
       if(url.startsWith('/api/v1/processing/database/clear-v2')){
         const args=JSON.parse(options.body);
         clearCalls.push({url,args,method:options.method,csrf:options.headers['x-csrf-token']});
@@ -139,7 +141,7 @@ function harness({stage='test',control=null,session={authenticated:true},prepare
     }});
   const signal=async()=>{events.at(-1).listeners.queue_changed();await delay();};
   return {limitNode:k=>limitsDOM['#queue-'+k],limitsCalls,clearNode:k=>clearDom['#queue-'+k],clearCalls,setClear:x=>{clear=x;},setLegacyClearToken:x=>{legacyClearToken=x;},doc, panel, status, container, launcher, closer, copyStatus, writes, events, urls, text, find, longId,
-    controlPanel,controlButton,controlState,controlFeedback,mutations,sessionPanel,sessionOptions,sessionFeedback,sessionSave,sessionWrites,itemFeedback,removed,intersect:()=>observed([...targets].map(target=>({target,isIntersecting:true}))),timer:()=>scheduled,async ownerEvent(name,detail){windowHandlers['owner-live-'+name]({detail});await delay();},setData:x=>{data=x;},signal,async open(){launcher.listeners.click();await delay();},delay};
+    retryDOM,controlPanel,controlButton,controlState,controlFeedback,mutations,sessionPanel,sessionOptions,sessionFeedback,sessionSave,sessionWrites,itemFeedback,removed,intersect:()=>observed([...targets].map(target=>({target,isIntersecting:true}))),timer:()=>scheduled,async ownerEvent(name,detail){windowHandlers['owner-live-'+name]({detail});await delay();},setData:x=>{data=x;},signal,async open(){launcher.listeners.click();await delay();},delay};
 }
 
 test('independent owner queue sits above canvas failure and below sign-in',async()=>{
@@ -767,4 +769,93 @@ test('visible queue thought previews reuse the global bounded auto-preview budge
   await h.open();
   h.intersect();await h.delay();
   assert.equal(opened,6);
+});
+
+const fixtureRetryId='a'.repeat(64), fixtureRevision='b'.repeat(32), fixtureGeneration='c'.repeat(32);
+const fixtureRetryPhrase='ПОВТОРИТЬ TEST С НЕИЗВЕСТНОЙ ФАЗОЙ';
+const retryProof={stage:'test',batch_id:fixtureRetryId,reason:'batch_ModelError',expected_members:4,
+  generation:fixtureGeneration,revision:fixtureRevision,legacy_ack_required:true,outcome_proof:'legacy_phase_unknown'};
+function retryHarness(retryHandler, extra={}){
+  return harness({sourceEpoch:'test-owner-epoch',standalone:true,nativeProcessing:true,
+    control:{paused:true,revision:fixtureRevision,can_change:false},retryHandler,
+    prepare:c=>Response.json({...c,stage:'test',csrf_token:'123.'+'a'.repeat(64)}),...extra});
+}
+async function beginRetry(h){
+  await h.open();
+  const get=k=>h.retryDOM['#queue-batch-retry'+(k?'-'+k:'')];
+  const id=get('id');id.value=fixtureRetryId;id.listeners.input();
+  await get('preview').listeners.click();
+  return get;
+}
+test('TEST owner retries only the exact requested batch with renewed proof; never resumes',async()=>{
+  const calls=[];
+  const h=retryHarness((url,opts)=>{
+    calls.push([url,opts.method,JSON.parse(opts.body),opts.headers['x-csrf-token']]);
+    return Response.json(opts.method==='POST'?{...retryProof,csrf_token:'123.'+'a'.repeat(64)}:
+      {...retryProof,requeued:true,paused:true});
+  });
+  const get=await beginRetry(h);
+  assert.equal(get('').hidden,false);
+  assert.match(get('info').textContent,/исходных реплик: 4/);
+  assert.match(get('info').textContent,/Фаза предыдущего вызова неизвестна/);
+  await get('commit').listeners.click();
+  assert.equal(calls.length,1);
+  get('typed').value=fixtureRetryPhrase;get('typed').listeners.input();
+  await get('commit').listeners.click();
+  assert.equal(calls.length,3);
+  assert.deepEqual(calls[2].slice(1),['PUT',{stage:'test',batch_id:fixtureRetryId,
+    expected_revision:fixtureRevision,confirmation:fixtureRetryPhrase},'123.'+'a'.repeat(64)]);
+  assert.match(get('info').textContent,/остаётся на паузе/);
+  assert.equal(h.mutations.length,0);
+  await get('commit').listeners.click();
+  assert.equal(calls.length,3);
+});
+for(const kind of ['wrong_scope','missing_owner','old_base','changed_generation','unknown_commit'])test('retry fails closed: '+kind,async()=>{
+  let count=0, commits=0;
+  const h=retryHarness((_url,opts)=>{
+    count++;
+    if(opts.method==='PUT'){commits++;throw Error('network failure after send');}
+    if(kind==='old_base')return new Response('',{status:404});
+    return Response.json({...retryProof,csrf_token:'123.'+'a'.repeat(64),
+      ...(kind==='changed_generation'&&count===2?{generation:'e'.repeat(32)}:{})});
+  },kind==='wrong_scope'?{stage:'prod'}:kind==='missing_owner'?{prepare:()=>new Response('',{status:403})}:{});
+  const get=await beginRetry(h);
+  get('typed').value=fixtureRetryPhrase;get('typed').listeners.input();
+  await get('commit').listeners.click();
+  await get('commit').listeners.click();
+  assert.equal(commits,kind==='unknown_commit'?1:0);
+  assert.equal(h.mutations.length,0);
+  if(['wrong_scope','missing_owner'].includes(kind))assert.equal(count,0);
+  if(kind==='old_base')assert.match(get('info').textContent,/Повтор недоступен/);
+  if(kind==='unknown_commit'){
+    assert.match(get('info').textContent,/не отправляйте команду повторно/);
+    await get('preview').listeners.click();
+    get('typed').value=fixtureRetryPhrase;get('typed').listeners.input();
+    assert.equal(get('commit').disabled,true);
+    await get('commit').listeners.click();
+    assert.equal(commits,1);
+  }
+});
+test('precise policy preserves microseconds, rejects reversed range, and restores by revision via an explicit action',async()=>{
+  const stage='test';
+  const all={mode:'all',included_session_ids:[],excluded_session_ids:[],added_from:null,added_through:null};
+  const h=retryHarness(undefined,{processingPolicy:{stage,revision:fixtureRevision,policy:all,
+    sessions:[{id:'native',eligible:true,queued:2}]}});
+  await h.open();
+  const advanced=()=>h.find(h.sessionOptions,e=>e.tag==='details');
+  const [from,to]=advanced().items.slice(1,3).map(l=>l.items[0]);
+  from.value='2026-12-11T15:05:51.100905+00:00';from.listeners.input();
+  to.value='2026-12-11T15:05:51.100901Z';to.listeners.input();
+  assert.equal(h.sessionSave.disabled,true);
+  to.value='2026-12-11T15:05:51.100910Z';to.listeners.input();
+  assert.equal(h.sessionSave.disabled,false);
+  await h.sessionSave.listeners.click();
+  assert.deepEqual(h.sessionWrites[0].payload.policy,{...all,added_from:'2026-12-11T15:05:51.100905Z',
+    added_through:'2026-12-11T15:05:51.100910Z'});
+  h.find(advanced(),e=>e.tag==='button').listeners.click();
+  assert.equal(h.sessionWrites.length,1);
+  assert.match(h.sessionFeedback.textContent,/уже начатые задачи завершились/);
+  await h.sessionSave.listeners.click();
+  assert.deepEqual(h.sessionWrites[1].payload,{stage,expected_revision:'f'.repeat(32),policy:all});
+  assert.equal(h.mutations.length,0);
 });

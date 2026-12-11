@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$GITHUB_REPOSITORY" == Bonzar/craft && "$GITHUB_REF" == refs/heads/main ]]
-[[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+[[ "$GITHUB_REPOSITORY" == Bonzar/craft && "$GITHUB_REF" == refs/heads/main ]] || exit 1
+[[ "$GITHUB_EVENT_NAME" == pull_request ]] || exit 1
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+case "$GITHUB_RUN_ATTEMPT" in
+  1) ;;
+  2) python3 -B "$here/attest-push-checkpoint.py" --verify-retry-promotion ;;
+  *) exit 1 ;;
+esac
 case "$PRODUCT" in
   base) package=assertion-memory ;;
   visual) package=assertion-memory-visual ;;
@@ -10,7 +16,6 @@ esac
 [[ "$RELEASE_TAG" =~ ^$package-v[0-9]+\.[0-9]+\.[0-9]+$ &&
    "$IMAGE" =~ ^ghcr[.]io/bonzar/$package@sha256:[a-f0-9]{64}$ &&
    "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
-here=$(cd -- "$(dirname -- "$0")" && pwd)
 umask 077
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
@@ -32,7 +37,22 @@ validate_release() {
   jq -e --arg product "$product" --arg tag "$tag" --arg sha "$sha" --arg ref "$ref" '
     .product == $product and .release_tag == $tag and .source_sha == $sha and .image == $ref and
     .repo == "Bonzar/craft" and .anonymous_pull == "PASS"' "$receipt" >/dev/null
-  bash "$here/verify-final-release.sh" "$tag" "$sha" "$receipt"
+  if [[ "$GITHUB_RUN_ATTEMPT" == 2 ]]; then
+    # The completed normal finalize job sealed exactly this draft; require
+    # its signed release receipt and reverify the original immutable subject.
+    jq -e '.immutable == true' <<< "$release" >/dev/null
+    jq -e --argjson id "$DRAFT_RELEASE_ID" --arg ref "$ref" '
+      .draft_release_id == $id and .image_digest == ($ref | split("@")[1])' "$receipt" >/dev/null
+    bash "$here/verify-final-release.sh" "$tag" "$sha" "$receipt" "$DRAFT_RELEASE_ID"
+    gh attestation verify "$receipt" --repo Bonzar/craft --deny-self-hosted-runners \
+      --signer-workflow Bonzar/craft/.github/workflows/release-craft-service.yml \
+      --signer-digest "$sha" --source-digest "$sha" --source-ref refs/heads/main >/dev/null
+    gh attestation verify "oci://$ref" --repo Bonzar/craft --deny-self-hosted-runners \
+      --signer-workflow Bonzar/craft/.github/workflows/prepare-craft-release-image.yml \
+      --signer-digest "$sha" --source-digest "$sha" --source-ref refs/heads/main >/dev/null
+  else
+    bash "$here/verify-final-release.sh" "$tag" "$sha" "$receipt"
+  fi
   bash "$here/verify-public-release-image.sh" "$product" "$ref" "$sha" "$tag"
   # The product version must still be the newest stable release for this package.
   latest=$(gh api --paginate 'repos/Bonzar/craft/releases?per_page=100' --jq     '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
@@ -46,7 +66,7 @@ digest=${IMAGE##*@}
 version=${RELEASE_TAG##*-v}
 target="$name:$version"
 if observed=$(docker buildx imagetools inspect "$target" --format '{{json .Manifest}}' 2>"$temp/inspect-error"); then
-  [[ "$(jq -er .digest <<< "$observed")" == "$digest" ]]
+  [[ "$(jq -er .digest <<< "$observed")" == "$digest" ]] || exit 1
 else
   grep -Eq '(: not found|manifest unknown)$' "$temp/inspect-error"
   docker buildx imagetools create --prefer-index=false --tag "$target" "$IMAGE"

@@ -296,16 +296,27 @@ class FrozenApplicationCycle:
             self._reviewer = reviewer
         return self._reviewer
 
-    def construct(self, envelope):
+    def construct(self, envelope, *, source_revision=None):
         if hasattr(self, '_broker'):
             raise ModelError('frozen cycle can construct only once')
         self._envelope = envelope
+        if source_revision is not None:
+            self._fixed_revision_question=source_revision['previous']['question']
         self._broker = ReadBroker(envelope.payload, allow_frozen_reads=True)
         try:
             return self._turn(self._generator, self._broker, {
                 'operation': 'construct', 'snapshot': json.loads(envelope.payload),
                 'snapshot_sha256': envelope.digest,
-                'instruction': 'Construct source-supported durable thoughts. Distinguish independent '
+                **({'source_revision':source_revision,'fixed_revision_questions':{'0':self._fixed_revision_question}}
+                   if source_revision is not None else {}),
+                'instruction': ('Revise the rejected source thought using only this frozen source. The '
+                               'reviewer feedback is not evidence. Preserve supported meaning and the '
+                               'fixed question, if present; never invent an answer. '
+                               + ('If the claim is already correct, retain it and select the new exact missing citation. '
+                                  if source_revision['checker']['reason']=='citation_missing' else
+                                  'Correct the identified issue rather than returning the same claim. ')
+                               + 'Retain exact grounded fragments and return one revised thought. '
+                               if source_revision is not None else '') + 'Construct source-supported durable thoughts. Distinguish independent '
                                'claims and preserve qualifications that change their meaning. Choose '
                                'literal support options for each. In utterance extraction, emit only claims '
                                'introduced, repeated, confirmed or clarified in a record marked source. '
@@ -314,8 +325,9 @@ class FrozenApplicationCycle:
                                'A question or request alone does not establish its possible answer, '
                                'presuppositions or the durable fact that someone asked. A factual '
                                'statement within the same turn, or a short turn that explicitly changes '
-                               'a decision in context, can still establish a claim. Return an empty '
-                               'thoughts array when the current turn establishes no such claim. '
+                               'a decision in context, can still establish a claim. '
+                               + ('Return an empty thoughts array when the current turn establishes no such claim. '
+                                  if source_revision is None else '')
                                + _DURABLE_UTTERANCE +
                                'Read every primary source in its given order, jointly, before drafting. '
                                'An explicit correction or cancellation in a later primary source supersedes '
@@ -579,6 +591,8 @@ class FrozenApplicationCycle:
             'operation': 'repair_structure',
             'snapshot_sha256': envelope.digest,
             'slot': slot, 'rejected_body': rejected_body, 'problem': problem,
+            **({'fixed_revision_questions':{'0':self._fixed_revision_question}}
+               if slot in (None,0) and hasattr(self,'_fixed_revision_question') else {}),
             'instruction': instruction + 'Return one JSON draft envelope containing thoughts and needs_detail=null.',
             **({'snapshot': json.loads(envelope.payload)} if repairing_source_scope or recovering_empty_source else {}),
         })
@@ -607,6 +621,8 @@ class FrozenApplicationCycle:
             'operation': 'source_coverage', 'snapshot': json.loads(envelope.payload),
             'snapshot_sha256': envelope.digest, 'accepted': accepted,
             'primary_options': primary_options,
+            **({'fixed_revision_question':self._fixed_revision_question}
+               if hasattr(self,'_fixed_revision_question') else {}),
             'instruction': 'Check what the ordered primary messages jointly establish. '
                            'Flag eligible durable meaning still absent from accepted drafts. '
                            'Cite the exact primary option and give a short correction hint. '
@@ -615,7 +631,9 @@ class FrozenApplicationCycle:
                            'For cancellations distinguish absence of an active plan from an '
                            'actual canceled reservation. Report a supported material '
                            'qualification only when not already covered. A fully covered or '
-                           'non-durable window has no omissions. ' + _DURABLE_UTTERANCE,
+                           'non-durable window has no omissions. '
+                           + ('The fixed revision question is an answer target, not evidence or a separate omission. '
+                              if hasattr(self,'_fixed_revision_question') else '') + _DURABLE_UTTERANCE,
         }
         review = self._review_session()
         for attempt in range(2):
@@ -654,12 +672,17 @@ class FrozenApplicationCycle:
         request = {
             'operation': 'verify', 'snapshot': snapshot,
             'snapshot_sha256': envelope.digest, 'offered': offered,
+            **({'fixed_revision_questions':{'0':self._fixed_revision_question}}
+               if hasattr(self,'_fixed_revision_question') and any(slot==0 for slot,_ in offered) else {}),
             **({'question': question, 'requires_answer_coverage': True} if question is not None else {}),
             'code_validation': {'draft_shape': 'valid', 'references': 'admitted',
                                 **({'event_times': event_time_checks} if event_time_checks else {}),
                                 **({'refresh_causal_options': refresh_causal_options} if refresh_causal_options else {})},
             'instruction': 'Use only the supplied frozen source. Independently dispose each offered slot. '
-                           'Every objection must cite a frozen support option and use unsupported_claim, '
+                           + ('The fixed revision question is authoritative for its slot, not source evidence. '
+                              'Reject if the resulting assertion does not answer it or the evidence is insufficient. '
+                              if hasattr(self,'_fixed_revision_question') and any(slot==0 for slot,_ in offered) else '')
+                           + 'Every objection must cite a frozen support option and use unsupported_claim, '
                            'missing_meaning or scope_mismatch, plus a short repair_hint naming the '
                            'specific claim to remove, qualify or restore. For missing_meaning, cite '
                            'the omitted fragment itself and say what it establishes; do not demand '
@@ -956,6 +979,8 @@ class FrozenApplicationCycle:
                    for record in records for part in record.get('fragments', ())}
         body = self._turn(self._generator, self._broker, {
             'operation': 'repair', 'snapshot_sha256': digest,
+            **({'fixed_revision_questions':{'0':self._fixed_revision_question}}
+               if hasattr(self,'_fixed_revision_question') and any(item.slot==0 for item in objections) else {}),
             'instruction': 'Revise only the rejected slots. The labeled excerpts are already in the '
                            'sealed source, and the reviewer hint identifies what to fix, not new evidence. '
                            'For missing_meaning preserve the supported current meaning and incorporate '
