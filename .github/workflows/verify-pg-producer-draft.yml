@@ -1,0 +1,31 @@
+name: Verify PostgreSQL producer SQL draft (no deploy)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  sql-fixture:
+    if: github.repository == 'Bonzar/craft' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+          lfs: false
+          sparse-checkout: .github/fixtures/pg-producer-draft
+      - name: See exactly the protected commit and run disposable SQL fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          fixture=.github/fixtures/pg-producer-draft
+          python3 -B "$fixture/render.py" | cmp - "$fixture/fixture.sql"
+          bash "$fixture/run.sh"
