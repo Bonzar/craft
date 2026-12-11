@@ -12,12 +12,19 @@ class SemanticBatchRejection(ModelError):
         super().__init__('independent checker rejected grounded batch proposal')
 
 
-class BatchPublicationDrift(ModelError):
-    def __init__(self, cause):
-        if cause not in ('scope_or_material','snapshot_changed','lease_changed'):
-            raise ValueError('invalid safe publication reason')
-        self.cause=cause
-        super().__init__('checked batch publication drift')
+_PUBLICATION_CAUSES=('scope_or_material','snapshot_changed','lease_changed')
+
+
+def tag_publication_drift(error, cause):
+    if cause not in _PUBLICATION_CAUSES:
+        raise ValueError('invalid safe publication reason')
+    error._base_batch_publication_drift=cause
+    return error
+
+
+def publication_drift(error):
+    cause=getattr(error,'_base_batch_publication_drift',None)
+    return cause if type(cause) is str and cause in _PUBLICATION_CAUSES else None
 
 
 def note_transport_unknown(error):
@@ -30,6 +37,7 @@ def batch_failure_code(error):
         return 'provider_outcome_unknown'
     if isinstance(error,SemanticBatchRejection):
         return 'batch_semantic_no_'+ '_'.join(error.reasons)
-    if isinstance(error,BatchPublicationDrift):
-        return 'batch_publish_drift_'+error.cause
+    cause=publication_drift(error)
+    if cause is not None:
+        return 'batch_publish_drift_'+cause
     return None

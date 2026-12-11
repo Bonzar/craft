@@ -311,13 +311,14 @@ class ThoughtWorker:
             return self.queue.get(claim.job.id)
         except LeaseLost as error:
             if getattr(self,'capture_batch_id',None) and event and event.id in getattr(self,'_capture_checked_event_ids',()):
-                from .batch_failure_reason import BatchPublicationDrift
-                raise BatchPublicationDrift('lease_changed') from error
+                from .batch_failure_reason import tag_publication_drift
+                tag_publication_drift(error,'lease_changed')
+                raise
             return self.queue.get(claim.job.id)
         except Exception as error:
             if getattr(self,'capture_batch_id',None):
-                from .batch_failure_reason import BatchPublicationDrift
-                if isinstance(error,BatchPublicationDrift):
+                from .batch_failure_reason import publication_drift
+                if publication_drift(error) is not None:
                     raise
             try:
                 return self.queue._fail(claim, ProtectedContextError() if restricted() else error,

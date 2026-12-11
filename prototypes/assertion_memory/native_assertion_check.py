@@ -253,7 +253,9 @@ class _RepeatApproval:
     _reviewed_text_label: tuple | None = None
 
     def assert_publication(self,db,plan):
-        from .batch_failure_reason import BatchPublicationDrift
+        from .batch_failure_reason import tag_publication_drift
+        from .model import ModelError
+        from .thought_store import ThoughtConflict
         if (plan.research is not self._research
                 or self._queue.store is not plan.research.engine.store or not db.in_transaction
                 or _lease_identity(self._claim)!=self._claim_identity
@@ -265,10 +267,12 @@ class _RepeatApproval:
                 or plan.origin.get('event_id')!=self._claim.job.event_id
                 or plan.origin.get('scope')!=self._research.selection.context['scopes'][0]
                 or tuple(_raw_pin(b) for b in plan.repeated_sources)!=self._sources):
-            raise BatchPublicationDrift('scope_or_material')
+            raise tag_publication_drift(ModelError('sealed repeat does not bind publication'),
+                                        'scope_or_material')
         _assert_repeat_lease(db,self._queue,self._claim)
         if not current_research_catalog(self._research,self._envelope,self._catalog):
-            raise BatchPublicationDrift('snapshot_changed')
+            raise tag_publication_drift(ThoughtConflict('sealed repeat evidence changed before publication'),
+                                        'snapshot_changed')
 
 
 
@@ -338,16 +342,20 @@ class _CreateApproval:
     material_sha256: str
 
     def assert_worker_slot(self, db, queue, claim, event):
-        from .batch_failure_reason import BatchPublicationDrift
+        from .batch_failure_reason import tag_publication_drift
+        from .model import ModelError
+        from .thought_store import ThoughtConflict
         if (queue is not self.queue or self.plan.research.engine.store is not queue.store
                 or _lease_identity(claim)!=self.claim_identity
                 or event.id!=claim.job.event_id or event.scope!=self.plan.research.selection.context['scopes'][0]
                 or event.session_id!=self.plan.origin.get('session_id')
                 or _create_material_hash(self.plan)!=self.material_sha256):
-            raise BatchPublicationDrift('scope_or_material')
+            raise tag_publication_drift(ModelError('sealed create does not bind publication'),
+                                        'scope_or_material')
         _assert_repeat_lease(db,queue,claim)
         if not current_research_catalog(self.plan.research,self.envelope,self.catalog):
-            raise BatchPublicationDrift('snapshot_changed')
+            raise tag_publication_drift(ThoughtConflict('sealed create evidence changed before publication'),
+                                        'snapshot_changed')
 
 
 def _create_material_hash(plan):
