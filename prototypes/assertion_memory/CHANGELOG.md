@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.20](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.19...assertion-memory-v9.2.20) (2026-12-11)
+
+
+### Bug Fixes
+
+* **base:** revise grounded source after independent rejection ([#685](https://github.com/Bonzar/craft/issues/685)) ([ace7777](https://github.com/Bonzar/craft/commit/ace777794a304326dc87ffcd35de5992d33e8b31))
+
 ## [9.2.19](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.18...assertion-memory-v9.2.19) (2026-12-11)
 
 
