@@ -261,14 +261,13 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
         # Same protected lane-local device authority in every managed OCI lane.
         # An absent authority denies requests, not a runtime capability toggle.
         from prototypes.assertion_memory.machine_device_registry import MachineDeviceRegistry
-        registry_path=portable_database.parent/'machine-devices'/'registry.sqlite3'
-        if registry_path.exists() or registry_path.is_symlink():
-            try:
-                managed_devices=MachineDeviceRegistry(registry_path,stage,reserved=tuple(sorted(reserved)))
-            except (OSError,ValueError,sqlite3.Error):
-                # Broken machine authority must not disrupt Visual/Sites or
-                # admit credentials from a different lane.
-                logging.getLogger(__name__).warning('Native machine authority unavailable')
+        try:
+            managed_devices=MachineDeviceRegistry.open_managed(
+                portable_database.parent,stage,reserved=tuple(sorted(reserved)))
+        except (OSError,ValueError,sqlite3.Error):
+            # Broken machine authority must not disrupt Visual/Sites or
+            # admit credentials from a different lane.
+            logging.getLogger(__name__).warning('Native machine authority unavailable')
         machine_resolver=managed_devices.machine_digests if managed_devices is not None else tuple
     paths={f'/memory-mcp-{stage}-tools'} if read else set()
     if native_pause_config is not None:

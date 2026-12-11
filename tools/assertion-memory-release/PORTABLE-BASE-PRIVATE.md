@@ -27,12 +27,12 @@ Sites read/effects credentials do not authorize a machine, and their presence
 or absence does not determine whether machine intake is implemented. Public
 Visual and existing Sites routes and credentials are unchanged.
 
-A missing or invalid `/state/machine-devices/registry.sqlite3` fails closed
-for the machine caller, without creating a registry or starting an owner
-enrollment. Use the existing trusted owner-device bootstrap/prepare/commit
-only if authorized. It is not a listener/profile feature switch. Bootstrap
-the two authorities separately, enroll independently, never copy enrollment
-state or credentials between lanes, and do not change PROD reset policy.
+The managed OCI factory atomically creates a complete empty registry under
+its own private state on first launch; restart opens it without rewriting it.
+An invalid/wrong-lane registry fails closed without replacement. No key, client,
+fingerprint or proof is enrolled automatically. To admit a caller, an authorized
+owner must use the existing device prepare/commit flow. Never copy enrollment
+state or credentials between lanes. PROD reset policy is unchanged.
 
 Existing non-OCI `private_operations` paths still retain their legacy
 selector, distinct release trust and legacy effects behavior for upgrade and

@@ -9,6 +9,7 @@ import secrets
 import sqlite3
 import stat
 import time
+from tempfile import TemporaryDirectory
 
 HEX = re.compile(r'[0-9a-f]{64}', re.ASCII)
 REV = re.compile(r'[0-9a-f]{32}', re.ASCII)
@@ -74,7 +75,7 @@ class MachineDeviceRegistry:
     """
     @classmethod
     def initialize(cls, path, lane, configured=(), **options):
-        """Explicit private operator bootstrap; never called during read/startup."""
+        """Initialize a new private registry; never open or overwrite an existing file."""
         path = cls._private_path(path)
         fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
         os.close(fd)
@@ -91,6 +92,50 @@ class MachineDeviceRegistry:
         except BaseException:
             path.unlink()
             raise
+
+    @classmethod
+    def open_managed(cls,state,lane,*,reserved):
+        """Stock OCI owner registry; first boot publishes only a complete empty file."""
+        if lane not in LANES or state.resolve(strict=True)!=state:
+            raise MachineDeviceError('device_registry_path_untrusted')
+        st=state.lstat()
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid()
+                or stat.S_IMODE(st.st_mode)!=0o700):
+            raise MachineDeviceError('device_registry_path_untrusted')
+        directory=state/'machine-devices'
+        directory.mkdir(mode=0o700,exist_ok=True)
+        st=directory.lstat()
+        if (not stat.S_ISDIR(st.st_mode) or directory.resolve(strict=True)!=directory
+                or st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o700):
+            raise MachineDeviceError('device_registry_path_untrusted')
+        path=directory/'registry.sqlite3'
+        if path.is_symlink():
+            raise MachineDeviceError('device_registry_path_untrusted')
+        if not path.exists():
+            for suffix in ('-journal','-wal','-shm'):
+                side=path.with_name(path.name+suffix)
+                if side.exists() or side.is_symlink():
+                    raise MachineDeviceError('device_registry_path_untrusted')
+            # The canonical initializer creates a new DB only. Publish with an
+            # exclusive link so a concurrent or invalid registry is never replaced.
+            with TemporaryDirectory(prefix='.initialize-',dir=directory) as scratch:
+                source=Path(scratch)/path.name
+                cls.initialize(source,lane,reserved=reserved)
+                with source.open('rb') as file:
+                    os.fsync(file.fileno())
+                try:
+                    os.link(source,path,follow_symlinks=False)
+                except FileExistsError:
+                    pass
+            fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC|os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        registry=cls(path,lane,reserved=reserved)
+        with registry._read() as db:
+            db.execute('SELECT digest,owner,revision,action,target,label,expires FROM proofs LIMIT 0')
+        return registry
 
     @staticmethod
     def _private_path(path):

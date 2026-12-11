@@ -49,22 +49,52 @@ async def exercise(lane='prod',enrolled=False,sites=True):
                                                    for name,raw in packaged.items()))
             database=root/'fictional.sqlite3'
             legacy, read, effect = 'c'*64, 'd'*64, 'e'*64
+            assert not (root/'machine-devices').exists()
+            mount=private_host.factory(lane, root, None, legacy, portable_database=database,
+                    expected_artifact=(tag,archive),oci_sites_tokens=(read,effect) if sites else None,oci=True)
+            registry=mount.machine_device_registry
+            assert registry.machine_digests()==() and registry.status()['items']==[]
             if enrolled:
-                from .machine_device_registry import MachineDeviceRegistry
-                (root/'machine-devices').mkdir(mode=0o700)
-                registry=MachineDeviceRegistry.initialize(root/'machine-devices'/'registry.sqlite3',lane)
                 key=('f' if lane=='test' else 'b')*64
                 other=('b' if lane=='test' else 'f')*64
                 selected=sha256(key.encode()).hexdigest()
-                def change(action,fingerprint):
-                    body=dict(stage=lane,action=action,fingerprint=fingerprint,
-                              expected_revision=registry.status()['revision'])
-                    if action=='enroll': body['label']='Offline fixture'
-                    proof=registry.prepare('c'*64,body)['operation_proof']
-                    return registry.commit('c'*64,body,proof)
-                change('enroll',selected)
-            mount=private_host.factory(lane, root, None, legacy, portable_database=database,
-                    expected_artifact=(tag,archive),oci_sites_tokens=(read,effect) if sites else None,oci=True)
+                async def change(action,fingerprint):
+                    from contextlib import nullcontext
+                    from starlette.applications import Starlette
+                    from .browser_api.app import Boundary, make_routes
+                    from .browser_api.auth import COOKIE, OwnerStore
+                    from .browser_api.browser_owner_api import BrowserOwnerAPI
+                    from .browser_api.common import APIError
+                    from .browser_api.device_owner_http import PATH
+                    owner=OwnerStore(root/'browser-owner','synthetic owner credential')
+                    cookie,csrf=owner.login('synthetic owner credential','same-peer')
+                    browser=BrowserOwnerAPI(stage=lane,perform=lambda *x:None,
+                                            queue_snapshot=lambda **kw:{'stage':lane,'capabilities':{}})
+                    browser.attach_machine_devices(registry,nullcontext,mount.release_identity)
+                    async def api_error(request,error):
+                        return JSONResponse({'code':error.code},status_code=error.status)
+                    ui=Starlette(routes=make_routes(browser),exception_handlers={APIError:api_error})
+                    ui.add_middleware(Boundary)
+                    ui.state.browser_owner_api=browser
+                    ui.state.owner=owner
+                    ui.state.public_origin='https://example.test'
+                    async with AsyncClient(transport=ASGITransport(app=ui),base_url=ui.state.public_origin) as web:
+                        assert (await web.get(PATH)).status_code==401
+                        web.cookies.set(COOKIE,cookie)
+                        status=await web.get(PATH)
+                        assert status.status_code==200
+                        assert status.json()['stage']==lane
+                        if action=='enroll':
+                            assert status.json()['items']==[]
+                        body=dict(stage=lane,action=action,fingerprint=fingerprint,
+                                  expected_revision=status.json()['revision'])
+                        if action=='enroll': body['label']='Offline fixture'
+                        headers={'origin':ui.state.public_origin,'x-csrf-token':csrf}
+                        assert (await web.post(PATH+'/prepare',json=body,headers=headers|{'x-csrf-token':'bad'})).status_code==403
+                        prepared=await web.post(PATH+'/prepare',json=body,headers=headers)
+                        assert prepared.status_code==200
+                        headers['x-csrf-token']=prepared.json()['operation_proof']
+                        assert (await web.put(PATH,json=body,headers=headers)).status_code==200
             private=create_http_app(ServiceConfig(db=str(database),provider='none',_deployment_stage=lane),legacy,'example.test',
                                     background=False,neutral_factory=mount)
             async def graph(scope,receive,send):
@@ -123,8 +153,9 @@ async def exercise(lane='prod',enrolled=False,sites=True):
                             p={'request_id':str(uuid4()),'operation':operation,'arguments':arguments}
                             if expected is not None: p['expected']=expected
                             return await local.post(f'/memory-api-{lane}',headers={'Authorization':'Bearer '+token},json=p)
-                        for wrong in (other,effect,read,legacy):
+                        for wrong in (key,other,effect,read,legacy):
                             assert (await machine(wrong,'catalog',{})).status_code==401
+                        await change('enroll',selected)
                         info=(await machine(key,'catalog',{})).json()
                         assert (info['environment'],info['capability'])==(lane,'machine')
                         assert 'memory_capture_batch' in {m['name'] for m in info['tools']}
@@ -156,7 +187,7 @@ async def exercise(lane='prod',enrolled=False,sites=True):
                                 'WHERE event_id IN (?,?)',event_ids))
                             assert seen=={(event,'waiting_model','extract') for event in event_ids},seen
                             assert db.execute('PRAGMA foreign_key_check').fetchall()==[]
-                        change('revoke',selected)
+                        await change('revoke',selected)
                         assert (await machine(key,'catalog',{})).status_code==401
                         assert (await call(ep,eh,effect)).status_code==(200 if sites else 404)
         finally:
