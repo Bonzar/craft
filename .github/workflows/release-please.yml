@@ -73,7 +73,7 @@ jobs:
           python3 -B tools/assertion-memory-release/oci/test-release-product-gate.py
           python3 -B tools/assertion-memory-release/oci/test-verify-predraft-run.py
           python3 -B tools/assertion-memory-visual/test_asset_origin.py ReleaseCompanionTest
-          (cd tools/assertion-memory-release/oci/portainer-gitops && python3 -B -m unittest -v test_visual_replay test_gitops)
+          (cd tools/assertion-memory-release/oci/portainer-gitops && python3 -B -m unittest -v test_visual_replay test_gitops test_visual_environment)
 
   discover:
     if: >-
@@ -248,7 +248,7 @@ jobs:
             (.status | type == "string" and length > 0)' "$dir/body" >/dev/null
           echo "Synthetic TEST Service GET verified over HTTPS/mTLS; no release or deploy."
 
-  replay_visual_test:
+  admit_visual_test_replay:
     if: >-
       github.repository == 'Bonzar/craft' &&
       github.event_name == 'workflow_dispatch' &&
@@ -259,6 +259,23 @@ jobs:
       inputs.recover_failed_run == '' && inputs.recover_validator_head == '' &&
       inputs.recover_source_sha == '' && inputs.recover_existing_draft_id == ''
     runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify existing protected Visual TEST environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/assertion-memory-release/oci/portainer-gitops/visual-test-environment.sh
+
+  replay_visual_test:
+    needs: admit_visual_test_replay
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: configured-release-visual-test-gitops
     permissions:
@@ -267,6 +284,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify signed Visual release and advance only TEST
         env:
