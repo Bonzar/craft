@@ -1,4 +1,5 @@
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
+from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -21,12 +22,9 @@ class OwnerBatchRetryTest(unittest.TestCase):
         self.identity=lambda:('release','generation')
         self.owner=self.operations()
         self.auth=lambda _db: None
-        class Broken:
-            def construct(self,_):return {'thoughts':[],'needs_detail':None}
-            def source_coverage(self,*_):raise ModelError('synthetic coverage failure')
-        @contextmanager
-        def cycle(_):yield Broken()
-        self.assertTrue(capture_batch.run_next(self.f.config,self.db,lambda:False,capture_cycle=cycle))
+        with patch('prototypes.assertion_memory.thought_processing.TracedThoughtWorker._publish_source_window',
+                   side_effect=ModelError('synthetic legacy no-publication case')):
+            self.assertTrue(capture_batch.run_next(self.f.config,self.db,lambda:False))
         self.pause()
 
     def operations(self,stage='test'):
@@ -40,15 +38,17 @@ class OwnerBatchRetryTest(unittest.TestCase):
     def prepare(self):
         return self.owner('batch_retry_prepare',{'batch_id':self.id},self.auth)
 
-    def confirm(self, revision):
-        return self.owner('batch_retry_commit',{'batch_id':self.id,'expected_revision':revision},self.auth)
+    def confirm(self, revision, acknowledge=True):
+        return self.owner('batch_retry_commit',{'batch_id':self.id,'expected_revision':revision,'acknowledge_legacy_unknown':acknowledge},self.auth)
 
     def test_exact_batch_retry_is_authorized_idempotent_and_no_new_raw(self):
         before=self.f.capture()
         with self.db.transaction() as d:
             attempts=[r[0] for r in d.execute('select attempts from memory_capture_jobs')]
         info=self.prepare()
-        self.assertEqual((info['reason'],info['expected_members']),('batch_source_coverage_review',2))
+        self.assertEqual((info['reason'],info['expected_members']),('batch_ModelError',2))
+        self.assertTrue(info['legacy_ack_required'])
+        with self.assertRaises(processing_control.Conflict):self.confirm(info['revision'],False)
         self.assertTrue(self.confirm(info['revision'])['paused'])
         with self.assertRaises(processing_control.Conflict):self.confirm(info['revision'])
         self.assertEqual(tuple(self.f.status()),('pending',None))
@@ -70,7 +70,7 @@ class OwnerBatchRetryTest(unittest.TestCase):
             self.owner('batch_retry_prepare',{'batch_id':self.id})
         with self.assertRaises(processing_control.Conflict):
             self.operations('prod')('batch_retry_prepare',{'batch_id':self.id},self.auth)
-        self.assertEqual(tuple(self.f.status()),('blocked','batch_source_coverage_review'))
+        self.assertEqual(tuple(self.f.status()),('blocked','batch_ModelError'))
 
     def test_stale_revision_and_active_lease_fail_closed(self):
         from prototypes.assertion_memory.database_clear import database_lease
@@ -141,7 +141,7 @@ class OwnerBatchRetryTest(unittest.TestCase):
             res=c.post(route+'/prepare',headers=headers,json=body)
             self.assertEqual(res.status_code,200,res.text)
             draft=res.json()
-            command=body|{'confirmation':'ПОВТОРИТЬ TEST','expected_revision':draft['revision']}
+            command=body|{'confirmation':'ПОВТОРИТЬ TEST С НЕИЗВЕСТНОЙ ФАЗОЙ','expected_revision':draft['revision']}
             self.assertEqual(c.put(route,headers=headers,json=command).status_code,403)
             signed=headers|{'x-csrf-token':draft['csrf_token']}
             self.assertEqual(c.put(route,headers=signed,json=command|{'batch_id':'d'*64}).status_code,403)
@@ -157,3 +157,49 @@ class OwnerBatchRetryTest(unittest.TestCase):
         with self.assertRaises(processing_control.Conflict):self.confirm(info['revision'])
         self.identity=baseline
         self.assertEqual(self.f.status()[0],'blocked')
+
+class UnsettledProviderRecoveryTest(unittest.TestCase):
+    def test_acked_no_terminal_is_not_recoverable_in_review_or_coverage(self):
+        from contextlib import contextmanager
+        from prototypes.assertion_memory.frozen_single_source import FrozenSingleSource
+        from prototypes.assertion_memory.turn_source.capture_repair import RepairDenied, Session
+
+        for phase in ('source_review','coverage_review'):
+            with self.subTest(phase=phase):
+                fixture=Seed();fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                fixture.capture()
+                ack=[]
+                class Wire:
+                    process=None
+                    def is_open(self):return True
+                    def call(self,*_):return {'turn':{'id':'fixture-turn'}}
+                    def events(self):return iter(())
+                def no_terminal(*_, **__):
+                    session=Session(Wire(),None,())
+                    session.thread_id='fixture-thread'
+                    session.process=None
+                    try:
+                        return session.turn({'operation':phase},{},on_turn_started=ack.append)
+                    except RepairDenied as error:
+                        # Exactly the risk: an upper-layer ModelError must not
+                        # make an acknowledged, unsettled turn safe to repeat.
+                        raise ModelError('unsafe transport wrapper fixture') from error
+                class Cycle:
+                    def construct(self,_):return {'thoughts':[],'needs_detail':None}
+                    source_coverage=staticmethod(no_terminal)
+                @contextmanager
+                def opened(_):yield Cycle()
+                patcher=patch.object(FrozenSingleSource,'review',no_terminal) if phase=='source_review' else nullcontext()
+                with patcher:
+                    self.assertTrue(capture_batch.run_next(fixture.config,fixture.store,lambda:False,capture_cycle=opened))
+                self.assertEqual(ack,['fixture-turn'])
+                self.assertEqual(tuple(fixture.status()),('blocked','batch_source_'+phase))
+                with fixture.store.transaction(write=True) as db:
+                    _,r=processing_control.read_control(db)
+                    processing_control.set_control(db,paused=True,expected_revision=r)
+                owner=owner_operations(database=Path(fixture.db).resolve(),release_lease=nullcontext,
+                    identity=lambda:('fixture-release','fixture-generation'),stage='test')
+                with self.assertRaises(processing_control.Conflict):
+                    owner('batch_retry_prepare',{'batch_id':fixture.batch_id},lambda _:None)
+                self.assertEqual(tuple(fixture.status()),('blocked','batch_source_'+phase))

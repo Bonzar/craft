@@ -267,7 +267,7 @@ class BrowserOwnerAPI:
                     raise ValueError()
                 command='clear_commit'
             elif kind==BATCH_RETRY_CONTROL:
-                from ..capture_batch_recovery import BATCH
+                from ..capture_batch_recovery import BATCH, LEGACY_CONFIRMATION
                 batch_id=data.get('batch_id')
                 if type(batch_id) is not str or not BATCH.fullmatch(batch_id):
                     raise ValueError()
@@ -278,7 +278,7 @@ class BrowserOwnerAPI:
                         raise ValueError()
                     state=await asyncio.to_thread(self.perform,'batch_retry_prepare',{'batch_id':batch_id})
                     revision=state['revision']
-                elif set(data)!=fields|{'batch_id','confirmation'} or data['confirmation']!='ПОВТОРИТЬ '+self.stage.upper():
+                elif set(data)!=fields|{'batch_id','confirmation'} or data['confirmation']!=LEGACY_CONFIRMATION:
                     raise ValueError()
                 binding=batch_id
                 command='batch_retry_commit'
@@ -325,6 +325,8 @@ class BrowserOwnerAPI:
             # Same event loop atomically consumes once before handing the write to its existing Base transaction.
             self.tickets.consume(token_headers[0],key)
             args={k:v for k,v in data.items() if k!='stage' and not (kind==BATCH_RETRY_CONTROL and k=='confirmation')}
+            if kind==BATCH_RETRY_CONTROL:
+                args['acknowledge_legacy_unknown']=True
             result=await asyncio.to_thread(self.perform,command,args)
             return JSONResponse(result)
         except processing_control.Conflict:

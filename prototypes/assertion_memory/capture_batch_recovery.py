@@ -6,11 +6,12 @@ import re
 
 from . import database_clear, processing_control
 from .capture_batch import batch_table_exists, digest
-from .frozen_single_source import _SOURCE_BATCH_PHASES
 
 BATCH = re.compile(r'[0-9a-f]{64}\Z')
-RECOVERABLE = frozenset({'batch_ModelError'}) | frozenset(
-    'batch_source_'+phase for phase in _SOURCE_BATCH_PHASES if phase != 'provider_construct')
+# A phase is not a transport outcome: review/coverage may lose a provider ACK.
+# New phase-only, transport-unknown and crash-fenced outcomes all fail closed.
+LEGACY_CODE = 'batch_ModelError'
+LEGACY_CONFIRMATION = 'ПОВТОРИТЬ TEST С НЕИЗВЕСТНОЙ ФАЗОЙ'
 
 
 def _safe_hash(value):
@@ -41,7 +42,7 @@ def _before(db, stage, binding, batch_id):
     batch=db.execute(
         'SELECT stream_id,session_id,member_digest,request_digest,state,error_code '
         'FROM memory_capture_batches WHERE batch_id=?',(batch_id,)).fetchone()
-    if batch is None or batch[4]!='blocked' or batch[5] not in RECOVERABLE:
+    if batch is None or batch[4]!='blocked' or batch[5] != LEGACY_CODE:
         raise processing_control.Conflict('batch not eligible for explicit owner recovery')
     stream=db.execute('SELECT epoch,session_id,revision FROM memory_ingest_streams WHERE stream_id=?',(batch[0],)).fetchone()
     if not stream or stream[1]!=batch[1]:
@@ -80,16 +81,19 @@ def _before(db, stage, binding, batch_id):
     revision=_safe_hash(['owner-source-batch-recovery/v1',stage,binding,generation,pause_revision,batch_id,
                         list(batch),list(stream),[list(row) for row in rows]])[:32]
     return ({'stage':stage,'batch_id':batch_id,'reason':batch[5],'expected_members':len(rows),
-             'generation':generation,'revision':revision},rows)
+             'generation':generation,'revision':revision,'outcome_proof':'legacy_phase_unknown',
+             'legacy_ack_required':True},rows)
 
 
 def prepare(db, *, stage, binding, batch_id):
     return _before(db,stage,binding,batch_id)[0]
 
 
-def commit(db, *, stage, binding, batch_id, expected_revision):
+def commit(db, *, stage, binding, batch_id, expected_revision, acknowledge_legacy_unknown=False):
     if not db.in_transaction:
         raise ValueError('recovery requires a serialized owner transaction')
+    if acknowledge_legacy_unknown is not True:
+        raise processing_control.Conflict('explicit legacy uncertainty acknowledgement required')
     state,rows=_before(db,stage,binding,batch_id)
     if expected_revision!=state['revision']:
         raise processing_control.Conflict('batch changed since owner review')
