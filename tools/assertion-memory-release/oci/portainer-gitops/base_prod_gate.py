@@ -60,6 +60,25 @@ def approval(get, run, gate, comment):
             'the authorized reviewer must confirm the scoped live TEST check in the approval comment')
 
 
+def active_first_attempt(get, run, sha):
+    row=get(f'actions/runs/{run}')
+    require(str(row.get('id'))==run and SHA.fullmatch(sha or '')
+            and row.get('head_sha')==sha and row.get('head_branch')=='main'
+            and row.get('path')=='.github/workflows/base-prod-gitops.yml'
+            and row.get('event')=='workflow_run' and row.get('run_attempt')==1
+            and row.get('status')=='in_progress',
+            'the exact protected PROD workflow attempt must still be active')
+
+
+def authorize_pin(get, prior, run, sha):
+    require(type(prior) is dict and prior.get('run')==run, 'the review pin belongs to another run')
+    active_first_attempt(get, run, sha)
+    gate=policy(get)
+    require(prior.get('policy')==gate, 'the protected PROD approval policy changed')
+    approval(get,run,gate,challenge(prior))
+    return packed(prior)
+
+
 def git_at(root, *args):
     return subprocess.check_output(['git','-C',root,*args],stderr=subprocess.DEVNULL)
 
@@ -131,7 +150,18 @@ def observe(root, run, tag, release, source, image, receipt, config):
     return pin | {'upstream_run':delivery['upstream_run'],'upstream_attempt':delivery['upstream_attempt']}
 
 
-def write(root, prior, params):
+def push_exact_prod_parent(root, expected):
+    # A server-side lease compares the destination exactly, even if it was
+    # rewound to an ancestor that would otherwise accept a normal push. This
+    # writer can only push a single fast-forward child of that exact tip.
+    parent=git_at(root,'rev-list','--parents','-n','1','HEAD').decode().split()
+    require(SHA.fullmatch(expected) and len(parent)==2 and parent[1]==expected,
+            'Base PROD writer did not construct one exact fast-forward child')
+    ref=REF['prod']
+    git_at(root,'push','--porcelain',f'--force-with-lease={ref}:{expected}',REMOTE,'HEAD:'+ref)
+
+
+def write(root, prior, params, *, check_active=None):
     actual=observe(root,*params)
     require(packed(actual)==packed(prior), 'pinned release, GitOps refs or PROD policy drifted after review')
     approval(api,actual['run'],actual['policy'],challenge(actual))
@@ -148,25 +178,35 @@ def write(root, prior, params):
     git_at(root,'-c','user.name=github-actions[bot]',
            '-c','user.email=41898282+github-actions[bot]@users.noreply.github.com',
            'commit','-qm',actual['tag']+' (Base PROD)')
-    # Standard Base writers serialize on craft-base-gitops. The non-force push
-    # and immediately preceding rechecks also refuse changed scoped refs.
+    # Standard Base writers serialize on craft-base-gitops. The destination
+    # lease and immediately preceding rechecks also refuse changed scoped refs.
     require(snapshot(root,'test')[0]==actual['test_tip']
             and snapshot(root,'prod')[0]==old and policy()==actual['policy'],
             'Base GitOps refs or PROD authorization changed prior to publish')
-    git_at(root,'push','--porcelain',REMOTE,'HEAD:'+REF['prod'])
+    if check_active is not None:
+        check_active()
+    approval(api,actual['run'],actual['policy'],challenge(actual))
+    push_exact_prod_parent(root,old)
     require(snapshot(root,'prod')[0]==git_at(root,'rev-parse','HEAD').decode().strip(),
             'Base PROD GitOps readback changed')
     print('Base PROD Git ref advanced. Confirm the running PROD digest and health separately.')
 
 
 def main():
-    require(len(sys.argv)==8 and sys.argv[1] in ('prepare','apply'), 'expected fixed Base operation')
+    require((len(sys.argv)==8 and sys.argv[1] in ('prepare','apply'))
+            or (len(sys.argv)==2 and sys.argv[1]=='authorize'), 'expected fixed Base operation')
     require((os.environ.get('GITHUB_REPOSITORY'),os.environ.get('GITHUB_REF'),
              os.environ.get('GITHUB_REF_PROTECTED'),os.environ.get('GITHUB_EVENT_NAME'),
              os.environ.get('GITHUB_RUN_ATTEMPT'))==(REPO,'refs/heads/main','true','workflow_run','1'),
             'expected first attempt of a protected main automatic continuation')
-    mode,tag,release,source,image,receipt,config=sys.argv[1:]
     run=os.environ['GITHUB_RUN_ID']
+    sha=os.environ['GITHUB_SHA']
+    if sys.argv[1]=='authorize':
+        pin=authorize_pin(api,json.loads(os.environ['BASE_REVIEW_PIN']),run,sha)
+        with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+            print('pin='+pin,file=f)
+        return
+    mode,tag,release,source,image,receipt,config=sys.argv[1:]
     params=run,tag,release,source,image,receipt,config
     with tempfile.TemporaryDirectory(prefix='craft-base-prod-gitops-') as root:
         git_at(root,'init','-q')
@@ -177,7 +217,9 @@ def main():
             with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
                 print(review_summary(pin),file=f)
         else:
-            write(root,json.loads(os.environ['BASE_REVIEW_PIN']),params)
+            active_first_attempt(api,run,sha)
+            write(root,json.loads(os.environ['BASE_REVIEW_PIN']),params,
+                  check_active=lambda:active_first_attempt(api,run,sha))
 
 
 if __name__=='__main__':
