@@ -360,13 +360,13 @@ class ThoughtWorker:
         if checked_window:
             if resumed or _checked_create is not None:
                 raise ValueError('checked window must own its initial slot')
-            from .native_assertion_check import _CreateApproval,_WindowRepeatSlot,_UpdateApproval
+            from .native_assertion_check import _CreateApproval,_ContextCreateApproval,_WindowRepeatSlot,_UpdateApproval
             slots=self._capture_assertion_plans[event.id]
             if len(slots)>1:
                 raise ValueError('checked window requires a single source slot')
             if slots:
                 slot=slots[0]
-                if type(slot) is _CreateApproval:
+                if type(slot) in (_CreateApproval,_ContextCreateApproval):
                     _checked_create=slot
                 elif type(slot) is _UpdateApproval:
                     update_slot=slot

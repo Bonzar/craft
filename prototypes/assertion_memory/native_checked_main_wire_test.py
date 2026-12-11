@@ -491,13 +491,38 @@ class DraftRevisionStockWire(TestCase):
 
     def run_case(self,mode):
         owner=self
-        fixed_label='How precise was the temperature reading?' if mode=='fixed_label' else None
+        citation_mode=mode in ('citation_only_context','citation_same_pins','citation_unsupported')
+        context_mode=mode in ('context_green','context_rowid','context_fact','context_mutated','context_reorder',
+                'context_lease_stale','context_position_tie','context_position_after','context_position_move',
+                'context_prewrite_drift','context_prewrite_prior_completed','citation_only_context','citation_unsupported',
+                'context_repair_missing_primary','context_repair_draft_contract')
+        secondary=mode in ('fixed_label_secondary','fixed_null_secondary','fixed_label_hostile_wire',
+                          'context_repair_missing_primary','context_repair_draft_contract')
+        label_mode=mode in ('fixed_label','fixed_label_secondary','fixed_label_hostile_wire',
+                            'fixed_label_independent_coverage','fixed_label_conflicting_coverage') or context_mode
+        fixed_label='How precise was the temperature reading?' if label_mode else None
+        question_schema={'type':'null'} if fixed_label is None else {'type':'string','enum':[fixed_label]}
+        revision_text=('Casey checked the instrument.' if mode=='context_fact' else
+                       'Casey reported that the temperature reading was an estimate.' if context_mode else self.corrected)
+        original_text=revision_text if citation_mode else self.original
+        initial_reason='citation_missing' if citation_mode and mode!='citation_unsupported' else 'unsupported'
         ledger=[]
         old_turn=[]
-        text1='The operator checked the instrument.'
-        text2='The temperature reading was an estimate.'
+        text1=('Casey, the operator checked the instrument.' if context_mode else
+               'The operator checked the instrument.')
+        text2=('The temperature reading was an estimate and the sensor was checked.'
+               if mode in ('coverage_adds_second','fixed_label_independent_coverage','fixed_label_conflicting_coverage')
+               else self.corrected)
         rows=[r|{'position':i,'role':'user','actor_id':'fiction-user','scope':'own','text':text}
               for i,(r,text) in enumerate(zip(self.messages,(text1,text2)))]
+        if context_mode:
+            rows[0]=rows[0]|{'actor_id':'speaker-a','position':0}
+            rows[1]=rows[1]|{'actor_id':'speaker-b','position':3}
+            if mode=='context_rowid':
+                rows=[r|{'position':None} for r in rows]
+        clock='2026-03-13T09:15:00.000000+00:00'
+        if mode in ('origin_clock','origin_clock_drift'):
+            rows[1]=rows[1]|{'source_message_at':clock,'timezone':'Europe/Moscow'}
         ids=[r['event']['id'] for r in self.capture(rows)['receipts']]
         cycles=[]
         class DraftPeer(Peer):
@@ -509,24 +534,64 @@ class DraftRevisionStockWire(TestCase):
                     # Red control models the observed old structural dead-end: when
                     # asked to repair only the choice, it invalidates the handles.
                     empty=(self.req.get('repair') or mode=='empty_attempt_if_redundant'
-                           and self.req['draft']['text']==owner.original)
+                           and self.req['draft']['text']==original_text)
                     result=dict(action='new',candidate=None,causes=[] if empty else
                                 [r['option'] for r in self.req['verified_sources']])
                 elif op=='assertion_choice_verdict':
                     text=self.req['proposal']['draft']['text']
                     mechanical=self.req['proposal']['mechanical']
-                    if text==owner.original:
+                    causes=self.req['proposal']['causes']
+                    attribution=self.req['proposal']['source_origins']
+                    assert set(attribution)=={cause['event_id'] for cause in causes}
+                    for cause in causes:
+                        pos=ids.index(cause['event_id'])
+                        source_origin={'actor':rows[pos]['actor_id'],'role':'user'}
+                        if mode in ('origin_clock','origin_clock_drift') and pos==1:
+                            source_origin|={'source_message_at':clock,'source_message_clock_kind':'producer',
+                                            'timezone':'Europe/Moscow'}
+                        if context_mode and text==revision_text and len(causes)==2:
+                            source_origin|={'ground_role':'primary' if pos==1 else 'supplemental_attribution'}
+                        assert attribution[cause['event_id']]==source_origin
+                    assert 'Origins alone cannot supply' in self.req['instruction']
+                    if context_mode and text==revision_text and len(causes)==2:
+                        assert len(causes)==2 and 'never as evidence of another fact' in self.req['instruction']
+                        with owner.store.transaction(write=True) as db:
+                            if mode=='context_mutated':
+                                db.execute('UPDATE memory_raw_events SET actor=? WHERE id=?',('different-speaker',ids[0]))
+                            elif mode=='context_reorder':
+                                db.execute('UPDATE memory_capture_batch_members SET ordinal=5 WHERE event_id=?',(ids[0],))
+                            elif mode=='context_lease_stale':
+                                db.execute('UPDATE memory_capture_jobs SET lease_token=? WHERE event_id=?',('different-lease',ids[0]))
+                            elif mode in ('context_position_tie','context_position_after','context_position_move'):
+                                pos={'context_position_tie':3,'context_position_after':4,'context_position_move':1}[mode]
+                                db.execute('UPDATE memory_event_positions SET position=? WHERE event_id=?',(pos,ids[0]))
+                    if text==owner.corrected and mode in ('origin_actor_drift','origin_scope_drift','origin_clock_drift','origin_witness_drift'):
+                        with owner.store.transaction(write=True) as db:
+                            if mode=='origin_actor_drift':
+                                db.execute('UPDATE memory_raw_events SET actor=? WHERE id=?',('stale-speaker',ids[1]))
+                            elif mode=='origin_scope_drift':
+                                db.execute('UPDATE memory_raw_events SET scope=? WHERE id=?',('outside',ids[1]))
+                            elif mode=='origin_witness_drift':
+                                db.execute('UPDATE memory_raw_events SET source=? WHERE id=?',('urn:unmatched-authority',ids[1]))
+                            else:
+                                info=json.loads(db.execute('SELECT metadata FROM memory_raw_events WHERE id=?',
+                                                           (ids[1],)).fetchone()[0])
+                                info['timezone']='UTC'
+                                db.execute('UPDATE memory_raw_events SET metadata=? WHERE id=?',(json.dumps(info),ids[1]))
+                    old_choice=text==original_text and (not citation_mode or len(causes)==1)
+                    if old_choice:
                         old_turn.append(self.id)
                     elif mode=='wrong_checker_turn' and text==owner.corrected:
                         returned_id=old_turn[0]  # stale approval bound to initial draft's wire turn
-                    deny=(not mechanical['ready_to_write'] or text==owner.original
-                          or mode=='second_no' and text==owner.corrected)
-                    result={'verdict':dict(decision='no',reason='unsupported',hint='Keep only what the source supports.')
+                    deny=(not mechanical['ready_to_write'] or old_choice
+                          or mode=='second_no' and text==owner.corrected
+                          or mode=='context_fact' and text==revision_text)
+                    result={'verdict':dict(decision='no',reason=initial_reason,hint='Keep only what the source supports.')
                             if deny else dict(decision='yes')}
                 elif op=='construct':
                     feedback=self.req['source_revision']
-                    assert feedback=={'previous':{'text':owner.original,'question':fixed_label},
-                                      'checker':{'reason':'unsupported','hint':'Keep only what the source supports.'}}
+                    assert feedback=={'previous':{'text':original_text,'question':fixed_label},
+                                      'checker':{'reason':initial_reason,'hint':'Keep only what the source supports.'}}
                     records=next(iter(self.req['snapshot']['slots'].values()))
                     assert [x['role'] for x in records]==['context','source']
                     assert [x['fragments'][0]['text'] for x in records]==[text1,text2]
@@ -538,24 +603,48 @@ class DraftRevisionStockWire(TestCase):
                         'bad_question':draft(owner.corrected,target)|{'question':'How exact was the temperature?'},
                         'unsupported_option':draft(owner.corrected,999),
                         'foreign_origin':draft(owner.corrected,sibling),
-                    }.get(mode,draft(owner.corrected,target)|{'question':fixed_label})
+                    }.get(mode,draft(revision_text,*([sibling,target] if context_mode else [target]))|{'question':fixed_label})
                     result=body(output) if mode!='empty' else body()
                 elif op=='verify':
                     slots=[slot for slot,_ in self.req['offered']]
-                    if mode=='unrelated':
+                    if secondary and sum(p['operation']=='verify' for _,p,_ in ledger)==1:
+                        assert slots==[0]
+                        result={'accepted':[],'objections':[{'slot':0,'option':self.req['offered'][0][1]['support_fragments'][0],
+                            'reason':'missing_meaning','repair_hint':'Preserve that the reading was only an estimate.'}]}
+                    elif mode=='unrelated':
                         result={'accepted':[],'objections':[{'slot':slots[0],'option':self.req['offered'][0][1]['support_fragments'][0],
                             'reason':'unsupported_claim','repair_hint':'Remove unsupported statement.'}]}
                     else:
+                        if mode=='fixed_label_independent_coverage' and slots==[1]:
+                            assert 'fixed_revision_questions' not in self.req
+                            assert self.req['offered'][0][1]['question']=='What else was checked?'
                         result={'accepted':slots,'objections':[]}
                 elif op=='source_coverage':
-                    result={'omissions':[{'option':self.req['primary_options'][0],'hint':'Preserve the grounded qualification.'}]} if mode=='coverage_gap' else {'omissions':[]}
-                elif op=='repair_structure' and mode in ('unsupported_option','foreign_origin'):
+                    first_coverage=sum(p['operation']=='source_coverage' for _,p,_ in ledger)==1
+                    omitted=(mode=='coverage_gap' or mode in ('coverage_adds_second','fixed_label_independent_coverage',
+                                'fixed_label_conflicting_coverage') and first_coverage)
+                    result={'omissions':[{'option':self.req['primary_options'][0],'hint':'Preserve the grounded qualification.'}]} if omitted else {'omissions':[]}
+                elif op=='repair_structure' and mode in ('unsupported_option','foreign_origin','fixed_label_hostile_wire',
+                                               'context_repair_missing_primary','context_repair_draft_contract'):
+                    if mode=='fixed_label_hostile_wire':
+                        assert self.params['outputSchema']['properties']['thoughts']['items']['properties']['question']==question_schema
                     result=self.req['rejected_body']
+                elif op=='repair' and secondary:
+                    schema=self.params['outputSchema']['properties']['0']['properties']['question']
+                    label=(fixed_label if schema==question_schema and mode!='fixed_label_hostile_wire'
+                           else 'What instrument was used?')
+                    option={'context_repair_missing_primary':0,'context_repair_draft_contract':999}.get(
+                        mode,self.req['objections'][0]['option'])
+                    result={'0':draft(revision_text,option)|{'question':label}}
                 elif op=='repair' and mode=='unrelated':
                     result={str(x['slot']):draft('The refrigerator is new.',x['option'])
                             for x in self.req['objections']}
-                elif op=='source_coverage_repair' and mode=='coverage_gap':
-                    result=body(draft('The operator checked the equipment.',self.req['omissions'][0]['option']))
+                elif op=='source_coverage_repair' and mode in ('coverage_gap','coverage_adds_second',
+                                    'fixed_label_independent_coverage','fixed_label_conflicting_coverage'):
+                    label=(fixed_label if mode=='fixed_label_conflicting_coverage' else
+                            'What else was checked?' if mode=='fixed_label_independent_coverage' else None)
+                    assert 'fixed_revision_questions' not in self.req
+                    result=body(draft('The sensor was checked.',self.req['omissions'][0]['option'])|{'question':label})
                 else:
                     raise AssertionError(op)
                 yield 'turn/completed',{'threadId':self.params['threadId'],'turn':{'id':returned_id,'status':'completed',
@@ -567,7 +656,7 @@ class DraftRevisionStockWire(TestCase):
         def runner(event_id):
             cycles.append(event_id)
             if len(cycles)==1:
-                yield Cycle(body(draft(self.previous,0),draft(self.original,1)|{'question':fixed_label}))
+                yield Cycle(body(draft(self.previous,0),draft(original_text,1)|{'question':fixed_label}))
             else:
                 with FrozenApplicationCycle(lambda:lane('generator'),lambda:lane('reviewer')) as cycle:
                     yield cycle
@@ -581,6 +670,21 @@ class DraftRevisionStockWire(TestCase):
         from . import native_assertion_check as binding
         original_current=binding.current_research_catalog
         original_review=binding.review_claimed_create
+        original_fence=binding._RevisionContextFence.assert_batch
+        prewrite=[]
+        witness_sequence=[]
+        def fence_check(fence,db,*,active):
+            if fence.queue.store._writing:
+                status=db.execute('SELECT status FROM memory_capture_jobs WHERE event_id=?',(ids[0],)).fetchone()[0]
+                witness_sequence.append((db.in_transaction,active,status))
+                if mode in ('context_prewrite_drift','context_prewrite_prior_completed') and active and not prewrite:
+                    prewrite.append(True)
+                    if mode=='context_prewrite_drift':
+                        db.execute('UPDATE memory_event_positions SET position=? WHERE event_id=?',(3,ids[0]))
+                    else:
+                        db.execute("UPDATE memory_capture_jobs SET status='completed',lease_token=NULL,lease_until=NULL "
+                                   'WHERE event_id=?',(ids[0],))
+            return original_fence(fence,db,active=active)
         stale=[]
         def reviewed(cycle,envelope,research,proposal,queue,claim,**kwargs):
             text=research.assertion[0]['text']
@@ -603,7 +707,8 @@ class DraftRevisionStockWire(TestCase):
             return original_current(*args,**kwargs)
         with (patch.object(type(self.service.queue),'_assert_owned',owned),
               patch.object(binding,'current_research_catalog',current),
-              patch.object(binding,'review_claimed_create',reviewed)):
+              patch.object(binding,'review_claimed_create',reviewed),
+              patch.object(binding._RevisionContextFence,'assert_batch',fence_check)):
             self.assertTrue(run_next(self.config,self.store,lambda:False,capture_cycle=runner,
                                      _native_checked_window=True))
         outcomes=[self.service.queue.get(e) for e in ids]
@@ -614,31 +719,59 @@ class DraftRevisionStockWire(TestCase):
             version_count=sql.execute('SELECT count(*) FROM memory_thought_versions').fetchone()[0]
         revisions=[p for _,p,_ in ledger if p['operation']=='construct']
         self.assertEqual(len(revisions),0 if mode=='lease_lost' else 1)
-        if mode in ('green','fixed_label','empty_attempt_if_redundant'):
+        if mode in ('green','fixed_label','empty_attempt_if_redundant','origin_clock','context_green','context_rowid',
+                    'fixed_label_secondary','fixed_null_secondary','citation_only_context'):
             self.assertEqual(tuple(self.status()),('completed',None))
             self.assertEqual([j.status for j in outcomes],['completed']*2)
             self.assertEqual(version_count,2)
             actual={t.text:[b['event_id'] for b in t.bases] for t in self.service.thoughts.list_thoughts()}
-            self.assertEqual(actual,{self.previous:[ids[0]],self.corrected:[ids[1]]})
+            self.assertEqual(actual,{self.previous:[ids[0]],revision_text:ids if context_mode else [ids[1]]})
             for thought in self.service.thoughts.list_thoughts():
                 target=0 if thought.text==self.previous else 1
                 self.assertEqual(thought.origin['event_id'],ids[target])
-                raw=(text1,text2)[target]
+                targets=(0,1) if context_mode and target==1 else (target,)
                 self.assertEqual([(b['event_id'],b['span'],b['meaning']) for b in thought.bases],
-                                 [(ids[target],{'start':0,'end':len(raw)},raw)])
-            self.assertEqual(next(t.question for t in self.service.thoughts.list_thoughts() if t.text==self.corrected),fixed_label)
+                    [(ids[k],{'start':0,'end':len((text1,text2)[k])},(text1,text2)[k]) for k in targets])
+            self.assertEqual(next(t.question for t in self.service.thoughts.list_thoughts() if t.text==revision_text),fixed_label)
             packets=[p['proposal'] for _,p,_ in ledger if p['operation']=='assertion_choice_verdict']
-            self.assertEqual([p['draft']['text'] for p in packets],[self.previous,self.original,self.corrected])
-            self.assertEqual(packets[1]['causes'],packets[2]['causes'])
+            self.assertEqual([p['draft']['text'] for p in packets],[self.previous,original_text,revision_text])
+            if context_mode:
+                self.assertEqual([b['event_id'] for b in packets[2]['causes']],ids)
+                self.assertEqual(witness_sequence,[(True,True,'running'),(True,False,'completed')])
+            else:
+                self.assertEqual(packets[1]['causes'],packets[2]['causes'])
             self.assertNotEqual(packets[1]['snapshot'],packets[2]['snapshot'])
             operations=[p['operation'] for _,p,_ in ledger]
             self.assertIn('verify',operations)
             self.assertIn('source_coverage',operations)
+            if secondary:
+                actual=[p for _,p,_ in ledger if p['operation']=='verify']
+                self.assertEqual(len(actual),2)
+                self.assertTrue(all(p['fixed_revision_questions']=={'0':fixed_label} for p in actual))
+                self.assertTrue(all(p['offered'][0][1]['question']==fixed_label for p in actual))
+                self.assertTrue(all(p['draft'].get('question')==fixed_label for p in packets[1:]))
             self.assertNotIn('assertion_choice_proposal',operations)
         else:
             self.assertEqual(self.status()[0],'blocked')
             if mode=='stale_approval_material':
                 self.assertEqual(self.status()[1],'batch_publish_drift_snapshot_changed')
+            if mode in ('origin_actor_drift','origin_scope_drift','origin_clock_drift','origin_witness_drift',
+                        'context_mutated','context_reorder','context_lease_stale','context_position_tie','context_position_after','context_position_move'):
+                self.assertEqual(self.status()[1],'batch_source_assertion_plan')
+            if mode=='context_fact' or mode=='citation_unsupported':
+                self.assertEqual(self.status()[1],'batch_semantic_no_unsupported')
+            if mode=='citation_same_pins':
+                self.assertEqual(self.status()[1],'batch_semantic_no_citation_missing')
+            if mode=='fixed_label_hostile_wire':
+                self.assertEqual(self.status()[1],'batch_source_source_review')
+                self.assertEqual(sum(p['operation']=='assertion_choice_verdict' for _,p,_ in ledger),2)
+            if mode in ('context_prewrite_drift','context_prewrite_prior_completed'):
+                self.assertEqual(prewrite,[True])
+                self.assertEqual(self.status()[1],'batch_LeaseLost')
+                self.assertEqual(witness_sequence,[(True,True,'running')])
+                with self.store.transaction() as sql:
+                    self.assertEqual(sql.execute('SELECT position FROM memory_event_positions WHERE event_id=?',
+                                                 (ids[0],)).fetchone()[0],0)
             if mode in ('unsupported_option','foreign_origin','unrelated','coverage_gap'):
                 self.assertNotEqual(self.status()[1],'provider_outcome_unknown')
             self.assertEqual([j.status for j in outcomes],['failed']*2)
@@ -660,3 +793,137 @@ class DraftRevisionStockWire(TestCase):
     def test_changed_revised_catalog_rejects_yes_after_completion(self):self.run_case('stale_revised_snapshot')
     def test_stale_sealed_approval_material_cannot_publish_revised_claim(self):self.run_case('stale_approval_material')
     def test_fixed_no_prior_pins_avoid_redundant_empty_action_seam(self):self.run_case('empty_attempt_if_redundant')
+
+    def test_revision_guard_report_controls_old_generic_collision(self):
+        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
+            self.run_case('coverage_adds_second')
+        report=json.loads(logs.records[0].getMessage().split(': ',1)[1])
+        self.assertEqual((report['step'],report['code']),
+                         ('source_revision_many','batch_semantic_no_unsupported'))
+
+    def test_revision_guard_disambiguates_unchanged_from_many(self):
+        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
+            self.run_case('unchanged')
+        report=json.loads(logs.records[0].getMessage().split(': ',1)[1])
+        self.assertEqual((report['step'],report['code']),
+                         ('source_revision_unchanged_text','batch_semantic_no_unsupported'))
+
+    def test_revision_guard_keeps_text_and_source_values_out_of_categories(self):
+        from types import SimpleNamespace
+        from .native_assertion_check import source_revision_rejection
+        event=SimpleNamespace(id='SENSITIVE_MEMBER')
+        old={'text':'SENSITIVE_OLD','question':'SENSITIVE_QUESTION'}
+        new={'text':'SENSITIVE_REWRITTEN','question':old['question']}
+        basis={'event_id':event.id,'span':{'start':0,'end':1},'meaning':'SENSITIVE_LITERAL'}
+        pair=(new,[basis])
+        self.assertIsNone(source_revision_rejection(event,[pair],old))
+        for values,expected in [
+                ([], 'source_revision_empty'),
+                ([pair,pair], 'source_revision_many'),
+                ([(new|{'event_time':{}},[basis])], 'source_revision_dated'),
+                ([(new,[basis|{'event_id':'unowned'}])], 'source_revision_nonlocal_span'),
+                ([(new|{'question':None},[basis])], 'source_revision_fixed_question_changed'),
+                ([(old|{'text':' sensitive_old  '},[basis])], 'source_revision_unchanged_text')]:
+            result=source_revision_rejection(event,values,old)
+            self.assertEqual(result,expected)
+            self.assertNotIn('SENSITIVE',result)
+
+    def test_stock_clock_and_actor_role_pass_only_from_selected_original(self):self.run_case('origin_clock')
+    def test_actor_drift_after_ready_yes_invalidates_checker_authority(self):self.run_case('origin_actor_drift')
+    def test_clock_drift_after_ready_yes_invalidates_checker_authority(self):self.run_case('origin_clock_drift')
+    def test_scope_drift_blocks_even_a_mechanically_ready_yes(self):self.run_case('origin_scope_drift')
+
+    def test_closed_catalog_projects_only_selected_actor_not_raw_metadata(self):
+        from .native_assertion_check import ClosedCatalog, _source_review_origin
+        selected=_source_review_origin('actor-a','urn:private-source',{'role':'user','token':'secret-example'})
+        other=_source_review_origin('actor-b','urn:private-source',{'role':'assistant'})
+        entries=[(0,'a','Literal A',0,9),(1,'b','Literal B',0,9)]
+        origin=ClosedCatalog([],entries,exact_read_snapshot='a'*64,source_origins={'a':selected,'b':other})
+        plain=ClosedCatalog([],entries,exact_read_snapshot='a'*64)
+        proposal=dict(action='new',candidate=None,causes=[0])
+        actual=origin.project(proposal)
+        self.assertEqual(actual['causes'],plain.project(proposal)['causes'])
+        self.assertEqual(actual['source_origins'],{'a':{'actor':'actor-a','role':'user'}})
+        self.assertNotEqual(actual['snapshot'],plain.project(proposal)['snapshot'])
+        self.assertNotIn('source_origins',origin.project(proposal|{'causes':[4]}))
+        with self.assertRaises(ValueError):
+            ClosedCatalog([],entries,exact_read_snapshot='a'*64,source_origins={'x':selected})
+        with self.assertRaises(ValueError):
+            ClosedCatalog([],entries,exact_read_snapshot='a'*64,source_origins={'a':selected|{'token':'secret'}})
+
+    def test_same_visible_origin_with_changed_authority_witness_denies_yes(self):self.run_case('origin_witness_drift')
+
+    def test_contextual_name_requires_prior_address_and_exact_target(self):self.run_case('context_green')
+    def test_context_cannot_supply_the_entire_fact_absent_from_primary(self):self.run_case('context_fact')
+    def test_context_raw_drift_after_yes_blocks_all_publication(self):self.run_case('context_mutated')
+    def test_context_moved_after_target_blocks_all_publication(self):self.run_case('context_reorder')
+    def test_context_lease_drift_after_yes_blocks_all_publication(self):self.run_case('context_lease_stale')
+
+    def test_context_bound_to_stored_position_cannot_move_even_if_still_earlier(self):self.run_case('context_position_move')
+    def test_context_position_tie_is_not_earlier(self):self.run_case('context_position_tie')
+    def test_context_position_moved_later_is_denied(self):self.run_case('context_position_after')
+    def test_context_without_positions_uses_original_raw_rowid(self):self.run_case('context_rowid')
+
+    def test_context_drift_detected_before_first_atomic_write(self):self.run_case('context_prewrite_drift')
+
+    def test_context_prior_completed_before_collective_check_is_denied(self):self.run_case('context_prewrite_prior_completed')
+
+    def test_secondary_revision_repairs_cannot_rewrite_fixed_question(self):self.run_case('fixed_label_secondary')
+    def test_secondary_revision_cannot_invent_question_when_original_was_null(self):self.run_case('fixed_null_secondary')
+    def test_nonconforming_fixed_label_wire_cannot_reach_second_checker(self):self.run_case('fixed_label_hostile_wire')
+
+    def test_independent_coverage_label_does_not_inherit_fixed_revision_question(self):
+        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
+            self.run_case('fixed_label_independent_coverage')
+        record=json.loads(logs.records[0].getMessage().split(': ',1)[1])
+        self.assertEqual(record['step'],'source_revision_many')
+
+    def test_coverage_cannot_duplicate_or_replace_fixed_revision_question(self):
+        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
+            self.run_case('fixed_label_conflicting_coverage')
+        record=json.loads(logs.records[0].getMessage().split(': ',1)[1])
+        self.assertEqual(record['code'],'batch_source_source_review')
+
+    def test_citation_only_repair_can_keep_text_after_additional_exact_prior_pin(self):self.run_case('citation_only_context')
+    def test_citation_only_repair_cannot_reoffer_same_exact_pins(self):self.run_case('citation_same_pins')
+    def test_new_pins_do_not_clear_non_citation_objection_without_changed_text(self):self.run_case('citation_unsupported')
+    def test_citation_only_pin_permutation_is_not_new_material(self):
+        from types import SimpleNamespace
+        from .native_assertion_check import source_revision_rejection
+        event=SimpleNamespace(id='target')
+        draft={'text':'same meaning','question':None}
+        first={'event_id':'target','span':{'start':0,'end':2},'meaning':'ab'}
+        second={'event_id':'target','span':{'start':2,'end':4},'meaning':'cd'}
+        self.assertEqual(source_revision_rejection(event,[(draft,[second,first])],draft,
+            previous_bases=(first,second),review_reason='citation_missing'),'source_revision_unchanged_text')
+
+    def test_final_structural_repair_discerns_missing_primary_from_invalid_handle(self):
+        mapping={'context_repair_missing_primary':'source_revision_repair_missing_primary',
+                 'context_repair_draft_contract':'source_revision_repair_draft_contract'}
+        # Exercise one negative through the complete stock worker/lease/rollback.
+        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
+            self.run_case('context_repair_missing_primary')
+        record=json.loads(logs.records[0].getMessage().split(': ',1)[1])
+        self.assertEqual((record['code'],record['step']),
+                         ('batch_source_source_review',mapping['context_repair_missing_primary']))
+
+    def test_final_structural_repair_invalid_handle_has_separate_category(self):
+        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
+            self.run_case('context_repair_draft_contract')
+        record=json.loads(logs.records[0].getMessage().split(': ',1)[1])
+        self.assertEqual((record['code'],record['step']),
+                         ('batch_source_source_review','source_revision_repair_draft_contract'))
+
+    def test_final_structural_repair_wrong_fixed_question_has_separate_category(self):
+        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
+            self.run_case('fixed_label_hostile_wire')
+        record=json.loads(logs.records[0].getMessage().split(': ',1)[1])
+        self.assertEqual((record['code'],record['step']),
+                         ('batch_source_source_review','source_revision_fixed_label_contract'))
+
+    def test_valid_semantic_objections_exhaustion_distinct_from_parse(self):
+        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
+            self.run_case('unrelated')
+        record=json.loads(logs.records[0].getMessage().split(': ',1)[1])
+        self.assertEqual((record['code'],record['step']),
+                         ('batch_source_source_review','source_revision_verify_unresolved'))

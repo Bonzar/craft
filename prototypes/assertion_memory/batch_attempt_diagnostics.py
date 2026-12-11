@@ -13,7 +13,14 @@ _ADMISSIONS=frozenset(('checked_disabled','not_single','dated','nonlocal_span','
 _STEPS=frozenset(('plan_selected','ordinary_source_binding','ordinary_prepare','ordinary_research',
     'ordinary_reviewer','ordinary_result','native_slot_admission','native_snapshot','native_main_wire',
     'native_checker_wire','native_checker_envelope','native_checker_snapshot','native_repair_unchanged',
-    'native_slot_result','native_missing_approval','native_source_draft_revision','wire_ack_without_terminal','atomic_publish'))
+    'native_slot_result','native_missing_approval','native_source_draft_revision',
+    'source_revision_empty','source_revision_many','source_revision_dated','source_revision_nonlocal_span',
+    'source_revision_fixed_question_changed','source_revision_unchanged_text',
+    'source_revision_fixed_label_contract','source_revision_repair_draft_contract',
+    'source_revision_repair_cardinality','source_revision_repair_missing_primary',
+    'source_revision_repair_wire','source_revision_structure_wire','source_revision_verify_contract',
+    'source_revision_verify_unresolved','source_revision_coverage_wire','source_revision_coverage_exhausted',
+    'wire_ack_without_terminal','atomic_publish'))
 _VERDICT_CATEGORIES=frozenset(('root_shape','expected_object','enum','yes_fields','no_fields',
     'expected_string_or_null','over_limit','not_printable_text','yes_mechanically_disallowed'))
 _MECHANICAL=frozenset(('ready','assertion_candidate_unexpected','assertion_candidate_unavailable',
@@ -81,6 +88,8 @@ def publication(slot=None):
 def boundary(label):
     active=_current.get()
     if active is not None and label in _STEPS:
+        if active.step=='wire_ack_without_terminal' and label.startswith('source_revision_'):
+            return
         if label=='native_missing_approval' and active.step in (
                 'native_checker_envelope','native_checker_snapshot','wire_ack_without_terminal'):
             return

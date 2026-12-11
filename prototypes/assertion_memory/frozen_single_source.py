@@ -118,11 +118,23 @@ class FrozenSingleSource:
                 from functools import partial
                 review = partial(_at_source_phase, 'source_review', review)
             return review(cycle, envelope, catalog, body, question=question,
-                               allow_non_durable=allow_non_durable)
+                               allow_non_durable=allow_non_durable,source_revision=source_revision)
 
     def review(self, cycle, envelope, catalog, body, *, question=None, allow_non_durable=False,
-               required_basis=(), answer_scope=False):
+               required_basis=(), answer_scope=False, source_revision=None):
         count=len(catalog.fragments)
+        def mark(step):
+            if source_revision is not None:
+                from .batch_attempt_diagnostics import boundary
+                boundary(step)
+
+        def checked_call(step,operation,*args,**kwargs):
+            try:
+                return operation(*args,**kwargs)
+            except (ModelError,ValueError):
+                mark(step)
+                raise
+
         # Prior turns may resolve references, but cannot alone establish what
         # was said in this intake. Leave the question path unchanged.
         source_options = {
@@ -164,9 +176,24 @@ class FrozenSingleSource:
             if not rows and not allow_empty:
                 raise ModelError('empty frozen source draft requires coverage review')
             return rows
+        def require_fixed(body, rows):
+            wire=body['thoughts']
+            fixed=source_revision['previous']['question']
+            if len(rows)!=1 or len(wire)!=1:
+                mark('source_revision_repair_cardinality')
+                raise ModelError('source revision must keep exactly one original fixed question slot')
+            if ('question' not in wire[0] or wire[0]['question']!=fixed or rows[0].get('question')!=fixed):
+                mark('source_revision_fixed_label_contract')
+                raise ModelError('source revision must keep exactly one original fixed question slot')
+            return rows
+
+        def parse_initial(candidate, *, allow_empty):
+            rows=source_rows(parse(candidate,allow_empty=allow_empty))
+            return require_fixed(candidate,rows) if source_revision is not None else rows
+
         try:
-            initial = source_rows(parse(body, allow_empty=(
-                allow_non_durable and question is None and hasattr(cycle, 'source_coverage'))))
+            initial = parse_initial(body, allow_empty=(
+                allow_non_durable and question is None and hasattr(cycle, 'source_coverage')))
         except ModelError as error:
             self.engine._emit('frozen_construct_rejected', reason='draft_contract')
             if not hasattr(cycle, 'repair_structure'):
@@ -176,8 +203,8 @@ class FrozenSingleSource:
             if coverage_review:
                 problem = 'empty utterance draft requires current source coverage review'
             def corrected():
-                return source_rows(parse(cycle.repair_structure(envelope, body, problem),
-                                         allow_empty=coverage_review))
+                fixed=checked_call('source_revision_structure_wire',cycle.repair_structure,envelope,body,problem)
+                return parse_initial(fixed,allow_empty=coverage_review)
             initial = _at_source_phase('draft_validation', corrected) if allow_non_durable and question is None else corrected()
         if question is not None and len(initial) != 1:
             self.engine._emit('frozen_construct_rejected', reason='draft_cardinality')
@@ -190,14 +217,21 @@ class FrozenSingleSource:
         coverage = getattr(cycle, 'source_coverage', None) if allow_non_durable and question is None else None
         while current or coverage is not None:
             if not current:
-                gaps = _at_source_phase('coverage_review', coverage, envelope,
-                                        tuple(sorted(accepted.items())), sorted(source_options))
+                gaps = checked_call('source_revision_coverage_wire',_at_source_phase,'coverage_review',
+                                    coverage,envelope,tuple(sorted(accepted.items())),sorted(source_options))
                 if not gaps:
                     break
                 if coverage_passes >= 3:
+                    mark('source_revision_coverage_exhausted')
                     raise ModelError('frozen source coverage remains unresolved after repair')
                 coverage_passes += 1
+                if source_revision is not None and 0 not in accepted:
+                    raise ModelError('source revision did not produce a supported replacement')
                 added = source_rows(parse(cycle.add_source_meanings(envelope, gaps)))
+                if source_revision is not None:
+                    fixed=source_revision['previous']['question']
+                    if fixed is not None and any(row.get('question')==fixed for row in added):
+                        raise ModelError('coverage cannot replace or duplicate the fixed revision question')
                 for gap in gaps:
                     if not any(gap['option'] in row['support_fragments'] for row in added):
                         raise ModelError('coverage repair did not cite the omitted primary fragment')
@@ -224,7 +258,8 @@ class FrozenSingleSource:
                 review_args['event_time_checks'] = event_times
             if required:
                 review_args['refresh_causal_options'] = [opt for options in required.values() for opt in options]
-            objections=tuple(cycle.verify(envelope, offered, **review_args))
+            objections=tuple(checked_call('source_revision_verify_contract',cycle.verify,
+                                           envelope,offered,**review_args))
             with timing.span('capture_bind_verdict'):
                 rejected={}
                 dropped=set()
@@ -263,31 +298,41 @@ class FrozenSingleSource:
                 current = {}
                 continue
             if any(attempts[slot]>=3 for slot in rejected):
+                mark('source_revision_verify_unresolved')
                 raise SourceDraftRepairPending('frozen source repair exhausted',verified(),
                     [{'role':'frozen_residual','slot':ref.slot,'option':ref.option,'reason':ref.reason,
                       'snapshot_sha256':envelope.digest} for ref in rejected.values()])
             for slot in rejected:
                 attempts[slot]+=1
             with timing.span('capture_repair'):
-                supplied=cycle.repair(envelope.digest,tuple(rejected.values()))
+                supplied=checked_call('source_revision_repair_wire',cycle.repair,
+                                      envelope.digest,tuple(rejected.values()))
                 if type(supplied) is not dict or set(supplied)!=set(rejected):
+                    mark('source_revision_repair_cardinality')
                     raise ModelError('frozen repair must revise exactly the rejected slots')
                 current={}
-                def parse_slot(body):
-                    repaired = parse(body)
+                def parse_slot(slot,body):
+                    repaired=checked_call('source_revision_repair_draft_contract',parse,body)
+                    if source_revision is not None and slot==0:
+                        require_fixed(body,repaired)
                     if len(repaired) != 1:
+                        mark('source_revision_repair_cardinality')
                         raise ModelError('frozen repair must return one draft per slot')
                     if not anchored(repaired[0]):
+                        mark('source_revision_repair_missing_primary')
                         raise ModelError('repaired source draft lacks a current source fragment')
                     return repaired[0]
                 for slot, body in supplied.items():
                     try:
-                        current[slot] = parse_slot(body)
+                        current[slot] = parse_slot(slot,body)
                     except ModelError as error:
                         if not hasattr(cycle, 'repair_structure'):
                             raise
-                        current[slot] = parse_slot(cycle.repair_structure(
-                            envelope, body, str(error), slot=slot))
+                        corrected=checked_call('source_revision_structure_wire',cycle.repair_structure,
+                                               envelope,body,str(error),slot=slot)
+                        current[slot]=parse_slot(slot,corrected)
+        if source_revision is not None and 0 not in accepted:
+            raise ModelError('source revision did not produce a supported replacement')
         return self.engine._bind_constructed_drafts(
             [accepted[slot] for slot in sorted(accepted)], catalog, question=question)[0]
 
