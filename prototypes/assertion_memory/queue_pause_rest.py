@@ -27,7 +27,7 @@ def make_queue_pause_rest(*, stage, enabled=False, read_sha256=None,
     from .queue_session_control import PATH as SESSIONS, normalize
     from .queue_item_removal import PATH as REMOVE, PREVIEW_PATH, check_request
     from .queue_processing_policy import PATH as POLICY, validate
-    from .queue_parallelism import PATH as PARALLELISM, validate_limits, MAXIMUMS
+    from .queue_parallelism import PATH as PARALLELISM, validate_limits, validate_wire_maximums
     from .database_clear import PATH as CLEAR,RESET_HEADER,RESET_FORMAT,REARM_STATES
     from . import graph_node_removal as nodes
     node_mode=path in (nodes.PATH,nodes.PREVIEW_PATH)
@@ -145,8 +145,7 @@ def make_queue_pause_rest(*, stage, enabled=False, read_sha256=None,
             if parallel_mode:
                 required={'stage','revision','limits','maximums'}
                 validate_limits(state['limits'])
-                if state['maximums']!=MAXIMUMS:
-                    raise ValueError()
+                validate_wire_maximums(state['maximums'],state['limits'])
             if item_mode:
                 required=({'stage','queue_id','item_id','removed','effect'} if path==REMOVE
                           else {'stage','queue_id','item_id','source_preview','source_role'})

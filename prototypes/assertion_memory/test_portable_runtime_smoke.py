@@ -62,6 +62,27 @@ def run(root, lane):
                 assert r.status_code==200, r.text
                 cookie=r.cookies['gv_session']
                 same=h|{'Cookie':'gv_session='+cookie,'Sec-Fetch-Site':'same-origin'}
+                control=browser_url+'/api/v1/processing/sessions'
+                wanted=dict(questions=50,utterances=50,links=50)
+                request={'format':'parallelism-v1'}
+                assert c.post(control+'/prepare',headers=h,json=request).status_code==401
+                prepare=c.post(control+'/prepare',headers=same,json=request)
+                assert prepare.status_code==200,prepare.text
+                receipt=prepare.json()
+                changed=dict(questions=61,utterances=17,links=93)
+                assert receipt['stage']==lane and receipt['maximums'] is None
+                assert receipt['limits']==(wanted if first else changed)
+                payload={'stage':lane,'expected_revision':receipt['revision'],'limits':changed}
+                auth=same|{'X-CSRF-Token':receipt['csrf_token']}
+                assert c.put(control,headers=same,json=payload).status_code==403
+                assert c.put(control,headers=auth,json=payload|{'limits':wanted|{'links':0}}).status_code==400
+                assert c.put(control,headers=auth,json=payload|{'stage':'test' if lane=='prod' else 'prod'}).status_code==409
+                other=c.post(browser_url+'/api/v1/session',headers=h,json={'password':password})
+                assert other.status_code==200 and other.cookies['gv_session']!=cookie
+                wrong=auth|{'Cookie':'gv_session='+other.cookies['gv_session']}
+                assert c.put(control,headers=wrong,json=payload).status_code==403
+                saved=c.put(control,headers=auth,json=payload)
+                assert saved.status_code==200 and saved.json()['limits']==changed and saved.json()['maximums'] is None,saved.text
                 assert c.get(browser_url+'/api/v1/capabilities',headers=same).json()['owner_graph_poll_v1']
                 for _ in range(20):
                     r=c.get(browser_url+'/api/v1/graph',headers=same)
