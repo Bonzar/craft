@@ -106,7 +106,7 @@ class GitOps(unittest.TestCase):
             git('push','-q',str(base),'HEAD:refs/heads/delivery/portainer/visual-prod')
             old_prod=remote('rev-parse','delivery/portainer/visual-prod')
             visual=[sys.executable,'-B',str(HERE/'advance.py'),'visual','assertion-memory-visual-v1.0.1',SOURCE,IMAGE('visual','a'),'--remote',str(base)]
-            prod=visual+['--stage','prod']
+            prod=[sys.executable,'-B',str(HERE/'advance-visual-prod.py'),*visual[4:]]
             self.assertNotEqual(subprocess.run(prod,capture_output=True).returncode,0)
             self.assertEqual(old_prod,remote('rev-parse','delivery/portainer/visual-prod'))
             self.assertNotEqual(subprocess.run(cli+['--stage','prod'],capture_output=True).returncode,0)

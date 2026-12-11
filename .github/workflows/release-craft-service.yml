@@ -615,4 +615,4 @@ jobs:
           echo "::add-mask::$auth"
           GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
             GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
-            python3 -B tools/assertion-memory-release/oci/portainer-gitops/advance.py visual "$RELEASE_TAG" "$SOURCE_SHA" "$IMAGE" --stage prod
+            python3 -B tools/assertion-memory-release/oci/portainer-gitops/advance-visual-prod.py "$RELEASE_TAG" "$SOURCE_SHA" "$IMAGE"
