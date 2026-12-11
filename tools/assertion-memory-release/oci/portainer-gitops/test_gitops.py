@@ -102,3 +102,48 @@ class GitOps(unittest.TestCase):
             m=json.loads(remote('show','delivery/portainer/base-test:compose.json'))
             self.assertEqual(m['services']['base']['image'],IMAGE('base','f'))
             self.assertEqual(m['services']['base']['environment'],{'PRIVATE_BINDING':'${PRIVATE_BINDING}'})
+
+            git('push','-q',str(base),'HEAD:refs/heads/delivery/portainer/visual-prod')
+            old_prod=remote('rev-parse','delivery/portainer/visual-prod')
+            visual=[sys.executable,'-B',str(HERE/'advance.py'),'visual','assertion-memory-visual-v1.0.1',SOURCE,IMAGE('visual','a'),'--remote',str(base)]
+            prod=visual+['--stage','prod']
+            self.assertNotEqual(subprocess.run(prod,capture_output=True).returncode,0)
+            self.assertEqual(old_prod,remote('rev-parse','delivery/portainer/visual-prod'))
+            self.assertNotEqual(subprocess.run(cli+['--stage','prod'],capture_output=True).returncode,0)
+            self.assertIn(b'advanced',cmd(*visual))
+            new_test=remote('rev-parse','delivery/portainer/visual-test')
+            self.assertIn(b'advanced',cmd(*prod))
+            self.assertEqual(new_test,remote('rev-parse','delivery/portainer/visual-test'))
+            new_prod=remote('rev-parse','delivery/portainer/visual-prod')
+            self.assertIn(b'already at',cmd(*prod))
+            self.assertEqual(new_prod,remote('rev-parse','delivery/portainer/visual-prod'))
+            self.assertEqual(current,remote('rev-parse','delivery/portainer/base-test'))
+
+    def test_visual_prod_needs_runtime_asset_bytes_not_only_an_http_200(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            body=b'actual immutable javascript'
+            (root/'asset').write_bytes(body)
+            manifest=json.dumps({'entry.js':hashlib.sha256(body).hexdigest()}).encode()
+            (root/'manifest').write_bytes(manifest)
+            ref=hashlib.sha256(manifest).hexdigest()
+            tag='assertion-memory-visual-v7.3.1'
+            (root/'entry').write_text(f'<script src="/visual/{ref}/entry.js"></script>{tag}')
+            docker=root/'docker'
+            docker.write_text('#!/bin/bash\ncase "$1" in\n pull|rm) :;;\n create) echo fixture;;\n cp) cp "$FIXTURE/manifest" "$4";;\n *) exit 1;;\nesac\n')
+            curl=root/'curl'
+            curl.write_text('#!/bin/bash\ncase "${@: -3:1}" in\n */visual) cp "$FIXTURE/entry" "${@: -1}";;\n */entry.js) cp "$FIXTURE/asset" "${@: -1}";;\n *) exit 1;;\nesac\n')
+            sleep=root/'sleep'
+            sleep.write_text('#!/bin/bash\nexit 8\n')
+            for tool in (docker,curl,sleep):tool.chmod(0o700)
+            env=os.environ|dict(PATH=d+os.pathsep+os.environ['PATH'],FIXTURE=d,
+                                VISUAL_TEST_ORIGIN='https://test.fixture.apigw.yandexcloud.net',
+                                IMAGE=IMAGE('visual','f'),RELEASE_TAG=tag)
+            cli=['bash',str(HERE/'verify-visual-test-live.sh')]
+            self.assertEqual(subprocess.run(cli,env=env,capture_output=True).returncode,0)
+            (root/'asset').write_bytes(b'different asset')
+            self.assertNotEqual(subprocess.run(cli,env=env,capture_output=True).returncode,0)
+            (root/'asset').write_bytes(body)
+            (root/'entry').write_text('<html>Old Visual</html>')
+            self.assertNotEqual(subprocess.run(cli,env=env,capture_output=True).returncode,0)
