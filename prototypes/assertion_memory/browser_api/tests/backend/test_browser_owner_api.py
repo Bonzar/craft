@@ -209,6 +209,33 @@ class BrowserOwnerBoundaryTest(unittest.TestCase):
         self.assertTrue(capability['owner_database_clear_post'])
         self.assertNotEqual(configured_browser_api(dashboard,ordinary_test_clear=True).perform('clear_prepare',{})['revision'],old)
 
+    def test_ordinary_test_clear_keeps_live_v2_owner_policy(self):
+        from prototypes.assertion_memory import database_clear
+        from prototypes.assertion_memory.queue_parallelism import INITIAL, read_limits, set_limits
+
+        current=dict(release_version=IDENTITY[0],generation=IDENTITY[1],
+            auto_process_fresh_mac=False,processing_session_ids=[],model_configured=False,interactive_enabled=False)
+        dashboard=SimpleNamespace(stage='test',db=self.db,metadata=lambda:current,release_lease=nullcontext)
+        c=self.make(browser=configured_browser_api(dashboard,ordinary_test_clear=True))
+        with self.store.transaction(write=True) as db:
+            saved=set_limits(db,limits=dict(questions=71,utterances=19,links=103),expected_revision=INITIAL)
+            before=database_clear.revision(db)
+        body={'confirmation':'ОЧИСТИТЬ TEST'}
+        self.assertEqual(c.post(CLEAR,headers=BROWSER,json=body).status_code,401)
+        csrf=self.login(c)
+        self.assertEqual(c.post(CLEAR,headers=BROWSER,json=body).status_code,403)
+        self.assertEqual(c.post(CLEAR,headers=BROWSER|{'X-CSRF-Token':csrf,'Origin':'https://foreign.test'},
+                                json=body).status_code,403)
+        status=c.get('/api/v1/capabilities?queue_status=1').json()
+        self.assertTrue(status['capabilities']['owner_database_clear_post'])
+        result=c.post(CLEAR,headers=BROWSER|{'X-CSRF-Token':csrf},json=body)
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertTrue(result.json()['cleared'])
+        with self.store.transaction() as db:
+            self.assertEqual(read_limits(db),saved)
+            self.assertNotEqual(database_clear.revision(db),before)
+            self.assertEqual(db.execute('SELECT count(*) FROM memory_raw_events').fetchone()[0],0)
+
     def test_canonical_test_clear_profile_is_explicit_and_one_epoch_only(self):
         witness=self.control('clear_prepare',{})
         current=dict(release_version=IDENTITY[0],generation=IDENTITY[1],

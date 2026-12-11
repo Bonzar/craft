@@ -24,6 +24,7 @@ from .stream_clear_transition import (CUTOVER,TRANSITIONS,EXPECTED,capture_rearm
 
 PRESERVE={STATE,TOMBSTONES,CUTOVER,TRANSITIONS,EXPECTED,'memory_processing_control','memory_state',
           'memory_queue_parallelism','memory_thought_runtime','memory_test_queue_sessions','memory_queue_processing_policy','memory_queue_pause_nonce'}
+TEST_ONLY_PRESERVE={'memory_queue_parallelism_v2'}
 PROVENANCE=('memory_run_provenance','memory_run_causes','memory_run_cause_links','memory_run_events')
 IMMUTABLE_DELETE={'memory_artifacts_no_delete','memory_view_names_no_delete',
                   *(name+'_no_delete' for name in PROVENANCE)}
@@ -73,16 +74,17 @@ def database_lease(database, *, exclusive=False, worker=False):
         os.close(fd)
 
 
-def _inventory(db):
+def _inventory(db, *, stage=None):
     # Table names are negotiated neither by callers nor by untrusted prefixes.
     # SQLite marks FTS shadow storage; only exact known parents are accepted.
     managed=set()
+    allowed=DATA|PRESERVE|(TEST_ONLY_PRESERVE if stage=='test' else set())
     for schema,name,kind,*_ in db.execute('PRAGMA table_list'):
         if schema!='main' or name in ('sqlite_schema','sqlite_sequence'):
             continue
         if kind=='shadow' and any(name in {v+'_'+s for s in ('config','content','data','docsize','idx')} for v in VIRTUAL):
             continue
-        if (kind=='virtual' and name in VIRTUAL) or (kind=='table' and name in DATA|PRESERVE):
+        if (kind=='virtual' and name in VIRTUAL) or (kind=='table' and name in allowed):
             managed.add(name)
             continue
         raise ValueError('unclassified database schema')
@@ -116,7 +118,7 @@ def request_revision(db, *, stage, binding=None):
 def describe(db, *, stage, binding=None):
     rev=request_revision(db,stage=stage,binding=binding)
     try:
-        managed=_inventory(db)
+        managed=_inventory(db,stage=stage)
         now=datetime.now(timezone.utc).isoformat(timespec='microseconds')
         capable=not unsupported_active_stream_exists(db,managed,now)
     except (ValueError, IndexError):
@@ -150,7 +152,7 @@ def clear(db, *, stage, expected_revision, binding=None):
         raise ValueError('reset requires an owner transaction')
     if expected_revision!=request_revision(db,stage=stage,binding=binding):
         raise Conflict('Database clear revision changed')
-    managed=_inventory(db)
+    managed=_inventory(db,stage=stage)
     cleared_at=datetime.now(timezone.utc).isoformat(timespec='microseconds')
     if unsupported_active_stream_exists(db,managed,cleared_at):
         raise Conflict('Active capture stream has no authenticated reset continuity')

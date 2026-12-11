@@ -287,6 +287,59 @@ class DatabaseClearTest(unittest.TestCase):
         self.assertTrue(prepared['can_clear'])
         self.assertTrue(action('clear_commit',{'expected_revision':prepared['revision']})['cleared'])
 
+    def test_test_clear_preserves_exact_legacy_and_v2_owner_settings(self):
+        from prototypes.assertion_memory.queue_parallelism import read_limits, set_limits
+
+        self.capture('erase-v2-fixture')
+        with self.store.transaction(write=True) as db:
+            db.execute("""CREATE TABLE memory_queue_parallelism (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                questions INTEGER NOT NULL CHECK(questions BETWEEN 1 AND 8),
+                utterances INTEGER NOT NULL CHECK(utterances BETWEEN 1 AND 4),
+                links INTEGER NOT NULL CHECK(links BETWEEN 1 AND 4), revision TEXT NOT NULL)""")
+            legacy=(1,3,2,1,'a'*32)
+            db.execute('INSERT INTO memory_queue_parallelism VALUES(?,?,?,?,?)',legacy)
+            saved=set_limits(db,limits=dict(questions=71,utterances=19,links=103),
+                             expected_revision=legacy[-1])
+            generation=reset.revision(db)
+            version=db.execute('SELECT version FROM memory_state').fetchone()[0]
+
+        test=self.signed_callbacks('test')
+        prod=self.signed_callbacks('prod')
+        plan=test('clear_prepare',{})
+        self.assertTrue(plan['can_clear'])
+        prod_plan=prod('clear_prepare',{})
+        self.assertFalse(prod_plan['can_clear'])
+        with self.assertRaises(processing_control.Conflict):
+            test('clear_commit',{'expected_revision':prod_plan['revision']})
+        with self.assertRaisesRegex(ValueError,'unclassified'):
+            prod('clear_commit',{'expected_revision':prod_plan['revision']})
+        state=test('clear_commit',{'expected_revision':plan['revision']})
+        self.assertTrue(state['cleared'])
+        self.assertEqual(state['stage'],'test')
+        self.assertNotEqual(state['revision'],plan['revision'])
+        with self.assertRaises(processing_control.Conflict):
+            test('clear_commit',{'expected_revision':plan['revision']})
+        with self.store.transaction() as db:
+            self.assertNotEqual(reset.revision(db),generation)
+            self.assertEqual(db.execute('SELECT version FROM memory_state').fetchone()[0],version+1)
+            self.assertEqual(db.execute('SELECT count(*) FROM memory_raw_events').fetchone()[0],0)
+            self.assertEqual(tuple(db.execute('SELECT * FROM memory_queue_parallelism').fetchone()),legacy)
+            self.assertEqual(read_limits(db),saved)
+        with self.assertRaisesRegex(ValueError,'cleared memory generation'):
+            self.capture('erase-v2-fixture')
+
+        self.capture('keep-unknown-fixture')
+        plan=test('clear_prepare',{})
+        with self.store.transaction(write=True) as db:
+            db.execute('CREATE TABLE memory_queue_parallelism_v2_unclassified(x)')
+        self.assertFalse(test('clear_prepare',{})['can_clear'])
+        with self.assertRaisesRegex(ValueError,'unclassified'):
+            test('clear_commit',{'expected_revision':plan['revision']})
+        with self.store.transaction() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM memory_raw_events').fetchone()[0],1)
+            self.assertEqual(read_limits(db),saved)
+
     def test_unknown_schema_and_busy_fences_leave_data_untouched(self):
         self.capture('no-delete')
         action=self.signed_callbacks('test')
