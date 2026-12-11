@@ -5,7 +5,7 @@ d="$(cd "$(dirname "$0")" && pwd -P)"
 [[ "${GITHUB_ACTIONS:-}" == 'true' && "${GITHUB_REPOSITORY:-}" == 'Bonzar/craft' ]]
 [[ "${GITHUB_RUN_ID:-}" =~ ^[0-9]+$ && "${GITHUB_RUN_ATTEMPT:-}" =~ ^[0-9]+$ ]]
 pg="craft-draft-pg-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-img='docker.io/library/postgres@sha256:f3f92abad8b8105cb7e2bb5d76433640025be3221ce9758ba0ebcf0e115a73a9'
+img='docker.io/library/postgres@sha256:c7a16500f728a9c09731e772f228ee7a29615585e8019772f05b620522f62d03'
 docker pull --platform linux/amd64 "$img"
 [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$img")" == linux/amd64 ]]
 cid=''
