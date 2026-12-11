@@ -652,22 +652,29 @@ for(const stage of ['test','prod'])test(stage+' owner UI respects explicit nativ
   assert.equal(h.urls.filter(x=>x.endsWith('/processing/sessions/prepare')).length,1);
 });
 
-test('current native capacity is visible and cannot be lowered',async()=>{
-  const limits={questions:50,utterances:50,links:50};
-  const app=harness({limitsState:{stage:'test',revision:'b'.repeat(32),limits,maximums:limits}});
+for(const stage of ['test','prod']) test(stage+' capacity can be changed live above and below 50',async()=>{
+  const app=harness({stage,limitsState:{stage,revision:'b'.repeat(32),
+    limits:{questions:50,utterances:50,links:50},maximums:null}});
   await app.open();await app.delay();
   assert.equal(app.limitNode('parallelism').hidden,false);
-  for(const key of Object.keys(limits)){
-    const node=app.limitNode('limit-'+key);
-    assert.equal(node.value,'50');
-    assert.equal(node.max,'50');
-    assert.equal(node.disabled,true);
-    node.value='1';node.listeners.input();
-  }
+  const chosen={questions:75,utterances:12,links:100};
   const save=app.limitNode('parallelism-save');
+  for(const [key,value] of Object.entries(chosen)){
+    const node=app.limitNode('limit-'+key);
+    assert.equal(node.max,'');
+    assert.equal(node.value,'50');
+    assert.equal(node.disabled,false);
+    node.value=String(value);node.listeners.input();
+  }
+  app.limitNode('limit-links').value='0';app.limitNode('limit-links').listeners.input();
   assert.equal(save.disabled,true);
+  app.limitNode('limit-links').value='100';app.limitNode('limit-links').listeners.input();
+  assert.equal(save.disabled,false);
   await save.listeners.click();
-  assert.deepEqual(app.limitsCalls,[]);
+  assert.deepEqual(app.limitsCalls,[{payload:{stage,expected_revision:'b'.repeat(32),
+    limits:chosen},token:'123.'+'a'.repeat(64)}]);
+  assert.equal(app.limitNode('parallelism-feedback').textContent,'Лимиты сохранены.');
+  assert.equal(save.disabled,true);
 });
 
 test('owner edits concurrency independently for each queue',async()=>{
