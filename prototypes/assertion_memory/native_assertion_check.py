@@ -133,6 +133,11 @@ def project_assertion_check(catalog, proposal, verified_draft=None):
     packet=catalog.project(proposal)
     if verified_draft is not None:
         packet['draft']={k:verified_draft[k] for k in ('text','event_time') if k in verified_draft}
+        if packet['action']=='new' and packet['mechanical']['ready_to_write']:
+            expected=sorted((event,start,end,raw) for _,event,start,end,raw in catalog._source)
+            actual=sorted((row['event_id'],*row['span'],row['text']) for row in packet['causes'])
+            if actual!=expected or len(set(expected))!=len(expected):
+                packet['mechanical']={'ready_to_write':False,'category':'source_create_incomplete_basis'}
         if verified_draft.get('question') is not None:
             packet['draft']['question']=verified_draft['question']
             if packet['action']=='repeat' and packet['mechanical']['ready_to_write']:
@@ -413,12 +418,15 @@ def review_claimed_create(cycle, envelope, research, proposal, queue, claim, *,
         return None
     grounds=[{'event_id':x['event_id'],'span':dict(zip(('start','end'),x['span'])),
               'meaning':x['text']} for x in packet['causes']]
-    # This first route only admits the original independently verified material;
-    # selected narrower/reordered or contextual drafts need a separate contract.
-    if tuple(_raw_pin(b) for b in grounds)!=tuple(_raw_pin(b) for b in research.assertion[1]):
+    # Selection order is not material. Require exact verified raw pins with no
+    # missing, extra or duplicate spans, and publish in original verified order.
+    verified=list(research.assertion[1])
+    expected=[_raw_pin(b) for b in verified]
+    selected=[_raw_pin(b) for b in grounds]
+    if len(set(expected))!=len(expected) or sorted(selected)!=sorted(expected):
         return None
     origin=research.engine._source_packet(event)[2]
-    plan=PreparedProcessing(research,origin,verified=((draft,grounds),))
+    plan=PreparedProcessing(research,origin,verified=((draft,verified),))
     return _CreateApproval(plan,envelope,catalog,queue,identity,_create_material_hash(plan))
 
 
@@ -602,7 +610,8 @@ def native_checked_window_slot(worker,event,bound,claim):
         source_time=True)
     scoped=ThoughtEngine(selection,engine.model,engine.candidates,retrieval=engine.retrieval)
     research=QuestionResearch(scoped,draft['text'],assertion=(draft,tuple(bases),required))
-    research.offer([({'role':'source','text':b['meaning']},b) for b in required])
+    research.offer([({'role':'source','text':b['meaning'],'whole_reference':True},b)
+                    for b in required])
     research.seed_assertion_candidates()
     research.seal()
     envelope=research.envelope()
