@@ -223,6 +223,10 @@ def run_next(config, store, is_pausing, *, capture_cycle=None, _native_checked_w
         # The group trace already keeps stage/call outcome. No bodies or arbitrary
         # exception text in group state or automatic per-message fallback.
         code='batch_'+type(exc).__name__[:70]
+        from .frozen_single_source import source_batch_failure_phase
+        source_phase = source_batch_failure_phase(exc)
+        if source_phase is not None:
+            code = 'batch_source_' + source_phase
         if checked:
             from .native_assertion_check import checked_window_failure_phase
             phase=checked_window_failure_phase(exc)
