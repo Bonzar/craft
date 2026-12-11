@@ -306,6 +306,19 @@
        !date(p.added_from)||!date(p.added_through))throw Error();
     return value;
   }
+  // Preserve the sub-millisecond boundary; Date.parse alone rounds it away.
+  function exactUtc(value){
+    const m=/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(?:Z|\+00:00)$/.exec(value);
+    if(!m)return null;
+    const time=Date.parse(m[1]+'Z');
+    return Number.isFinite(time)&&new Date(time).toISOString().slice(0,19)===m[1]
+      ? m[1]+'.'+(m[2]??'').padEnd(6,'0')+'Z':null;
+  }
+  const copyPolicy=p=>({...p,included_session_ids:[...p.included_session_ids],excluded_session_ids:[...p.excluded_session_ids]});
+  let savedSelector, selectorRestore;
+  function pausedOwnerTest(){
+    return panel.open&&queueStage==='test'&&controlsReady&&nativeReady&&control?.stage==='test'&&control.paused&&!inFlight;
+  }
   function samePolicy(){
     const original=sessionsState?.policy;
     return original&&['mode','added_from','added_through'].every(k=>original[k]===policyDraft[k])&&
@@ -332,11 +345,41 @@
       const date=element('input');date.type='date';date.value=p[key]?.slice(0,10)??'';date.disabled=sessionsBusy;
       date.addEventListener('change',()=>{
         p[key]=date.value?date.value+time:null;
+        if(p.exact){p.exactInvalid=false;drawSessions();}
         sessionSave.disabled=sessionsBusy||samePolicy()||invalidRange();
         if(invalidRange())sessionFeedback.textContent='Конечная дата должна быть не раньше начальной.';
         else sessionFeedback.textContent='';
       });
       labelNode.append(date);summary.append(labelNode);
+    }
+    if(queueStage==='test'){
+      const advanced=element('details');advanced.open=Boolean(p.exact);
+      advanced.append(element('summary','Точное время UTC (до микросекунд)'));
+      const invalid=new Set();
+      for(const [key,label] of [['added_from','Точно с'],['added_through','Точно по']]){
+        const field=element('label',label), input=element('input');
+        input.type='text';input.placeholder='ГГГГ-ММ-ДДTчч:мм:сс.000000Z';
+        input.value=p[key]??'';input.disabled=sessionsBusy||!pausedOwnerTest();
+        input.addEventListener('input',()=>{
+          const date=exactUtc(input.value);
+          if(input.value&&!date)invalid.add(key);else invalid.delete(key);
+          p.exactInvalid=invalid.size>0;p.exact=true;
+          if(!invalid.has(key))p[key]=date;
+          sessionSave.disabled=sessionsBusy||samePolicy()||invalidRange();
+          sessionFeedback.textContent=invalidRange()?'Проверьте диапазон и формат точного времени UTC.':'';
+        });
+        field.append(input);advanced.append(field);
+      }
+      advanced.append(element('p','Применение меняет будущий запуск задач. По диапазону нельзя доказать, что подходит только один пакет.'));
+      if(savedSelector&&pausedOwnerTest()&&savedSelector.epoch===queueHistoryEpoch&&savedSelector.revision===sessionsState?.revision){
+        const restore=action('Подготовить прежний фильтр после остановки задач',()=>{
+          if(!pausedOwnerTest()||savedSelector.revision!==sessionsState?.revision||savedSelector.epoch!==queueHistoryEpoch)return;
+          selectorRestore=true;policyDraft=copyPolicy(savedSelector.policy);drawSessions();
+          sessionFeedback.textContent='Проверьте, что уже начатые задачи завершились. Затем нажмите «Применить выбор». Пауза останется.';
+        });
+        restore.disabled=sessionsBusy;advanced.append(restore);
+      }
+      summary.append(advanced);
     }
     const listMode=p.mode==='all'?'excluded_session_ids':'included_session_ids';
     const chosen=new Set(p[listMode]), present=new Set();
@@ -365,8 +408,8 @@
     if(!rows.length)sessionOptions.append(element('p','Сессий с задачами пока нет.'));
     sessionSave.disabled=sessionsBusy||samePolicy()||invalidRange();
   }
-  const invalidRange=()=>Boolean(policyDraft?.added_from&&policyDraft.added_through&&
-    Date.parse(policyDraft.added_from)>Date.parse(policyDraft.added_through));
+  const invalidRange=()=>Boolean(policyDraft?.exactInvalid||(policyDraft?.added_from&&policyDraft.added_through&&
+    exactUtc(policyDraft.added_from)>exactUtc(policyDraft.added_through)));
   function drawSessions(){
     if(!sessionsPanel)return;
     if(policyDraft)return drawPolicy();
@@ -394,6 +437,8 @@
   const sameSessions=()=>policyDraft?samePolicy():sessionsState?.selected_session_ids.length===sessionsDraft.size&&
     sessionsState.selected_session_ids.every(x=>sessionsDraft.has(x));
   function useSessions(value){
+    selectorRestore=false;
+    selectorRestore=false;
     sessionsState=value?.policy?parsePolicy(value):parseSessions(value);
     policyDraft=value?.policy?{...value.policy,included_session_ids:[...value.policy.included_session_ids],
       excluded_session_ids:[...value.policy.excluded_session_ids]}:null;
@@ -623,7 +668,13 @@
   sessionSave?.addEventListener('click',async()=>{
     if(sessionsBusy||!sessionsState||sameSessions()||invalidRange())return;
     const current=generation,before=sessionsState;
-    const command=policyDraft?{policy:{...policyDraft}}:{selected_session_ids:[...sessionsDraft]};
+    const {exact,exactInvalid,...policy}=policyDraft??{};
+    const restore=Boolean(selectorRestore);
+    if(restore&&(!pausedOwnerTest()||savedSelector?.revision!==before.revision||savedSelector?.epoch!==queueHistoryEpoch))return;
+    if(exact&&(!pausedOwnerTest()||!queueHistoryEpoch))return;
+    const remember=Boolean(exact);
+    const epoch=queueHistoryEpoch;
+    const command=policyDraft?{policy}:{selected_session_ids:[...sessionsDraft]};
     const prepareBody=policyDraft?policyPrepare:{};
     const parse=policyDraft?parsePolicy:parseSessions;
     sessionsBusy=true;drawSessions();
@@ -635,6 +686,15 @@
         useSessions(proof);sessionFeedback.textContent='Выбор уже изменился. Проверьте новый список и выберите заново.';return;
       }
       if(typeof proof.csrf_token!=='string'||!/^[0-9]{1,12}\.[0-9a-f]{64}$/.test(proof.csrf_token))throw Error();
+      if(restore){
+        const observed=await snapshot(0);
+        if(current!==generation||!pausedOwnerTest()||observed.stage!=='test'||observed.owner_live_epoch!==epoch||
+           observed.processing_control?.paused!==true||observed.processing_control?.revision!==control.revision||
+           !ordered.every(id=>observed.queues.find(q=>q.id===id)?.items?.every(item=>item.status!=='running'))){
+          sessionFeedback.textContent='Пауза или завершение выполняющихся задач не подтверждены. Фильтр не изменён.';return;
+        }
+      }
+      if(exact&&(!pausedOwnerTest()||queueHistoryEpoch!==epoch))return;
       const done=await sessionRequest(sessionUrl,'PUT',{stage:queueStage,...command,expected_revision:before.revision},proof.csrf_token);
       if(current!==generation||!panel.open)return;
       if(!done){
@@ -643,12 +703,91 @@
         useSessions(refreshed);
         sessionFeedback.textContent='Выбор уже изменился. Проверьте новый список и выберите заново.';return;
       }
-      useSessions(done);
+      const verified=parse(done);
+      if(restore){savedSelector=null;selectorRestore=false;}
+      else if(remember&&before.policy&&epoch===queueHistoryEpoch){
+        const original=savedSelector?.revision===before.revision&&savedSelector.epoch===epoch?savedSelector.policy:before.policy;
+        savedSelector={policy:copyPolicy(original),revision:verified.revision,epoch};
+      }
+      useSessions(verified);
       sessionFeedback.textContent='Выбор сохранён.';
     }catch{if(current===generation&&panel.open)sessionFeedback.textContent='Сохранение не подтверждено. Проверьте список перед повтором.';}
     finally{if(current===generation&&panel.open){sessionsBusy=false;drawSessions();void refresh();}}
   });
+  const retryIds=['batch-retry','batch-retry-id','batch-retry-preview','batch-retry-info',
+    'batch-retry-confirmation','batch-retry-typed','batch-retry-commit'];
+  const [retryPanel,retryId,retryPreview,retryInfo,retryConfirm,retryTyped,retryCommit]=retryIds.map(id=>panel.querySelector('#queue-'+id));
+  const retryRoute='/api/v1/processing/items/retry-batch';
+  const retryPhrase='ПОВТОРИТЬ TEST С НЕИЗВЕСТНОЙ ФАЗОЙ';
+  const retryBatchId=x=>typeof x==='string'&&/^[0-9a-f]{64}$/.test(x);
+  let retryState,retryBusy=false;
+  const sentRetries=new Set();
+  function drawRetry(){
+    if(!retryPanel)return;
+    const ready=pausedOwnerTest()&&Boolean(queueHistoryEpoch);
+    retryPanel.hidden=!ready;
+    retryId.disabled=retryBusy;
+    retryPreview.disabled=!ready||retryBusy||!retryBatchId(retryId.value);
+    retryConfirm.hidden=!ready||!retryState;
+    retryCommit.disabled=!ready||retryBusy||retryTyped.value!==retryPhrase||!retryState||sentRetries.has(retryId.value);
+  }
+  function invalidateRetry(){
+    retryState=null;
+    if(retryTyped)retryTyped.value='';
+    drawRetry();
+  }
+  function parseRetry(value,id){
+    if(value?.stage!=='test'||value.batch_id!==id||value.reason!=='batch_ModelError'||
+       value.outcome_proof!=='legacy_phase_unknown'||value.legacy_ack_required!==true||
+       !rev(value.generation)||!rev(value.revision)||!Number.isSafeInteger(value.expected_members)||value.expected_members<1)throw Error();
+    return value;
+  }
+  retryId?.addEventListener('input',()=>{retryInfo.textContent='';invalidateRetry();});
+  retryTyped?.addEventListener('input',drawRetry);
+  retryPreview?.addEventListener('click',async()=>{
+    if(!pausedOwnerTest()||!queueHistoryEpoch||retryBusy||!retryBatchId(retryId.value))return;
+    const current=generation,id=retryId.value,epoch=queueHistoryEpoch;
+    invalidateRetry();retryBusy=true;drawRetry();
+    try{
+      const v=parseRetry(await sessionRequest(retryRoute+'/prepare','POST',{stage:'test',batch_id:id},undefined,true),id);
+      if(current!==generation||!pausedOwnerTest()||retryId.value!==id||queueHistoryEpoch!==epoch)return;
+      retryState={...v,epoch};
+      retryInfo.textContent='Только TEST · пакет '+id+' · исходных реплик: '+v.expected_members+
+        ' · поколение '+v.generation+' · '+v.reason+'. Фаза предыдущего вызова неизвестна. Повтор не возобновляет обработку.'+
+        (sentRetries.has(id)?' Для этого пакета команда уже отправлялась. Повтор в этой вкладке недоступен.':'');
+    }catch{if(current===generation&&panel.open)retryInfo.textContent='Повтор недоступен: Base не подтвердила подготовку пакета. Ничего не изменено.';}
+    finally{retryBusy=false;drawRetry();}
+  });
+  retryCommit?.addEventListener('click',async()=>{
+    const before=retryState;
+    if(!pausedOwnerTest()||retryBusy||!before||before.epoch!==queueHistoryEpoch||retryId.value!==before.batch_id||retryTyped.value!==retryPhrase||sentRetries.has(before.batch_id))return;
+    const current=generation,id=before.batch_id,epoch=queueHistoryEpoch;
+    retryBusy=true;drawRetry();
+    let sent=false;
+    try{
+      const proof=parseRetry(await sessionRequest(retryRoute+'/prepare','POST',{stage:'test',batch_id:id}),id);
+      if(current!==generation||!pausedOwnerTest()||queueHistoryEpoch!==epoch||retryState!==before)return;
+      if(!['revision','generation','expected_members','reason','outcome_proof'].every(key=>proof[key]===before[key])||
+         typeof proof.csrf_token!=='string'||!/^[0-9]{1,12}\.[0-9a-f]{64}$/.test(proof.csrf_token))throw Error();
+      sent=true;sentRetries.add(id);
+      const result=parseRetry(await sessionRequest(retryRoute,'PUT',
+        {stage:'test',batch_id:id,expected_revision:proof.revision,confirmation:retryPhrase},proof.csrf_token),id);
+      if(result.requeued!==true||result.paused!==true||result.revision!==proof.revision||result.generation!==proof.generation||
+         result.expected_members!==proof.expected_members)throw Error();
+      if(current===generation&&panel.open){
+        retryInfo.textContent='Один пакет возвращён в очередь. TEST остаётся на паузе.';
+        invalidateRetry();void refresh();
+      }
+    }catch{
+      if(current===generation&&panel.open){
+        retryInfo.textContent=sent?'Результат команды не подтверждён. Проверьте состояние пакета и очередь; не отправляйте команду повторно.'
+          :'Подтверждение устарело или недоступно. Команда повтора не отправлена.';
+        invalidateRetry();
+      }
+    }finally{retryBusy=false;drawRetry();}
+  });
   function drawControl(){
+    drawRetry();
     controlPanel.hidden=!control;
     controlButton.hidden=!(control?.canChange&&ownerReady||control?.prepareAllowed&&nativeReady);
     controlButton.disabled=controlButton.hidden||inFlight;
@@ -690,6 +829,7 @@
       void prepareNative(next).then(token=>{
         if(generation===current&&panel.open&&control?.stage===next.stage&&control.revision===next.revision&&control.prepareAllowed&&!control.canChange){
           nativeReady=Boolean(token);drawControl();
+          if(policyDraft&&!sessionsBusy)drawSessions();
         }
       }).catch(()=>{});
     }
@@ -809,6 +949,7 @@
       if(queueHistoryEpoch!==base.owner_live_epoch){
         invalidateQueueHistory();
         queueHistoryEpoch=base.owner_live_epoch;
+        invalidateRetry();
       }
       const version=typeof base.release_version==='string'&&base.release_version?' · База '+base.release_version:'';
       const label=base.stage.toUpperCase()+version;
@@ -816,6 +957,7 @@
       if(!inFlight&&epoch===controlEpoch)acceptControl(base);
       if(queueStage!==undefined&&base.stage!==queueStage)throw Error();
       queueStage=base.stage;
+      drawRetry();
       acceptClear(base);
       if(base.capabilities?.standalone_queue_sessions===true||base.capabilities?.queue_processing_policy===true)void loadLimits();
       if(base.capabilities?.standalone_pause===true)controlsReady=true;
@@ -840,7 +982,7 @@
     }
   }
   function stop(){
-    generation++;invalidateQueueHistory();clearState=null;closeClear();previews.clear();previewObserver?.disconnect();previewObserver=null;
+    generation++;invalidateRetry();invalidateQueueHistory();clearState=null;closeClear();previews.clear();previewObserver?.disconnect();previewObserver=null;
     autoSeen.clear();previewJobs.clear();visiblePreviews.clear();dirty=false;fetchAbort?.abort();stream?.close();stream=null;
     if(timer)clearInterval(timer);timer=null;
   }

@@ -4,7 +4,7 @@ from copy import deepcopy
 from .model import ModelError
 from dataclasses import dataclass
 
-ADVISORY_CODES=('does_not_cover','unsupported','citation_missing','unresolved','existing_covers')
+from .batch_failure_reason import ADVISORY_REASONS as ADVISORY_CODES
 def _object(fields):
     return {'type':'object','properties':fields,'required':list(fields),'additionalProperties':False}
 
@@ -74,9 +74,38 @@ class SealedAssertionRequest(dict):
     """In-process role marker, never a wire field."""
 
 
+def _source_review_origin(actor, source, metadata):
+    """Only stock source attribution and validated speaker-clock context."""
+    from .dialogue import source_role
+    from .source_message_clock import normalize
+    if type(actor) is not str or not actor or len(actor)>2048 or not actor.isprintable():
+        raise ValueError('invalid admitted source actor')
+    normalized=normalize(metadata,source=source)
+    value={'actor':actor,'role':source_role(actor,normalized)}
+    if normalized.get('source_message_at') is not None:
+        value['source_message_at']=normalized['source_message_at']
+        value['source_message_clock_kind']=normalized['source_message_clock_basis']['kind']
+        if normalized.get('timezone') is not None:
+            value['timezone']=normalized['timezone']
+    return value
+
+
+def _checked_origin_witness(actor, source, metadata):
+    from hashlib import sha256
+    import json
+    from .source_message_clock import normalize
+    visible=_source_review_origin(actor,source,metadata)
+    basis=normalize(metadata,source=source).get('source_message_clock_basis')
+    # Source locator and exact clock witness are frozen, but NEVER projected to
+    # the reviewer. Only the safe typed visible origin is model-facing.
+    witness=sha256(json.dumps([source,visible,basis],sort_keys=True,
+                ensure_ascii=True,allow_nan=False).encode()).hexdigest()
+    return {'visible':visible,'witness':witness}
+
+
 class ClosedCatalog:
     """Projected by a trusted admission caller; never accept externally supplied rows."""
-    def __init__(self, prior_heads, source_spans, *, exact_read_snapshot):
+    def __init__(self, prior_heads, source_spans, *, exact_read_snapshot, source_origins=None):
         from hashlib import sha256
         import json
         if (type(exact_read_snapshot) is not str or len(exact_read_snapshot)!=64
@@ -98,7 +127,23 @@ class ClosedCatalog:
             self._source.append((option,event_id,start,end,raw[start:end]))
         if len({item[0] for item in self._source})!=len(self._source):
             raise ValueError('duplicate admitted source option')
+        self._source_origins=deepcopy(source_origins or {})
+        if not self._source_origins.keys() <= {row[1] for row in self._source}:
+            raise ValueError('source attribution outside admitted catalog')
+        for value in self._source_origins.values():
+            keys=set(value)-{'ground_role'}
+            speaker={'actor','role'}
+            clock={'source_message_at','source_message_clock_kind'}
+            if (not speaker<=keys or keys-speaker not in (set(),clock,clock|{'timezone'})
+                    or any(type(field) is not str or not 1<=len(field)<=2048 or not field.isprintable()
+                           for field in value.values())
+                    or value['role'] not in ('user','assistant','tool')
+                    or ('ground_role' in value and value['ground_role'] not in ('primary','supplemental_attribution'))
+                    or clock<=keys and value['source_message_clock_kind'] not in ('producer','native-record')):
+                raise ValueError('invalid source attribution projection')
         values=[exact_read_snapshot,self._prior,self._source]
+        if self._source_origins:
+            values.append(self._source_origins)
         self._prior,self._source=tuple(self._prior),tuple(self._source)
         self._read_snapshot=exact_read_snapshot
         self._snapshot=sha256(json.dumps(values,sort_keys=True).encode()).hexdigest()
@@ -124,7 +169,10 @@ class ClosedCatalog:
             category='assertion_cause_unavailable'
         evidence=[{'option':i,'event_id':e,'span':[s,t],'text':text}
                   for i in valid for e,s,t,text in [by_option[i]]]
+        origins={row['event_id']:deepcopy(self._source_origins[row['event_id']])
+                 for row in evidence if row['event_id'] in self._source_origins}
         return {'action':action,'candidate':candidate,'causes':evidence,'snapshot':self._snapshot,
+                **({'source_origins':origins} if origins else {}),
                 'mechanical':{'ready_to_write':category=='ready','category':category}}
 
 
@@ -133,6 +181,11 @@ def project_assertion_check(catalog, proposal, verified_draft=None):
     packet=catalog.project(proposal)
     if verified_draft is not None:
         packet['draft']={k:verified_draft[k] for k in ('text','event_time') if k in verified_draft}
+        if packet['action']=='new' and packet['mechanical']['ready_to_write']:
+            expected=sorted((event,start,end,raw) for _,event,start,end,raw in catalog._source)
+            actual=sorted((row['event_id'],*row['span'],row['text']) for row in packet['causes'])
+            if actual!=expected or len(set(expected))!=len(expected):
+                packet['mechanical']={'ready_to_write':False,'category':'source_create_incomplete_basis'}
         if verified_draft.get('question') is not None:
             packet['draft']['question']=verified_draft['question']
             if packet['action']=='repeat' and packet['mechanical']['ready_to_write']:
@@ -158,6 +211,8 @@ def check_native_assertion(session, catalog, proposal, *, still_current, verifie
     from hashlib import sha256
     import json
     from .frozen_craft_runner import NativeSession
+    from .batch_attempt_diagnostics import (boundary, checker_envelope, checker_started,
+        checker_outcome, checker_disposition)
     if type(session) is not NativeSession or session.role!='reviewer' or not session.external:
         raise ValueError('a scoped external reviewer is required')
     if type(catalog) is not ClosedCatalog:
@@ -167,8 +222,11 @@ def check_native_assertion(session, catalog, proposal, *, still_current, verifie
         packet={'action':packet['action'],'candidate':None,'causes':[],'snapshot':packet['snapshot'],
                 'mechanical':{'ready_to_write':False,'category':'assertion_snapshot_stale'}}
     frozen=sha256(json.dumps(packet,sort_keys=True).encode()).digest()
+    observed=checker_started(packet['action'],packet['mechanical']['category'])
     result=session._sealed_assertion_check(packet)
     if not still_current(catalog):
+        checker_outcome(observed,'stale_after')
+        boundary('native_checker_snapshot')
         return False
     current=sha256(json.dumps(packet,sort_keys=True).encode()).digest()
     try:
@@ -176,17 +234,24 @@ def check_native_assertion(session, catalog, proposal, *, still_current, verifie
         if yes and not ready(packet['mechanical']):
             raise VerdictContractError('decision','yes_mechanically_disallowed')
     except VerdictContractError as error:
+        checker_outcome(observed,'invalid')
+        checker_envelope(error.category)
         from logging import getLogger
         getLogger(__name__).warning(
             'Assertion checker output rejected: field=%s category=%s',error.field,error.category)
         if error.category=='yes_mechanically_disallowed':
             return False
         raise
+    checker_outcome(observed,'packet_changed' if frozen!=current else 'yes' if yes else 'no')
     approved=frozen==current and ready(packet['mechanical']) and yes
     if (_feedback is not None and frozen==current and not yes
             and packet['mechanical']['category']!='assertion_snapshot_stale'):
+        if observed is not None:
+            checker_disposition('checker_no')
         _feedback({'reason':reason,'hint':hint,
                    'mechanical':deepcopy(packet['mechanical'])})
+    elif observed is not None and not approved:
+        checker_disposition('no_feedback')
     return approved
 
 def catalog_from_research(research, envelope, *, validate_live=False):
@@ -215,19 +280,31 @@ def catalog_from_research(research, envelope, *, validate_live=False):
             priors.append((identity,row.version,row.text))
     support=research.catalog()
     source=[]
+    origins={}
     with research.engine.store.transaction() as db:
         for option in support.options_for_bases(research.assertion[2]):
-            _,(basis,)=support.resolve([option])
+            (record,),(basis,)=support.resolve([option])
             event_id=basis.get('event_id')
             if not selection.permits_capture_event(event_id):
                 raise ModelError('assertion cause is outside admitted scope')
-            row=db.execute('SELECT scope,prompt FROM memory_raw_events WHERE id=?',(event_id,)).fetchone()
+            row=db.execute('SELECT scope,prompt,actor,source,metadata,session_id FROM memory_raw_events WHERE id=?',
+                           (event_id,)).fetchone()
             start,end=(basis['span'][k] for k in ('start','end'))
             if (row is None or row['scope']!=scope[0] or not 0<=start<end<=len(row['prompt'])
                     or row['prompt'][start:end]!=basis['meaning']):
                 raise ModelError('assertion cause changed since snapshot')
+            if '_checked_source_origin' in record:
+                if row['session_id']!=selection.context['capture_session_id']:
+                    raise ModelError('assertion source attribution left admitted session')
+                import json
+                current_origin=_checked_origin_witness(row['actor'],row['source'],json.loads(row['metadata']))
+                if current_origin!=record['_checked_source_origin']:
+                    raise ModelError('assertion source attribution changed since snapshot')
+                origins[event_id]=current_origin['visible']
+                if '_checked_ground_role' in record:
+                    origins[event_id]|={'ground_role':record['_checked_ground_role']}
             source.append((option,event_id,row['prompt'],start,end))
-    return ClosedCatalog(priors,source,exact_read_snapshot=envelope.digest)
+    return ClosedCatalog(priors,source,exact_read_snapshot=envelope.digest,source_origins=origins)
 
 
 def current_research_catalog(research, envelope, catalog):
@@ -253,6 +330,7 @@ class _RepeatApproval:
     _reviewed_text_label: tuple | None = None
 
     def assert_publication(self,db,plan):
+        from .batch_failure_reason import tag_publication_drift
         from .model import ModelError
         from .thought_store import ThoughtConflict
         if (plan.research is not self._research
@@ -266,10 +344,12 @@ class _RepeatApproval:
                 or plan.origin.get('event_id')!=self._claim.job.event_id
                 or plan.origin.get('scope')!=self._research.selection.context['scopes'][0]
                 or tuple(_raw_pin(b) for b in plan.repeated_sources)!=self._sources):
-            raise ModelError('sealed repeat does not bind publication')
+            raise tag_publication_drift(ModelError('sealed repeat does not bind publication'),
+                                        'scope_or_material')
         _assert_repeat_lease(db,self._queue,self._claim)
         if not current_research_catalog(self._research,self._envelope,self._catalog):
-            raise ThoughtConflict('sealed repeat evidence changed before publication')
+            raise tag_publication_drift(ThoughtConflict('sealed repeat evidence changed before publication'),
+                                        'snapshot_changed')
 
 
 
@@ -319,9 +399,16 @@ def review_claimed_repeat(cycle, envelope, research, proposal, queue, claim, *, 
              and (reviewed_text_label is None or
                   _source_text_label(research.assertion[0])==reviewed_text_label),
          verified_draft=_verified_draft,_feedback=_feedback)
-    if (not approved or _lease_identity(claim)!=claim_identity
-            or any(x['event_id']!=claim.job.event_id for x in packet['causes'])):
+    from .batch_attempt_diagnostics import checker_disposition
+    if not approved:
         return None
+    if _lease_identity(claim)!=claim_identity:
+        checker_disposition('lease_changed_after_yes')
+        return None
+    if any(x['event_id']!=claim.job.event_id for x in packet['causes']):
+        checker_disposition('cause_not_member_after_yes')
+        return None
+    checker_disposition('approved')
     target=packet['candidate']
     pins=tuple((x['event_id'],*x['span'],x['text']) for x in packet['causes'])
     return _RepeatApproval(research,envelope,catalog,queue,claim,claim_identity,
@@ -339,6 +426,7 @@ class _CreateApproval:
     material_sha256: str
 
     def assert_worker_slot(self, db, queue, claim, event):
+        from .batch_failure_reason import tag_publication_drift
         from .model import ModelError
         from .thought_store import ThoughtConflict
         if (queue is not self.queue or self.plan.research.engine.store is not queue.store
@@ -346,10 +434,73 @@ class _CreateApproval:
                 or event.id!=claim.job.event_id or event.scope!=self.plan.research.selection.context['scopes'][0]
                 or event.session_id!=self.plan.origin.get('session_id')
                 or _create_material_hash(self.plan)!=self.material_sha256):
-            raise ModelError('sealed create does not bind publication')
+            raise tag_publication_drift(ModelError('sealed create does not bind publication'),
+                                        'scope_or_material')
         _assert_repeat_lease(db,queue,claim)
         if not current_research_catalog(self.plan.research,self.envelope,self.catalog):
-            raise ThoughtConflict('sealed create evidence changed before publication')
+            raise tag_publication_drift(ThoughtConflict('sealed create evidence changed before publication'),
+                                        'snapshot_changed')
+
+
+@dataclass(frozen=True)
+class _RevisionContextFence:
+    queue: object
+    batch_id: str
+    generation: str
+    target: object
+    target_claim: object
+    evidence: tuple
+
+    def events(self):
+        return {item.id:item for item,_ in (*self.evidence,(self.target,self.target_claim))}
+
+    order_witness: tuple = ()
+
+    def _orders(self,db,*,active):
+        from .queue import LeaseLost
+        from .database_clear import revision
+        if revision(db)!=self.generation:
+            raise LeaseLost('sealed supplementary source generation changed')
+        membership={}
+        for raw,claim in (*self.evidence,(self.target,self.target_claim)):
+            row=db.execute("""SELECT m.ordinal,p.position,e.rowid AS raw_rowid
+                FROM memory_capture_batch_members m
+                JOIN memory_capture_batches b ON m.batch_id=b.batch_id
+                JOIN memory_raw_events e ON e.id=m.event_id
+                LEFT JOIN memory_event_positions p ON p.event_id=e.id
+                WHERE b.batch_id=? AND b.state='dispatching' AND b.session_id=? AND m.event_id=?""",
+                (self.batch_id,self.target.session_id,raw.id)).fetchone()
+            if (row is None or raw.scope!=self.target.scope or raw.session_id!=self.target.session_id
+                    or claim.job.event_id!=raw.id or self.queue.get_event(raw.id)!=raw):
+                raise LeaseLost('sealed supplementary source no longer belongs to the leased batch')
+            if active:
+                _assert_repeat_lease(db,self.queue,claim)
+            membership[raw.id]=tuple(row)
+        target_order,target_pos,target_rowid=membership[self.target.id]
+        for raw,_ in self.evidence:
+            order,pos,rowid=membership[raw.id]
+            strictly_earlier=(rowid<target_rowid if target_pos is None else pos is not None and pos<target_pos)
+            if order>=target_order or not strictly_earlier:
+                raise LeaseLost('sealed supplementary source is not earlier in original order')
+        return tuple(membership.items())
+
+    def seal(self,db):
+        from dataclasses import replace
+        return replace(self,order_witness=self._orders(db,active=True))
+
+    def assert_batch(self,db,*,active):
+        from .queue import LeaseLost
+        if not self.order_witness or self._orders(db,active=active)!=self.order_witness:
+            raise LeaseLost('sealed supplementary source order witness changed')
+
+
+@dataclass(frozen=True)
+class _ContextCreateApproval(_CreateApproval):
+    fence: _RevisionContextFence
+
+    def assert_worker_slot(self,db,queue,claim,event):
+        super().assert_worker_slot(db,queue,claim,event)
+        self.fence.assert_batch(db,active=False)
 
 
 def _create_material_hash(plan):
@@ -360,7 +511,7 @@ def _create_material_hash(plan):
 
 
 def review_claimed_create(cycle, envelope, research, proposal, queue, claim, *,
-                          _diagnose=False,_allow_verified_label=False,_feedback=None):
+                          _diagnose=False,_allow_verified_label=False,_feedback=None,_context_fence=None):
     """Review one already-verified new assertion. No edits/semantic matching."""
     from .capture_question_research import PreparedProcessing
     from .model import ModelError
@@ -375,6 +526,9 @@ def review_claimed_create(cycle, envelope, research, proposal, queue, claim, *,
         with queue.store.transaction() as db:
             _assert_repeat_lease(db,queue,claim)
     with observe('binding_source'):
+        if _context_fence is not None:
+            with queue.store.transaction() as db:
+                _context_fence.assert_batch(db,active=True)
         event=queue.get_event(claim.job.event_id)
         if event is None:
             raise ModelError('sealed create source unavailable')
@@ -392,25 +546,45 @@ def review_claimed_create(cycle, envelope, research, proposal, queue, claim, *,
     # The checker sees this exact verified draft and all admitted alternatives.
     proposal=deepcopy(proposal)
     def still_current(bound):
+        from .queue import LeaseLost
+        if _context_fence is not None:
+            try:
+                with queue.store.transaction() as db:
+                    _context_fence.assert_batch(db,active=True)
+            except LeaseLost:
+                return False
         return research.assertion[0]==draft and current_research_catalog(research,envelope,bound)
     verify=(_checked_checker if _diagnose else
             lambda c,m,p,**kw:check_native_assertion(c._review_session(),m,p,**kw))
     approved=verify(cycle,catalog,proposal,
                                    still_current=still_current,verified_draft=draft,_feedback=_feedback)
-    if not approved or _lease_identity(claim)!=identity:
+    from .batch_attempt_diagnostics import checker_disposition
+    if not approved:
+        return None
+    if _lease_identity(claim)!=identity:
+        checker_disposition('lease_changed_after_yes')
         return None
     packet=catalog.project(proposal)
-    if any(x['event_id']!=event.id for x in packet['causes']):
+    allowed={event.id} if _context_fence is None else set(_context_fence.events())
+    cited={x['event_id'] for x in packet['causes']}
+    if event.id not in cited or not cited<=allowed:
+        checker_disposition('cause_not_member_after_yes')
         return None
     grounds=[{'event_id':x['event_id'],'span':dict(zip(('start','end'),x['span'])),
               'meaning':x['text']} for x in packet['causes']]
-    # This first route only admits the original independently verified material;
-    # selected narrower/reordered or contextual drafts need a separate contract.
-    if tuple(_raw_pin(b) for b in grounds)!=tuple(_raw_pin(b) for b in research.assertion[1]):
+    # Selection order is not material. Require exact verified raw pins with no
+    # missing, extra or duplicate spans, and publish in original verified order.
+    verified=list(research.assertion[1])
+    expected=[_raw_pin(b) for b in verified]
+    selected=[_raw_pin(b) for b in grounds]
+    if len(set(expected))!=len(expected) or sorted(selected)!=sorted(expected):
+        checker_disposition('basis_mismatch_after_yes')
         return None
+    checker_disposition('approved')
     origin=research.engine._source_packet(event)[2]
-    plan=PreparedProcessing(research,origin,verified=((draft,grounds),))
-    return _CreateApproval(plan,envelope,catalog,queue,identity,_create_material_hash(plan))
+    plan=PreparedProcessing(research,origin,verified=((draft,verified),))
+    proof=(plan,envelope,catalog,queue,identity,_create_material_hash(plan))
+    return _CreateApproval(*proof) if _context_fence is None else _ContextCreateApproval(*proof,_context_fence)
 
 
 @dataclass(frozen=True)
@@ -455,7 +629,7 @@ def _checked_checker(cycle,catalog,proposal,**kwargs):
 def checked_window_slot(slot, bound, member_ids):
     """Bind a checked action to the existing independent per-member extraction."""
     from .model import ModelError
-    if (type(slot) not in (_CreateApproval,_WindowRepeatSlot,_UpdateApproval) or len(bound)!=1
+    if (type(slot) not in (_CreateApproval,_ContextCreateApproval,_WindowRepeatSlot,_UpdateApproval) or len(bound)!=1
             or type(slot) is _WindowRepeatSlot and type(slot.approval) is not _RepeatApproval):
         raise ModelError('expected one checked native slot per nonempty member')
     draft,bases=bound[0]
@@ -542,23 +716,67 @@ MAIN_PROPOSAL_SCHEMA={
 }
 
 
-def supports_native_checked_source_slot(event,bound):
-    """New choice review is qualified for one timeless source-local slot only."""
+def checked_source_slot_admission(event,bound):
+    """Explain the existing one timeless source-local slot eligibility."""
     if len(bound)!=1:
-        return False
+        return 'not_single'
     draft,bases=bound[0]
-    return draft.get('event_time') is None and bool(bases) and all(
-        b.get('event_id')==event.id and b.get('span') and b.get('meaning') for b in bases)
+    if draft.get('event_time') is not None:
+        return 'dated'
+    if not bases or not all(b.get('event_id')==event.id and b.get('span') and b.get('meaning') for b in bases):
+        return 'nonlocal_span'
+    return 'checked'
 
 
-def native_checked_window_slot(worker,event,bound,claim):
+def supports_native_checked_source_slot(event,bound):
+    return checked_source_slot_admission(event,bound)=='checked'
+
+
+def source_revision_rejection(event, revised, old, *, context_ids=(),previous_bases=(),review_reason=None):
+    """Bounded operational distinction; no model texts or handles enter the log."""
+    if not revised:
+        return 'source_revision_empty'
+    if len(revised)!=1:
+        return 'source_revision_many'
+    admission=checked_source_slot_admission(event,revised)
+    if admission=='dated':
+        return 'source_revision_dated'
+    if admission=='nonlocal_span':
+        bases=revised[0][1]
+        if (not any(b.get('event_id')==event.id for b in bases)
+                or not all(b.get('event_id') in {event.id,*context_ids} and b.get('span') and b.get('meaning')
+                           for b in bases)):
+            return 'source_revision_nonlocal_span'
+    draft=revised[0][0]
+    if draft.get('question')!=old.get('question'):
+        return 'source_revision_fixed_question_changed'
+    if draft['text'].casefold().split()==old['text'].casefold().split():
+        # A genuine citation-only objection can be repaired without rewriting
+        # meaning, but only by presenting a newly selected exact admitted pin.
+        before={_raw_pin(b) for b in previous_bases}
+        after={_raw_pin(b) for b in revised[0][1]}
+        if review_reason!='citation_missing' or not before or not (after-before):
+            return 'source_revision_unchanged_text'
+    return None
+
+
+class SourceDraftRevisionRequired(Exception):
+    """Internal late-review handoff. Never crosses the leased source window."""
+    def __init__(self, feedback):
+        super().__init__('native checker rejected mechanically verified source text')
+        self.feedback={'reason':feedback['reason'],'hint':feedback['hint']}
+
+
+def native_checked_window_slot(worker,event,bound,claim,*,_context_fence=None):
     """One owned stock batch member; only approved native Main can propose."""
     from .capture_question_research import PreparedProcessing,QuestionResearch
     from .frozen_application_cycle import FrozenApplicationCycle
     from .frozen_craft_runner import NativeSession
+    from .batch_attempt_diagnostics import boundary, checker_disposition
     from .model import ModelError
     from .thought_engine import ThoughtEngine
     from .thought_selection import ThoughtSelection
+    boundary('native_slot_admission')
     queue=worker.queue
     if (not worker.capture_batch_id or len(bound)!=1 or queue.get_event(event.id)!=event
             or queue.store is not worker.engine.store or worker.engine.store._writing):
@@ -574,16 +792,34 @@ def native_checked_window_slot(worker,event,bound,claim):
     draft,bases=bound[0]
     if draft.get('event_time') is not None:
         raise ModelError('checked native Main supports only timeless source slots')
-    required=tuple(b for b in bases if b.get('event_id')==event.id and b.get('span') and b.get('meaning'))
-    if not required or len(required)!=len(bases):
-        raise ModelError('checked native Main requires exact evidence of this source member')
+    sources={event.id:event}
+    if _context_fence is not None:
+        earlier={raw.id:raw for raw in worker.batch_contexts[event.id]}
+        if (_context_fence.target!=event or _context_fence.target_claim is not claim
+                or _context_fence.batch_id!=worker.capture_batch_id or _context_fence.queue is not queue
+                or not _context_fence.evidence
+                or any(earlier.get(raw.id)!=raw for raw,_ in _context_fence.evidence)):
+            raise ModelError('invalid repaired source context fence')
+        with queue.store.transaction() as db:
+            _context_fence.assert_batch(db,active=True)
+        sources=_context_fence.events()
+    required=tuple(b for b in bases if b.get('event_id') in sources and b.get('span') and b.get('meaning'))
+    if not required or len(required)!=len(bases) or not any(b['event_id']==event.id for b in required):
+        raise ModelError('checked native Main requires exact primary source evidence')
+    boundary('native_snapshot')
     engine=worker.engine
     selection=ThoughtSelection(engine.thoughts,scope=event.scope,recorded_as_of=event.recorded_at,
         session_id=event.session_id,capture_bound=True,agent_bound=True,lexical_retrieval=engine.retrieval,
         source_time=True)
     scoped=ThoughtEngine(selection,engine.model,engine.candidates,retrieval=engine.retrieval)
     research=QuestionResearch(scoped,draft['text'],assertion=(draft,tuple(bases),required))
-    research.offer([({'role':'source','text':b['meaning']},b) for b in required])
+    origins={key:_checked_origin_witness(raw.actor,raw.source,raw.metadata) for key,raw in sources.items()}
+    research.offer([({'role':'source' if b['event_id']==event.id else 'context',
+                     'text':b['meaning'],'whole_reference':True,
+                     '_checked_source_origin':origins[b['event_id']],
+                     **({'_checked_ground_role':'primary' if b['event_id']==event.id else 'supplemental_attribution'}
+                        if _context_fence is not None else {})},b)
+                    for b in required])
     research.seed_assertion_candidates()
     research.seal()
     envelope=research.envelope()
@@ -593,6 +829,7 @@ def native_checked_window_slot(worker,event,bound,claim):
             raise ModelError('checked native Main requires the stock native capture cycle')
         cycle._envelope=envelope
         def propose(*,repair=None):
+            boundary('native_main_wire')
             with _checked_phase('main_wire'):
                 proposal=cycle._generator._sealed_assertion_propose(catalog,draft,repair=repair)
             with _checked_phase('main_contract'):
@@ -603,27 +840,59 @@ def native_checked_window_slot(worker,event,bound,claim):
             return proposal
 
         def check(proposal,feedback):
+            boundary('native_checker_wire')
             with _checked_phase('post_main_binding'):
                 if proposal['action']=='new':
                     return review_claimed_create(cycle,envelope,research,proposal,queue,claim,
-                        _diagnose=True,_allow_verified_label=True,_feedback=feedback)
+                        _diagnose=True,_allow_verified_label=True,_feedback=feedback,_context_fence=_context_fence)
                 return review_claimed_repeat(cycle,envelope,research,proposal,queue,claim,
                     _diagnose=True,_feedback=feedback,
                     _verified_draft=draft if draft.get('question') is not None else None)
 
-        proposal=propose()
+        # The source Main has already proposed the independently verified draft and
+        # its exact evidence. With no admitted prior and an identical unique set of
+        # pins, there is no further semantic action/selection for a second Main call.
+        expected=[_raw_pin(b) for b in required]
+        admitted=[(event_id,start,end,text) for _,event_id,start,end,text in catalog._source]
+        fixed_new=(not catalog._prior and len(set(expected))==len(expected)
+                   and sorted(admitted)==sorted(expected))
+        if _context_fence is not None and not fixed_new:
+            raise ModelError('repaired contextual source requires an exact fixed new choice')
+        proposal=(dict(action='new',candidate=None,causes=[row[0] for row in catalog._source])
+                  if fixed_new else propose())
         feedback=[]
+        repair_feedback=[]
         approval=check(proposal,feedback.append)
-        if approval is None and feedback and current_research_catalog(research,envelope,catalog):
+        repair_allowed=(approval is None and feedback and current_research_catalog(research,envelope,catalog))
+        if repair_allowed and fixed_new and ready(feedback[0]['mechanical']):
+            # On this sealed catalog every legal new action has the verified exact
+            # pins. With no prior, there is no distinct legal action to repair.
+            boundary('native_source_draft_revision')
+            checker_disposition('draft_revision_required')
+            raise SourceDraftRevisionRequired(feedback[0])
+        if repair_allowed:
             fixed=propose(repair={**feedback[0],'previous':deepcopy(proposal)})
             with _checked_phase('main_repair_unchanged'):
                 # Reordering the same handles is not a different supported proposal.
                 old_packet=project_assertion_check(catalog,proposal,draft)
                 fixed_packet=project_assertion_check(catalog,fixed,draft)
                 if fixed_packet==old_packet:
+                    checker_disposition('repair_unchanged')
+                    boundary('native_repair_unchanged')
                     raise ModelError('native Main repair did not change the admitted proposal')
-            approval=check(fixed,None)
-        if approval is None or type(approval) is _CreateApproval:
+            approval=check(fixed,repair_feedback.append)
+        elif approval is None and feedback:
+            checker_disposition('catalog_changed_before_repair')
+        if approval is None:
+            verdicts=feedback+repair_feedback
+            if len(verdicts)==2 and ready(repair_feedback[-1]['mechanical']):
+                from .batch_failure_reason import SemanticBatchRejection
+                raise SemanticBatchRejection([v['reason'] for v in verdicts if ready(v['mechanical'])])
+        if approval is None:
+            boundary('native_missing_approval')
+            return None
+        boundary('native_slot_result')
+        if type(approval) in (_CreateApproval,_ContextCreateApproval):
             return approval
         with _checked_phase('post_check_slot'):
             target=research.existing_answer(approval._target[0])

@@ -228,3 +228,42 @@ class CaptureBatchTest(unittest.TestCase):
                                                  '/memory-mcp-'+lane+'-tools')).status_code,400)
 
         asyncio.run(exercise())
+
+    def _early_failure(self, phase):
+        from contextlib import contextmanager
+        from prototypes.assertion_memory.capture_batch import run_next
+        from prototypes.assertion_memory.model import ModelError
+
+        class BrokenCycle:
+            def construct(self, envelope):
+                if phase == 'provider_construct':
+                    raise ModelError('untrusted exception details never persist in failure code')
+                return {'thoughts': [], 'needs_detail': None}
+
+            def source_coverage(self, *_args):
+                raise ModelError('untrusted coverage details never persist in failure code')
+
+        @contextmanager
+        def cycle(_event):
+            yield BrokenCycle()
+
+        received = self.capture()
+        self.assertTrue(run_next(self.config,self.store,lambda:False,capture_cycle=cycle))
+        self.assertEqual(tuple(self.status()),('blocked','batch_source_'+phase))
+        replay = self.capture()
+        self.assertEqual([r['event']['id'] for r in replay['receipts']],
+                         [r['event']['id'] for r in received['receipts']])
+        self.assertEqual(tuple(self.status()),('blocked','batch_source_'+phase))
+        self.assertFalse(run_next(self.config,self.store,lambda:False,capture_cycle=cycle))
+        with self.store.transaction() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM memory_raw_events').fetchone()[0],2)
+            self.assertEqual(db.execute('SELECT count(*) FROM memory_ingest_receipts').fetchone()[0],2)
+            self.assertEqual(db.execute('SELECT count(*) FROM memory_assertions').fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT DISTINCT error FROM memory_capture_jobs").fetchall()[0][0],
+                             'Atomic source batch requires manual review')
+
+    def test_transport_modelerror_keeps_safe_source_phase_without_replay(self):
+        self._early_failure('provider_construct')
+
+    def test_empty_extraction_coverage_modelerror_preserves_safe_phase(self):
+        self._early_failure('coverage_review')

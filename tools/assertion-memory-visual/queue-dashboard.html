@@ -25,6 +25,18 @@
       <div id="queue-session-options" role="group" aria-label="Политика обработки сессий"></div>
       <button id="queue-session-save" type="button" disabled>Применить выбор</button>
     </details>
+    <details id="queue-batch-retry" class="queue-processing" hidden>
+      <summary>Повтор сбойного пакета в TEST</summary>
+      <label>Точный ID пакета <input id="queue-batch-retry-id" type="text" autocomplete="off" spellcheck="false" maxlength="64"></label>
+      <button id="queue-batch-retry-preview" type="button">Проверить пакет</button>
+      <p id="queue-batch-retry-info" role="status"></p>
+      <div id="queue-batch-retry-confirmation" hidden>
+        <label>Введите «ПОВТОРИТЬ TEST С НЕИЗВЕСТНОЙ ФАЗОЙ»
+          <input id="queue-batch-retry-typed" type="text" autocomplete="off" spellcheck="false">
+        </label>
+        <button id="queue-batch-retry-commit" type="button" disabled>Вернуть один пакет в очередь</button>
+      </div>
+    </details>
     <section id="queue-parallelism" class="queue-processing" aria-label="Параллельность очередей" hidden>
       <div>
         <h2>Параллельность очередей</h2>

@@ -502,6 +502,8 @@ def prepare_assertion(engine, event, verified_pair, cycle_factory, *, context_li
     from .thought_engine import ThoughtEngine
     from .thought_selection import ThoughtSelection
 
+    from .batch_attempt_diagnostics import boundary
+    boundary('ordinary_source_binding')
     draft, bases = verified_pair
     required = tuple(b for b in bases if b.get('event_id') == event.id and b.get('span')
                      and b.get('meaning'))
@@ -513,6 +515,7 @@ def prepare_assertion(engine, event, verified_pair, cycle_factory, *, context_li
     selected = ThoughtEngine(selection, engine.model, engine.candidates, retrieval=engine.retrieval)
     selected._emit = engine._emit
     origin = engine._source_packet(event)[2]
+    boundary('ordinary_prepare')
     return _prepare_processing(selected, draft['text'], cycle_factory, session_id=event.session_id,
         source_event_id=event.id, context_limit=context_limit,
         assertion=(draft, tuple(bases), required), origin=origin)
@@ -579,7 +582,10 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
     research.seed_candidates(source_event_id, source_thought)
     if assertion:
         research.seed_assertion_candidates()
+    from .batch_attempt_diagnostics import boundary
     adapter = FrozenSingleSource(engine, cycle_factory)
+    if assertion:
+        boundary('ordinary_research')
     with cycle_factory() as cycle:
         if source_event_id is not None:
             engine._emit('capture_query_successor_shortlist', source_event_id=source_event_id,
@@ -656,12 +662,15 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
         target = research.existing_answer(target_id) if target_id is not None else None
         draft = body
         engine._emit('capture_query_frozen', snapshot_sha256=envelope.digest)
+        if assertion:
+            boundary('ordinary_reviewer')
         if not assertion or body.get('thoughts'):
             if assertion and len(body['thoughts']) != 1:
                 raise ModelError('assertion processing requires one draft')
             verified = adapter.review(cycle, envelope, research.catalog(), draft,
                                       question=None if assertion else question, answer_scope=not assertion)
         if assertion:
+            boundary('ordinary_result')
             if len(verified) != 1:
                 raise ModelError('assertion review did not retain exactly one grounded draft')
             draft, bases = verified[0]

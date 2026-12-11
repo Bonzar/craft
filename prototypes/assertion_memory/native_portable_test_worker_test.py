@@ -73,8 +73,8 @@ class NativePortableWorker(TestCase):
         with self.assertRaisesRegex(ValueError,'only database'):
             self.portable('prod',_deployment_stage='test')
 
-    def test_prod_does_not_select_native_review_even_for_supported_scope(self):
-        self.exercise_existing_route('prod',False)
+    def test_prod_selects_same_native_review_for_supported_scope(self):
+        self.exercise_existing_route('prod',True)
 
     def test_test_multi_draft_does_not_drop_thoughts_or_enter_checked_scope(self):
         self.exercise_existing_route('test',True)

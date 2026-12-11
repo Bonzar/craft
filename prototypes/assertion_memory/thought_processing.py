@@ -101,6 +101,7 @@ class TracedThoughtWorker(ThoughtWorker):
 
     def process_source_group(self, event_ids, limit, *, capture_batch_id=None):
         from .thought_worker_queue import track_group_followups
+        from .frozen_single_source import source_failure_boundary
         if (len(self.processing_session_ids or ()) != 1 or not 1 <= len(event_ids) <= limit
                 or len(set(event_ids)) != len(event_ids)):
             raise ValueError('one source session and a sufficient queue attempt limit are required')
@@ -120,7 +121,8 @@ class TracedThoughtWorker(ThoughtWorker):
             with (background_write_retry(), track_group_followups(self) as work,
                   _keep_group_claims(self.queue, active_claims) as renewal):
                 if self._run_source_group(event_ids, renewal, active_claims):
-                    self._process_group_followups(work, limit - len(event_ids), renewal)
+                    with source_failure_boundary('group_followup'):
+                        self._process_group_followups(work, limit - len(event_ids), renewal)
         except ProcessingCancelled:
             return
         finally:
@@ -128,7 +130,9 @@ class TracedThoughtWorker(ThoughtWorker):
             self.claim_observer = previous_observer
 
     def _run_source_group(self, event_ids, renewal, active_claims):
-        claims = self._claim_source_group(event_ids)
+        from .frozen_single_source import source_failure_boundary
+        with source_failure_boundary('group_claim'):
+            claims = self._claim_source_group(event_ids)
         for claim in claims:
             active_claims.observe('claimed', 'source', claim.job.id, claim.token)
         error = None
@@ -144,11 +148,13 @@ class TracedThoughtWorker(ThoughtWorker):
                         self.queue._fail(claim, failure)
                     except LeaseLost:
                         pass
+                if self.capture_batch_id is not None:
+                    raise
                 return False
             error = f'{type(failure).__name__}: {failure}'[:1000]
             raise
         finally:
-            with self.queue.store.transaction(write=True) as db:
+            with source_failure_boundary('group_cleanup'),self.queue.store.transaction(write=True) as db:
                 for claim in claims:
                     self._cancel_source(db, claim, error=error)
         return bool(claims)
@@ -182,13 +188,18 @@ class TracedThoughtWorker(ThoughtWorker):
     def _publish_source_window(self, claims, renewal, active_claims):
         if self.capture_cycle is None:
             raise ModelError('Atomic source windows require the ordinary App Server extraction cycle')
-        from .frozen_single_source import FrozenSingleSource
+        from .frozen_single_source import FrozenSingleSource, source_failure_boundary
+        from .batch_attempt_diagnostics import boundary, plan, publication
+        from .native_assertion_check import (checked_source_slot_admission,SourceDraftRevisionRequired,
+                                             source_revision_rejection,_RevisionContextFence,_ContextCreateApproval)
+        from .batch_failure_reason import SemanticBatchRejection
         from .thought_source_policy import event_eligibility
 
-        events = [self.queue.get_event(claim.job.event_id) for claim in claims]
-        admitted = [event for event in events if event_eligibility(event)['allowed']]
-        prepared = {}
-        self.batch_contexts = {event.id:self._context(event) for event in events}
+        with source_failure_boundary('source_context'):
+            events = [self.queue.get_event(claim.job.event_id) for claim in claims]
+            admitted = [event for event in events if event_eligibility(event)['allowed']]
+            prepared = {}
+            self.batch_contexts = {event.id:self._context(event) for event in events}
 
         def check():
             check_processing_cancelled()
@@ -208,6 +219,7 @@ class TracedThoughtWorker(ThoughtWorker):
             windows = defaultdict(list)
             for event in admitted:
                 windows[event.scope].append(event)
+            slot_numbers={event.id:index for index,event in enumerate(events)}
             plans = {}
             checked_events = set()
             for sources in windows.values():
@@ -220,22 +232,64 @@ class TracedThoughtWorker(ThoughtWorker):
                     check()
                     context = tuple(self.batch_contexts[event.id])
                     prepared[event.id] = (event, context, bound[event.id])
-                    with processing_cohort((canonical_session_id(event),)):
+                    with processing_cohort((canonical_session_id(event),)),source_failure_boundary('assertion_plan'):
                         drafts=bound[event.id]
                         if (self._checked_window_slot_factory is None
                                 or (drafts and self._checked_window_eligibility is not None
                                     and not self._checked_window_eligibility(event,drafts))):
                             # Select the existing independently verified path before any
                             # checked Main call. Never fall back after a checked rejection.
+                            admission=('checked_disabled' if self._checked_window_slot_factory is None
+                                       else checked_source_slot_admission(event,drafts))
+                            plan(slot_numbers[event.id],'ordinary',admission)
                             plans[event.id] = self._prepare_source_assertions(event,drafts)
                         else:
                             checked_events.add(event.id)
                             if not drafts:
+                                plan(slot_numbers[event.id],'empty','no_drafts')
                                 plans[event.id]=()
                                 continue
                             from .native_assertion_check import checked_window_slot
                             owners={claim.job.event_id:claim for claim in claims}
-                            slot=self._checked_window_slot_factory(self,event,drafts,owners[event.id])
+                            plan(slot_numbers[event.id],'native_checked','checked')
+                            try:
+                                slot=self._checked_window_slot_factory(self,event,drafts,owners[event.id])
+                            except SourceDraftRevisionRequired as issue:
+                                # Re-enter normal source verification on exactly this member.
+                                # Never publish the rejected draft, drop it, or use an ordinary
+                                # path that avoids a fresh checked Main/Checker decision.
+                                old=drafts[0][0]
+                                with diagnostic_scope():
+                                    regenerated=FrozenSingleSource(self.engine,lambda:self.capture_cycle(event.id)).extract_sources(
+                                        (event,),self.batch_contexts[first.id],arm_dispatch=dispatch_guard,
+                                        revision_window=sources,source_revision={
+                                            'previous':{k:old[k] for k in ('text','question','event_time') if k in old},
+                                            'checker':issue.feedback})
+                                revised=regenerated[event.id]
+                                original_earlier={raw.id:raw for raw in sources[:sources.index(event)]}
+                                eligible={raw.id:raw for raw in context
+                                          if raw.id in original_earlier and raw==original_earlier[raw.id]}
+                                rejection=source_revision_rejection(event,revised,old,context_ids=eligible,
+                                    previous_bases=drafts[0][1],review_reason=issue.feedback['reason'])
+                                if rejection is not None:
+                                    boundary(rejection)
+                                    raise SemanticBatchRejection([issue.feedback['reason']])
+                                used={b['event_id'] for b in revised[0][1]}-{event.id}
+                                extra={}
+                                if used:
+                                    from .database_clear import revision
+                                    with self.queue.store.transaction() as db:
+                                        fence=_RevisionContextFence(self.queue,self.capture_batch_id,revision(db),
+                                            event,owners[event.id],
+                                            tuple((raw,owners[raw.id]) for raw in sources if raw.id in used)).seal(db)
+                                    extra['_context_fence']=fence
+                                check()
+                                try:
+                                    slot=self._checked_window_slot_factory(self,event,revised,owners[event.id],**extra)
+                                except SourceDraftRevisionRequired as repeated:
+                                    raise SemanticBatchRejection([repeated.feedback['reason']]) from None
+                                drafts=revised
+                                prepared[event.id]=(event,context,drafts)
                             plans[event.id]=(checked_window_slot(slot,drafts,owners),)
             self._capture_checked_event_ids = frozenset(checked_events)
             self._capture_assertion_plans = plans
@@ -243,10 +297,18 @@ class TracedThoughtWorker(ThoughtWorker):
             self.source_extractor_factory = lambda _engine: _VerifiedCaptureExtractor(prepared)
             self._verified_capture_ids = frozenset(prepared)
             try:
-                with self.queue.store.transaction(write=True) as db:
+                publication()
+                with source_failure_boundary('atomic_publish'),self.queue.store.transaction(write=True) as db:
                     self.queue._scheduler_schema(db)
+                    # All supplemental source leases still exist at this preflight.
+                    # The same atomic transaction may complete them before their target.
+                    for checked_event_id in sorted(checked_events,key=slot_numbers.__getitem__):
+                        for slot in plans[checked_event_id]:
+                            if type(slot) is _ContextCreateApproval:
+                                slot.fence.assert_batch(db,active=True)
                     for claim in claims:
                         check()
+                        publication(slot_numbers[claim.job.event_id])
                         self._source(claim)
                         if self.queue.get(claim.job.id).status != 'completed':
                             raise ModelError('Capture window cannot publish atomically')
@@ -443,8 +505,21 @@ def run_pool(config, lock, idle_handoff, *, limit=0):
     """Called only after the MCP supervisor acquired db+'.worker.lock'."""
     with _worker_signals() as (is_pausing, is_cancelling):
         from .queue_session_control import worker_selection_changed
-        return _run_pool(config, lock, idle_handoff, limit,
-                         lambda: is_pausing() or worker_selection_changed(config), is_cancelling)
+        from .processing_control import read_from_path
+        owner_pause_seen = threading.Event()
+
+        def stop_claiming():
+            if owner_pause_seen.is_set() or is_pausing() or worker_selection_changed(config):
+                return True
+            if read_from_path(config.db)[0]:
+                # A paused epoch never resumes in place. Its admitted work
+                # drains while the supervisor still owns the worker lease.
+                owner_pause_seen.set()
+                return True
+            return False
+
+        if not stop_claiming():
+            return _run_pool(config, lock, idle_handoff, limit, stop_claiming, is_cancelling)
 
 
 def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):

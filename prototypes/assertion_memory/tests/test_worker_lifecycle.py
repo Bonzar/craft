@@ -1,6 +1,8 @@
 """The idle worker releases its flock before deciding its final queue state."""
 import fcntl
 import tempfile
+import threading
+from unittest.mock import patch
 import unittest
 
 from prototypes.assertion_memory.engine import MemoryEngine
@@ -30,6 +32,67 @@ class WorkerLifecycleTest(unittest.TestCase):
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(contender,fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.assertEqual(worker.run_once().status,'completed')
+
+    def test_durable_owner_pause_drains_held_epoch_and_releases_worker_lease(self):
+        from contextlib import nullcontext
+        from pathlib import Path
+        from prototypes.assertion_memory import processing_control, database_clear, thought_processing
+        from prototypes.assertion_memory.queue_owner_domain import owner_operations
+        from prototypes.assertion_memory.thought_runtime import initialize_empty
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory,'memory.sqlite3').resolve()
+            with MemoryStore(db) as store:
+                self.assertTrue(initialize_empty(store))
+            config=mcp_server.ServiceConfig(db=str(db),provider='none',worker_idle_seconds=120)
+            owner=owner_operations(database=db,release_lease=nullcontext,identity=lambda:('fixture','release'))
+            admitted,release,closed=threading.Event(),threading.Event(),threading.Event()
+            turns=[]; errors=[]
+            def turn(worker):
+                if worker.lane!='source':
+                    return None
+                with worker.queue.store.transaction() as conn:
+                    if processing_control.paused(conn):
+                        return None
+                turns.append('started'); admitted.set()
+                if not release.wait(4):
+                    raise AssertionError('admitted work was not allowed to finish')
+                turns.append('finished')
+                return True
+            def run():
+                try:
+                    mcp_server.run_worker(config,limit=2)
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    closed.set()
+            # Keep one source slot to show the second turn cannot be admitted.
+            from dataclasses import replace
+            config=replace(config,source_workers=1)
+            with patch.object(thought_processing.TracedThoughtWorker,'run_once',turn):
+                thread=threading.Thread(target=run,daemon=True)
+                thread.start()
+                try:
+                    self.assertTrue(admitted.wait(4),errors)
+                    paused=owner('pause_set',dict(paused=True,expected_revision=processing_control.INITIAL))
+                    self.assertTrue(paused['paused'])
+                    self.assertTrue(owner('pause_prepare',{})['paused'])
+                    with self.assertRaises(processing_control.Conflict):
+                        owner('clear_commit',dict(expected_revision=owner('clear_prepare',{})['revision']))
+                    self.assertFalse(closed.is_set())
+                    self.assertEqual(turns,['started'])
+                    release.set()
+                    self.assertTrue(closed.wait(2), 'canonical worker retained lease until its idle timeout')
+                    self.assertFalse(errors)
+                    self.assertEqual(turns,['started','finished'])
+                    with database_clear.database_lease(db,exclusive=True,worker=True):
+                        pass
+                    self.assertTrue(owner('clear_commit',dict(expected_revision=owner('clear_prepare',{})['revision']))['cleared'])
+                    self.assertTrue(owner('pause_prepare',{})['paused'])
+                    self.assertFalse(owner('pause_set',dict(paused=False,expected_revision=paused['revision']))['paused'])
+                finally:
+                    release.set()
+                    thread.join(3)
 
     def test_empty_idle_queue_releases_worker_ownership(self):
         with tempfile.TemporaryFile() as owner:

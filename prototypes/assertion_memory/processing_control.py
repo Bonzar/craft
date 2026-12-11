@@ -50,22 +50,31 @@ def set_control(db, *, paused, expected_revision):
     return paused, result
 
 
+def read_from_path(path):
+    """Read committed owner control; never share a worker's active transaction."""
+    with closing(sqlite3.connect(Path(path).absolute().as_uri()+'?mode=ro',uri=True,
+                                 isolation_level=None,timeout=.1)) as db:
+        return read_control(db)
+
+
+WORKER_LEASE_BUSY = 'worker_lease_busy'
+
+
 @asynccontextmanager
 async def restart_on_resume(path, launch):
     """The actual Base scheduler wakes on a resume even without a new ingest."""
-    def current():
-        with closing(sqlite3.connect(Path(path).as_uri()+'?mode=ro',uri=True,
-                                     isolation_level=None,timeout=.1)) as db:
-            return read_control(db)
-
     async def watch():
-        last = None
+        last = pending = None
         while True:
             try:
-                actual = await asyncio.to_thread(current)
-                if (last is None and actual!=(False,INITIAL) or last is not None and actual!=last) and not actual[0]:
-                    await asyncio.to_thread(launch)
+                actual = await asyncio.to_thread(read_from_path,path)
+                if actual != last:
+                    pending = actual if not actual[0] and (last is not None or actual!=(False,INITIAL)) else None
                 last = actual
+                if pending is not None:
+                    result = await asyncio.to_thread(launch)
+                    if not isinstance(result,dict) or result.get('reason_code') != WORKER_LEASE_BUSY:
+                        pending = None
             except (OSError, sqlite3.Error, ValueError):
                 # An unavailable control row does not launch new workers.
                 pass
