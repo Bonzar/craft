@@ -321,3 +321,22 @@ docker pull "$(jq -er .image craft-oci-receipt.json)"
 
 The reference should start with `ghcr.io/bonzar/assertion-memory-visual@sha256:`.
 Use this reference to reproduce the release after `latest` advances.
+
+### Recovering one failed source batch from the TEST owner dashboard
+
+With TEST paused and signed in as owner, open **Queues → Retry failed batch in TEST**.
+Enter a known batch ID. The Base preview identifies the TEST generation, original
+utterance count and legacy error; it cannot establish the missing historical model
+phase. Type the displayed confirmation only if you accept that uncertainty. The
+button requeues that batch once. It never resumes processing. If the result is
+uncertain, check the package state before any further command.
+
+For a temporary processing selector, expand **Exact UTC time** under automatic
+session processing, select the session and enter both time boundaries, with up to
+six fractional digits. This is a scheduler policy, not a proof that only one
+package matches. Verify the narrow scope before using the separate Resume control.
+Visual remembers the previous selector in this page while the TEST scope and
+policy revision match. To restore it, pause again, wait for already started work
+to finish, then review the previous selector and apply it. Keep the page open until
+restoration; Base assigns a new revision. This feature uses the existing owner
+session and native Base API; it does not change PROD or the Base release.
