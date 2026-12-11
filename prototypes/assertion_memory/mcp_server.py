@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
+from .queue_parallelism import DEFAULTS, processing_capacity
 from .embeddings import CachedEmbedder, FastEmbedModel, MULTILINGUAL_MODEL
 from .engine import MemoryEngine
 from .model import CandidateSearch, CodexModel, LocalOpenAIModel, SubprocessModel
@@ -43,7 +44,7 @@ class ServiceConfig:
     embedding_model: str = MULTILINGUAL_MODEL
     embedding_cache: str | None = None
     worker_idle_seconds: float = 30
-    source_workers: int = 2
+    source_workers: int = DEFAULTS['utterances']
     processing_session_ids: tuple[str, ...] | None = None
     queue_sessions_revision: str | None = None
     review_model: str | None = None
@@ -138,8 +139,8 @@ class ServiceConfig:
             object.__setattr__(self, 'timeout', self.codex_job_timeout)
         if not 0 < self.worker_idle_seconds <= 3600:
             raise ValueError('worker idle must be positive and bounded')
-        if type(self.source_workers) is not int or not 1 <= self.source_workers <= 4:
-            raise ValueError('source_workers must be between 1 and 4')
+        if type(self.source_workers) is not int or self.source_workers < 1:
+            raise ValueError('source_workers outside admitted range')
         if self.embedding_mode not in ('lexical', 'fastembed'):
             raise ValueError('embedding mode must be lexical or fastembed')
         if self.embedding_mode == 'fastembed' and not self.embedding_cache:
@@ -381,7 +382,7 @@ def run_worker(config: ServiceConfig, limit: int = 0, *, capture_query_cycle=Non
             completed=0
             while True:
                 remaining=limit-completed if limit else 0
-                pool=ProcessingPool(lane_factory,source_workers=config.source_workers,limit=remaining,
+                pool=ProcessingPool(lane_factory,limit=remaining, **processing_capacity(config),
                     idle_seconds=config.worker_idle_seconds,claims=claims,heartbeat=heartbeat)
                 result=pool.run()  # Includes stop-claims, heartbeat drain and join.
                 completed+=result['completed']
@@ -839,7 +840,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--embedding-model', default=MULTILINGUAL_MODEL)
     parser.add_argument('--embedding-cache')
     parser.add_argument('--worker-idle-seconds', type=float, default=30)
-    parser.add_argument('--source-workers', type=int, default=2)
+    parser.add_argument('--source-workers', type=int, default=DEFAULTS['utterances'])
     parser.add_argument('--processing-session-ids-json', default=None,
                         help='Startup scheduler allowlist; null=global, []=disabled. Does not filter knowledge.')
     parser.add_argument('--no-background', action='store_true')

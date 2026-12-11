@@ -10,7 +10,7 @@ from .processing_control import Conflict
 
 _ACTIONS = frozenset((
     'pause_prepare', 'pause_set', 'sessions_prepare', 'sessions_set',
-    'policy_prepare', 'policy_set', 'item_preview', 'item_remove',
+    'policy_prepare', 'policy_set', 'parallelism_prepare', 'parallelism_set', 'item_preview', 'item_remove',
 ))
 
 @dataclass(frozen=True)

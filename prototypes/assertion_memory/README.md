@@ -105,11 +105,22 @@ prototypes/assertion_memory/.local/runtime/bin/python \
   "model": "OWNER_AUTHORIZED_MODEL",
   "review_model": "OWNER_AUTHORIZED_MODEL",
   "embedding_mode": "lexical",
-  "source_workers": 1,
+  "source_workers": 50,
   "codex_job_timeout": 180,
   "processing_session_ids": []
 }
 ```
+
+The owner queue settings default to 50 workers for each of questions, source
+utterances and links. An owner can change any lane while Base is running; the
+revision-checked setting survives restart. A decrease changes new admissions,
+not work in flight. The response uses `maximums: null` (no product ceiling);
+only positive integers representable exactly across the JSON/browser boundary
+are accepted. Existing explicit settings are retained during upgrade. New
+owner choices are stored separately from the legacy settings: an older
+release can use its last supported choice without losing the newer choice
+when Base is upgraded again.
+
 
 `codex_job_timeout` ограничивает каждый отдельный вызов модели (включая
 проверяющего), а не весь конвейер. Допустим диапазон (0, 600] секунд; при

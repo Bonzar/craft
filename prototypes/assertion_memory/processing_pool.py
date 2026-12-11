@@ -10,8 +10,10 @@ from datetime import datetime,timedelta,timezone
 import threading
 import time
 import logging
+import errno
 import sqlite3
 
+from .queue_parallelism import DEFAULTS
 from .storage import background_write_retry,is_sqlite_busy
 
 _LOG=logging.getLogger(__name__)
@@ -59,14 +61,14 @@ class ProcessingPool:
     heartbeat runs only in the calling supervisor thread, also while draining.
     is_pausing stops new turns while admitted attempts retain write access.
     """
-    def __init__(self,worker_factory,*,source_workers=2,limit=0,idle_seconds=30,
+    def __init__(self,worker_factory,*,source_workers=DEFAULTS['utterances'],limit=0,idle_seconds=30,
                  poll_seconds=.1,heartbeat_seconds=30,heartbeat=None,claims=None,
                  write_retry_seconds=30,write_retry_poll_seconds=.05,is_pausing=None,
-                 maintenance_workers=1,lane_limits=None):
-        if type(source_workers) is not int or not 1<=source_workers<=4:
-            raise ValueError('source_workers must be between 1 and 4')
-        if type(maintenance_workers) is not int or not 1<=maintenance_workers<=4:
-            raise ValueError('maintenance_workers must be between 1 and 4')
+                 maintenance_workers=DEFAULTS['links'],lane_limits=None):
+        if type(source_workers) is not int or source_workers<1:
+            raise ValueError('source_workers outside admitted range')
+        if type(maintenance_workers) is not int or maintenance_workers<1:
+            raise ValueError('maintenance_workers outside admitted range')
         if type(limit) is not int or limit<0:raise ValueError('limit must be nonnegative')
         if min(idle_seconds,poll_seconds,heartbeat_seconds,write_retry_seconds,write_retry_poll_seconds)<=0:raise ValueError('positive pool intervals required')
         self.factory=worker_factory;self.source_workers=source_workers;self.limit=limit
@@ -77,30 +79,62 @@ class ProcessingPool:
         self._condition=threading.Condition();self._construction=threading.Lock();self._stop=False
         self._completed=0;self._reserved=0;self._peak=0;self._errors=[]
         self._capacities={'source':source_workers,'maintenance':maintenance_workers}
-        self._lane_names=(('source',)*source_workers + ('maintenance',)*maintenance_workers)
+        self._lane_names={};self._next_index=0
         self._lane_reserved=dict.fromkeys(self._capacities,0)
         self._lane_limits=lane_limits
-        self._idle={index:False for index in range(len(self._lane_names))}
+        self._idle={}
         self._last_work=time.monotonic();self._last_beat=0.0;self.threads=[]
-        self._heartbeat_busy=False
+        self._heartbeat_busy=False;self._spawn_deferred=set()
+
+    def _ceiling(self,lane):
+        return self._capacities[lane] if self._lane_limits is None else self._lane_limits(lane)
+
+    def _grow(self):
+        # One watcher per lane, then only grow when the current cohort is
+        # occupied. A large configured number is not an allocation request.
+        self.threads[:]=[thread for thread in self.threads if thread.is_alive()]
+        for lane in self._capacities:
+            indices=[i for i,name in self._lane_names.items() if name==lane]
+            if indices and (self._lane_reserved[lane]<len(indices)
+                            or any(self._idle[i] for i in indices)):
+                continue
+            try:
+                ceiling=self._ceiling(lane)
+            except sqlite3.OperationalError as error:
+                if not is_sqlite_busy(error):raise
+                continue
+            if len(indices)>=ceiling:continue
+            index=self._next_index;self._next_index+=1
+            self._lane_names[index]=lane;self._idle[index]=False
+            thread=threading.Thread(target=self._lane,args=(index,lane),name=f'memory-{lane}-{index}',daemon=False)
+            self.threads.append(thread)
+            try:
+                thread.start()
+                self._spawn_deferred.discard(lane)
+            except BaseException as error:
+                self.threads.remove(thread);del self._lane_names[index];del self._idle[index]
+                exhausted = ((isinstance(error, RuntimeError) and str(error) == "can't start new thread")
+                             or (isinstance(error, OSError) and error.errno == errno.EAGAIN))
+                if not exhausted:raise
+                if lane not in self._spawn_deferred:
+                    _LOG.warning('Processing worker spawn deferred: lane=%s host resources unavailable',lane)
+                    self._spawn_deferred.add(lane)
 
     def _reserve(self,index):
         with self._condition:
             lane=self._lane_names[index]
             while not self._stop and not self.is_pausing():
-                ceiling=self._capacities[lane]
-                if self._lane_limits is not None:
-                    try:
-                        ceiling=min(ceiling,self._lane_limits(lane))
-                    except sqlite3.OperationalError as error:
-                        if not is_sqlite_busy(error):
-                            raise
-                        # A transient lock cannot admit work under an unknown limit
-                        # or stop other lanes. Recheck after giving up the condition.
-                        self._idle[index]=False
-                        self._condition.wait(self.poll_seconds)
-                        continue
+                try:
+                    ceiling=self._ceiling(lane)
+                except sqlite3.OperationalError as error:
+                    if not is_sqlite_busy(error):raise
+                    # A transient lock cannot admit against an unknown limit.
+                    self._idle[index]=False
+                    self._condition.wait(self.poll_seconds)
+                    continue
                 if self._lane_reserved[lane]>=ceiling:
+                    peers=[i for i,name in self._lane_names.items() if name==lane]
+                    if len(peers)>ceiling and index!=min(peers):return False
                     self._idle[index]=True
                     self._condition.wait(self.poll_seconds)
                     continue
@@ -162,6 +196,10 @@ class ProcessingPool:
                 if worker is None:return
                 while self._reserve(index):self._run_turn(index,worker)
         except BaseException as error:self._fail_lane(index,lane,error)
+        finally:
+            with self._condition:
+                del self._lane_names[index];del self._idle[index]
+                self._condition.notify_all()
 
     def _fail_lane(self,index,lane,error):
         _LOG.error('Processing lane failed: lane=%s index=%s error_type=%s',lane,index,type(error).__name__)
@@ -200,16 +238,15 @@ class ProcessingPool:
         if self.threads:raise RuntimeError('a processing pool epoch cannot be restarted')
         reason='idle';failure=None
         try:
-            for index,lane in enumerate(self._lane_names):
-                thread=threading.Thread(target=self._lane,args=(index,lane),name=f'memory-{lane}-{index}',daemon=False)
-                self.threads.append(thread);thread.start()
             while True:
                 self._beat()
                 with self._condition:
                     if self._errors:break
                     if self.is_pausing():reason='paused';break
                     if self.limit and self._completed>=self.limit:reason='limit';break
-                    idle=(self._reserved==0 and all(self._idle.values()) and not self.claims.snapshot())
+                    if not self._stop:self._grow()
+                    idle=(self._reserved==0 and len(set(self._lane_names.values()))==len(self._capacities)
+                          and all(self._idle.values()) and not self.claims.snapshot())
                     if idle and time.monotonic()-self._last_work>=self.idle_seconds:
                         self._stop=True;self._condition.notify_all();break
                     self._condition.wait(self.poll_seconds)

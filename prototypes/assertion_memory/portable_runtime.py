@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from .http_server import create_http_app, load_token
 from .mcp_server import ServiceConfig
+from .queue_parallelism import DEFAULTS
 
 
 def _distinct(pairs):
@@ -72,6 +73,14 @@ class Settings:
         service = value['service']
         if type(service) is not dict or {'db','_deployment_stage'} & set(service):
             raise ValueError('Base state determines the only database')
+        # The managed Base owner policy is the sole live capacity setting.
+        # Old VM files may contain a launcher-only count; continue validating
+        # it, but do not let it diverge from the live API default. Standalone
+        # CLI ServiceConfig keeps its explicit worker count.
+        legacy_workers = service.get('source_workers', DEFAULTS['utterances'])
+        if type(legacy_workers) is not int or legacy_workers < 1:
+            raise ValueError('source_workers outside admitted range')
+        service = {**service, 'source_workers': DEFAULTS['utterances']}
         release = environ['ASSERTION_RUNTIME_RELEASE']
         digest = environ['ASSERTION_RUNTIME_GENERATION']
         if not re.fullmatch(r'assertion-memory-v[0-9]+\.[0-9]+\.[0-9]+', release) or not re.fullmatch(r'[0-9a-f]{64}', digest):

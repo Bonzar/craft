@@ -1,9 +1,11 @@
 """Durable interactive jobs. One supervisor owns this queue, independent of capture."""
 import asyncio
 from contextlib import asynccontextmanager, closing
+import errno
 import fcntl
 from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -14,6 +16,7 @@ import unicodedata
 import uuid
 from uuid import uuid4
 
+from .queue_parallelism import DEFAULTS, INITIAL, read_limits
 from . import genai_traces, query_timing as timing
 
 VERSION_CONFLICT_LIMIT = 5
@@ -102,9 +105,8 @@ def formulate_capture_questions(model, prompt):
 
 class QueryJobs:
     def __init__(self, db, run, ready, *, wait_seconds=5.0, capture_session_id=None,
-                 capture_question=None, capture_multiple=False, workers=1, live_limits=False):
-        from .queue_parallelism import MAXIMUMS
-        if type(workers) is not int or not 1 <= workers <= MAXIMUMS['questions']:
+                 capture_question=None, capture_multiple=False, workers=DEFAULTS['questions'], live_limits=True):
+        if type(workers) is not int or workers < 1:
             raise ValueError('question workers outside admitted range')
         self.workers = workers
         self.live_limits = live_limits
@@ -115,6 +117,7 @@ class QueryJobs:
         self.wait_seconds = float(wait_seconds)
         self.signal, self.stop = threading.Event(), threading.Event()
         self.threads = []
+        self.dispatcher = None
         self.lock_path = Path(db).with_name(Path(db).name + '.interactive.lock')
 
     def _connect(self):
@@ -166,52 +169,92 @@ class QueryJobs:
             # All lanes share the startup lease. A running lane keeps the
             # lock until its current receipt is saved, even after shutdown.
             self.threads = []
+            dispatcher_fd = os.dup(fd)
+            dispatcher = threading.Thread(target=self._dispatch, args=(dispatcher_fd,),
+                                          name='memory-interactive-queries', daemon=True)
+            self.dispatcher = dispatcher
             try:
-                for index in range(self.workers):
-                    worker_fd = os.dup(fd)
-                    try:
-                        thread = threading.Thread(target=self._own, args=(worker_fd,),
-                                                  name=f'memory-interactive-queries-{index}', daemon=True)
-                        thread.start()
-                    except BaseException:
-                        os.close(worker_fd)
-                        raise
-                    self.threads.append(thread)
+                dispatcher.start()
+            except BaseException:
+                os.close(dispatcher_fd)
+                raise
+            try:
                 yield
             finally:
                 self.stop.set()
                 self.signal.set()
-                await asyncio.to_thread(self._join_workers)
+                await asyncio.to_thread(dispatcher.join, 1.0)
         finally:
             os.close(fd)
 
-    def _join_workers(self):
-        deadline = time.monotonic() + 1.0
-        for worker in self.threads:
-            worker.join(max(0.0, deadline - time.monotonic()))
+    def _question_limit(self, db):
+        if self.live_limits:
+            settings = read_limits(db)
+            if settings['revision'] != INITIAL:
+                return settings['questions']
+        return self.workers
+
+    def _dispatch(self, fd):
+        # Workers are allocated only for available work, not settings size.
+        # Each worker owns the startup lease until its current receipt is saved.
+        index = 0
+        spawn_deferred = False
+        try:
+            while not self.stop.is_set():
+                self.threads[:] = [worker for worker in self.threads if worker.is_alive()]
+                try:
+                    with closing(self._connect()) as c:
+                        queued = c.execute(
+                            "SELECT count(*) FROM memory_interactive_queries WHERE state='queued' AND retry_after<=?",
+                            (time.time(),)).fetchone()[0]
+                        limit = self._question_limit(c) if queued else 0
+                    for _ in range(min(queued, max(0, limit - len(self.threads)))):
+                        if self.stop.is_set():break
+                        worker_fd = os.dup(fd)
+                        thread = threading.Thread(target=self._own, args=(worker_fd,),
+                                                  name=f'memory-interactive-query-{index}', daemon=True)
+                        try:
+                            thread.start()
+                        except BaseException:
+                            os.close(worker_fd)
+                            raise
+                        self.threads.append(thread)
+                        index += 1
+                        spawn_deferred = False
+                except sqlite3.OperationalError:
+                    pass
+                except (OSError, RuntimeError) as error:
+                    # Physical host exhaustion defers admission, not the job
+                    # and not the durable configured value.
+                    exhausted = ((isinstance(error,RuntimeError) and str(error)=="can't start new thread")
+                                 or (isinstance(error,OSError) and error.errno in (errno.EAGAIN,errno.EMFILE,errno.ENFILE)))
+                    if not exhausted:raise
+                    if not spawn_deferred:
+                        logging.getLogger(__name__).warning('Query worker spawn deferred: host resources unavailable')
+                        spawn_deferred = True
+                self.signal.wait(0.15)
+                self.signal.clear()
+        finally:
+            deadline = time.monotonic() + 1.0
+            for worker in self.threads:
+                worker.join(max(0.0, deadline - time.monotonic()))
+            os.close(fd)
 
     def _own(self, fd):
         try:
-            self._loop()
+            if self.stop.is_set():return
+            from .database_clear import database_lease
+            with database_lease(self.db):
+                claim = self._claim()
+                if claim is not None:
+                    key, arguments, created = claim
+                    with timing.bind(trace_id=key):
+                        queue_wait_ms = max(0, round((time.time() - created)*1000))
+                        self._execute(key, arguments, queue_wait_ms=queue_wait_ms)
+        except (sqlite3.OperationalError, BlockingIOError):
+            pass
         finally:
             os.close(fd)
-
-    def _loop(self):
-        while not self.stop.is_set():
-            try:
-                from .database_clear import database_lease
-                with database_lease(self.db):
-                    claim = self._claim()
-                    if claim is not None:
-                        key, arguments, created = claim
-                        with timing.bind(trace_id=key):
-                            queue_wait_ms = max(0, round((time.time() - created)*1000))
-                            self._execute(key, arguments, queue_wait_ms=queue_wait_ms)
-                if claim is None:
-                    self.signal.wait(0.25)
-                    self.signal.clear()
-            except (sqlite3.OperationalError,BlockingIOError):
-                self.stop.wait(0.15)
 
     def _execute(self, key, arguments, *, queue_wait_ms):
         otel = timing.begin_otel('job_total', queue_wait_ms=queue_wait_ms)
@@ -275,10 +318,16 @@ class QueryJobs:
 
     def _claim(self):
         with closing(self._connect()) as c:
+            # An idle cohort of 50 need not repeatedly compete for SQLite's
+            # writer lock. This is a hint only: the write transaction below
+            # still checks capacity and atomically selects/claims the row.
+            if not c.execute(
+                "SELECT 1 FROM memory_interactive_queries WHERE state='queued' AND retry_after<=? LIMIT 1",
+                (time.time(),)).fetchone():
+                return None
             c.execute('BEGIN IMMEDIATE')
             if self.live_limits:
-                from .queue_parallelism import read_limits
-                limit = min(self.workers, read_limits(c)['questions'])
+                limit = self._question_limit(c)
                 running = c.execute("SELECT count(*) FROM memory_interactive_queries WHERE state='running'").fetchone()[0]
                 if running >= limit:
                     c.commit()
@@ -467,7 +516,7 @@ class QueryJobs:
         return await self._submit(query_job_id=query_job_id, query_request_id=query_request_id, **arguments)
 
     async def _submit(self, *, query_job_id=None, query_request_id=None, **arguments):
-        if self.stop.is_set() or not any(thread.is_alive() for thread in self.threads):
+        if self.stop.is_set() or (self.dispatcher is None or not self.dispatcher.is_alive()):
             return {'query_state':'unavailable','answer_accepted':False}
         for key in (query_job_id,query_request_id):
             if key is not None and (not isinstance(key,str) or not ID.fullmatch(key)):
