@@ -101,6 +101,7 @@ class TracedThoughtWorker(ThoughtWorker):
 
     def process_source_group(self, event_ids, limit, *, capture_batch_id=None):
         from .thought_worker_queue import track_group_followups
+        from .frozen_single_source import source_failure_boundary
         if (len(self.processing_session_ids or ()) != 1 or not 1 <= len(event_ids) <= limit
                 or len(set(event_ids)) != len(event_ids)):
             raise ValueError('one source session and a sufficient queue attempt limit are required')
@@ -120,7 +121,8 @@ class TracedThoughtWorker(ThoughtWorker):
             with (background_write_retry(), track_group_followups(self) as work,
                   _keep_group_claims(self.queue, active_claims) as renewal):
                 if self._run_source_group(event_ids, renewal, active_claims):
-                    self._process_group_followups(work, limit - len(event_ids), renewal)
+                    with source_failure_boundary('group_followup'):
+                        self._process_group_followups(work, limit - len(event_ids), renewal)
         except ProcessingCancelled:
             return
         finally:
@@ -128,7 +130,9 @@ class TracedThoughtWorker(ThoughtWorker):
             self.claim_observer = previous_observer
 
     def _run_source_group(self, event_ids, renewal, active_claims):
-        claims = self._claim_source_group(event_ids)
+        from .frozen_single_source import source_failure_boundary
+        with source_failure_boundary('group_claim'):
+            claims = self._claim_source_group(event_ids)
         for claim in claims:
             active_claims.observe('claimed', 'source', claim.job.id, claim.token)
         error = None
@@ -144,11 +148,13 @@ class TracedThoughtWorker(ThoughtWorker):
                         self.queue._fail(claim, failure)
                     except LeaseLost:
                         pass
+                if self.capture_batch_id is not None:
+                    raise
                 return False
             error = f'{type(failure).__name__}: {failure}'[:1000]
             raise
         finally:
-            with self.queue.store.transaction(write=True) as db:
+            with source_failure_boundary('group_cleanup'),self.queue.store.transaction(write=True) as db:
                 for claim in claims:
                     self._cancel_source(db, claim, error=error)
         return bool(claims)
@@ -182,13 +188,14 @@ class TracedThoughtWorker(ThoughtWorker):
     def _publish_source_window(self, claims, renewal, active_claims):
         if self.capture_cycle is None:
             raise ModelError('Atomic source windows require the ordinary App Server extraction cycle')
-        from .frozen_single_source import FrozenSingleSource
+        from .frozen_single_source import FrozenSingleSource, source_failure_boundary
         from .thought_source_policy import event_eligibility
 
-        events = [self.queue.get_event(claim.job.event_id) for claim in claims]
-        admitted = [event for event in events if event_eligibility(event)['allowed']]
-        prepared = {}
-        self.batch_contexts = {event.id:self._context(event) for event in events}
+        with source_failure_boundary('source_context'):
+            events = [self.queue.get_event(claim.job.event_id) for claim in claims]
+            admitted = [event for event in events if event_eligibility(event)['allowed']]
+            prepared = {}
+            self.batch_contexts = {event.id:self._context(event) for event in events}
 
         def check():
             check_processing_cancelled()
@@ -220,7 +227,7 @@ class TracedThoughtWorker(ThoughtWorker):
                     check()
                     context = tuple(self.batch_contexts[event.id])
                     prepared[event.id] = (event, context, bound[event.id])
-                    with processing_cohort((canonical_session_id(event),)):
+                    with processing_cohort((canonical_session_id(event),)),source_failure_boundary('assertion_plan'):
                         drafts=bound[event.id]
                         if (self._checked_window_slot_factory is None
                                 or (drafts and self._checked_window_eligibility is not None
@@ -243,7 +250,7 @@ class TracedThoughtWorker(ThoughtWorker):
             self.source_extractor_factory = lambda _engine: _VerifiedCaptureExtractor(prepared)
             self._verified_capture_ids = frozenset(prepared)
             try:
-                with self.queue.store.transaction(write=True) as db:
+                with source_failure_boundary('atomic_publish'),self.queue.store.transaction(write=True) as db:
                     self.queue._scheduler_schema(db)
                     for claim in claims:
                         check()

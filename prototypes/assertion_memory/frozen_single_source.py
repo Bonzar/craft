@@ -1,4 +1,5 @@
 """Optional ordinary-capture adapter; no provider, flags, or live wiring here."""
+from contextlib import contextmanager
 from copy import deepcopy
 from . import query_timing as timing
 from .frozen_source_envelope import FrozenObjection, FrozenSourceEnvelope
@@ -15,7 +16,9 @@ REASONS=frozenset({'unsupported_claim','missing_meaning','scope_mismatch'})
 # Runtime-owned stage labels only. Never classify by parsing exception text.
 _SOURCE_BATCH_PHASES = frozenset({
     'source_prepare', 'provider_construct', 'draft_validation', 'coverage_review',
-    'source_review', 'result_binding',
+    'source_review', 'result_binding', 'assertion_plan', 'atomic_publish',
+    'worker_setup', 'group_dispatch', 'group_claim', 'source_context',
+    'group_cleanup', 'group_followup', 'terminal_read',
 })
 
 
@@ -24,13 +27,19 @@ def source_batch_failure_phase(error):
     return value if isinstance(error, ModelError) and type(value) is str and value in _SOURCE_BATCH_PHASES else None
 
 
-def _at_source_phase(phase, call, *args, **kwargs):
+@contextmanager
+def source_failure_boundary(phase):
     try:
-        return call(*args, **kwargs)
+        yield
     except ModelError as error:
         if source_batch_failure_phase(error) is None:
             error._source_batch_failure_phase = phase
         raise
+
+
+def _at_source_phase(phase, call, *args, **kwargs):
+    with source_failure_boundary(phase):
+        return call(*args, **kwargs)
 
 
 class FrozenSingleSource:

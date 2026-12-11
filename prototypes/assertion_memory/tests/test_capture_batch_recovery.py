@@ -25,6 +25,10 @@ class OwnerBatchRetryTest(unittest.TestCase):
         with patch('prototypes.assertion_memory.thought_processing.TracedThoughtWorker._publish_source_window',
                    side_effect=ModelError('synthetic legacy no-publication case')):
             self.assertTrue(capture_batch.run_next(self.f.config,self.db,lambda:False))
+        self.assertEqual(tuple(self.f.status()),('blocked','batch_source_group_dispatch'))
+        # The old release wrote a different code before phase tagging existed.
+        with self.db.transaction(write=True) as d:
+            d.execute("UPDATE memory_capture_batches SET error_code='batch_ModelError' WHERE batch_id=?",(self.id,))
         self.pause()
 
     def operations(self,stage='test'):
@@ -61,6 +65,19 @@ class OwnerBatchRetryTest(unittest.TestCase):
             self.assertEqual(tuple(d.execute('select batch_id,reason,members from memory_capture_batch_recovery_audit').fetchone()),
                              (self.id,info['reason'],2))
         self.assertFalse(capture_batch.run_next(self.f.config,self.db,lambda:False))
+
+    def test_recovery_never_repeats_unknown_batch_in_same_generation(self):
+        info=self.prepare()
+        self.assertTrue(self.confirm(info['revision'])['requeued'])
+        # Fixture emulates an old worker reporting another unknown outcome.
+        with self.db.transaction(write=True) as d:
+            d.execute("UPDATE memory_capture_batches SET state='blocked',error_code='batch_ModelError'")
+            d.execute("UPDATE memory_capture_jobs SET status='failed',updated_at='changed',waiting_model=0")
+        with self.assertRaisesRegex(processing_control.Conflict,'already attempted'):
+            self.prepare()
+        self.assertEqual(tuple(self.f.status()),('blocked','batch_ModelError'))
+        with self.db.transaction() as d:
+            self.assertEqual(d.execute('select count(*) from memory_capture_batch_recovery_audit').fetchone()[0],1)
 
     def test_must_pause_have_correct_stage_and_use_owner_boundary(self):
         self.pause(False)
@@ -203,3 +220,101 @@ class UnsettledProviderRecoveryTest(unittest.TestCase):
                 with self.assertRaises(processing_control.Conflict):
                     owner('batch_retry_prepare',{'batch_id':fixture.batch_id},lambda _:None)
                 self.assertEqual(tuple(fixture.status()),('blocked','batch_source_'+phase))
+
+class NativeBatchPhaseBoundaryTest(unittest.TestCase):
+    def test_assertion_plan_and_atomic_publish_fail_closed_and_preserve_originals(self):
+        from prototypes.assertion_memory.thought_processing import TracedThoughtWorker
+        from prototypes.assertion_memory.frozen_single_source import FrozenSingleSource
+        for stage, method in (('assertion_plan','_prepare_source_assertions'),('atomic_publish','_source')):
+            with self.subTest(stage=stage):
+                fixture=Seed();fixture.setUp()
+                try:
+                    original=fixture.capture()
+                    args={'capture_cycle':lambda _id:object()}
+                    with patch.object(FrozenSingleSource,'extract_sources',
+                                      side_effect=lambda events,*a,**k:{e.id:[] for e in events}),patch.object(
+                            TracedThoughtWorker,method,side_effect=ModelError('synthetic private detail')):
+                        self.assertTrue(capture_batch.run_next(fixture.config,fixture.store,lambda:False,**args))
+                    self.assertEqual(tuple(fixture.status()),('blocked','batch_source_'+stage))
+                    with fixture.store.transaction() as raw:
+                        self.assertEqual(raw.execute('select count(*) from memory_ingest_receipts').fetchone()[0],2)
+                        self.assertEqual(raw.execute("select count(*) from memory_capture_jobs where status='failed'").fetchone()[0],2)
+                        self.assertEqual(raw.execute('select count(*) from memory_thought_versions').fetchone()[0],0)
+                    self.assertEqual([x['event']['id'] for x in original['receipts']],
+                                     [x['event']['id'] for x in fixture.capture()['receipts']])
+                finally:
+                    fixture.doCleanups()
+
+    def test_worker_setup_and_group_claim_model_errors_are_boundary_classified(self):
+        from prototypes.assertion_memory.thought_processing import TracedThoughtWorker
+        for stage, target, name in (('worker_setup',ServiceConfig,'service'),
+                                    ('group_claim',TracedThoughtWorker,'_claim_source_group')):
+            with self.subTest(stage=stage):
+                fixture=Seed();fixture.setUp()
+                try:
+                    fixture.capture()
+                    with patch.object(target,name,side_effect=ModelError('not included in code')):
+                        self.assertTrue(capture_batch.run_next(fixture.config,fixture.store,lambda:False))
+                    self.assertEqual(tuple(fixture.status()),('blocked','batch_source_'+stage))
+                finally:
+                    fixture.doCleanups()
+
+    def test_terminal_storage_error_logs_safe_boundary_and_does_not_replay(self):
+        from sqlite3 import IntegrityError
+        fixture=Seed();fixture.setUp()
+        try:
+            fixture.capture()
+            with fixture.store.transaction(write=True) as raw:
+                raw.execute("""CREATE TRIGGER terminal_failure BEFORE UPDATE OF state ON memory_capture_batches
+                    WHEN old.state='dispatching' AND new.state='blocked'
+                    BEGIN SELECT raise(ABORT,'synthetic private SQL text'); END""")
+            with patch('prototypes.assertion_memory.thought_processing.TracedThoughtWorker._publish_source_window',
+                       side_effect=ModelError('synthetic private model text')), self.assertLogs(
+                       'prototypes.assertion_memory.capture_batch',level='WARNING') as captured:
+                with self.assertRaises(IntegrityError):
+                    capture_batch.run_next(fixture.config,fixture.store,lambda:False)
+            self.assertEqual(captured.output,[
+                'WARNING:prototypes.assertion_memory.capture_batch:source batch boundary=terminal_transaction kind=storage_error'])
+            self.assertEqual(tuple(fixture.status()),('dispatching',None))
+            with fixture.store.transaction(write=True) as raw:
+                raw.execute('DROP TRIGGER terminal_failure')
+                capture_batch.fence_interrupted(raw)
+            self.assertEqual(tuple(fixture.status()),('blocked','provider_outcome_unknown'))
+        finally:
+            fixture.doCleanups()
+
+    def test_claim_transaction_storage_error_has_no_dispatch_or_provider_call(self):
+        from sqlite3 import IntegrityError
+        fixture=Seed();fixture.setUp()
+        try:
+            fixture.capture()
+            with fixture.store.transaction(write=True) as raw:
+                raw.execute("""CREATE TRIGGER claim_failure BEFORE UPDATE OF state ON memory_capture_batches
+                    WHEN old.state='pending' AND new.state='dispatching'
+                    BEGIN SELECT raise(ABORT,'private SQL sentinel'); END""")
+            with patch('prototypes.assertion_memory.thought_processing.TracedThoughtWorker.process_source_group') as worker, self.assertLogs(
+                       'prototypes.assertion_memory.capture_batch',level='WARNING') as log:
+                with self.assertRaises(IntegrityError):
+                    capture_batch.run_next(fixture.config,fixture.store,lambda:False)
+                worker.assert_not_called()
+            self.assertEqual(log.output,[
+                'WARNING:prototypes.assertion_memory.capture_batch:source batch boundary=claim_transaction kind=storage_error'])
+            self.assertEqual(tuple(fixture.status()),('pending',None))
+        finally:
+            fixture.doCleanups()
+
+    def test_terminal_read_error_and_noncompletion_are_not_legacy_or_semantic_no(self):
+        from prototypes.assertion_memory.queue import CaptureQueue
+        for failure,code in ((False,'batch_source_terminal_unconfirmed'),(True,'batch_source_terminal_read')):
+            with self.subTest(failure=failure):
+                fixture=Seed();fixture.setUp()
+                try:
+                    fixture.capture()
+                    read=patch.object(CaptureQueue,'get',side_effect=ModelError('private result sentinel')) if failure else nullcontext()
+                    with read,patch('prototypes.assertion_memory.thought_processing.TracedThoughtWorker.process_source_group'):
+                        self.assertTrue(capture_batch.run_next(fixture.config,fixture.store,lambda:False))
+                    self.assertEqual(tuple(fixture.status()),('blocked',code))
+                    with fixture.store.transaction() as db:
+                        self.assertEqual(db.execute("select count(*) from memory_capture_jobs where status='failed'").fetchone()[0],2)
+                finally:
+                    fixture.doCleanups()

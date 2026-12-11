@@ -78,6 +78,10 @@ def _before(db, stage, binding, batch_id):
             slots+")) LIMIT 1",ids+ids).fetchone()):
         raise processing_control.Conflict('batch has published provenance')
     generation=database_clear.revision(db)
+    if (_exists(db,'memory_capture_batch_recovery_audit') and db.execute(
+            'SELECT 1 FROM memory_capture_batch_recovery_audit WHERE batch_id=? AND generation=? LIMIT 1',
+            (batch_id,generation)).fetchone()):
+        raise processing_control.Conflict('legacy recovery already attempted in this generation')
     revision=_safe_hash(['owner-source-batch-recovery/v1',stage,binding,generation,pause_revision,batch_id,
                         list(batch),list(stream),[list(row) for row in rows]])[:32]
     return ({'stage':stage,'batch_id':batch_id,'reason':batch[5],'expected_members':len(rows),
