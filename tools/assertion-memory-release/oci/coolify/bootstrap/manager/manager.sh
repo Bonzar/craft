@@ -96,17 +96,26 @@ esac
 
 test "$(stat -c '%a' "$config")" = 600
 jq -e '. as $config | type == "object" and
-       ((keys - ["test","prod","inner_dns","egress","native_gate","test_lane","prod_lane","docker_hub_mirror"]) == ["admin_password","server_ca","server_chain","server_key"])
+       ((keys - ["test","prod","inner_dns","egress","native_gate","test_lane","prod_lane","docker_hub_mirror","ingress_schema"]) == ["admin_password","server_ca","server_chain","server_key"])
        and ([.admin_password,.server_ca,.server_chain,.server_key] | all(.[]; type == "string" and length > 0))
        and (.admin_password | length >= 20)
+       and (if has("ingress_schema") then .ingress_schema == 2 else true end)
        and (has("prod") == has("prod_lane"))
        and (has("prod") == (env.CRAFT_MANAGER_PROD_OPT_IN == "1"))
        and (all(["test","prod"][]; . as $stage |
              if $config | has($stage + "_lane") then ($config | has($stage) and
                 (.[$stage + "_lane"] | type == "object"
-                 and ((keys - (if $stage == "test" then ["host_bind_ip","hosted_sites_ingress"] else ["host_bind_ip"] end))
+                 and ((keys - (if $stage == "test" then ["host_bind_ip","hosted_sites_ingress","sites_binding"] else ["host_bind_ip","sites_binding"] end))
                       == ["base_browser_upstream","https_hostname","nginx_image","visual_upstream"])
-                 and all(to_entries[]; if .key == "hosted_sites_ingress" then (.value | type == "boolean") else (.value | type == "string") end))) else true end))
+                 and (has("sites_binding") == ($config | has("ingress_schema")))
+                 and (if has("sites_binding") then
+                      (.base_browser_upstream as $base | (has("hosted_sites_ingress") | not)
+                       and (.sites_binding | . == null or
+                           (type == "object" and keys == ["auth_ref","upstream"] and
+                            .auth_ref == "base/settings.json#hosted_sites" and .upstream == $base)))
+                      else true end)
+                 and all(to_entries[] | select(.key != "sites_binding");
+                         if .key == "hosted_sites_ingress" then (.value | type == "boolean") else (.value | type == "string") end))) else true end))
        and (all(["test","prod"][]; . as $stage | if $config | has($stage) then
            ($config[$stage] | type == "object" and keys == ["base","visual"]
            and all(.[]; type == "object" and all(to_entries[];

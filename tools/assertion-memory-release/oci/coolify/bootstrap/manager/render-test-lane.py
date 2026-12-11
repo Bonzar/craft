@@ -1,4 +1,5 @@
 """Render the opt-in TEST lane overlays; never copy private settings into output."""
+from dataclasses import dataclass
 import ipaddress
 import json
 import runpy
@@ -111,6 +112,87 @@ def gateway_key(root, stage, bind_ip):
     return value[:-1].decode('ascii'), origin_name
 
 
+SITES_AUTH_REF = "base/settings.json#hosted_sites"
+
+
+def scoped_sites_credentials(runtime):
+    tokens = runtime.get("hosted_sites")
+    return (type(tokens) is dict and set(tokens) == {"read_token", "effects_token"}
+            and all(type(value) is str and re.fullmatch(r"[a-f0-9]{64}", value) for value in tokens.values())
+            and tokens["read_token"] != tokens["effects_token"]
+            and "private_operations" not in runtime)
+
+
+def read_base_settings(path):
+    with path.open("rb") as stream:
+        raw = stream.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("oversized Base runtime config")
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def structurally_valid_sites_binding(binding, base_url):
+    return (binding is None or
+            (type(binding) is dict and set(binding) == {"upstream", "auth_ref"}
+             and binding["upstream"] == base_url and binding["auth_ref"] == SITES_AUTH_REF))
+
+
+def validate_ingress_schema(config):
+    explicit = "ingress_schema" in config
+    if explicit and (type(config["ingress_schema"]) is not int or config["ingress_schema"] != 2):
+        raise ValueError("expected exact Manager ingress schema version 2")
+    for stage in ("test", "prod"):
+        lane = config.get(stage + "_lane")
+        if lane is None:
+            continue
+        if (type(lane) is not dict or ("sites_binding" in lane) != explicit
+                or (explicit and "hosted_sites_ingress" in lane)):
+            raise ValueError("mixed Manager ingress schema or legacy Sites selector")
+
+
+def equivalent_sites_migration(config, stage, legacy_lane, candidate_lane):
+    """Rollback admits only representation changes with the same effective binding."""
+    if "sites_binding" in legacy_lane or "sites_binding" not in candidate_lane:
+        return False
+    binding = candidate_lane["sites_binding"]
+    url = legacy_lane.get("base_browser_upstream")
+    policy = legacy_lane.get("hosted_sites_ingress")
+    if ("hosted_sites_ingress" in candidate_lane or not structurally_valid_sites_binding(binding, url)
+            or {k: v for k, v in legacy_lane.items() if k != "hosted_sites_ingress"}
+                != {k: v for k, v in candidate_lane.items() if k != "sites_binding"}):
+        return False
+    if policy is False:
+        return binding is None
+    root = config.parent / ("runtime-" + stage)
+    gateway = gateway_key(root / "ingress-tls", stage, legacy_lane.get("host_bind_ip"))
+    runtime = read_base_settings(exact_path(root / "base/settings.json", directory=False, protected=True)) if gateway else {}
+    if gateway and (runtime.get("stage") != stage or runtime.get("state_directory") != "/state"
+                    or runtime.get("public_origin") != "https://" + legacy_lane.get("https_hostname", "")):
+        return False
+    was = normalize_sites_binding(legacy_policy=policy, gateway=gateway, runtime=runtime, upstream=url)
+    if was is None:
+        return binding is None
+    return binding == {"upstream": was.upstream, "auth_ref": was.auth_ref} and scoped_sites_credentials(runtime)
+
+
+@dataclass(frozen=True)
+class SitesBinding:
+    upstream: str
+    auth_ref: str
+
+
+def normalize_sites_binding(*, legacy_policy, gateway, runtime, upstream):
+    """Resolve deployed legacy inputs without introducing a second config syntax."""
+    configured = gateway is not None and "hosted_sites" in runtime
+    if legacy_policy is True and not configured:
+        raise ValueError("Hosted Sites ingress requires the protected gateway and configured Base capability")
+    if not configured or legacy_policy is False:
+        return None
+    # This names the existing Base credential owner; never read or copy secrets
+    # into the binding or use this ref to derive a new destination.
+    return SitesBinding(upstream=upstream, auth_ref=SITES_AUTH_REF)
+
+
 def render(config, stage='test'):
     port = stage_port(stage)
     config = exact_path(config, directory=False, protected=True)
@@ -119,15 +201,18 @@ def render(config, stage='test'):
     if len(content) > 131072:
         raise ValueError('oversized manager config')
     cfg = json.loads(content, object_pairs_hook=unique)
+    validate_ingress_schema(cfg)
     if set(cfg.get(stage, {})) != {'base', 'visual'}:
         raise ValueError('TEST GitOps profiles required')
     lane = cfg.get(stage + '_lane')
     required = {'base_browser_upstream', 'visual_upstream', 'https_hostname', 'nginx_image'}
-    optional = {'host_bind_ip'} | ({'hosted_sites_ingress'} if stage == 'test' else set())
+    optional = {'host_bind_ip', 'sites_binding'} | ({'hosted_sites_ingress'} if stage == 'test' else set())
     if (type(lane) is not dict or not required <= set(lane) <= required | optional
             or any(type(item) is not (bool if key == 'hosted_sites_ingress' else str)
-                   for key, item in lane.items())):
-        raise ValueError('invalid TEST lane settings')
+                   for key, item in lane.items() if key != 'sites_binding')
+            or ('sites_binding' in lane and ('hosted_sites_ingress' in lane
+                or not structurally_valid_sites_binding(lane['sites_binding'], lane['base_browser_upstream'])))):
+        raise ValueError('invalid lane settings')
     sites_policy = lane.get('hosted_sites_ingress')
 
     name = lane['https_hostname']
@@ -189,21 +274,20 @@ def render(config, stage='test'):
                'gateway-only', 'gateway-key', 'gateway-origin-host'}
     if not {x.name for x in tls_root.iterdir()} <= allowed:
         raise ValueError('expected dedicated TLS bundle')
-    hosted_sites = False
+    runtime = {}
     if gateway is not None:
-        with base_config.open('rb') as stream:
-            raw = stream.read(65537)
-        if len(raw) > 65536:
-            raise ValueError('oversized Base runtime config')
-        runtime = json.loads(raw, object_pairs_hook=unique)
+        runtime = read_base_settings(base_config)
         if (runtime.get('stage') != stage or runtime.get('state_directory') != '/state'
                 or runtime.get('public_origin') != 'https://' + name):
             raise ValueError('gateway requires the same exact lane browser origin in Base')
-        hosted_sites = 'hosted_sites' in runtime
-    if sites_policy is True and not hosted_sites:
-        raise ValueError('Hosted Sites ingress requires the protected gateway and configured Base capability')
-    if sites_policy is False:
-        hosted_sites = False
+    if 'sites_binding' in lane:
+        configured_sites = lane['sites_binding']
+        if configured_sites is not None and (gateway is None or not scoped_sites_credentials(runtime)):
+            raise ValueError('explicit Sites binding needs the protected gateway and existing scoped credentials')
+        sites_binding = SitesBinding(**configured_sites) if configured_sites is not None else None
+    else:
+        sites_binding = normalize_sites_binding(legacy_policy=sites_policy, gateway=gateway,
+                                                runtime=runtime, upstream=base.geturl())
     exact_path(tls_root / 'chain.pem', directory=False)
     base_ca = tls_root / 'base-ca.pem'
     if base_ca.exists() or base_ca.is_symlink():
@@ -215,11 +299,7 @@ def render(config, stage='test'):
         trusted_ca = '/etc/ssl/certs/ca-certificates.crt'
     key = exact_path(tls_root / 'key.pem', directory=False, protected=True)
     if stage == 'prod':
-        with base_config.open('rb') as stream:
-            raw = stream.read(65537)
-        if len(raw) > 65536:
-            raise ValueError('oversized Base runtime config')
-        runtime = json.loads(raw, object_pairs_hook=unique)
+        runtime = read_base_settings(base_config)
         model = runtime.get('service', {})
         if (runtime.get('stage') != 'prod' or runtime.get('state_directory') != '/state' or
                 runtime.get('public_origin') != 'https://' + name or
@@ -315,7 +395,7 @@ def render(config, stage='test'):
     locations = ''.join(f'location {match} {{\n        set $upstream {destination};\n'
                         f'        proxy_pass $upstream$request_uri;{headers}{extra}}}\n'
                         for match, destination, extra in blocks)
-    if hosted_sites:
+    if sites_binding is not None:
         # Same protected TLS/vhost as the existing gateway. Each new exact
         # POST forwards only its own bearer, never a browser cookie, the
         # generic MCP key, or the private gateway proof.
@@ -326,7 +406,7 @@ def render(config, stage='test'):
             locations += f'''location = {route} {{
         if ($request_method != POST) {{ return 404; }}
         client_max_body_size 100000;
-        set $upstream {base.geturl()};
+        set $upstream {sites_binding.upstream};
         proxy_pass $upstream$request_uri;
         proxy_http_version 1.1;
         proxy_pass_request_headers off;
