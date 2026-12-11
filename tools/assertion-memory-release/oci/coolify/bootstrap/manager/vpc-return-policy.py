@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import subprocess
 import sys
@@ -157,6 +158,18 @@ def require_plan(config, plan, expected_sha):
     if "hosted_sites_ingress" in proposed["test_lane"]:
         equal_candidate["test_lane"]={**original_data["test_lane"],
             "hosted_sites_ingress":proposed["test_lane"]["hosted_sites_ingress"]}
+    if "ingress_schema" in proposed or "ingress_schema" in original_data:
+        reader = runpy.run_path(str(Path(__file__).with_name("render-test-lane.py")))
+        reader["validate_ingress_schema"](original_data)
+        reader["validate_ingress_schema"](proposed)
+        if "ingress_schema" not in original_data:
+            require(proposed.get("ingress_schema") == 2, "expected explicit ingress schema for migration")
+            for stage in STAGES:
+                key = stage + "_lane"
+                require(reader["equivalent_sites_migration"](original, stage, original_data[key], proposed[key]),
+                        "prospective Sites binding changes the effective protected ingress")
+                equal_candidate[key] = proposed[key]
+            equal_candidate["ingress_schema"] = 2
     require(equal_candidate==proposed,"prospective configuration changes unrelated closed settings")
     for dst, path in binds.items():
         require(set(vol[dst])=={"type","source","target","read_only","bind"}
