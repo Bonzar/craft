@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.15](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.14...assertion-memory-v9.2.15) (2026-12-11)
+
+
+### Bug Fixes
+
+* **base:** drain background worker on durable owner pause ([#674](https://github.com/Bonzar/craft/issues/674)) ([979eb72](https://github.com/Bonzar/craft/commit/979eb7269c2cbcda08455fa8e433871467499fe1))
+
 ## [9.2.14](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.13...assertion-memory-v9.2.14) (2026-12-11)
 
 
