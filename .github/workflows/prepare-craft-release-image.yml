@@ -27,7 +27,10 @@ on:
         value: ${{ jobs.publish.outputs.image_digest }}
       attestation_url:
         description: GitHub provenance attestation for this immutable image
-        value: ${{ jobs.publish.outputs.attestation_url }}
+        value: ${{ jobs.attest.outputs.attestation_url }}
+      retry_checkpoint:
+        description: Verified original push checkpoint re-attested successfully on attempt 2
+        value: ${{ jobs.attest.outputs.retry_checkpoint }}
       source_sha:
         description: Verified commit of the released source
         value: ${{ jobs.pack.outputs.source_sha }}
@@ -167,12 +170,10 @@ jobs:
     permissions:
       contents: read
       packages: write
-      attestations: write
-      id-token: write
     outputs:
       image: ${{ steps.publish.outputs.image }}
       image_digest: ${{ steps.publish.outputs.image_digest }}
-      attestation_url: ${{ steps.attest.outputs.attestation-url }}
+      checkpoint: ${{ steps.publish.outputs.checkpoint }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -191,6 +192,7 @@ jobs:
           IMAGE_TAG: ${{ needs.pack.outputs.image_tag }}
           RELEASE_TAG: ${{ needs.pack.outputs.release_tag }}
           SOURCE_SHA: ${{ needs.pack.outputs.source_sha }}
+          DRAFT_RELEASE_ID: ${{ inputs.draft_release_id }}
           TRANSFER_SHA256: ${{ needs.pack.outputs.transfer_sha256 }}
           PAYLOAD_SHA256: ${{ needs.pack.outputs.payload_sha256 }}
         run: |
@@ -218,15 +220,110 @@ jobs:
             '.[0].RepoDigests | map(select(startswith($image + "@sha256:"))) | if length == 1 then .[0] else error("expected exact registry digest") end')"
           digest="${verified##*@}"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # The fresh staging tag must resolve to the same digest; a locally
+          # cached RepoDigest is not conclusive evidence of this run's push.
+          remote=$(docker buildx imagetools inspect "$IMAGE_TAG" --format '{{json .Manifest}}' | jq -er .digest)
+          [[ "$remote" == "$digest" ]] || exit 1
           # Ask the registry to resolve this exact immutable reference.
           docker buildx imagetools inspect "$verified" > /dev/null
-          printf 'image=%s\nimage_digest=%s\nimage_name=%s\n' "$verified" "$digest" "$image" >> "$GITHUB_OUTPUT"
+          printf 'image=%s\nimage_digest=%s\n' "$verified" "$digest" >> "$GITHUB_OUTPUT"
+          checkpoint=$(jq -nc --arg product "$PRODUCT" --arg repo "$GITHUB_REPOSITORY" \
+            --arg workflow ".github/workflows/prepare-craft-release-image.yml" --arg source "$SOURCE_SHA" \
+            --arg workflow_sha "$GITHUB_SHA" --arg tag "$RELEASE_TAG" --arg image "$verified" \
+            --arg staged "$IMAGE_TAG" --arg payload "$PAYLOAD_SHA256" --arg transfer "$TRANSFER_SHA256" \
+            --argjson run "$GITHUB_RUN_ID" --argjson draft "$DRAFT_RELEASE_ID" --argjson epoch "$(date +%s)" \
+            '{product:$product,repo:$repo,workflow:$workflow,source:$source,workflow_sha:$workflow_sha,
+              tag:$tag,image:$image,staged:$staged,payload:$payload,transfer:$transfer,run:$run,draft:$draft,epoch:$epoch}')
+          printf 'checkpoint=%s\n' "$checkpoint" >> "$GITHUB_OUTPUT"
           jq -n --arg tag "$RELEASE_TAG" --arg revision "$SOURCE_SHA" --arg image "$verified" \
             --arg payload "$PAYLOAD_SHA256" '{release_tag:$tag,source_sha:$revision,image:$image,payload_sha256:$payload}' >> "$GITHUB_STEP_SUMMARY"
+
+  admit_attestation:
+    if: >-
+      !cancelled() && needs.publish.result == 'success' && inputs.product != 'manager' &&
+      github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' && github.ref_protected &&
+      (github.run_attempt == 1 || github.run_attempt == 2)
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    # Drafts are not necessarily visible to the signer's contents:read token.
+    # This is the existing release-owner grant, restricted here to GETs only.
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      owner_ticket: ${{ steps.admit.outputs.owner_ticket }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Revalidate the exact unpublished draft for this attempt
+        id: admit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ inputs.product }}
+          DRAFT_RELEASE_ID: ${{ inputs.draft_release_id }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          PUSH_CHECKPOINT: ${{ needs.publish.outputs.checkpoint }}
+          IMAGE: ${{ needs.publish.outputs.image }}
+        run: |
+          set -euo pipefail
+          d=tools/assertion-memory-release/oci
+          bash "$d/require-draft.sh" >/dev/null
+          python3 -B "$d/attest-push-checkpoint.py" --record-owner-admission
+
+  attest:
+    if: >-
+      !cancelled() && needs.publish.result == 'success' && needs.admit_attestation.result == 'success' &&
+      inputs.product != 'manager' &&
+      github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' && github.ref_protected &&
+      (github.run_attempt == 1 || github.run_attempt == 2)
+    needs: [publish, admit_attestation]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      attestations: write
+      id-token: write
+    outputs:
+      attestation_url: ${{ steps.attest.outputs.attestation-url }}
+      retry_checkpoint: ${{ steps.retry_checkpoint.outputs.revalidated }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify current draft admission and exact immutable image
+        id: admit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ inputs.product }}
+          DRAFT_RELEASE_ID: ${{ inputs.draft_release_id }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          PUSH_CHECKPOINT: ${{ needs.publish.outputs.checkpoint }}
+          OWNER_TICKET: ${{ needs.admit_attestation.outputs.owner_ticket }}
+          IMAGE: ${{ needs.publish.outputs.image }}
+        run: |
+          set -euo pipefail
+          python3 -B tools/assertion-memory-release/oci/attest-push-checkpoint.py
+          docker buildx imagetools inspect "$IMAGE" >/dev/null
       - name: Attest the published immutable image through GitHub
         id: attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
-          subject-name: ${{ steps.publish.outputs.image_name }}
-          subject-digest: ${{ steps.publish.outputs.image_digest }}
+          subject-name: ${{ steps.admit.outputs.image_name }}
+          subject-digest: ${{ steps.admit.outputs.image_digest }}
           push-to-registry: false
+      - name: Bind the successful retry to its original push checkpoint
+        id: retry_checkpoint
+        if: success() && github.run_attempt == 2 && steps.attest.outputs.attestation-url != ''
+        shell: bash
+        env:
+          PUSH_CHECKPOINT: ${{ needs.publish.outputs.checkpoint }}
+        run: printf 'revalidated=%s\n' "$PUSH_CHECKPOINT" >> "$GITHUB_OUTPUT"

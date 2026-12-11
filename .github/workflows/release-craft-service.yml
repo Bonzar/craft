@@ -340,6 +340,7 @@ jobs:
     needs: draft
     if: ${{ !cancelled() && needs.draft.result == 'success' && needs.draft.outputs.created == 'true' && needs.draft.outputs.draft == 'true' }}
     permissions:
+      actions: read
       contents: write
       packages: write
       attestations: write
@@ -502,8 +503,10 @@ jobs:
     if: ${{ !cancelled() && needs.draft.result == 'success' && needs.prepare.result == 'success' && needs.finalize.result == 'success' && inputs.resume_pr == '' }}
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       packages: write
+      attestations: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -515,6 +518,8 @@ jobs:
           RELEASE_TAG: ${{ needs.draft.outputs.tag }}
           SOURCE_SHA: ${{ needs.draft.outputs.sha }}
           IMAGE: ${{ needs.prepare.outputs.image }}
+          DRAFT_RELEASE_ID: ${{ needs.draft.outputs.id }}
+          PUSH_CHECKPOINT: ${{ needs.prepare.outputs.retry_checkpoint }}
         run: bash tools/assertion-memory-release/oci/promote-public-latest.sh
 
   deliver_test_git:
