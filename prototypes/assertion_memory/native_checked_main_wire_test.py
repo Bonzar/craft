@@ -1,5 +1,5 @@
 """Deterministic provider-free native Main/checker over actual stock machine worker."""
-from contextlib import contextmanager,nullcontext
+from contextlib import ExitStack,contextmanager,nullcontext
 from unittest.mock import patch
 import json
 from unittest import TestCase
@@ -492,7 +492,7 @@ class DraftRevisionStockWire(TestCase):
     def run_case(self,mode):
         owner=self
         citation_mode=mode in ('citation_only_context','citation_same_pins','citation_unsupported')
-        context_mode=mode in ('context_green','context_rowid','context_fact','context_mutated','context_reorder',
+        context_mode=mode in ('context_green','context_mixed_ordinary','context_rowid','context_fact','context_mutated','context_reorder',
                 'context_lease_stale','context_position_tie','context_position_after','context_position_move',
                 'context_prewrite_drift','context_prewrite_prior_completed','citation_only_context','citation_unsupported',
                 'context_repair_missing_primary','context_repair_draft_contract')
@@ -708,7 +708,20 @@ class DraftRevisionStockWire(TestCase):
         with (patch.object(type(self.service.queue),'_assert_owned',owned),
               patch.object(binding,'current_research_catalog',current),
               patch.object(binding,'review_claimed_create',reviewed),
-              patch.object(binding._RevisionContextFence,'assert_batch',fence_check)):
+              patch.object(binding._RevisionContextFence,'assert_batch',fence_check),
+              ExitStack() as fixture):
+            if mode=='context_mixed_ordinary':
+                from .thought_processing import TracedThoughtWorker
+                original_init=TracedThoughtWorker.__init__
+                def with_ordinary_first(worker,*args,**kwargs):
+                    kwargs['_checked_window_eligibility']=lambda event,drafts:event.id!=ids[0]
+                    return original_init(worker,*args,**kwargs)
+                def ordinary_provider_free(worker,event,drafts):
+                    self.assertEqual(event.id,ids[0])
+                    return None
+                fixture.enter_context(patch.object(TracedThoughtWorker,'__init__',with_ordinary_first))
+                fixture.enter_context(patch.object(TracedThoughtWorker,'_prepare_source_assertions',
+                                                    ordinary_provider_free))
             self.assertTrue(run_next(self.config,self.store,lambda:False,capture_cycle=runner,
                                      _native_checked_window=True))
         outcomes=[self.service.queue.get(e) for e in ids]
@@ -719,7 +732,7 @@ class DraftRevisionStockWire(TestCase):
             version_count=sql.execute('SELECT count(*) FROM memory_thought_versions').fetchone()[0]
         revisions=[p for _,p,_ in ledger if p['operation']=='construct']
         self.assertEqual(len(revisions),0 if mode=='lease_lost' else 1)
-        if mode in ('green','fixed_label','empty_attempt_if_redundant','origin_clock','context_green','context_rowid',
+        if mode in ('green','fixed_label','empty_attempt_if_redundant','origin_clock','context_green','context_mixed_ordinary','context_rowid',
                     'fixed_label_secondary','fixed_null_secondary','citation_only_context'):
             self.assertEqual(tuple(self.status()),('completed',None))
             self.assertEqual([j.status for j in outcomes],['completed']*2)
@@ -734,13 +747,16 @@ class DraftRevisionStockWire(TestCase):
                     [(ids[k],{'start':0,'end':len((text1,text2)[k])},(text1,text2)[k]) for k in targets])
             self.assertEqual(next(t.question for t in self.service.thoughts.list_thoughts() if t.text==revision_text),fixed_label)
             packets=[p['proposal'] for _,p,_ in ledger if p['operation']=='assertion_choice_verdict']
-            self.assertEqual([p['draft']['text'] for p in packets],[self.previous,original_text,revision_text])
+            expected=[original_text,revision_text]
+            if mode!='context_mixed_ordinary':
+                expected.insert(0,self.previous)
+            self.assertEqual([p['draft']['text'] for p in packets],expected)
             if context_mode:
-                self.assertEqual([b['event_id'] for b in packets[2]['causes']],ids)
+                self.assertEqual([b['event_id'] for b in packets[-1]['causes']],ids)
                 self.assertEqual(witness_sequence,[(True,True,'running'),(True,False,'completed')])
             else:
                 self.assertEqual(packets[1]['causes'],packets[2]['causes'])
-            self.assertNotEqual(packets[1]['snapshot'],packets[2]['snapshot'])
+            self.assertNotEqual(packets[-2]['snapshot'],packets[-1]['snapshot'])
             operations=[p['operation'] for _,p,_ in ledger]
             self.assertIn('verify',operations)
             self.assertIn('source_coverage',operations)
@@ -854,6 +870,7 @@ class DraftRevisionStockWire(TestCase):
     def test_same_visible_origin_with_changed_authority_witness_denies_yes(self):self.run_case('origin_witness_drift')
 
     def test_contextual_name_requires_prior_address_and_exact_target(self):self.run_case('context_green')
+    def test_contextual_proof_survives_ordinary_provider_free_plan(self):self.run_case('context_mixed_ordinary')
     def test_context_cannot_supply_the_entire_fact_absent_from_primary(self):self.run_case('context_fact')
     def test_context_raw_drift_after_yes_blocks_all_publication(self):self.run_case('context_mutated')
     def test_context_moved_after_target_blocks_all_publication(self):self.run_case('context_reorder')

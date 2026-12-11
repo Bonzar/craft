@@ -302,8 +302,8 @@ class TracedThoughtWorker(ThoughtWorker):
                     self.queue._scheduler_schema(db)
                     # All supplemental source leases still exist at this preflight.
                     # The same atomic transaction may complete them before their target.
-                    for event_plans in plans.values():
-                        for slot in event_plans:
+                    for checked_event_id in sorted(checked_events,key=slot_numbers.__getitem__):
+                        for slot in plans[checked_event_id]:
                             if type(slot) is _ContextCreateApproval:
                                 slot.fence.assert_batch(db,active=True)
                     for claim in claims:
