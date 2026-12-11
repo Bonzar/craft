@@ -42,3 +42,32 @@ of a legacy caller is a separate owner-authorized enrollment into that
 lane's stock authority. The older PROD-only fresh-Mac direct single-message
 special case remains a compatibility path only for those old registrations;
 new stock machine producers use native batches in either lane.
+
+### Managed policy and connection-only settings
+
+Managed Base keeps the verified shared policy for both lanes in the release:
+external App Server, Codex source roles, gpt-6.2-sol, low effort, no configured
+generation deadline or startup session/event filter, and the same owner queue
+controls. The legacy standalone launcher keeps its own configuration contract.
+No process setting can disable or narrow the managed queue; the existing
+owner control and saved pause are not reset by deploying or editing JSON.
+
+The managed `service` object can now consist only of
+`capture_app_server_socket` and `capture_app_server_workdir`. They are
+connection details, verified by the existing Manager layout. Keep existing
+per-lane `stage`, origins, private/browser ports, browser service alias,
+trusted state paths, and the protected, distinct Sites credential bindings.
+Do not replace the machine grant store or copy any binding across lanes.
+
+On the first normal release, leave mounted settings untouched: the loader
+accepts the previous stock shape. For normal config cleanup, use
+`managed_service_connections(old["service"])` from that exact signed release
+in a trusted offline validation step. Replace only the service object in a
+protected candidate; do not print or archive credentials. Prove complete
+`Settings.load` equality with the unchanged candidate for each lane, plus
+the normal Manager layout check. If a stored explicit model, effort,
+deadline or other policy is not the verified stock value, the validator must
+reject it; do not silently change or roll it out. Install the normalized file
+only through the ordinary release/config mechanism. Until all rollback
+targets accept the normalized schema, retain the original protected file for
+rollback. Do not hand-edit active container settings.
