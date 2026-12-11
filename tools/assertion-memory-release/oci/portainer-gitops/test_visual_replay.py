@@ -94,3 +94,45 @@ esac
                     refused, events = run(**case)
                     self.assertNotEqual(refused.returncode, 0)
                     self.assertFalse(any(event.startswith("advance ") for event in events))
+
+class VisualJobRetryTest(unittest.TestCase):
+    def test_receipt_is_immutable_and_matches_original_job(self):
+        source, tag, release_id = "a" * 40, "assertion-memory-visual-v7.3.0", 77
+        digest = "sha256:" + "b" * 64
+        image = "ghcr.io/bonzar/assertion-memory-visual@" + digest
+        receipt = dict(schema_version=1, repo="Bonzar/craft", product="visual",
+                       release_tag=tag, source_sha=source, draft_release_id=release_id,
+                       image=image, image_digest=digest, anonymous_pull="PASS")
+        release = dict(tag_name=tag, target_commitish=source, id=release_id, immutable=True,
+                       draft=False, prerelease=False, published_at="2026-12-10T00:00:00Z")
+        script = Path(__file__).with_name("check-visual-retry.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            gh = p / "gh"
+            gh.write_text('#!/bin/bash\ncase "$2" in\n */tags/*) cat "$FIXTURE/release";;\n */assets/9) cat "$FIXTURE/receipt";;\n *) exit 87;;\nesac\n')
+            gh.chmod(0o700)
+            env = dict(os.environ, PATH=str(p) + os.pathsep + os.environ["PATH"],
+                       FIXTURE=tmp, GITHUB_REPOSITORY="Bonzar/craft", GITHUB_REF="refs/heads/main",
+                       GITHUB_REF_PROTECTED="true", GITHUB_EVENT_NAME="pull_request", GITHUB_RUN_ATTEMPT="2",
+                       GITHUB_SHA=source, SOURCE_SHA=source, RELEASE_TAG=tag,
+                       ORIGINAL_RELEASE_ID=str(release_id), IMAGE=image)
+            for name, receipt_change, release_change, env_change, expected in [
+                ("exact", {}, {}, {}, 0),
+                ("wrong product", {"product": "base"}, {}, {}, 1),
+                ("wrong image", {"image": "other"}, {}, {}, 1),
+                ("wrong source", {"source_sha": "c" * 40}, {}, {}, 1),
+                ("wrong release id", {}, {"id": 78}, {}, 1),
+                ("mutable", {}, {"immutable": False}, {}, 1),
+                ("bad asset hash", {}, {"assets": [{"id": 9, "name": "craft-oci-receipt.json",
+                                                    "state": "uploaded", "digest": "sha256:" + "0" * 64}]}, {}, 1),
+                ("first attempt", {}, {}, {"GITHUB_RUN_ATTEMPT": "1"}, 1),
+                ("wrong ref", {}, {}, {"GITHUB_REF": "refs/heads/other"}, 1),
+            ]:
+                with self.subTest(name=name):
+                    raw = json.dumps(receipt | receipt_change).encode()
+                    (p / "receipt").write_bytes(raw)
+                    asset = dict(id=9, name="craft-oci-receipt.json", state="uploaded",
+                                 digest="sha256:" + hashlib.sha256(raw).hexdigest())
+                    (p / "release").write_text(json.dumps((release | {"assets": [asset]}) | release_change))
+                    result = subprocess.run(["bash", str(script)], env=env | env_change, capture_output=True)
+                    self.assertEqual(result.returncode == 0, expected == 0, result.stderr.decode())
