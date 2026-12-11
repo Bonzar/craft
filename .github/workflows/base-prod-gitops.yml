@@ -1,0 +1,113 @@
+name: Base PROD promotion
+run-name: Base PROD · ${{ github.event.workflow_run.display_title || 'read-only API contract' }}
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/base-prod-gitops.yml'
+      - 'tools/assertion-memory-release/oci/portainer-gitops/base_prod_gate.py'
+  workflow_run:
+    workflows: ["Release Please"]
+    types: [completed]
+permissions: {}
+jobs:
+  check_production_api_contract:
+    if: >-
+      github.repository == 'Bonzar/craft' && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify environment and approvals API with the actual read-only CI token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PYTHONPATH=tools/assertion-memory-release/oci/portainer-gitops python3 -B - <<'PYCODE'
+          import os
+          from base_prod_gate import api, policy
+          policy()
+          reviews=api('actions/runs/'+os.environ['GITHUB_RUN_ID']+'/approvals')
+          assert type(reviews) is list, 'Expected readable GitHub approval history'
+          print('Base PROD environment policy, branch policies and run approval history are readable with GITHUB_TOKEN.')
+          PYCODE
+  prepare_base_prod:
+    if: >-
+      github.repository == 'Bonzar/craft' && github.event_name == 'workflow_run' &&
+      github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/release-please.yml' &&
+      github.event.workflow_run.head_branch == 'release-please--branches--main--components--assertion-memory' &&
+      github.event.workflow_run.head_repository.full_name == 'Bonzar/craft'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+      pull-requests: read
+    outputs:
+      pin: ${{ steps.prepare.outputs.pin }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: prepare
+        name: Verify signed Base image and prepare the exact TEST review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d=tools/assertion-memory-release/oci/portainer-gitops
+          upstream=$(python3 -B "$d/qualify_base_test.py")
+          [[ -n "$upstream" ]] || { echo "Expected a successful ordinary Base TEST delivery."; exit 1; }
+          tag=$(jq -er '.release_tag' <<< "$upstream")
+          tuple=$(bash "$d/verify-attested-base.sh" "$tag")
+          IFS=$'\t' read -r release source image receipt <<< "$tuple"
+          config=$(docker image inspect --format '{{.Id}}' "$image")
+          python3 -B "$d/base_prod_gate.py" prepare "$tag" "$release" "$source" "$image" "$receipt" "$config"
+  promote_base_prod:
+    needs: prepare_base_prod
+    if: needs.prepare_base_prod.outputs.pin != ''
+    environment: configured-release-base-prod
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: craft-base-gitops
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+      attestations: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Recheck signed release, protected review and exact Git refs before promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_REVIEW_PIN: ${{ needs.prepare_base_prod.outputs.pin }}
+        run: |
+          set -euo pipefail
+          d=tools/assertion-memory-release/oci/portainer-gitops
+          upstream=$(python3 -B "$d/qualify_base_test.py")
+          [[ -n "$upstream" ]] || { echo "Expected a successful ordinary Base TEST delivery."; exit 1; }
+          tag=$(jq -er '.release_tag' <<< "$upstream")
+          tuple=$(bash "$d/verify-attested-base.sh" "$tag")
+          IFS=$'\t' read -r release source image receipt <<< "$tuple"
+          config=$(docker image inspect --format '{{.Id}}' "$image")
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
+            python3 -B "$d/base_prod_gate.py" apply "$tag" "$release" "$source" "$image" "$receipt" "$config"

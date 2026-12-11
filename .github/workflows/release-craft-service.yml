@@ -523,8 +523,6 @@ jobs:
       !cancelled() && needs.draft.result == 'success' && needs.prepare.result == 'success' &&
       needs.promote.result == 'success' &&
       (inputs.product == 'base' || inputs.product == 'visual') &&
-      (inputs.product == 'visual' ||
-       (inputs.product == 'base' && github.run_attempt == '1' && vars.PORTAINER_TEST_GITOPS_READY == 'true')) &&
       github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' &&
       github.ref_protected &&
       github.event_name == 'pull_request' && github.event.action == 'closed' &&
@@ -534,9 +532,24 @@ jobs:
       github.event.pull_request.head.ref == format('release-please--branches--main--components--{0}', inputs.component)
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      # Only Base TEST/PROD writers share this lock; Visual keeps independent attempts.
+      group: ${{ inputs.product == 'base' && 'craft-base-gitops' || format('craft-visual-test-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
     permissions:
       contents: write
+      attestations: read
     steps:
+      - name: Check Base TEST readiness before delivery
+        if: inputs.product == 'base'
+        shell: bash
+        env:
+          BASE_TEST_READY: ${{ vars.PORTAINER_TEST_GITOPS_READY }}
+        run: |
+          if [[ "$BASE_TEST_READY" != true ]]; then
+            echo "::error::Base TEST delivery is disabled. Verify the target; once readiness is restored, re-run only this job."
+            exit 1
+          fi
       - name: Check Visual TEST readiness before delivery
         if: inputs.product == 'visual'
         shell: bash
@@ -551,6 +564,16 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Check the sealed Base release against the original job outputs
+        if: inputs.product == 'base' && github.run_attempt != '1'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.draft.outputs.tag }}
+          ORIGINAL_RELEASE_ID: ${{ needs.draft.outputs.id }}
+          SOURCE_SHA: ${{ needs.draft.outputs.sha }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+        run: bash tools/assertion-memory-release/oci/portainer-gitops/check-base-retry.sh
       - name: Check the sealed Visual release against the original job outputs
         if: inputs.product == 'visual' && github.run_attempt != '1'
         shell: bash

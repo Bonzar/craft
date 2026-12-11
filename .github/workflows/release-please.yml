@@ -73,7 +73,7 @@ jobs:
           python3 -B tools/assertion-memory-release/oci/test-release-product-gate.py
           python3 -B tools/assertion-memory-release/oci/test-verify-predraft-run.py
           python3 -B tools/assertion-memory-visual/test_asset_origin.py ReleaseCompanionTest
-          (cd tools/assertion-memory-release/oci/portainer-gitops && python3 -B -m unittest -v test_visual_replay test_gitops test_visual_environment test_qualify_visual_prod)
+          (cd tools/assertion-memory-release/oci/portainer-gitops && python3 -B -m unittest -v test_visual_replay test_base_replay test_base_prod_gate test_qualify_base_test test_gitops test_visual_environment test_qualify_visual_prod)
 
   discover:
     if: >-
