@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.18](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.17...assertion-memory-v9.2.18) (2026-12-11)
+
+
+### Bug Fixes
+
+* **base:** correlate batch assertion terminal diagnostics ([#681](https://github.com/Bonzar/craft/issues/681)) ([f13a5a3](https://github.com/Bonzar/craft/commit/f13a5a3c684e3e7abb18be752ea73fd5844be2b7))
+
 ## [9.2.17](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.16...assertion-memory-v9.2.17) (2026-12-11)
 
 
