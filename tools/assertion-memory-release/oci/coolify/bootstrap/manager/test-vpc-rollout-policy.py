@@ -105,6 +105,48 @@ class PolicyTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"listeners"):
                     require_plan(cfg,f,digest())
 
+    def test_rollback_accepts_only_semantically_identical_sites_binding_migration(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d).resolve()
+            cfg,orig,f,data=self.plan(root)
+            require_plan=P["require_plan"]
+            old=json.loads(orig.read_text())
+            prospective=json.loads(cfg.read_text())
+            test=dict(hosted_sites_ingress=False, base_browser_upstream="http://base-test:8891")
+            prod=dict(host_bind_ip="10.2.3.4", base_browser_upstream="http://base-prod:8891", https_hostname="prod.fixture.invalid")
+            old.update(test_lane=test, prod_lane=prod)
+            orig.write_text(json.dumps(old))
+            bind={"upstream":prod["base_browser_upstream"], "auth_ref":"base/settings.json#hosted_sites"}
+            prospective.update(ingress_schema=2, test_lane=dict(base_browser_upstream=test["base_browser_upstream"], sites_binding=None),
+                               prod_lane={**prod, "sites_binding":bind})
+            cfg.write_text(json.dumps(prospective))
+            tls=root/"runtime-prod/ingress-tls"
+            tls.mkdir(parents=True)
+            for name, text in (("gateway-only","1\n"),("gateway-key","a"*64+"\n"),
+                               ("gateway-origin-host","private.prod.fixture.invalid\n")):
+                path=tls/name
+                path.write_text(text)
+                path.chmod(0o600)
+            settings=root/"runtime-prod/base/settings.json"
+            settings.parent.mkdir()
+            settings.write_text(json.dumps({"stage":"prod", "state_directory":"/state", "public_origin":"https://prod.fixture.invalid",
+                                            "hosted_sites":{"read_token":"a"*64,"effects_token":"b"*64}}))
+            settings.chmod(0o600)
+            digest=hashlib.sha256(f.read_bytes()).hexdigest()
+            with patch.dict(require_plan.__globals__,{"private_file":lambda p:p}):
+                self.assertEqual(require_plan(cfg,f,digest)[0],"fixture-yandex")
+                for lane, value in (("test_lane", {"upstream":test["base_browser_upstream"], "auth_ref":bind["auth_ref"]}),
+                                    ("prod_lane", None), ("prod_lane",{**bind,"upstream":"http://base-test:8891"}),
+                                    ("prod_lane",{**bind,"auth_ref":"wrong"})):
+                    bad={**prospective, lane:{**prospective[lane], "sites_binding":value}}
+                    cfg.write_text(json.dumps(bad))
+                    with self.assertRaisesRegex(ValueError,"effective protected ingress"):
+                        require_plan(cfg,f,digest)
+                cfg.write_text(json.dumps(prospective))
+                settings.write_text("{}")
+                with self.assertRaisesRegex(ValueError,"effective protected ingress"):
+                    require_plan(cfg,f,digest)
+
     def test_stale_ports_or_closed_file_fail_before_window(self):
         with tempfile.TemporaryDirectory() as d:
             cfg,orig,plan,obj=self.plan(Path(d).resolve())

@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import os
+import shutil
 import stat
 from pathlib import Path
 import subprocess
@@ -13,6 +15,58 @@ S.loader.exec_module(lane)
 
 
 class RenderTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("jq"), "Manager runtime requires jq")
+    def test_manager_startup_parses_the_same_explicit_sites_shape(self):
+        shell = Path(__file__).with_name("manager.sh").read_text()
+        prefix = "jq -e '. as $config"
+        policy = ". as $config" + shell.split(prefix, 1)[1].split("' \"$config\"", 1)[0]
+        doc = dict(admin_password="a"*20, server_ca="x", server_chain="y", server_key="z")
+        for stage in ("test", "prod"):
+            doc[stage] = {"base": {}, "visual": {}}
+            doc[stage+"_lane"] = dict(base_browser_upstream=f"http://base-{stage}:8891",
+                visual_upstream=f"http://visual-{stage}:8829", https_hostname=f"{stage}.fixture.invalid",
+                nginx_image="nginx@sha256:"+"a"*64)
+        binding = dict(upstream="http://base-prod:8891", auth_ref=lane.SITES_AUTH_REF)
+        doc["ingress_schema"] = 2
+        doc["test_lane"]["sites_binding"] = None
+        doc["prod_lane"]["sites_binding"] = binding
+
+        def result():
+            return subprocess.run(["jq", "-e", policy], input=json.dumps(doc),
+                text=True, capture_output=True, env={**os.environ, "CRAFT_MANAGER_PROD_OPT_IN":"1"})
+        self.assertEqual(result().returncode, 0)
+        doc["test_lane"]["hosted_sites_ingress"] = False
+        self.assertEqual(result().returncode, 1)
+        del doc["test_lane"]["hosted_sites_ingress"]
+        self.assertEqual(result().returncode, 0)
+        del doc["ingress_schema"]
+        self.assertEqual(result().returncode, 1)
+        previous = doc["prod_lane"].pop("sites_binding")
+        del doc["test_lane"]["sites_binding"]
+        doc["test_lane"]["hosted_sites_ingress"] = False
+        self.assertEqual(result().returncode, 0)
+        del doc["test_lane"]["hosted_sites_ingress"]
+        doc["test_lane"]["sites_binding"] = None
+        doc["prod_lane"]["sites_binding"] = previous
+        doc["ingress_schema"] = 2
+        for invalid in (False, {**binding, "upstream":"http://base-test:8891"},
+                        {**binding, "auth_ref":"elsewhere"}):
+            doc["prod_lane"]["sites_binding"] = invalid
+            self.assertEqual(result().returncode, 1)
+
+    def test_normalized_sites_binding_has_only_existing_destination_and_reference(self):
+        inputs = dict(gateway=("proof-not-copied", "private.fixture.invalid"),
+                      runtime={"hosted_sites": {"read_token": "private-not-copied"}},
+                      upstream="http://base:8891")
+        self.assertIsNone(lane.normalize_sites_binding(legacy_policy=False, **inputs))
+        live = lane.normalize_sites_binding(legacy_policy=None, **inputs)
+        self.assertEqual(live, lane.SitesBinding("http://base:8891", "base/settings.json#hosted_sites"))
+        self.assertNotIn("private-not-copied", repr(live))
+        self.assertNotIn("proof-not-copied", repr(live))
+        self.assertIsNone(lane.normalize_sites_binding(legacy_policy=None, **(inputs | {"gateway": None})))
+        with self.assertRaises(ValueError):
+            lane.normalize_sites_binding(legacy_policy=True, **(inputs | {"runtime": {}}))
+
     def test_local_and_remote_transport(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root).resolve()
@@ -381,7 +435,47 @@ docker() {
                                      [dict(target=port,published=str(port),host_ip='10.2.3.4',protocol='tcp')])
                     self.assertIn('server_name private.fixture.invalid;',payload)
                     self.assertIn(f'proxy_set_header Host owner.{stage}.invalid;',payload)
+                for stage in ('test','prod'):
+                    runtime = root / f'runtime-{stage}' / 'base' / 'settings.json'
+                    settings_data = json.loads(runtime.read_text())
+                    settings_data['hosted_sites'] = dict(read_token='a'*64, effects_token='b'*64)
+                    runtime.write_text(json.dumps(settings_data))
+                cfg['test_lane']['hosted_sites_ingress'] = False
+                config.write_text(json.dumps(cfg))
                 initial = {stage: lane.render(config, stage) for stage in ('test','prod')}
+                self.assertNotIn('location = /memory-mcp-', initial['test'][1])
+                self.assertEqual(initial['prod'][1].count('location = /memory-mcp-prod-'), 2)
+                self.assertIn('proxy_set_header X-Memory-MCP-prod-read-Auth', initial['prod'][1])
+                self.assertIn('proxy_set_header X-Memory-MCP-prod-effects-Auth', initial['prod'][1])
+                self.assertIn('add_header Set-Cookie', initial['test'][1])
+                self.assertNotIn('add_header Set-Cookie', initial['prod'][1])
+                del cfg['test_lane']['hosted_sites_ingress']
+                cfg['ingress_schema'] = 2
+                cfg['test_lane']['sites_binding'] = None
+                prod_binding = {'upstream': cfg['prod_lane']['base_browser_upstream'], 'auth_ref': lane.SITES_AUTH_REF}
+                cfg['prod_lane']['sites_binding'] = prod_binding
+                config.write_text(json.dumps(cfg))
+                self.assertEqual({stage: lane.render(config, stage) for stage in ('test','prod')}, initial)
+                for invalid in (True, False, {**prod_binding, 'upstream': 'http://base-test:8891'},
+                                {**prod_binding, 'auth_ref': '/tmp/wrong-credential'}):
+                    cfg['prod_lane']['sites_binding'] = invalid
+                    config.write_text(json.dumps(cfg))
+                    with self.assertRaisesRegex(ValueError, 'invalid lane settings'):
+                        lane.render(config,'prod')
+                cfg['prod_lane']['sites_binding'] = prod_binding
+                cfg['test_lane']['hosted_sites_ingress'] = False
+                config.write_text(json.dumps(cfg))
+                with self.assertRaisesRegex(ValueError, 'mixed Manager ingress schema'):
+                    lane.render(config)
+                del cfg['test_lane']['hosted_sites_ingress']
+                config.write_text(json.dumps(cfg))
+                runtime = root / 'runtime-prod/base/settings.json'
+                prior = json.loads(runtime.read_text())
+                for invalid in ({'read_token':'a'*64, 'effects_token':'a'*64}, {}, {'read_token':'invalid'}):
+                    runtime.write_text(json.dumps({**prior, 'hosted_sites': invalid}))
+                    with self.assertRaisesRegex(ValueError, 'existing scoped credentials'):
+                        lane.render(config,'prod')
+                runtime.write_text(json.dumps(prior))
                 cfg['native_gate'] = {'uid': 43501, 'gid': 43501, 'rendezvous': '/run/fixture/app-server.sock'}
                 config.write_text(json.dumps(cfg))
                 def admitted(_config, _cfg, stage):
