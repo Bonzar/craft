@@ -12,6 +12,27 @@ from .thought_support import prepare_support
 REASONS=frozenset({'unsupported_claim','missing_meaning','scope_mismatch'})
 
 
+# Runtime-owned stage labels only. Never classify by parsing exception text.
+_SOURCE_BATCH_PHASES = frozenset({
+    'source_prepare', 'provider_construct', 'draft_validation', 'coverage_review',
+    'source_review', 'result_binding',
+})
+
+
+def source_batch_failure_phase(error):
+    value = getattr(error, '_source_batch_failure_phase', None)
+    return value if isinstance(error, ModelError) and type(value) is str and value in _SOURCE_BATCH_PHASES else None
+
+
+def _at_source_phase(phase, call, *args, **kwargs):
+    try:
+        return call(*args, **kwargs)
+    except ModelError as error:
+        if source_batch_failure_phase(error) is None:
+            error._source_batch_failure_phase = phase
+        raise
+
+
 class FrozenSingleSource:
     def __init__(self, engine, admitted_cycle):
         self.engine=engine
@@ -23,6 +44,10 @@ class FrozenSingleSource:
 
     def extract_sources(self, events, context, *, arm_dispatch):
         """One frozen model cycle, independent of how many source messages were delivered."""
+        return _at_source_phase('source_prepare', self._extract_sources, events, context,
+                                arm_dispatch=arm_dispatch)
+
+    def _extract_sources(self, events, context, *, arm_dispatch):
         events = tuple(events)
         if not events or len({event.id for event in events}) != len(events):
             raise ModelError('source window requires distinct primary receipts')
@@ -45,11 +70,15 @@ class FrozenSingleSource:
         for draft, grounds in bound:
             parents = {basis.get('event_id') for basis in grounds} & order.keys()
             if not parents:
-                raise ModelError('published source draft requires a primary receipt')
+                _at_source_phase('result_binding', self._missing_primary_receipt)
             # Later explicitly cited speech is the publishing origin. All exact
             # evidence remains pinned, including any earlier primary sources.
             outputs[max(parents, key=order.__getitem__)].append((draft, grounds))
         return outputs
+
+    @staticmethod
+    def _missing_primary_receipt():
+        raise ModelError('published source draft requires a primary receipt')
 
     def prepare(self, scope, identity, catalog, wire, *, arm_dispatch, question=None, on_handoff=None,
                 allow_non_durable=False):
@@ -57,11 +86,16 @@ class FrozenSingleSource:
         arm_dispatch(envelope.digest)
         with self.admitted_cycle() as cycle:
             try:
-                body = cycle.construct(envelope)
+                body = (_at_source_phase('provider_construct', cycle.construct, envelope)
+                        if allow_non_durable and question is None else cycle.construct(envelope))
             finally:
                 if on_handoff is not None:
                     on_handoff()
-            return self.review(cycle, envelope, catalog, body, question=question,
+            review = self.review
+            if allow_non_durable and question is None:
+                from functools import partial
+                review = partial(_at_source_phase, 'source_review', review)
+            return review(cycle, envelope, catalog, body, question=question,
                                allow_non_durable=allow_non_durable)
 
     def review(self, cycle, envelope, catalog, body, *, question=None, allow_non_durable=False,
@@ -119,8 +153,10 @@ class FrozenSingleSource:
             coverage_review = question is None and problem == 'empty frozen source draft requires coverage review'
             if coverage_review:
                 problem = 'empty utterance draft requires current source coverage review'
-            initial = source_rows(parse(cycle.repair_structure(envelope, body, problem),
-                                        allow_empty=coverage_review))
+            def corrected():
+                return source_rows(parse(cycle.repair_structure(envelope, body, problem),
+                                         allow_empty=coverage_review))
+            initial = _at_source_phase('draft_validation', corrected) if allow_non_durable and question is None else corrected()
         if question is not None and len(initial) != 1:
             self.engine._emit('frozen_construct_rejected', reason='draft_cardinality')
             raise ModelError('Frozen question requires exactly one draft')
@@ -132,7 +168,8 @@ class FrozenSingleSource:
         coverage = getattr(cycle, 'source_coverage', None) if allow_non_durable and question is None else None
         while current or coverage is not None:
             if not current:
-                gaps = coverage(envelope, tuple(sorted(accepted.items())), sorted(source_options))
+                gaps = _at_source_phase('coverage_review', coverage, envelope,
+                                        tuple(sorted(accepted.items())), sorted(source_options))
                 if not gaps:
                     break
                 if coverage_passes >= 3:
