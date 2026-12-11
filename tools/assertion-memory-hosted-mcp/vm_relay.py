@@ -102,7 +102,7 @@ def make_app(profile, catalog, gateway_token, read_live_release, forward=None, *
     if read_digest!=expected_read:raise ValueError('invalid baseline read catalog')
     effects_only=profile.get('effects_only',False)
     if type(effects_only) is not bool or effects_only and not effects:raise ValueError('invalid listener split')
-    routes={} if effects_only else {f'/memory-mcp-{lane}-tools':("baseline_read",gateway_token)}
+    routes={} if effects_only or gateway_token is None else {f'/memory-mcp-{lane}-tools':("baseline_read",gateway_token)}
     if effects:routes[f'/memory-mcp-{lane}-effects']=("intake_process",effect_token)
     if (type(machine_digests) is not tuple or len(machine_digests)>16
             or any(not isinstance(t,str) or not HEX.fullmatch(t) for t in machine_digests)
@@ -121,7 +121,7 @@ def make_app(profile, catalog, gateway_token, read_live_release, forward=None, *
     if type(full_sites) is not bool or full_sites and (operations is None or not effects or effects_only):
         raise ValueError('Full Sites catalog requires the typed registry and both authenticated routes')
     durable_queries=profile.get('durable_query_jobs',False)
-    if type(durable_queries) is not bool or durable_queries and not full_sites:
+    if type(durable_queries) is not bool or durable_queries and not (full_sites or gateway_token is None and machine_enabled):
         raise ValueError('Durable interactive queries require the full typed Sites profile')
 
     canonical_schemas={name:{**row['canonicalInputSchema'],'additionalProperties':False}
@@ -135,7 +135,10 @@ def make_app(profile, catalog, gateway_token, read_live_release, forward=None, *
     machine_digest=digest(canonical_descriptors)
     compiled={(cap,n):Draft202012Validator(projection) for n,t in manifest.items()
                for cap,projection in t['capability_projections'].items() if cap in caps}
-    if not isinstance(gateway_token, str) or not HEX.fullmatch(gateway_token):
+    if gateway_token is None:
+        if effects or full_sites or not machine_enabled:
+            raise ValueError("missing scoped gateway credential")
+    elif not isinstance(gateway_token,str) or not HEX.fullmatch(gateway_token):
         raise ValueError("invalid gateway credential")
     if operations is not None:
         if forward is not None: raise ValueError("Ambiguous operation dispatch")

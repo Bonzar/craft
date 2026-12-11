@@ -173,10 +173,10 @@ def run_next(config, store, is_pausing, *, capture_cycle=None, _native_checked_w
     """Use the existing exclusive worker. Unknown interrupted provider outcome is never retried."""
     if is_pausing():
         return False
-    standard_test = (config._deployment_stage == 'test'
+    standard_portable = (config._deployment_stage is not None
                      and config.capture_app_server_roles
                      and config.capture_app_server_socket is not None)
-    checked = _native_checked_window is True or standard_test
+    checked = _native_checked_window is True or standard_portable
     from .processing_control import paused as processing_paused
     from .thought_processing import TracedThoughtWorker
     with store.transaction(write=True) as db:
@@ -210,7 +210,7 @@ def run_next(config, store, is_pausing, *, capture_cycle=None, _native_checked_w
             from .native_assertion_check import (native_checked_window_slot,
                                                  supports_native_checked_source_slot)
             kwargs['_checked_window_slot_factory']=native_checked_window_slot
-            if standard_test:
+            if standard_portable:
                 kwargs['_checked_window_eligibility']=supports_native_checked_source_slot
         worker=TracedThoughtWorker(current.queue,current.engine,lock_owned=True,
                                     processing_session_ids=(session,),is_pausing=is_pausing,
