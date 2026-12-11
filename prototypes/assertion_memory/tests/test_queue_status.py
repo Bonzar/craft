@@ -197,6 +197,26 @@ class QueueStatusTest(unittest.TestCase):
                 self.assertEqual(calls,['launch'])
         asyncio.run(scenario())
 
+    def test_resume_watcher_waits_for_draining_lease_without_another_ingest(self):
+        with self.store.transaction(write=True) as db:
+            _, revision=processing_control.set_control(db,paused=True,expected_revision=processing_control.INITIAL)
+        calls=[]
+        def launch():
+            calls.append('launch')
+            return {'scheduled':len(calls)>1,
+                    'reason_code':processing_control.WORKER_LEASE_BUSY if len(calls)==1 else None}
+        async def scenario():
+            async with processing_control.restart_on_resume(self.path,launch):
+                await asyncio.sleep(.1)
+                with self.store.transaction(write=True) as db:
+                    processing_control.set_control(db,paused=False,expected_revision=revision)
+                for _ in range(45):
+                    if len(calls)==2:
+                        break
+                    await asyncio.sleep(.05)
+                self.assertEqual(calls,['launch','launch'])
+        asyncio.run(scenario())
+
     def test_interactive_order_and_pagination_match_claim(self):
         self.interactive('b','queued',2)
         self.interactive('a','queued',2)
