@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.3.2](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.3.1...assertion-memory-visual-v7.3.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **visual:** edit live queue concurrency without an application ceiling ([701ef9a](https://github.com/Bonzar/craft/commit/701ef9a4caa79bd29e803c0ed451944718b9e5fd))
+
 ## [7.3.1](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.3.0...assertion-memory-visual-v7.3.1) (2026-12-11)
 
 
