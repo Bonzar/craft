@@ -1,0 +1,76 @@
+name: Visual PROD delivery
+on:
+  workflow_run:
+    workflows: ["Release Please"]
+    types: [completed]
+permissions: {}
+jobs:
+  qualify_visual_test:
+    if: >-
+      github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' &&
+      github.ref_protected && github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_branch == 'release-please--branches--main--components--assertion-memory-visual' &&
+      github.event.workflow_run.head_repository.full_name == 'Bonzar/craft' &&
+      github.event.workflow_run.path == '.github/workflows/release-please.yml'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      qualified: ${{ steps.check.outputs.qualified }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      release_id: ${{ steps.check.outputs.release_id }}
+      source_sha: ${{ steps.check.outputs.source_sha }}
+      image: ${{ steps.check.outputs.image }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/assertion-memory-release/oci/portainer-gitops/qualify-visual-prod.py
+
+  deliver_visual_prod_git:
+    needs: qualify_visual_test
+    if: ${{ !cancelled() && needs.qualify_visual_test.result == 'success' && needs.qualify_visual_test.outputs.qualified == 'true' && github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' && github.ref_protected }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: craft-visual-prod-gitops
+      cancel-in-progress: false
+    environment: configured-release-visual-prod
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Confirm the identical Visual image on TEST, then deliver to PROD
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VISUAL_PROD_READY: ${{ vars.PORTAINER_VISUAL_PROD_GITOPS_READY }}
+          VISUAL_TEST_ORIGIN: ${{ vars.PORTAINER_VISUAL_TEST_ORIGIN }}
+          RELEASE_TAG: ${{ needs.qualify_visual_test.outputs.release_tag }}
+          ORIGINAL_RELEASE_ID: ${{ needs.qualify_visual_test.outputs.release_id }}
+          SOURCE_SHA: ${{ needs.qualify_visual_test.outputs.source_sha }}
+          IMAGE: ${{ needs.qualify_visual_test.outputs.image }}
+        run: |
+          set -euo pipefail
+          if [[ "$VISUAL_PROD_READY" != true ]]; then
+            echo "::error::Visual PROD delivery is disabled; no deployments changed."
+            exit 1
+          fi
+          bash tools/assertion-memory-release/oci/portainer-gitops/check-visual-retry.sh promotion
+          bash tools/assertion-memory-release/oci/portainer-gitops/verify-visual-test-live.sh
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
+            python3 -B tools/assertion-memory-release/oci/portainer-gitops/advance-visual-prod.py "$RELEASE_TAG" "$SOURCE_SHA" "$IMAGE"
