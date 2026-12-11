@@ -158,6 +158,7 @@ def check_native_assertion(session, catalog, proposal, *, still_current, verifie
     from hashlib import sha256
     import json
     from .frozen_craft_runner import NativeSession
+    from .batch_attempt_diagnostics import boundary, checker_envelope
     if type(session) is not NativeSession or session.role!='reviewer' or not session.external:
         raise ValueError('a scoped external reviewer is required')
     if type(catalog) is not ClosedCatalog:
@@ -169,6 +170,7 @@ def check_native_assertion(session, catalog, proposal, *, still_current, verifie
     frozen=sha256(json.dumps(packet,sort_keys=True).encode()).digest()
     result=session._sealed_assertion_check(packet)
     if not still_current(catalog):
+        boundary('native_checker_snapshot')
         return False
     current=sha256(json.dumps(packet,sort_keys=True).encode()).digest()
     try:
@@ -176,6 +178,7 @@ def check_native_assertion(session, catalog, proposal, *, still_current, verifie
         if yes and not ready(packet['mechanical']):
             raise VerdictContractError('decision','yes_mechanically_disallowed')
     except VerdictContractError as error:
+        checker_envelope(error.category)
         from logging import getLogger
         getLogger(__name__).warning(
             'Assertion checker output rejected: field=%s category=%s',error.field,error.category)
@@ -548,13 +551,20 @@ MAIN_PROPOSAL_SCHEMA={
 }
 
 
-def supports_native_checked_source_slot(event,bound):
-    """New choice review is qualified for one timeless source-local slot only."""
+def checked_source_slot_admission(event,bound):
+    """Explain the existing one timeless source-local slot eligibility."""
     if len(bound)!=1:
-        return False
+        return 'not_single'
     draft,bases=bound[0]
-    return draft.get('event_time') is None and bool(bases) and all(
-        b.get('event_id')==event.id and b.get('span') and b.get('meaning') for b in bases)
+    if draft.get('event_time') is not None:
+        return 'dated'
+    if not bases or not all(b.get('event_id')==event.id and b.get('span') and b.get('meaning') for b in bases):
+        return 'nonlocal_span'
+    return 'checked'
+
+
+def supports_native_checked_source_slot(event,bound):
+    return checked_source_slot_admission(event,bound)=='checked'
 
 
 def native_checked_window_slot(worker,event,bound,claim):
@@ -562,9 +572,11 @@ def native_checked_window_slot(worker,event,bound,claim):
     from .capture_question_research import PreparedProcessing,QuestionResearch
     from .frozen_application_cycle import FrozenApplicationCycle
     from .frozen_craft_runner import NativeSession
+    from .batch_attempt_diagnostics import boundary
     from .model import ModelError
     from .thought_engine import ThoughtEngine
     from .thought_selection import ThoughtSelection
+    boundary('native_slot_admission')
     queue=worker.queue
     if (not worker.capture_batch_id or len(bound)!=1 or queue.get_event(event.id)!=event
             or queue.store is not worker.engine.store or worker.engine.store._writing):
@@ -583,6 +595,7 @@ def native_checked_window_slot(worker,event,bound,claim):
     required=tuple(b for b in bases if b.get('event_id')==event.id and b.get('span') and b.get('meaning'))
     if not required or len(required)!=len(bases):
         raise ModelError('checked native Main requires exact evidence of this source member')
+    boundary('native_snapshot')
     engine=worker.engine
     selection=ThoughtSelection(engine.thoughts,scope=event.scope,recorded_as_of=event.recorded_at,
         session_id=event.session_id,capture_bound=True,agent_bound=True,lexical_retrieval=engine.retrieval,
@@ -599,6 +612,7 @@ def native_checked_window_slot(worker,event,bound,claim):
             raise ModelError('checked native Main requires the stock native capture cycle')
         cycle._envelope=envelope
         def propose(*,repair=None):
+            boundary('native_main_wire')
             with _checked_phase('main_wire'):
                 proposal=cycle._generator._sealed_assertion_propose(catalog,draft,repair=repair)
             with _checked_phase('main_contract'):
@@ -609,6 +623,7 @@ def native_checked_window_slot(worker,event,bound,claim):
             return proposal
 
         def check(proposal,feedback):
+            boundary('native_checker_wire')
             with _checked_phase('post_main_binding'):
                 if proposal['action']=='new':
                     return review_claimed_create(cycle,envelope,research,proposal,queue,claim,
@@ -628,6 +643,7 @@ def native_checked_window_slot(worker,event,bound,claim):
                 old_packet=project_assertion_check(catalog,proposal,draft)
                 fixed_packet=project_assertion_check(catalog,fixed,draft)
                 if fixed_packet==old_packet:
+                    boundary('native_repair_unchanged')
                     raise ModelError('native Main repair did not change the admitted proposal')
             approval=check(fixed,repair_feedback.append)
         if approval is None:
@@ -635,7 +651,11 @@ def native_checked_window_slot(worker,event,bound,claim):
             if len(verdicts)==2 and ready(repair_feedback[-1]['mechanical']):
                 from .batch_failure_reason import SemanticBatchRejection
                 raise SemanticBatchRejection([v['reason'] for v in verdicts if ready(v['mechanical'])])
-        if approval is None or type(approval) is _CreateApproval:
+        if approval is None:
+            boundary('native_missing_approval')
+            return None
+        boundary('native_slot_result')
+        if type(approval) is _CreateApproval:
             return approval
         with _checked_phase('post_check_slot'):
             target=research.existing_answer(approval._target[0])

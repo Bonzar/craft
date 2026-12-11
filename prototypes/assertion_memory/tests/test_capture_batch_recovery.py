@@ -245,6 +245,53 @@ class NativeBatchPhaseBoundaryTest(unittest.TestCase):
                 finally:
                     fixture.doCleanups()
 
+    def test_attempt_distinguishes_ordinary_preparation_and_atomic_current_slot(self):
+        import json
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from prototypes.assertion_memory.frozen_single_source import FrozenSingleSource
+        from prototypes.assertion_memory.thought_processing import TracedThoughtWorker
+        for stage,expected in (
+            ('assertion_plan',(0,'ordinary','not_single','ordinary_research')),
+            ('atomic_publish',(1,'empty','no_drafts','atomic_publish')),
+        ):
+            with self.subTest(stage=stage):
+                fixture=Seed();fixture.setUp()
+                try:
+                    original=fixture.capture()
+                    ids=[r['event']['id'] for r in original['receipts']]
+                    def fail(*_,**__):raise ModelError('SENSITIVE source body')
+                    def extract(events,*_,**__):
+                        if stage=='atomic_publish':return {e.id:[] for e in events}
+                        return {e.id:[({'text':e.prompt}, [
+                            {'event_id':e.id,'span':{'start':0,'end':len(e.prompt)},'meaning':e.prompt}
+                        ])]*2 for e in events}
+                    source=TracedThoughtWorker._source
+                    def publish(worker,claim):
+                        if claim.job.event_id==ids[1]:fail()
+                        return source(worker,claim)
+                    with (patch.object(FrozenSingleSource,'extract_sources',side_effect=extract),
+                          patch.object(TracedThoughtWorker,'_source',publish),
+                          self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',
+                                          level='WARNING') as log):
+                        config=replace(fixture.config,_deployment_stage='test',provider='codex',
+                                       model='gpt-6.2-sol',command=(),capture_app_server_workdir='/tmp',
+                                       capture_app_server_roles=True,capture_app_server_socket='/fixture.sock')
+                        self.assertTrue(capture_batch.run_next(config,fixture.store,lambda:False,
+                            capture_cycle=lambda _id:nullcontext(SimpleNamespace(research=fail))))
+                    self.assertEqual(len(log.records),1)
+                    body=json.loads(log.records[0].getMessage().split(': ',1)[1])
+                    self.assertEqual(tuple(body[k] for k in ('slot','route','admission','step')),expected)
+                    self.assertEqual((body['terminal'],body['code']),('blocked','batch_source_'+stage))
+                    self.assertNotIn('SENSITIVE',log.records[0].getMessage())
+                    with MemoryStore(fixture.db) as reopen,reopen.transaction() as db:
+                        self.assertEqual(tuple(db.execute('select state,error_code from memory_capture_batches').fetchone()),
+                                         ('blocked','batch_source_'+stage))
+                        self.assertEqual(db.execute('select count(*) from memory_thought_versions').fetchone()[0],0)
+                        self.assertEqual(db.execute('select count(*) from memory_ingest_receipts').fetchone()[0],2)
+                finally:
+                    fixture.doCleanups()
+
     def test_worker_setup_and_group_claim_model_errors_are_boundary_classified(self):
         from prototypes.assertion_memory.thought_processing import TracedThoughtWorker
         for stage, target, name in (('worker_setup',ServiceConfig,'service'),

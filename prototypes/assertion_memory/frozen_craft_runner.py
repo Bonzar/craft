@@ -373,7 +373,9 @@ class NativeSession:
                 if (self.external and active_turn is not None
                         and observation.get('terminal_status') not in ('completed','failed','interrupted')):
                     from .batch_failure_reason import note_transport_unknown
+                    from .batch_attempt_diagnostics import boundary
                     note_transport_unknown(error)
+                    boundary('wire_ack_without_terminal')
                 known = {'provider outcome uncertain': 'provider_outcome_uncertain',
                          'provider completion turn identity mismatch': 'completion_turn_mismatch',
                          'provider turn failed': 'provider_turn_failed',

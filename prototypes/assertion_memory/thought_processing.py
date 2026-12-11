@@ -189,6 +189,8 @@ class TracedThoughtWorker(ThoughtWorker):
         if self.capture_cycle is None:
             raise ModelError('Atomic source windows require the ordinary App Server extraction cycle')
         from .frozen_single_source import FrozenSingleSource, source_failure_boundary
+        from .batch_attempt_diagnostics import plan, publication
+        from .native_assertion_check import checked_source_slot_admission
         from .thought_source_policy import event_eligibility
 
         with source_failure_boundary('source_context'):
@@ -215,6 +217,7 @@ class TracedThoughtWorker(ThoughtWorker):
             windows = defaultdict(list)
             for event in admitted:
                 windows[event.scope].append(event)
+            slot_numbers={event.id:index for index,event in enumerate(events)}
             plans = {}
             checked_events = set()
             for sources in windows.values():
@@ -234,14 +237,19 @@ class TracedThoughtWorker(ThoughtWorker):
                                     and not self._checked_window_eligibility(event,drafts))):
                             # Select the existing independently verified path before any
                             # checked Main call. Never fall back after a checked rejection.
+                            admission=('checked_disabled' if self._checked_window_slot_factory is None
+                                       else checked_source_slot_admission(event,drafts))
+                            plan(slot_numbers[event.id],'ordinary',admission)
                             plans[event.id] = self._prepare_source_assertions(event,drafts)
                         else:
                             checked_events.add(event.id)
                             if not drafts:
+                                plan(slot_numbers[event.id],'empty','no_drafts')
                                 plans[event.id]=()
                                 continue
                             from .native_assertion_check import checked_window_slot
                             owners={claim.job.event_id:claim for claim in claims}
+                            plan(slot_numbers[event.id],'native_checked','checked')
                             slot=self._checked_window_slot_factory(self,event,drafts,owners[event.id])
                             plans[event.id]=(checked_window_slot(slot,drafts,owners),)
             self._capture_checked_event_ids = frozenset(checked_events)
@@ -250,10 +258,12 @@ class TracedThoughtWorker(ThoughtWorker):
             self.source_extractor_factory = lambda _engine: _VerifiedCaptureExtractor(prepared)
             self._verified_capture_ids = frozenset(prepared)
             try:
+                publication()
                 with source_failure_boundary('atomic_publish'),self.queue.store.transaction(write=True) as db:
                     self.queue._scheduler_schema(db)
                     for claim in claims:
                         check()
+                        publication(slot_numbers[claim.job.event_id])
                         self._source(claim)
                         if self.queue.get(claim.job.id).status != 'completed':
                             raise ModelError('Capture window cannot publish atomically')

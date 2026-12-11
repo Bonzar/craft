@@ -197,6 +197,37 @@ class CheckedStockMainWire(TestCase):
                                  _native_checked_window=True))
 
 
+    def check_terminal_diagnostic(self, phase, code, step):
+        import json
+        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',
+                             level='WARNING') as logs:
+            self.exercise(phase=phase)
+        self.assertEqual(len(logs.records),1)
+        result=json.loads(logs.records[0].getMessage().split(': ',1)[1])
+        self.assertEqual(set(result),{'id','batch','slot','route','admission','step','terminal','code','checker_category'})
+        self.assertEqual((result['terminal'],result['code'],result['route'],result['admission'],
+                          result['slot'],result['step']),
+                         ('blocked',code,'native_checked','checked',0,step))
+        self.assertRegex(result['id'],r'^[a-f0-9]{32}$')
+
+    def test_attempt_distinguishes_native_checker_envelope(self):
+        self.check_terminal_diagnostic('label_malformed','batch_checked_checker_wire_or_verdict',
+                                       'native_checker_envelope')
+
+    def test_attempt_correlates_generic_code_with_mechanical_contract_reason(self):
+        import json
+        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',
+                             level='WARNING') as logs:
+            self.exercise(phase='label_main_rewrite')
+        record=json.loads(logs.records[0].getMessage().split(': ',1)[1])
+        self.assertEqual((record['code'],record['step'],record['checker_category']),
+                        ('batch_source_assertion_plan','native_checker_envelope',
+                         'yes_mechanically_disallowed'))
+
+    def test_attempt_distinguishes_native_unchanged_repair(self):
+        self.check_terminal_diagnostic('label_no','batch_checked_main_repair_unchanged',
+                                       'native_repair_unchanged')
+
     def test_stock_main_then_independent_checker_then_atomic_new_and_repeat(self):
         self.exercise()
 
@@ -348,4 +379,13 @@ class FourSourceVerdictCase(TestCase):
 
     def test_control_yes(self):self.exercise('yes')
     def test_independent_double_no(self):self.exercise('no')
-    def test_checker_ack_without_terminal_is_not_semantic_no_or_recoverable(self):self.exercise('no_terminal')
+    def test_checker_ack_without_terminal_is_not_semantic_no_or_recoverable(self):
+        import json
+        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',
+                             level='WARNING') as logs:
+            self.exercise('no_terminal')
+        self.assertEqual(len(logs.records),1)
+        result=json.loads(logs.records[0].getMessage().split(': ',1)[1])
+        self.assertEqual((result['terminal'],result['code'],result['route'],result['step']),
+                         ('blocked','provider_outcome_unknown','native_checked','wire_ack_without_terminal'))
+        self.assertNotIn('synthetic private',logs.records[0].getMessage())
