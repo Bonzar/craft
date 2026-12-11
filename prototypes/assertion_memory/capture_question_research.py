@@ -444,14 +444,19 @@ class PreparedProcessing:
     whole_refresh: tuple | None = None
     answered_question: tuple | None = None
 
-    def commit(self):
+    def commit(self, *, _repeat_approval=None):
         from .processing_provenance import attach_repeat_source, publish_grounded_links
         from .thought_store import ThoughtConflict
 
         engine = self.research.engine
         canonical = self.research.selection.thoughts
         timing.answer_checkpoint('commit_version_guard')
-        with engine.store.transaction(write=True):
+        with engine.store.transaction(write=True) as db:
+            if _repeat_approval is not None:
+                from .native_assertion_check import _RepeatApproval
+                if type(_repeat_approval) is not _RepeatApproval:
+                    raise ModelError('invalid sealed repeat approval')
+                _repeat_approval.assert_publication(db,self)
             previous = self.reused or self.target
             if previous is not None and canonical.get(previous.id) != previous:
                 raise ThoughtConflict('semantic decision target changed after research')

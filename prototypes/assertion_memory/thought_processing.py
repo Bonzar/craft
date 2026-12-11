@@ -62,10 +62,14 @@ class _VerifiedCaptureExtractor:
 
 class TracedThoughtWorker(ThoughtWorker):
     def __init__(self, *args, capture_cycle=None, followup_cycle=None,
-                 followup_config=None, **kwargs):
+                 followup_config=None, _checked_window_slot_factory=None,
+                 _checked_window_eligibility=None, **kwargs):
         self.capture_cycle = capture_cycle
         self.followup_cycle = followup_cycle
         self.followup_config = followup_config
+        self._checked_window_slot_factory = _checked_window_slot_factory
+        self._checked_window_eligibility = _checked_window_eligibility
+        self._capture_checked_event_ids = frozenset()
         super().__init__(*args, **kwargs)
         self.batch_contexts = {}
         self.capture_batch_id = None
@@ -205,6 +209,7 @@ class TracedThoughtWorker(ThoughtWorker):
             for event in admitted:
                 windows[event.scope].append(event)
             plans = {}
+            checked_events = set()
             for sources in windows.values():
                 check()
                 first = sources[0]
@@ -216,7 +221,23 @@ class TracedThoughtWorker(ThoughtWorker):
                     context = tuple(self.batch_contexts[event.id])
                     prepared[event.id] = (event, context, bound[event.id])
                     with processing_cohort((canonical_session_id(event),)):
-                        plans[event.id] = self._prepare_source_assertions(event, bound[event.id])
+                        drafts=bound[event.id]
+                        if (self._checked_window_slot_factory is None
+                                or (drafts and self._checked_window_eligibility is not None
+                                    and not self._checked_window_eligibility(event,drafts))):
+                            # Select the existing independently verified path before any
+                            # checked Main call. Never fall back after a checked rejection.
+                            plans[event.id] = self._prepare_source_assertions(event,drafts)
+                        else:
+                            checked_events.add(event.id)
+                            if not drafts:
+                                plans[event.id]=()
+                                continue
+                            from .native_assertion_check import checked_window_slot
+                            owners={claim.job.event_id:claim for claim in claims}
+                            slot=self._checked_window_slot_factory(self,event,drafts,owners[event.id])
+                            plans[event.id]=(checked_window_slot(slot,drafts,owners),)
+            self._capture_checked_event_ids = frozenset(checked_events)
             self._capture_assertion_plans = plans
             previous = self.source_extractor_factory
             self.source_extractor_factory = lambda _engine: _VerifiedCaptureExtractor(prepared)
@@ -235,6 +256,7 @@ class TracedThoughtWorker(ThoughtWorker):
         finally:
             self.batch_contexts = {}
             self._verified_capture_ids = frozenset()
+            self._capture_checked_event_ids = frozenset()
             self._capture_assertion_plans = None
 
     def _process_group_followups(self, work, limit, renewal):

@@ -57,8 +57,11 @@ class ServiceConfig:
     capture_app_server_socket: str | None = None
     capture_app_server_workdir: str | None = None
     conversation_context_limit: int = 8
+    _deployment_stage: str | None = None
 
     def __post_init__(self):
+        if self._deployment_stage not in (None,'test','prod'):
+            raise ValueError('invalid internal worker deployment stage')
         from .thought_processing_selection import normalize_session_ids
         object.__setattr__(self, 'processing_session_ids', normalize_session_ids(self.processing_session_ids))
         if self.queue_sessions_revision is not None:

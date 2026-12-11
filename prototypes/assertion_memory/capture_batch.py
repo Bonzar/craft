@@ -169,10 +169,14 @@ def fence_interrupted(db):
                    "WHERE state='dispatching'")
 
 
-def run_next(config, store, is_pausing, *, capture_cycle=None):
+def run_next(config, store, is_pausing, *, capture_cycle=None, _native_checked_window=False):
     """Use the existing exclusive worker. Unknown interrupted provider outcome is never retried."""
     if is_pausing():
         return False
+    standard_test = (config._deployment_stage == 'test'
+                     and config.capture_app_server_roles
+                     and config.capture_app_server_socket is not None)
+    checked = _native_checked_window is True or standard_test
     from .processing_control import paused as processing_paused
     from .thought_processing import TracedThoughtWorker
     with store.transaction(write=True) as db:
@@ -201,10 +205,17 @@ def run_next(config, store, is_pausing, *, capture_cycle=None):
             from .capture_app_server_entry import configured_capture_cycle
             capture_cycle = configured_capture_cycle(config)
         current=config.service(store)
+        kwargs={}
+        if checked:
+            from .native_assertion_check import (native_checked_window_slot,
+                                                 supports_native_checked_source_slot)
+            kwargs['_checked_window_slot_factory']=native_checked_window_slot
+            if standard_test:
+                kwargs['_checked_window_eligibility']=supports_native_checked_source_slot
         worker=TracedThoughtWorker(current.queue,current.engine,lock_owned=True,
                                     processing_session_ids=(session,),is_pausing=is_pausing,
                                     capture_cycle=capture_cycle,
-                                    context_limit=config.conversation_context_limit)
+                                    context_limit=config.conversation_context_limit,**kwargs)
         worker.process_source_group(event_ids,len(event_ids),capture_batch_id=batch_id)
         if event_ids and all(current.queue.get(e).status=='completed' for e in event_ids):
             state,code='completed',None
@@ -212,6 +223,11 @@ def run_next(config, store, is_pausing, *, capture_cycle=None):
         # The group trace already keeps stage/call outcome. No bodies or arbitrary
         # exception text in group state or automatic per-message fallback.
         code='batch_'+type(exc).__name__[:70]
+        if checked:
+            from .native_assertion_check import checked_window_failure_phase
+            phase=checked_window_failure_phase(exc)
+            if phase is not None:
+                code='batch_checked_'+phase
     with store.transaction(write=True) as db:
         db.execute('UPDATE memory_capture_batches SET state=?,error_code=? WHERE batch_id=?',
                    (state,code,batch_id))

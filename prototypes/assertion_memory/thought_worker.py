@@ -341,12 +341,40 @@ class ThoughtWorker:
         # A provider-free fixture retains the existing source path.
         return None
 
-    def _process_source_claim(self, claim, event, context, replay, *, resumed):
+    def _process_source_claim(self, claim, event, context, replay, *, resumed, _checked_create=None):
         from .thought_engine import SourceDraftRepairPending
         carried, prepared, changed, pending = [], [], [], None
         assertions = None
+        repeat_slot=None
+        update_slot=None
+        checked_window=event.id in getattr(self,'_capture_checked_event_ids',())
+        if checked_window:
+            if resumed or _checked_create is not None:
+                raise ValueError('checked window must own its initial slot')
+            from .native_assertion_check import _CreateApproval,_WindowRepeatSlot,_UpdateApproval
+            slots=self._capture_assertion_plans[event.id]
+            if len(slots)>1:
+                raise ValueError('checked window requires a single source slot')
+            if slots:
+                slot=slots[0]
+                if type(slot) is _CreateApproval:
+                    _checked_create=slot
+                elif type(slot) is _UpdateApproval:
+                    update_slot=slot
+                elif type(slot) is _WindowRepeatSlot:
+                    repeat_slot=slot
+                else:
+                    raise ValueError('invalid checked window slot')
+            assertions=() if not slots else (slot.plan,)
         try:
-            if resumed:
+            if checked_window:
+                pass
+            elif _checked_create is not None:
+                from .native_assertion_check import _CreateApproval
+                if type(_checked_create) is not _CreateApproval or resumed:
+                    raise ValueError('sealed create requires one initial source slot')
+                assertions = (_checked_create.plan,)
+            elif resumed:
                 context, carried, feedback = self._load_source_draft_checkpoint(claim)
                 with self._source_extractor(event, claim) as extractor:
                     prepared = extractor.resume(event, context, carried, feedback)
@@ -385,6 +413,12 @@ class ThoughtWorker:
             assertions = self._prepare_source_assertions(event, distinct)
         with self.queue.store.transaction(write=True) as c:
             self.queue._assert_owned(c, claim)
+            if _checked_create is not None:
+                _checked_create.assert_worker_slot(c,self.queue,claim,event)
+                if self.engine.reusable_source_thoughts(event.id,_checked_create.plan.origin):
+                    raise ThoughtConflict('source already has an accepted publication')
+            if update_slot is not None:
+                update_slot.assert_worker_slot(c,self.queue,claim,event)
             if any(self.engine.thoughts.get(row.id) != row for row in carried):
                 raise RuntimeError('An accepted source thought changed during its residual review')
             if assertions is None:
@@ -411,11 +445,20 @@ class ThoughtWorker:
                 with publication_guard(guard, on_publish=on_publish):
                     for plan in assertions:
                         guard(c)
-                        changed.append(plan.commit())
+                        if repeat_slot is not None:
+                            from .native_assertion_check import _lease_identity
+                            if (repeat_slot.approval._queue is not self.queue
+                                    or repeat_slot.approval._claim_identity!=_lease_identity(claim)):
+                                raise LeaseLost('checked repeat slot changed source lease')
+                            changed.append(plan.commit(_repeat_approval=repeat_slot.approval))
+                        else:
+                            changed.append(plan.commit())
                 if affected:
                     self.enqueue_dependents(affected)
             accepted = {row.id: row for row in [*carried, *changed]}
             ids = list(accepted)
+            if _checked_create is not None and len(ids)!=1:
+                raise ThoughtConflict('sealed create must complete exactly one source slot')
             self.enqueue_changed(work)
             if pending is not None:
                 progress = {'context_ids': [row.id for row in context], 'feedback': pending.feedback,
