@@ -63,3 +63,17 @@ class QualifyVisualProdTest(unittest.TestCase):
         fake[run_path]['conclusion']='success'
         fake[jobs_path]['jobs'][1]['conclusion']='skipped'
         self.assertIsNotNone(m.qualify(run,fake.__getitem__))
+
+        # GitHub may skip the already-delivered job during a later successful
+        # attempt. Neither a missing first proof nor a real failure can qualify.
+        replay = copy.deepcopy(fixture)
+        event = dict(run,run_attempt=2,conclusion='success')
+        replay[run_path] = event
+        replay_path = 'actions/runs/7/attempts/2/jobs?per_page=100'
+        replay[replay_path] = {'total_count':1,'jobs':[{'name':m.DELIVERY,'conclusion':'skipped'}]}
+        self.assertIsNotNone(m.qualify(event,replay.__getitem__))
+        replay[jobs_path]['jobs'][0]['conclusion']='skipped'
+        self.assertIsNone(m.qualify(event,replay.__getitem__))
+        replay[jobs_path]['jobs'][0]['conclusion']='success'
+        replay[replay_path]['jobs'][0]['conclusion']='failure'
+        self.assertIsNone(m.qualify(event,replay.__getitem__))

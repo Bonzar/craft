@@ -41,11 +41,22 @@ def qualify(event, get=api):
     jobs = get(f"actions/runs/{current['id']}/attempts/{current['run_attempt']}/jobs?per_page=100")
     if jobs.get('total_count') != len(jobs['jobs']):
         raise ValueError('unexpected release jobs page')
-    stock = [j for j in jobs['jobs'] if j['name'] == DELIVERY and j['conclusion'] == 'success']
+    stock = [j for j in jobs['jobs'] if j['name'] == DELIVERY]
     failed = [j['name'] for j in jobs['jobs'] if j['conclusion'] in ('failure', 'cancelled', 'timed_out')]
     if len(stock) != 1 or not (current['conclusion'] == 'success' and not failed
                               or current['conclusion'] == 'failure' and failed == [OLD_PROD]):
         return None
+    if stock[0]['conclusion'] != 'success':
+        # GitHub can re-evaluate successful prerequisites on a job retry. An
+        # already published release may then skip delivery. Reuse only the
+        # explicit successful first attempt of this exact original release run.
+        if (current['run_attempt'] <= 1 or current['conclusion'] != 'success'
+                or stock[0]['conclusion'] != 'skipped'):
+            return None
+        first = get(f"actions/runs/{current['id']}/attempts/1/jobs?per_page=100")
+        prior = [j for j in first['jobs'] if j['name'] == DELIVERY]
+        if first.get('total_count') != len(first['jobs']) or len(prior) != 1 or prior[0]['conclusion'] != 'success':
+            return None
     def trusted(pr):
         return (pr.get('merged_at') and pr['merged_at'] <= current['created_at']
                 and pr['state'] == 'closed' and pr['user']['login'] == 'bonzar-craft-release[bot]'
