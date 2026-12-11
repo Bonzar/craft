@@ -318,6 +318,8 @@ def main(argv=None):
     queue_rest_factory=configured_queue_rest(args.config,port,token)
     from .queue_pause_binding import configured_queue_pause
     queue_pause_factory=configured_queue_pause(args.config,port,token)
+    if '_deployment_stage' in value['service']:
+        raise ValueError('deployment stage comes from the portable runtime only')
     config=ServiceConfig(**value['service'])
     from .browser_prod_binding import installed_prod_browser_lifespan
     parent=None

@@ -71,7 +71,7 @@ class Settings:
                 raise ValueError('expected a protected Base browser binding configuration')
             browser_host = validate_browser_service_host(value['browser_service_host'])
         service = value['service']
-        if type(service) is not dict or 'db' in service:
+        if type(service) is not dict or {'db','_deployment_stage'} & set(service):
             raise ValueError('Base state determines the only database')
         # The managed Base owner policy is the sole live capacity setting.
         # Old VM files may contain a launcher-only count; continue validating
@@ -120,7 +120,7 @@ class Settings:
                 raise ValueError('Invalid protected hosted Sites settings')
             sites_tokens=(sites['read_token'],sites['effects_token'])
         return cls(value['stage'], state, origin, *ports,
-                   ServiceConfig(db=str(database), **service), (release, digest), private_binding,
+                   ServiceConfig(db=str(database), _deployment_stage=value['stage'], **service), (release, digest), private_binding,
                    owner_state, token_file, browser_host, sites_tokens)
 
 

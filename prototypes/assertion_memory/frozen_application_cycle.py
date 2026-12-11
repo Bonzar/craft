@@ -588,6 +588,16 @@ class FrozenApplicationCycle:
         listing = broker.dispatch({'jsonrpc': '2.0', 'id': 0, 'method': 'tools/list'})
         return session.turn(request, tools=tuple(listing['result']['tools']), dispatch=broker.dispatch)
 
+    def _check_frozen_assertion(self, envelope, research, proposal):
+        # Internal optional seam; existing research/publication callers are unchanged.
+        if envelope is not self._envelope:
+            raise ModelError('assertion validation snapshot changed')
+        from .native_assertion_check import (catalog_from_research,check_native_assertion,
+                                             current_research_catalog)
+        catalog=catalog_from_research(research,envelope)
+        return check_native_assertion(self._review_session(),catalog,proposal,
+            still_current=lambda bound:current_research_catalog(research,envelope,bound))
+
     def source_coverage(self, envelope, accepted, primary_options):
         if envelope is not self._envelope:
             raise ModelError('coverage source changed after freeze')

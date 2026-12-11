@@ -1,0 +1,272 @@
+"""Deterministic provider-free native Main/checker over actual stock machine worker."""
+from contextlib import contextmanager,nullcontext
+from unittest.mock import patch
+import json
+from unittest import TestCase
+
+from .capture_batch import run_next
+from .frozen_application_cycle import FrozenApplicationCycle
+from .frozen_craft_runner import NativeSession,OUTPUT_SCHEMAS
+from .native_assertion_check import MAIN_PROPOSAL_SCHEMA
+from .processing_provenance import repeat_sources
+from .tests import test_capture_batch as stock_fixture
+from .tests.test_source_window import Cycle,body,draft
+
+
+class Peer:
+    process=None
+    def __init__(self,role,ledger,mode=None):
+        self.role,self.ledger,self.mode=role,ledger,mode
+        self._notification=lambda _:None
+    def begin_turn(self):pass
+    def is_open(self):return True
+    def _send(self,value):self.tool_response=value
+    def call(self,method,params):
+        assert method=='turn/start'
+        self.params=params
+        self.req=json.loads(params['input'][0]['text'])
+        self.id=f'frozen-test-{len(self.ledger)}'
+        self.ledger.append((self.role,self.req,params['outputSchema']))
+        return {'turn':{'id':self.id}}
+    def events(self):
+        if self.role=='generator':
+            req=self.req
+            prior=next((row for row in req['comparison'] if row['text']==req['draft']['text']),None)
+            result=dict(action='repeat' if prior else 'new',candidate=prior['option'] if prior else None,
+                        causes=[row['option'] for row in req['verified_sources']])
+            self._notification({'jsonrpc':'2.0','id':'tool-fixture','method':'item/tool/call',
+                'params':dict(threadId=self.params['threadId'],turnId=self.id,callId='fixture',
+                    namespace=None,tool='frozen_validate',arguments={'proposal':result})})
+            assert json.loads(self.tool_response['result']['contentItems'][0]['text'])=={
+                'category':'ready','ready_to_write':True}
+            if self.mode=='label_main_rewrite':
+                result['question']='A Main turn cannot rewrite a fixed label.'
+        else:
+            if self.mode=='label_main_rewrite':
+                assert not self.req['proposal']['mechanical']['ready_to_write']
+                assert self.params['outputSchema']['properties']['verdict']['properties']['decision']['enum']==['no']
+            else:
+                assert self.req['proposal']['mechanical']['ready_to_write'] is True
+            label=self.req['proposal'].get('draft',{}).get('question')
+            if label is not None:
+                assert 'directly answers that exact question' in self.req['instruction']
+                assert 'The question is not evidence' in self.req['instruction']
+                assert 'question' not in self.params['outputSchema']['properties']
+            result={'verdict':{'decision':'yes'}}
+            if self.mode=='label_unsupported':
+                assert label=='Who bought the oven?'
+                result={'verdict':dict(decision='no',reason='unsupported',hint=None)}
+            if self.mode=='label_no':
+                result={'verdict':dict(decision='no',reason='does_not_cover',hint=None)}
+            if self.mode=='label_malformed':
+                result['question']='A checker cannot rewrite a fixed label.'
+        yield 'turn/completed',{'threadId':self.params['threadId'],
+            'turn':{'id':self.id,'status':'completed','items':[
+            {'id':'final','type':'agentMessage','phase':'final_answer','text':'SENSITIVE_INVALID_JSON_SENTINEL' if self.mode=='main_wire' and self.role=='generator' else json.dumps(result)}]}}
+
+
+class CheckedStockMainWire(TestCase):
+    setUp=stock_fixture.CaptureBatchTest.setUp
+    capture=stock_fixture.CaptureBatchTest.capture
+    status=stock_fixture.CaptureBatchTest.status
+
+    def exercise(self,*,static=False,phase=None):
+        old=self.service.queue.capture_event(self.session,'prior','The water in the kettle boils.',
+                    source='urn:fixture:prior',scope='own',actor='fiction-user')
+        prior=self.service.thoughts.publish(old.prompt,
+            origin={'kind':'source_interpretation','event_id':old.id,'scope':'own','session_id':self.session},
+            metadata={'verification':'accepted'},
+            bases=[dict(event_id=old.id,span={'start':0,'end':len(old.prompt)},meaning=old.prompt)])
+        texts=['The oven heats the loaf.','The water in the kettle boils.']
+        rows=[r|{'position':i+1,'role':'user','actor_id':'fiction-user','scope':'own','text':texts[i]}
+              for i,r in enumerate(self.messages)]
+        ids=[r['event']['id'] for r in self.capture(rows)['receipts']]
+        ledger=[]
+        started=[]
+        labels={'label_valid':'Where does the loaf heat?',
+                'label_unsupported':'Who bought the oven?',
+                'label_no':'Where does the loaf heat?',
+                'label_malformed':'Where does the loaf heat?',
+                'label_main_rewrite':'Where does the loaf heat?',
+                'label_wrong_scope':'Where does the loaf heat?',
+                'label_stale':'Where does the loaf heat?'}
+        label=labels.get(phase)
+        def lane(role):
+            if role=='reviewer' and phase=='checker_session':
+                raise ConnectionError('SENSITIVE_REVIEWER_OPEN_SENTINEL')
+            stats=dict(operations=[],turn_ids={role:[]},tool_results=[])
+            return nullcontext(NativeSession(Peer(role,ledger,phase),role,stats,role,external=True))
+        @contextmanager
+        def runner(event_id):
+            started.append(event_id)
+            if len(started)==1:
+                first=draft(texts[0],0)
+                if label is not None:
+                    first['question']=label
+                yield Cycle(body(first,draft(texts[1],1)))
+            elif static:
+                # Merely having a compatible method or static output is not native authority.
+                from types import SimpleNamespace
+                with FrozenApplicationCycle(lambda:nullcontext(SimpleNamespace(
+                        turn=lambda *_a,**_k:dict(action='new',candidate=None,causes=[0]))),
+                        lambda:lane('reviewer')) as bogus:
+                    yield bogus
+            else:
+                with FrozenApplicationCycle(lambda:lane('generator'),lambda:lane('reviewer')) as native:
+                    yield native
+        from . import native_assertion_check as binding
+        from .queue import LeaseLost
+        original_lease=binding._assert_repeat_lease
+        original_catalog=binding.catalog_from_research
+        def lease(*args):
+            if phase=='binding_lease' and ledger:
+                raise LeaseLost('SENSITIVE_LEASE_SENTINEL')
+            return original_lease(*args)
+        def catalog(*args,**kwargs):
+            if phase=='binding_catalog' and ledger:
+                from .model import ModelError
+                raise ModelError('SENSITIVE_CATALOG_SENTINEL')
+            return original_catalog(*args,**kwargs)
+        from .thought_worker import ThoughtWorker
+        from dataclasses import replace
+        original_process=ThoughtWorker._process_source_claim
+        def process(worker,claim,event,context,replay,**options):
+            if event.id==ids[0] and phase=='label_wrong_scope':
+                event=replace(event,scope='outside')
+            if event.id==ids[0] and phase=='label_stale':
+                self.service.thoughts.publish('Externally changed inside fixture transaction.',
+                    origin=prior.origin,bases=prior.bases,metadata=prior.metadata,
+                    thought_id=prior.id,expected_version=prior.version)
+            return original_process(worker,claim,event,context,replay,**options)
+        with (patch.object(binding,'_assert_repeat_lease',lease),patch.object(binding,'catalog_from_research',catalog),
+              patch.object(ThoughtWorker,'_process_source_claim',process)):
+            self.assertTrue(run_next(self.config,self.store,lambda:False,capture_cycle=runner,
+                                    _native_checked_window=True))
+        if static:
+            self.assertEqual(self.status()[0],'blocked')
+            self.assertEqual([self.service.queue.get(e).extracted_ids for e in ids],[[],[]])
+            self.assertEqual([t.id for t in self.service.thoughts.list_thoughts()],[prior.id])
+            self.assertEqual(ledger,[])
+            return
+        if phase is not None and phase!='label_valid':
+            code=({'label_no':'batch_checked_main_repair_unchanged',
+                   'label_unsupported':'batch_checked_main_repair_unchanged',
+                   'label_malformed':'batch_checked_checker_wire_or_verdict',
+                   'label_main_rewrite':'batch_ModelError',
+                   'label_wrong_scope':'batch_ModelError','label_stale':'batch_ModelError'}.get(phase,'batch_checked_'+phase))
+            self.assertEqual(tuple(self.status()),('blocked',code))
+            self.assertEqual([j.status for j in (self.service.queue.get(e) for e in ids)],['failed','failed'])
+            self.assertEqual([self.service.queue.get(e).extracted_ids for e in ids],[[],[]])
+            self.assertEqual([t.id for t in self.service.thoughts.list_thoughts()],[prior.id])
+            expected=(['generator','reviewer']*2 if phase in ('label_wrong_scope','label_stale')
+                      else ['generator','reviewer','generator'] if phase in ('label_no','label_unsupported')
+                      else ['generator','reviewer'] if label else ['generator'])
+            self.assertEqual([role for role,_,_ in ledger],expected)
+            self.assertEqual(self.service.thoughts.get(prior.id),prior)
+            from .storage import MemoryStore
+            with MemoryStore(self.db) as reopened,reopened.transaction() as sql:
+                self.assertEqual(sql.execute('SELECT error_code FROM memory_capture_batches').fetchone()[0],
+                                 code)
+                self.assertNotIn('SENSITIVE_',str(sql.execute('SELECT error FROM memory_capture_jobs').fetchall()))
+            return
+        self.assertEqual(tuple(self.status()),('completed',None))
+        jobs=[self.service.queue.get(event) for event in ids]
+        self.assertEqual([j.status for j in jobs],['completed','completed'])
+        [new]=jobs[0].extracted_ids
+        self.assertEqual(jobs[1].extracted_ids,[prior.id])
+        saved=self.service.thoughts.get(new)
+        self.assertEqual(saved.text,texts[0])
+        self.assertEqual(saved.question,label)
+        self.assertEqual([b['event_id'] for b in saved.bases],[ids[0]])
+        if label is not None:
+            with self.store.transaction() as sql:
+                self.assertEqual(sql.execute('SELECT count(*) FROM memory_thought_reuse_checks WHERE thought_id=?',
+                                             (new,)).fetchone()[0],0)
+                self.assertEqual(sql.execute('SELECT count(*) FROM memory_thought_aliases').fetchone()[0],0)
+            self.assertEqual(ledger[0][1]['draft']['question'],label)
+            self.assertEqual(ledger[1][1]['proposal']['draft']['question'],label)
+        self.assertEqual(self.service.thoughts.get(prior.id),prior)
+        self.assertEqual([b['event_id'] for b in repeat_sources(self.service.thoughts,prior.id)],[ids[1]])
+        self.assertEqual([r for r,_,_ in ledger],['generator','reviewer']*2)
+        self.assertEqual([p['operation'] for _,p,_ in ledger],['assertion_choice_proposal','assertion_choice_verdict']*2)
+        self.assertEqual([p['proposal']['action'] for role,p,_ in ledger if role=='reviewer'],['new','repeat'])
+        self.assertTrue(all(s==MAIN_PROPOSAL_SCHEMA for role,_,s in ledger if role=='generator'))
+        self.assertNotIn('assertion_choice_proposal',OUTPUT_SCHEMAS)
+        self.assertEqual(len(self.service.thoughts.list_thoughts()),2)
+        self.assertFalse(run_next(self.config,self.store,lambda:False,capture_cycle=runner,
+                                 _native_checked_window=True))
+
+
+    def test_stock_main_then_independent_checker_then_atomic_new_and_repeat(self):
+        self.exercise()
+
+    def test_static_non_native_result_cannot_enter_checked_machine_worker(self):
+        self.exercise(static=True)
+
+
+    def test_real_nonmember_stock_lease_cannot_impersonate_machine_batch(self):
+        from .model import ModelError
+        from .native_assertion_check import native_checked_window_slot
+        from .thought_processing import TracedThoughtWorker
+        queue=self.service.queue
+        event=queue.capture_event(self.session,'independent','Independent source.',
+                                  source='urn:fixture:standalone',scope='own',actor='recipient')
+        def must_not_open(_):
+            raise AssertionError('scope failure must precede any native turn')
+        worker=TracedThoughtWorker(queue,self.service.engine,
+                    processing_session_ids=(self.session,),capture_cycle=must_not_open)
+        claim=worker._claim_source(event_id=event.id)
+        self.assertIsNotNone(claim)
+        worker.capture_batch_id=self.batch_id
+        raw=dict(event_id=event.id,span={'start':0,'end':len(event.prompt)},meaning=event.prompt)
+        # Initialize the existing stock batch tables, without admitting this source to them.
+        self.capture()
+        with self.assertRaisesRegex(ModelError,'member is not owned'):
+            native_checked_window_slot(worker,event,[({'text':event.prompt,'question':None},[raw])],claim)
+
+
+    def test_closed_terminal_main_decode_failure_after_completed_native_turn(self):
+        self.exercise(phase='main_wire')
+
+    def test_closed_terminal_checker_session_failure_after_valid_main(self):
+        self.exercise(phase='checker_session')
+
+
+    def test_diagnostic_phase_leaves_exact_native_exception_type_and_identity(self):
+        from .model import ModelProviderUnavailable
+        from .native_assertion_check import _checked_phase,checked_window_failure_phase
+        error=ModelProviderUnavailable.__new__(ModelProviderUnavailable)
+        with self.assertRaises(ModelProviderUnavailable) as captured:
+            with _checked_phase('post_main_binding'),_checked_phase('checker_session'):
+                raise error
+        self.assertIs(captured.exception,error)
+        self.assertEqual(checked_window_failure_phase(error),'checker_session')
+
+
+    def test_fixed_source_question_gets_explicit_checker_review_and_no_alias(self):
+        self.exercise(phase='label_valid')
+
+    def test_unsupported_fixed_source_question_rolls_back(self):
+        self.exercise(phase='label_unsupported')
+
+    def test_explicit_checker_no_for_fixed_source_question_rolls_back(self):
+        self.exercise(phase='label_no')
+
+    def test_checker_malformed_attempt_to_rewrite_fixed_source_question_rolls_back(self):
+        self.exercise(phase='label_malformed')
+
+    def test_post_main_binding_revoked_lease_has_exact_safe_code(self):
+        self.exercise(phase='binding_lease')
+
+    def test_post_main_binding_catalog_rejection_has_exact_safe_code(self):
+        self.exercise(phase='binding_catalog')
+
+
+    def test_main_attempt_to_rewrite_fixed_question_is_no_only_and_cannot_commit(self):
+        self.exercise(phase='label_main_rewrite')
+
+    def test_labeled_create_wrong_scope_blocks_stock_batch(self):
+        self.exercise(phase='label_wrong_scope')
+
+    def test_labeled_create_stale_prior_rolls_back_stock_batch(self):
+        self.exercise(phase='label_stale')
