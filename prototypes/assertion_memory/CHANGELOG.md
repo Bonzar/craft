@@ -1,5 +1,14 @@
 # Changelog
 
+## [9.2.13](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.12...assertion-memory-v9.2.13) (2026-12-11)
+
+
+### Bug Fixes
+
+* **base:** make owner queue concurrency live and uncapped ([5870ca0](https://github.com/Bonzar/craft/commit/5870ca065826db5df733273c07e51e9cc9f38fe7))
+* **base:** preserve grounded capture reuse in TEST ([ae50450](https://github.com/Bonzar/craft/commit/ae50450d0d4fe30d9f65c4b933678de437170525))
+* **base:** preserve queue policy when clearing TEST ([0f35403](https://github.com/Bonzar/craft/commit/0f3540326b716ce266b268748ba6c1b22c8b3247))
+
 ## [9.2.12](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.11...assertion-memory-v9.2.12) (2026-12-09)
 
 
