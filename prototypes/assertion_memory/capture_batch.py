@@ -215,54 +215,57 @@ def run_next(config, store, is_pausing, *, capture_cycle=None, _native_checked_w
         # worker can replay this uncertain call; the raw receipt remains durable.
         db.execute("UPDATE memory_capture_batches SET state='dispatching' WHERE batch_id=?",(batch_id,))
         event_ids=[r[0] for r in rows]
-    from .frozen_single_source import source_failure_boundary
-    state,code='blocked','batch_source_terminal_unconfirmed'
-    try:
-        with source_failure_boundary('worker_setup'):
-            if capture_cycle is None and config.capture_app_server_roles:
-                from .capture_app_server_entry import configured_capture_cycle
-                capture_cycle = configured_capture_cycle(config)
-            current=config.service(store)
-            kwargs={}
+    from .batch_attempt_diagnostics import capture_attempt
+    with capture_attempt(batch_id) as attempt:
+        from .frozen_single_source import source_failure_boundary
+        state,code='blocked','batch_source_terminal_unconfirmed'
+        try:
+            with source_failure_boundary('worker_setup'):
+                if capture_cycle is None and config.capture_app_server_roles:
+                    from .capture_app_server_entry import configured_capture_cycle
+                    capture_cycle = configured_capture_cycle(config)
+                current=config.service(store)
+                kwargs={}
+                if checked:
+                    from .native_assertion_check import (native_checked_window_slot,
+                                                         supports_native_checked_source_slot)
+                    kwargs['_checked_window_slot_factory']=native_checked_window_slot
+                    if standard_portable:
+                        kwargs['_checked_window_eligibility']=supports_native_checked_source_slot
+                worker=TracedThoughtWorker(current.queue,current.engine,lock_owned=True,
+                                            processing_session_ids=(session,),is_pausing=is_pausing,
+                                            capture_cycle=capture_cycle,
+                                            context_limit=config.conversation_context_limit,**kwargs)
+            with source_failure_boundary('group_dispatch'):
+                worker.process_source_group(event_ids,len(event_ids),capture_batch_id=batch_id)
+            with source_failure_boundary('terminal_read'):
+                if event_ids and all(current.queue.get(e).status=='completed' for e in event_ids):
+                    state,code='completed',None
+        except Exception as exc:
+            # A runtime boundary is not proof of transport outcome. Keep labels
+            # only; never persist exception text or automatically re-dispatch.
+            from .model import ModelError
+            code=('batch_source_unclassified' if isinstance(exc,ModelError)
+                  else 'batch_'+type(exc).__name__[:70])
+            from .frozen_single_source import source_batch_failure_phase
+            source_phase = source_batch_failure_phase(exc)
+            if source_phase is not None:
+                code = 'batch_source_' + source_phase
             if checked:
-                from .native_assertion_check import (native_checked_window_slot,
-                                                     supports_native_checked_source_slot)
-                kwargs['_checked_window_slot_factory']=native_checked_window_slot
-                if standard_portable:
-                    kwargs['_checked_window_eligibility']=supports_native_checked_source_slot
-            worker=TracedThoughtWorker(current.queue,current.engine,lock_owned=True,
-                                        processing_session_ids=(session,),is_pausing=is_pausing,
-                                        capture_cycle=capture_cycle,
-                                        context_limit=config.conversation_context_limit,**kwargs)
-        with source_failure_boundary('group_dispatch'):
-            worker.process_source_group(event_ids,len(event_ids),capture_batch_id=batch_id)
-        with source_failure_boundary('terminal_read'):
-            if event_ids and all(current.queue.get(e).status=='completed' for e in event_ids):
-                state,code='completed',None
-    except Exception as exc:
-        # A runtime boundary is not proof of transport outcome. Keep labels
-        # only; never persist exception text or automatically re-dispatch.
-        from .model import ModelError
-        code=('batch_source_unclassified' if isinstance(exc,ModelError)
-              else 'batch_'+type(exc).__name__[:70])
-        from .frozen_single_source import source_batch_failure_phase
-        source_phase = source_batch_failure_phase(exc)
-        if source_phase is not None:
-            code = 'batch_source_' + source_phase
-        if checked:
-            from .native_assertion_check import checked_window_failure_phase
-            phase=checked_window_failure_phase(exc)
-            if phase is not None:
-                code='batch_checked_'+phase
-        from .batch_failure_reason import batch_failure_code
-        code=batch_failure_code(exc) or code
-    with _batch_transaction(store,'terminal_transaction') as db:
-        db.execute('UPDATE memory_capture_batches SET state=?,error_code=? WHERE batch_id=?',
-                   (state,code,batch_id))
-        if state=='blocked':
-            db.execute("UPDATE memory_capture_jobs SET status='failed',lease_token=NULL,lease_until=NULL,"
-                       "error='Atomic source batch requires manual review' WHERE status!='completed' "
-                       "AND event_id IN (SELECT event_id FROM memory_capture_batch_members WHERE batch_id=?)",
-                       (batch_id,))
+                from .native_assertion_check import checked_window_failure_phase
+                phase=checked_window_failure_phase(exc)
+                if phase is not None:
+                    code='batch_checked_'+phase
+            from .batch_failure_reason import batch_failure_code
+            code=batch_failure_code(exc) or code
+        with _batch_transaction(store,'terminal_transaction') as db:
+            db.execute('UPDATE memory_capture_batches SET state=?,error_code=? WHERE batch_id=?',
+                       (state,code,batch_id))
+            if state=='blocked':
+                db.execute("UPDATE memory_capture_jobs SET status='failed',lease_token=NULL,lease_until=NULL,"
+                           "error='Atomic source batch requires manual review' WHERE status!='completed' "
+                           "AND event_id IN (SELECT event_id FROM memory_capture_batch_members WHERE batch_id=?)",
+                           (batch_id,))
+        attempt.finish(state,code)
     return True
 
