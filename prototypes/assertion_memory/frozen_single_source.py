@@ -51,31 +51,41 @@ class FrozenSingleSource:
         result = self.extract_sources((event,), context, arm_dispatch=arm_dispatch)
         return result[event.id]
 
-    def extract_sources(self, events, context, *, arm_dispatch):
+    def extract_sources(self, events, context, *, arm_dispatch, source_revision=None, revision_window=None):
         """One frozen model cycle, independent of how many source messages were delivered."""
         return _at_source_phase('source_prepare', self._extract_sources, events, context,
-                                arm_dispatch=arm_dispatch)
+                                arm_dispatch=arm_dispatch, source_revision=source_revision, revision_window=revision_window)
 
-    def _extract_sources(self, events, context, *, arm_dispatch):
+    def _extract_sources(self, events, context, *, arm_dispatch, source_revision=None, revision_window=None):
         events = tuple(events)
         if not events or len({event.id for event in events}) != len(events):
             raise ModelError('source window requires distinct primary receipts')
+        if (source_revision is None)!=(revision_window is None):
+            raise ModelError('source revision requires its original admitted window')
+        window=events if revision_window is None else tuple(revision_window)
+        if (source_revision is not None and
+                (len(events)!=1 or window.count(events[0])!=1 or len({event.id for event in window})!=len(window))):
+            raise ModelError('source revision requires exactly one admitted member')
         scope = events[0].scope
-        if any(event.scope != scope or event.session_id != events[0].session_id for event in events):
+        if any(event.scope != scope or event.session_id != events[0].session_id for event in window):
             raise ModelError('source window crosses its admitted session or scope')
         outputs = {event.id: [] for event in events}
         records, bases = [], []
-        for event in events:
+        for event in window:
             _, _, _, source, support = self.engine._source_packet(event)
-            records.extend(source)
+            # Retain every originally admitted record in original order, but
+            # only the rejected member is primary/eligible for coverage.
+            records.extend(source if event.id in outputs else
+                           [record|{'role':'context'} for record in source])
             bases.extend(support)
+        window_ids={event.id for event in window}
         _, _, _, earlier, earlier_support = self.engine._source_packet(
-            events[0], [event for event in context if event.id not in outputs])
+            window[0], [event for event in context if event.id not in window_ids])
         catalog = prepare_support(records + earlier[1:], bases + earlier_support[1:])
         order = {event.id:i for i,event in enumerate(events)}
         identity = events[0].id
         bound = self.prepare(scope, identity, catalog, catalog.wire, arm_dispatch=arm_dispatch,
-                             allow_non_durable=True)
+                             allow_non_durable=True, source_revision=source_revision)
         for draft, grounds in bound:
             parents = {basis.get('event_id') for basis in grounds} & order.keys()
             if not parents:
@@ -90,12 +100,15 @@ class FrozenSingleSource:
         raise ModelError('published source draft requires a primary receipt')
 
     def prepare(self, scope, identity, catalog, wire, *, arm_dispatch, question=None, on_handoff=None,
-                allow_non_durable=False):
+                allow_non_durable=False, source_revision=None):
         envelope=FrozenSourceEnvelope.bind(scope,[(identity,wire)])
         arm_dispatch(envelope.digest)
         with self.admitted_cycle() as cycle:
             try:
-                body = (_at_source_phase('provider_construct', cycle.construct, envelope)
+                if source_revision is not None and (not allow_non_durable or question is not None):
+                    raise ModelError('source revision outside the ordinary leased source route')
+                kwargs={} if source_revision is None else {'source_revision':source_revision}
+                body = (_at_source_phase('provider_construct', cycle.construct, envelope, **kwargs)
                         if allow_non_durable and question is None else cycle.construct(envelope))
             finally:
                 if on_handoff is not None:

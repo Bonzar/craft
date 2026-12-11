@@ -296,7 +296,7 @@ class FrozenApplicationCycle:
             self._reviewer = reviewer
         return self._reviewer
 
-    def construct(self, envelope):
+    def construct(self, envelope, *, source_revision=None):
         if hasattr(self, '_broker'):
             raise ModelError('frozen cycle can construct only once')
         self._envelope = envelope
@@ -305,7 +305,13 @@ class FrozenApplicationCycle:
             return self._turn(self._generator, self._broker, {
                 'operation': 'construct', 'snapshot': json.loads(envelope.payload),
                 'snapshot_sha256': envelope.digest,
-                'instruction': 'Construct source-supported durable thoughts. Distinguish independent '
+                **({'source_revision':source_revision} if source_revision is not None else {}),
+                'instruction': ('Revise the rejected source thought using only this frozen source. The '
+                               'reviewer feedback is not evidence. Preserve supported meaning and the '
+                               'fixed question, if present; never invent an answer. Correct the identified '
+                               'issue rather than returning the same claim. Retain exact grounded '
+                               'fragments and return one revised thought. '
+                               if source_revision is not None else '') + 'Construct source-supported durable thoughts. Distinguish independent '
                                'claims and preserve qualifications that change their meaning. Choose '
                                'literal support options for each. In utterance extraction, emit only claims '
                                'introduced, repeated, confirmed or clarified in a record marked source. '
@@ -314,8 +320,9 @@ class FrozenApplicationCycle:
                                'A question or request alone does not establish its possible answer, '
                                'presuppositions or the durable fact that someone asked. A factual '
                                'statement within the same turn, or a short turn that explicitly changes '
-                               'a decision in context, can still establish a claim. Return an empty '
-                               'thoughts array when the current turn establishes no such claim. '
+                               'a decision in context, can still establish a claim. '
+                               + ('Return an empty thoughts array when the current turn establishes no such claim. '
+                                  if source_revision is None else '')
                                + _DURABLE_UTTERANCE +
                                'Read every primary source in its given order, jointly, before drafting. '
                                'An explicit correction or cancellation in a later primary source supersedes '

@@ -190,7 +190,8 @@ class TracedThoughtWorker(ThoughtWorker):
             raise ModelError('Atomic source windows require the ordinary App Server extraction cycle')
         from .frozen_single_source import FrozenSingleSource, source_failure_boundary
         from .batch_attempt_diagnostics import plan, publication
-        from .native_assertion_check import checked_source_slot_admission
+        from .native_assertion_check import (checked_source_slot_admission,SourceDraftRevisionRequired)
+        from .batch_failure_reason import SemanticBatchRejection
         from .thought_source_policy import event_eligibility
 
         with source_failure_boundary('source_context'):
@@ -250,7 +251,31 @@ class TracedThoughtWorker(ThoughtWorker):
                             from .native_assertion_check import checked_window_slot
                             owners={claim.job.event_id:claim for claim in claims}
                             plan(slot_numbers[event.id],'native_checked','checked')
-                            slot=self._checked_window_slot_factory(self,event,drafts,owners[event.id])
+                            try:
+                                slot=self._checked_window_slot_factory(self,event,drafts,owners[event.id])
+                            except SourceDraftRevisionRequired as issue:
+                                # Re-enter normal source verification on exactly this member.
+                                # Never publish the rejected draft, drop it, or use an ordinary
+                                # path that avoids a fresh checked Main/Checker decision.
+                                old=drafts[0][0]
+                                with diagnostic_scope():
+                                    regenerated=FrozenSingleSource(self.engine,lambda:self.capture_cycle(event.id)).extract_sources(
+                                        (event,),self.batch_contexts[first.id],arm_dispatch=dispatch_guard,
+                                        revision_window=sources,source_revision={
+                                            'previous':{k:old[k] for k in ('text','question','event_time') if k in old},
+                                            'checker':issue.feedback})
+                                revised=regenerated[event.id]
+                                if (checked_source_slot_admission(event,revised)!='checked'
+                                        or revised[0][0].get('question')!=old.get('question')
+                                        or revised[0][0]['text'].casefold().split()==old['text'].casefold().split()):
+                                    raise SemanticBatchRejection([issue.feedback['reason']])
+                                check()
+                                try:
+                                    slot=self._checked_window_slot_factory(self,event,revised,owners[event.id])
+                                except SourceDraftRevisionRequired as repeated:
+                                    raise SemanticBatchRejection([repeated.feedback['reason']]) from None
+                                drafts=revised
+                                prepared[event.id]=(event,context,drafts)
                             plans[event.id]=(checked_window_slot(slot,drafts,owners),)
             self._capture_checked_event_ids = frozenset(checked_events)
             self._capture_assertion_plans = plans

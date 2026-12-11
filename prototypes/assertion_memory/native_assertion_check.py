@@ -163,7 +163,8 @@ def check_native_assertion(session, catalog, proposal, *, still_current, verifie
     from hashlib import sha256
     import json
     from .frozen_craft_runner import NativeSession
-    from .batch_attempt_diagnostics import boundary, checker_envelope
+    from .batch_attempt_diagnostics import (boundary, checker_envelope, checker_started,
+        checker_outcome, checker_disposition)
     if type(session) is not NativeSession or session.role!='reviewer' or not session.external:
         raise ValueError('a scoped external reviewer is required')
     if type(catalog) is not ClosedCatalog:
@@ -173,8 +174,10 @@ def check_native_assertion(session, catalog, proposal, *, still_current, verifie
         packet={'action':packet['action'],'candidate':None,'causes':[],'snapshot':packet['snapshot'],
                 'mechanical':{'ready_to_write':False,'category':'assertion_snapshot_stale'}}
     frozen=sha256(json.dumps(packet,sort_keys=True).encode()).digest()
+    observed=checker_started(packet['action'],packet['mechanical']['category'])
     result=session._sealed_assertion_check(packet)
     if not still_current(catalog):
+        checker_outcome(observed,'stale_after')
         boundary('native_checker_snapshot')
         return False
     current=sha256(json.dumps(packet,sort_keys=True).encode()).digest()
@@ -183,6 +186,7 @@ def check_native_assertion(session, catalog, proposal, *, still_current, verifie
         if yes and not ready(packet['mechanical']):
             raise VerdictContractError('decision','yes_mechanically_disallowed')
     except VerdictContractError as error:
+        checker_outcome(observed,'invalid')
         checker_envelope(error.category)
         from logging import getLogger
         getLogger(__name__).warning(
@@ -190,11 +194,16 @@ def check_native_assertion(session, catalog, proposal, *, still_current, verifie
         if error.category=='yes_mechanically_disallowed':
             return False
         raise
+    checker_outcome(observed,'packet_changed' if frozen!=current else 'yes' if yes else 'no')
     approved=frozen==current and ready(packet['mechanical']) and yes
     if (_feedback is not None and frozen==current and not yes
             and packet['mechanical']['category']!='assertion_snapshot_stale'):
+        if observed is not None:
+            checker_disposition('checker_no')
         _feedback({'reason':reason,'hint':hint,
                    'mechanical':deepcopy(packet['mechanical'])})
+    elif observed is not None and not approved:
+        checker_disposition('no_feedback')
     return approved
 
 def catalog_from_research(research, envelope, *, validate_live=False):
@@ -330,9 +339,16 @@ def review_claimed_repeat(cycle, envelope, research, proposal, queue, claim, *, 
              and (reviewed_text_label is None or
                   _source_text_label(research.assertion[0])==reviewed_text_label),
          verified_draft=_verified_draft,_feedback=_feedback)
-    if (not approved or _lease_identity(claim)!=claim_identity
-            or any(x['event_id']!=claim.job.event_id for x in packet['causes'])):
+    from .batch_attempt_diagnostics import checker_disposition
+    if not approved:
         return None
+    if _lease_identity(claim)!=claim_identity:
+        checker_disposition('lease_changed_after_yes')
+        return None
+    if any(x['event_id']!=claim.job.event_id for x in packet['causes']):
+        checker_disposition('cause_not_member_after_yes')
+        return None
+    checker_disposition('approved')
     target=packet['candidate']
     pins=tuple((x['event_id'],*x['span'],x['text']) for x in packet['causes'])
     return _RepeatApproval(research,envelope,catalog,queue,claim,claim_identity,
@@ -411,10 +427,15 @@ def review_claimed_create(cycle, envelope, research, proposal, queue, claim, *,
             lambda c,m,p,**kw:check_native_assertion(c._review_session(),m,p,**kw))
     approved=verify(cycle,catalog,proposal,
                                    still_current=still_current,verified_draft=draft,_feedback=_feedback)
-    if not approved or _lease_identity(claim)!=identity:
+    from .batch_attempt_diagnostics import checker_disposition
+    if not approved:
+        return None
+    if _lease_identity(claim)!=identity:
+        checker_disposition('lease_changed_after_yes')
         return None
     packet=catalog.project(proposal)
     if any(x['event_id']!=event.id for x in packet['causes']):
+        checker_disposition('cause_not_member_after_yes')
         return None
     grounds=[{'event_id':x['event_id'],'span':dict(zip(('start','end'),x['span'])),
               'meaning':x['text']} for x in packet['causes']]
@@ -424,7 +445,9 @@ def review_claimed_create(cycle, envelope, research, proposal, queue, claim, *,
     expected=[_raw_pin(b) for b in verified]
     selected=[_raw_pin(b) for b in grounds]
     if len(set(expected))!=len(expected) or sorted(selected)!=sorted(expected):
+        checker_disposition('basis_mismatch_after_yes')
         return None
+    checker_disposition('approved')
     origin=research.engine._source_packet(event)[2]
     plan=PreparedProcessing(research,origin,verified=((draft,verified),))
     return _CreateApproval(plan,envelope,catalog,queue,identity,_create_material_hash(plan))
@@ -575,12 +598,19 @@ def supports_native_checked_source_slot(event,bound):
     return checked_source_slot_admission(event,bound)=='checked'
 
 
+class SourceDraftRevisionRequired(Exception):
+    """Internal late-review handoff. Never crosses the leased source window."""
+    def __init__(self, feedback):
+        super().__init__('native checker rejected mechanically verified source text')
+        self.feedback={'reason':feedback['reason'],'hint':feedback['hint']}
+
+
 def native_checked_window_slot(worker,event,bound,claim):
     """One owned stock batch member; only approved native Main can propose."""
     from .capture_question_research import PreparedProcessing,QuestionResearch
     from .frozen_application_cycle import FrozenApplicationCycle
     from .frozen_craft_runner import NativeSession
-    from .batch_attempt_diagnostics import boundary
+    from .batch_attempt_diagnostics import boundary, checker_disposition
     from .model import ModelError
     from .thought_engine import ThoughtEngine
     from .thought_selection import ThoughtSelection
@@ -641,20 +671,38 @@ def native_checked_window_slot(worker,event,bound,claim):
                     _diagnose=True,_feedback=feedback,
                     _verified_draft=draft if draft.get('question') is not None else None)
 
-        proposal=propose()
+        # The source Main has already proposed the independently verified draft and
+        # its exact evidence. With no admitted prior and an identical unique set of
+        # pins, there is no further semantic action/selection for a second Main call.
+        expected=[_raw_pin(b) for b in required]
+        admitted=[(event_id,start,end,text) for _,event_id,start,end,text in catalog._source]
+        fixed_new=(not catalog._prior and len(set(expected))==len(expected)
+                   and sorted(admitted)==sorted(expected))
+        proposal=(dict(action='new',candidate=None,causes=[row[0] for row in catalog._source])
+                  if fixed_new else propose())
         feedback=[]
         repair_feedback=[]
         approval=check(proposal,feedback.append)
-        if approval is None and feedback and current_research_catalog(research,envelope,catalog):
+        repair_allowed=(approval is None and feedback and current_research_catalog(research,envelope,catalog))
+        if repair_allowed and fixed_new and ready(feedback[0]['mechanical']):
+            # On this sealed catalog every legal new action has the verified exact
+            # pins. With no prior, there is no distinct legal action to repair.
+            boundary('native_source_draft_revision')
+            checker_disposition('draft_revision_required')
+            raise SourceDraftRevisionRequired(feedback[0])
+        if repair_allowed:
             fixed=propose(repair={**feedback[0],'previous':deepcopy(proposal)})
             with _checked_phase('main_repair_unchanged'):
                 # Reordering the same handles is not a different supported proposal.
                 old_packet=project_assertion_check(catalog,proposal,draft)
                 fixed_packet=project_assertion_check(catalog,fixed,draft)
                 if fixed_packet==old_packet:
+                    checker_disposition('repair_unchanged')
                     boundary('native_repair_unchanged')
                     raise ModelError('native Main repair did not change the admitted proposal')
             approval=check(fixed,repair_feedback.append)
+        elif approval is None and feedback:
+            checker_disposition('catalog_changed_before_repair')
         if approval is None:
             verdicts=feedback+repair_feedback
             if len(verdicts)==2 and ready(repair_feedback[-1]['mechanical']):

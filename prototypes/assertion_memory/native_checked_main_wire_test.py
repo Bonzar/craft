@@ -33,8 +33,9 @@ class Peer:
             req=self.req
             prior=next((row for row in req['comparison'] if row['text']==req['draft']['text']),None)
             options=[row['option'] for row in req['verified_sources']]
-            selected=(options[:1] if self.mode in ('incomplete_create','incomplete_yes') and not prior
-                      and not req.get('repair') else list(reversed(options))
+            selected=(options[:1] if self.mode in ('incomplete_create','incomplete_yes','incomplete_twice') and not prior
+                      and not req.get('repair') else options[-1:]
+                      if self.mode=='incomplete_twice' and not prior else list(reversed(options))
                       if self.mode=='reordered_create' and not prior else options)
             result=dict(action='repeat' if prior else 'new',candidate=prior['option'] if prior else None,
                         causes=selected)
@@ -42,7 +43,7 @@ class Peer:
                 'params':dict(threadId=self.params['threadId'],turnId=self.id,callId='fixture',
                     namespace=None,tool='frozen_validate',arguments={'proposal':result})})
             mechanical=json.loads(self.tool_response['result']['contentItems'][0]['text'])
-            if self.mode in ('incomplete_create','incomplete_yes') and len(options)==2 and selected!=options:
+            if self.mode in ('incomplete_create','incomplete_yes','incomplete_twice') and len(options)==2 and selected!=options:
                 assert mechanical['category'] in ('ready','source_create_incomplete_basis')
             else:
                 assert mechanical=={'category':'ready','ready_to_write':True}
@@ -52,7 +53,7 @@ class Peer:
             if self.mode=='label_main_rewrite':
                 assert not self.req['proposal']['mechanical']['ready_to_write']
                 assert self.params['outputSchema']['properties']['verdict']['properties']['decision']['enum']==['no']
-            elif self.mode not in ('incomplete_create','incomplete_yes'):
+            elif self.mode not in ('incomplete_create','incomplete_yes','incomplete_twice'):
                 assert self.req['proposal']['mechanical']['ready_to_write'] is True
             label=self.req['proposal'].get('draft',{}).get('question')
             if label is not None:
@@ -60,15 +61,15 @@ class Peer:
                 assert 'The question is not evidence' in self.req['instruction']
                 assert 'question' not in self.params['outputSchema']['properties']
             result={'verdict':{'decision':'yes'}}
-            if self.mode in ('incomplete_create','incomplete_yes') and not self.req['proposal']['mechanical']['ready_to_write']:
+            if self.mode in ('incomplete_create','incomplete_yes','incomplete_twice') and not self.req['proposal']['mechanical']['ready_to_write']:
                 assert self.req['proposal']['mechanical']['category']=='source_create_incomplete_basis'
                 assert self.params['outputSchema']['properties']['verdict']['properties']['decision']['enum']==['no']
-                if self.mode=='incomplete_create':
+                if self.mode in ('incomplete_create','incomplete_twice'):
                     result={'verdict':dict(decision='no',reason='unsupported',hint='Use the entire verified basis.')}
             if self.mode=='label_unsupported':
                 assert label=='Who bought the oven?'
                 result={'verdict':dict(decision='no',reason='unsupported',hint=None)}
-            if self.mode=='label_no':
+            if self.mode in ('label_no','stale_before_repair'):
                 result={'verdict':dict(decision='no',reason='does_not_cover',hint=None)}
             if self.mode=='label_malformed':
                 result['question']='A checker cannot rewrite a fixed label.'
@@ -90,7 +91,7 @@ class CheckedStockMainWire(TestCase):
             metadata={'verification':'accepted'},
             bases=[dict(event_id=old.id,span={'start':0,'end':len(old.prompt)},meaning=old.prompt)])
         texts=['The oven heats the loaf.','The water in the kettle boils.']
-        multi_basis=phase in ('incomplete_create','incomplete_yes','reordered_create')
+        multi_basis=phase in ('incomplete_create','incomplete_yes','incomplete_twice','reordered_create')
         if multi_basis:
             texts[0]='The oven heats the loaf. The timer is set to 20 minutes.'
         rows=[r|{'position':i+1,'role':'user','actor_id':'fiction-user','scope':'own','text':texts[i]}
@@ -133,6 +134,22 @@ class CheckedStockMainWire(TestCase):
         from .queue import LeaseLost
         original_lease=binding._assert_repeat_lease
         original_catalog=binding.catalog_from_research
+        original_current=binding.current_research_catalog
+        current_calls=[]
+        def current(*args):
+            current_calls.append(None)
+            if (phase=='stale_after_checker' and len(current_calls)==2
+                    or phase=='stale_before_repair' and len(current_calls)==3):
+                return False
+            return original_current(*args)
+        original_pin=binding._raw_pin
+        injected_pin=[]
+        def pin(basis):
+            result=original_pin(basis)
+            if phase=='post_yes_pin' and not injected_pin and ledger and ledger[-1][0]=='reviewer':
+                injected_pin.append(None)
+                return result+(None,)
+            return result
         def lease(*args):
             if phase=='binding_lease' and ledger:
                 raise LeaseLost('SENSITIVE_LEASE_SENTINEL')
@@ -154,7 +171,7 @@ class CheckedStockMainWire(TestCase):
                     thought_id=prior.id,expected_version=prior.version)
             return original_process(worker,claim,event,context,replay,**options)
         with (patch.object(binding,'_assert_repeat_lease',lease),patch.object(binding,'catalog_from_research',catalog),
-              patch.object(ThoughtWorker,'_process_source_claim',process)):
+              patch.object(binding,'_raw_pin',pin),patch.object(binding,'current_research_catalog',current),patch.object(ThoughtWorker,'_process_source_claim',process)):
             self.assertTrue(run_next(self.config,self.store,lambda:False,capture_cycle=runner,
                                     _native_checked_window=True))
         if static:
@@ -168,14 +185,16 @@ class CheckedStockMainWire(TestCase):
                    'label_unsupported':'batch_checked_main_repair_unchanged',
                    'label_malformed':'batch_checked_checker_wire_or_verdict',
                    'label_main_rewrite':'batch_source_assertion_plan','incomplete_yes':'batch_source_assertion_plan',
+                   'incomplete_twice':'batch_source_assertion_plan','post_yes_pin':'batch_source_assertion_plan',
+                   'stale_after_checker':'batch_source_assertion_plan','stale_before_repair':'batch_source_assertion_plan',
                    'label_wrong_scope':'batch_publish_drift_scope_or_material','label_stale':'batch_publish_drift_snapshot_changed'}.get(phase,'batch_checked_'+phase))
             self.assertEqual(tuple(self.status()),('blocked',code))
             self.assertEqual([j.status for j in (self.service.queue.get(e) for e in ids)],['failed','failed'])
             self.assertEqual([self.service.queue.get(e).extracted_ids for e in ids],[[],[]])
             self.assertEqual([t.id for t in self.service.thoughts.list_thoughts()],[prior.id])
-            expected=(['generator','reviewer']*2 if phase in ('label_wrong_scope','label_stale')
+            expected=(['generator','reviewer']*2 if phase in ('label_wrong_scope','label_stale','incomplete_twice')
                       else ['generator','reviewer','generator'] if phase in ('label_no','label_unsupported')
-                      else ['generator','reviewer'] if label or phase=='incomplete_yes' else ['generator'])
+                      else ['generator','reviewer'] if label or phase in ('incomplete_yes','post_yes_pin','stale_after_checker','stale_before_repair') else ['generator'])
             self.assertEqual([role for role,_,_ in ledger],expected)
             self.assertEqual(self.service.thoughts.get(prior.id),prior)
             from .storage import MemoryStore
@@ -229,11 +248,32 @@ class CheckedStockMainWire(TestCase):
             self.exercise(phase=phase)
         self.assertEqual(len(logs.records),1)
         result=json.loads(logs.records[0].getMessage().split(': ',1)[1])
-        self.assertEqual(set(result),{'id','batch','slot','route','admission','step','terminal','code','checker_category'})
+        self.assertEqual(set(result),{'id','batch','slot','route','admission','step','terminal','code','checker_category','checks'})
         self.assertEqual((result['terminal'],result['code'],result['route'],result['admission'],
                           result['slot'],result['step']),
                          ('blocked',code,'native_checked','checked',0,step))
         self.assertRegex(result['id'],r'^[a-f0-9]{32}$')
+        return result
+
+    def test_same_generic_failure_can_mean_two_mechanically_invalid_nos(self):
+        r=self.check_terminal_diagnostic('incomplete_twice','batch_source_assertion_plan','native_missing_approval')
+        self.assertEqual(r['checks'],[dict(action='new',mechanical='source_create_incomplete_basis',
+            outcome='no',disposition='checker_no')]*2)
+
+    def test_same_generic_failure_can_mean_yes_then_pin_fence(self):
+        r=self.check_terminal_diagnostic('post_yes_pin','batch_source_assertion_plan','native_missing_approval')
+        self.assertEqual(r['checks'],[dict(action='new',mechanical='ready',
+            outcome='yes',disposition='basis_mismatch_after_yes')])
+
+    def test_discarded_wire_result_and_catalog_drift_before_repair_are_distinct(self):
+        r=self.check_terminal_diagnostic('stale_after_checker','batch_source_assertion_plan','native_checker_snapshot')
+        self.assertEqual(r['checks'],[dict(action='new',mechanical='ready',
+            outcome='stale_after',disposition=None)])
+
+    def test_catalog_drift_records_first_no_without_second_call(self):
+        r=self.check_terminal_diagnostic('stale_before_repair','batch_source_assertion_plan','native_missing_approval')
+        self.assertEqual(r['checks'],[dict(action='new',mechanical='ready',
+            outcome='no',disposition='catalog_changed_before_repair')])
 
     def test_attempt_distinguishes_native_checker_envelope(self):
         self.check_terminal_diagnostic('label_malformed','batch_checked_checker_wire_or_verdict',
@@ -437,4 +477,186 @@ class FourSourceVerdictCase(TestCase):
         result=json.loads(logs.records[0].getMessage().split(': ',1)[1])
         self.assertEqual((result['terminal'],result['code'],result['route'],result['step']),
                          ('blocked','provider_outcome_unknown','native_checked','wire_ack_without_terminal'))
+        self.assertEqual(result['checks'][-1],dict(action='new',mechanical='ready',
+            outcome=None,disposition=None))
         self.assertNotIn('synthetic private',logs.records[0].getMessage())
+
+class DraftRevisionStockWire(TestCase):
+    setUp=stock_fixture.CaptureBatchTest.setUp
+    capture=stock_fixture.CaptureBatchTest.capture
+    status=stock_fixture.CaptureBatchTest.status
+    original='The temperature reading was exact.'
+    corrected='The temperature reading was an estimate.'
+    previous='The operator checked the instrument.'
+
+    def run_case(self,mode):
+        owner=self
+        fixed_label='How precise was the temperature reading?' if mode=='fixed_label' else None
+        ledger=[]
+        old_turn=[]
+        text1='The operator checked the instrument.'
+        text2='The temperature reading was an estimate.'
+        rows=[r|{'position':i,'role':'user','actor_id':'fiction-user','scope':'own','text':text}
+              for i,(r,text) in enumerate(zip(self.messages,(text1,text2)))]
+        ids=[r['event']['id'] for r in self.capture(rows)['receipts']]
+        cycles=[]
+        class DraftPeer(Peer):
+            def events(self):
+                op=self.req['operation']
+                returned_id=self.id
+                if op=='assertion_choice_proposal':
+                    assert not self.req['comparison']
+                    # Red control models the observed old structural dead-end: when
+                    # asked to repair only the choice, it invalidates the handles.
+                    empty=(self.req.get('repair') or mode=='empty_attempt_if_redundant'
+                           and self.req['draft']['text']==owner.original)
+                    result=dict(action='new',candidate=None,causes=[] if empty else
+                                [r['option'] for r in self.req['verified_sources']])
+                elif op=='assertion_choice_verdict':
+                    text=self.req['proposal']['draft']['text']
+                    mechanical=self.req['proposal']['mechanical']
+                    if text==owner.original:
+                        old_turn.append(self.id)
+                    elif mode=='wrong_checker_turn' and text==owner.corrected:
+                        returned_id=old_turn[0]  # stale approval bound to initial draft's wire turn
+                    deny=(not mechanical['ready_to_write'] or text==owner.original
+                          or mode=='second_no' and text==owner.corrected)
+                    result={'verdict':dict(decision='no',reason='unsupported',hint='Keep only what the source supports.')
+                            if deny else dict(decision='yes')}
+                elif op=='construct':
+                    feedback=self.req['source_revision']
+                    assert feedback=={'previous':{'text':owner.original,'question':fixed_label},
+                                      'checker':{'reason':'unsupported','hint':'Keep only what the source supports.'}}
+                    records=next(iter(self.req['snapshot']['slots'].values()))
+                    assert [x['role'] for x in records]==['context','source']
+                    assert [x['fragments'][0]['text'] for x in records]==[text1,text2]
+                    sibling,target=(x['fragments'][0]['option'] for x in records)
+                    output={
+                        'unchanged':draft(owner.original,target),
+                        'weak_format':draft(owner.original.upper(),target),
+                        'unrelated':draft('The refrigerator is new.',target),
+                        'bad_question':draft(owner.corrected,target)|{'question':'How exact was the temperature?'},
+                        'unsupported_option':draft(owner.corrected,999),
+                        'foreign_origin':draft(owner.corrected,sibling),
+                    }.get(mode,draft(owner.corrected,target)|{'question':fixed_label})
+                    result=body(output) if mode!='empty' else body()
+                elif op=='verify':
+                    slots=[slot for slot,_ in self.req['offered']]
+                    if mode=='unrelated':
+                        result={'accepted':[],'objections':[{'slot':slots[0],'option':self.req['offered'][0][1]['support_fragments'][0],
+                            'reason':'unsupported_claim','repair_hint':'Remove unsupported statement.'}]}
+                    else:
+                        result={'accepted':slots,'objections':[]}
+                elif op=='source_coverage':
+                    result={'omissions':[{'option':self.req['primary_options'][0],'hint':'Preserve the grounded qualification.'}]} if mode=='coverage_gap' else {'omissions':[]}
+                elif op=='repair_structure' and mode in ('unsupported_option','foreign_origin'):
+                    result=self.req['rejected_body']
+                elif op=='repair' and mode=='unrelated':
+                    result={str(x['slot']):draft('The refrigerator is new.',x['option'])
+                            for x in self.req['objections']}
+                elif op=='source_coverage_repair' and mode=='coverage_gap':
+                    result=body(draft('The operator checked the equipment.',self.req['omissions'][0]['option']))
+                else:
+                    raise AssertionError(op)
+                yield 'turn/completed',{'threadId':self.params['threadId'],'turn':{'id':returned_id,'status':'completed',
+                    'items':[{'id':'final','type':'agentMessage','phase':'final_answer','text':json.dumps(result)}]}}
+        def lane(role):
+            stats=dict(operations=[],turn_ids={role:[]},tool_results=[])
+            return nullcontext(NativeSession(DraftPeer(role,ledger),role,stats,role,external=True))
+        @contextmanager
+        def runner(event_id):
+            cycles.append(event_id)
+            if len(cycles)==1:
+                yield Cycle(body(draft(self.previous,0),draft(self.original,1)|{'question':fixed_label}))
+            else:
+                with FrozenApplicationCycle(lambda:lane('generator'),lambda:lane('reviewer')) as cycle:
+                    yield cycle
+        from .queue import LeaseLost
+        original_lease=type(self.service.queue)._assert_owned
+        def owned(queue,db,claim):
+            if mode=='lease_lost' and any(p['operation']=='assertion_choice_verdict' and
+                    p['proposal']['draft']['text']==self.original for _,p,_ in ledger):
+                raise LeaseLost('synthetic lease lost before revision dispatch')
+            return original_lease(queue,db,claim)
+        from . import native_assertion_check as binding
+        original_current=binding.current_research_catalog
+        original_review=binding.review_claimed_create
+        stale=[]
+        def reviewed(cycle,envelope,research,proposal,queue,claim,**kwargs):
+            text=research.assertion[0]['text']
+            if mode=='stale_approval_material' and text==self.original:
+                stale.append((envelope,binding.catalog_from_research(research,envelope)))
+            approval=original_review(cycle,envelope,research,proposal,queue,claim,**kwargs)
+            if mode=='stale_approval_material' and text==self.corrected:
+                from dataclasses import replace
+                assert approval is not None and len(stale)==1
+                assert stale[0][0].digest!=approval.envelope.digest
+                assert stale[0][1]._read_snapshot!=approval.catalog._read_snapshot
+                # Simulate a stale same-owner approval binding: current claim,
+                # revised materials, but exact sealed old envelope and catalog.
+                return replace(approval,envelope=stale[0][0],catalog=stale[0][1])
+            return approval
+        def current(*args,**kwargs):
+            if mode=='stale_revised_snapshot' and ledger and ledger[-1][1]['operation']=='assertion_choice_verdict':
+                if ledger[-1][1]['proposal']['draft']['text']==self.corrected:
+                    return False
+            return original_current(*args,**kwargs)
+        with (patch.object(type(self.service.queue),'_assert_owned',owned),
+              patch.object(binding,'current_research_catalog',current),
+              patch.object(binding,'review_claimed_create',reviewed)):
+            self.assertTrue(run_next(self.config,self.store,lambda:False,capture_cycle=runner,
+                                     _native_checked_window=True))
+        outcomes=[self.service.queue.get(e) for e in ids]
+        from .storage import MemoryStore
+        with MemoryStore(self.db) as reopened,reopened.transaction() as sql:
+            self.assertEqual(sql.execute('SELECT count(*) FROM memory_ingest_receipts').fetchone()[0],2)
+            self.assertEqual(sql.execute('SELECT count(*) FROM memory_raw_events').fetchone()[0],2)
+            version_count=sql.execute('SELECT count(*) FROM memory_thought_versions').fetchone()[0]
+        revisions=[p for _,p,_ in ledger if p['operation']=='construct']
+        self.assertEqual(len(revisions),0 if mode=='lease_lost' else 1)
+        if mode in ('green','fixed_label','empty_attempt_if_redundant'):
+            self.assertEqual(tuple(self.status()),('completed',None))
+            self.assertEqual([j.status for j in outcomes],['completed']*2)
+            self.assertEqual(version_count,2)
+            actual={t.text:[b['event_id'] for b in t.bases] for t in self.service.thoughts.list_thoughts()}
+            self.assertEqual(actual,{self.previous:[ids[0]],self.corrected:[ids[1]]})
+            for thought in self.service.thoughts.list_thoughts():
+                target=0 if thought.text==self.previous else 1
+                self.assertEqual(thought.origin['event_id'],ids[target])
+                raw=(text1,text2)[target]
+                self.assertEqual([(b['event_id'],b['span'],b['meaning']) for b in thought.bases],
+                                 [(ids[target],{'start':0,'end':len(raw)},raw)])
+            self.assertEqual(next(t.question for t in self.service.thoughts.list_thoughts() if t.text==self.corrected),fixed_label)
+            packets=[p['proposal'] for _,p,_ in ledger if p['operation']=='assertion_choice_verdict']
+            self.assertEqual([p['draft']['text'] for p in packets],[self.previous,self.original,self.corrected])
+            self.assertEqual(packets[1]['causes'],packets[2]['causes'])
+            self.assertNotEqual(packets[1]['snapshot'],packets[2]['snapshot'])
+            operations=[p['operation'] for _,p,_ in ledger]
+            self.assertIn('verify',operations)
+            self.assertIn('source_coverage',operations)
+            self.assertNotIn('assertion_choice_proposal',operations)
+        else:
+            self.assertEqual(self.status()[0],'blocked')
+            if mode=='stale_approval_material':
+                self.assertEqual(self.status()[1],'batch_publish_drift_snapshot_changed')
+            if mode in ('unsupported_option','foreign_origin','unrelated','coverage_gap'):
+                self.assertNotEqual(self.status()[1],'provider_outcome_unknown')
+            self.assertEqual([j.status for j in outcomes],['failed']*2)
+            self.assertEqual(version_count,0)
+            self.assertEqual([j.extracted_ids for j in outcomes],[[],[]])
+    def test_ready_initial_no_then_meaningfully_revised_and_independently_checked(self):self.run_case('green')
+    def test_unchanged_revision_cannot_be_resubmitted(self):self.run_case('unchanged')
+    def test_regeneration_cannot_turn_rejection_into_empty_success(self):self.run_case('empty')
+    def test_unsupported_replacement_cannot_fall_through(self):self.run_case('unrelated')
+    def test_wrong_evidence_handle_rolls_back_original_slots(self):self.run_case('unsupported_option')
+    def test_context_source_cannot_become_primary_owner(self):self.run_case('foreign_origin')
+    def test_new_question_does_not_replace_frozen_label(self):self.run_case('bad_question')
+    def test_lease_loss_blocks_revision_with_no_model_call(self):self.run_case('lease_lost')
+    def test_second_semantic_no_is_terminal_not_recursive(self):self.run_case('second_no')
+    def test_format_only_revisions_are_not_new_material(self):self.run_case('weak_format')
+    def test_coverage_gap_does_not_disappear(self):self.run_case('coverage_gap')
+    def test_existing_fixed_question_remains_bound_through_revision(self):self.run_case('fixed_label')
+    def test_stale_wire_yes_cannot_authorize_revised_draft(self):self.run_case('wrong_checker_turn')
+    def test_changed_revised_catalog_rejects_yes_after_completion(self):self.run_case('stale_revised_snapshot')
+    def test_stale_sealed_approval_material_cannot_publish_revised_claim(self):self.run_case('stale_approval_material')
+    def test_fixed_no_prior_pins_avoid_redundant_empty_action_seam(self):self.run_case('empty_attempt_if_redundant')
