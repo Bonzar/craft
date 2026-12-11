@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.17](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.16...assertion-memory-v9.2.17) (2026-12-11)
+
+
+### Bug Fixes
+
+* **base:** retain typed native batch failure reasons ([4257b8a](https://github.com/Bonzar/craft/commit/4257b8a4e776b4e0b3e688dc432641fdeec3f584))
+
 ## [9.2.16](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.15...assertion-memory-v9.2.16) (2026-12-11)
 
 
