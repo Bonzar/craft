@@ -12,7 +12,8 @@ from prototypes.assertion_memory.capture_question_research import QuestionResear
     ("other raw source", False),
     ("other exact version", False),
     ("other exact fragment", False),
-    ("other question", False),
+    ("other question", True),       # Independently verified identical material, not label certainty.
+    ("other question plus different grounds", False),
     ("other answer", False),
     ("not reviewed", False),
     ("stale", False),
@@ -28,7 +29,7 @@ def test_sibling_reuse_requires_exact_answer_and_all_reviewed_grounds(change, ex
     stored = dict(fact, content_hash='added-at-publish')
     if change == "other exact version":
         stored["version"] = 2
-    if change == "other exact fragment":
+    if change in {"other exact fragment", "other question plus different grounds"}:
         stored["span"] = {"start": 1, "end": 22}
     answer = SimpleNamespace(id="answer", version=2, origin={"kind": "inference"},
                              metadata={"verification": "pending" if change == "not reviewed" else "accepted"},
@@ -42,7 +43,7 @@ def test_sibling_reuse_requires_exact_answer_and_all_reviewed_grounds(change, ex
     )
     engine = SimpleNamespace(thoughts=selection, _is_parallel_alternative=lambda row: False,
                              _fresh=lambda row: change != "stale",
-                             question_texts=lambda row: ["Which shelf?"] if change == "other question" else [question])
+                             question_texts=lambda row: ["Which shelf?"] if change in {"other question", "other question plus different grounds"} else [question])
     research = QuestionResearch(engine, question)
     selected = research.matching_sibling_answer(
         question, {"text": text}, [dict(fact, observed_head_version=1)],

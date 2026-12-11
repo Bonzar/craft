@@ -11,6 +11,7 @@ from . import query_timing as timing
 from .frozen_source_envelope import FrozenObjection
 from .model import ModelError
 from .event_time import RULES as EVENT_TIME_RULES
+from .frozen_source_claims import INSTRUCTION as SOURCE_CLAIM_INSTRUCTION, verify_source_claims
 from .thought_engine_contract import ATTRIBUTION_AND_SCOPE, OBSERVATION_CONTEXT
 
 
@@ -157,6 +158,46 @@ def _answer_coverage(feedback, snapshot, question, text=None, allowed=None):
         if any(not (ch.isspace() or category(ch).startswith('P')) for ch in text[cursor:]):
             raise ModelError('gap-only answer contains unbound prose')
     return audit
+
+
+_SOURCE_CONTEXT_BOUNDARY = (
+    ' When prior context resolves a reference, include only the resolved referent or qualification '
+    'needed to state the new claim. Do not repeat an older independent assertion in another clause '
+    'or sentence just to explain the resolution. Preserve the prior comparison or state in the prose '
+    'only when the new primary source itself makes that comparison, change, or continuity material. '
+    'Keep the exact context basis when it grounds the resolved reference. '
+)
+
+
+_NEW_ASSERTION_BOUNDARY = (
+    ' The record marked verified_assertion is the factual boundary for this new publication. '
+    'Judge every independent proposition in the proposed text against that record, '
+    'including subordinate clauses and explanations. The raw source and other material may '
+    'substantiate that assertion and identify the same referent, not add another assertion. '
+    'Use scope_mismatch for any added proposition, even if true elsewhere in the frozen material. '
+    'Preserve attribution, uncertainty and conditions. When verified event time is supplied, '
+    'retain that occurrence and its date, clock precision and qualifier in the proposed text. '
+    'Use the supported concrete value once rather than repeating its relative wording. '
+    'Do not add a clock or change the occurrence or date. If no verified time was supplied, '
+    'do not introduce one based on earlier context. Use the existing objection and repair '
+    'for a mismatch; leave unchanged verified text acceptable. '
+)
+
+
+_SOURCE_TEMPORAL_PROSE = (
+    ' Make each independently supported temporal reference in a new source thought understandable '
+    'without the original dialogue clock. Use utterance-day only for the utterance’s own local day. '
+    'For a supported offset from that day, use stated and verify the resolved date from the selected '
+    'source message timestamp in its known speaker calendar, never from storage or processing time. '
+    'For a specific occurrence with a verified relative day, make the bound calendar date explicit '
+    'once in the thought text. For a supported exact clock '
+    'time or part of day, render only that supported precision, in the established calendar or '
+    'timezone. An already explicit correct value needs no repetition. Keep the original source '
+    'excerpt unchanged. Do not invent an absolute date or clock time if the effective binding is '
+    'unavailable. If the thought refers to more than one occurrence, apply each temporal value '
+    'only to the occurrence whose selected evidence establishes it; never use one bound value '
+    'to resolve a different occurrence or an unrelated claim. '
+)
 
 
 _ANSWER_EVIDENCE_CONTEXT = (
@@ -323,7 +364,7 @@ class FrozenApplicationCycle:
                                'Cite all exact primary fragments necessary to establish a combined meaning. '
                                'Return thoughts with text, question '
                                'and support_fragments, and needs_detail=null.' + EVENT_TIME_RULES
-                               + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT})
+                               + _SOURCE_TEMPORAL_PROSE + _SOURCE_CONTEXT_BOUNDARY + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT})
         finally:
             # Also revoke old dispatch references on failure. No reviewer call
             # or next generator turn can precede this transition.
@@ -422,7 +463,10 @@ class FrozenApplicationCycle:
             'the current source, even when only the current source establishes the relationship. Search for an '
             'explicit referent separately if the supplied candidates do not identify it. Do not cite topic '
             'matches, nearby utterances, or cards about a different occurrence. Never assume identity. '
-            'When composing a draft, include exact verified source options with any additional grounds. '
+            'When composing a draft for a new publication, treat the independently verified assertion '
+            'as its factual scope: additional grounds may identify the referent but may not add another '
+            'proposition. Preserve its verified date and qualifications. Include the exact verified '
+            'source options with any additional grounds. '
             'If no change to the independently verified draft is warranted you may return an empty thoughts '
             'list; the host will retain that input. Return resolved_question=null. Do not turn this into a question. '
             'Search is closed at submission.' + OBSERVATION_CONTEXT
@@ -629,8 +673,12 @@ class FrozenApplicationCycle:
                            'Do not rewrite accepted drafts. Cite the omitted primary option '
                            'and exact additional fragments that its meaning depends on. '
                            'Respect order, corrections and cancellations. Do not invent facts.'
-                           + EVENT_TIME_RULES + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT,
+                           + EVENT_TIME_RULES + _SOURCE_TEMPORAL_PROSE + _SOURCE_CONTEXT_BOUNDARY + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT,
         })
+
+    def scope_new_source_assertion(self):
+        """Enable the existing Verify turn's new-publication-only semantic boundary."""
+        self._check_new_assertion_scope = True
 
     def verify(self, envelope, offered, *, allow_non_durable=False, event_time_checks=None,
                refresh_causal_options=None, question=None):
@@ -641,12 +689,18 @@ class FrozenApplicationCycle:
         reviewer = self._review_session()
         snapshot = json.loads(envelope.payload)
         projection = _blind_answer_context(snapshot, question) if question is not None else None
+        source_claims = question is None and allow_non_durable
+        scoped_assertion = getattr(self._broker, 'assertion', None) if (
+            question is None and not source_claims and getattr(self, '_check_new_assertion_scope', False)) else None
         request = {
             'operation': 'verify', 'snapshot': snapshot,
             'snapshot_sha256': envelope.digest, 'offered': offered,
             **({'question': question, 'requires_answer_coverage': True} if question is not None else {}),
+            **({'requires_source_claims': True} if source_claims else {}),
             'code_validation': {'draft_shape': 'valid', 'references': 'admitted',
                                 **({'event_times': event_time_checks} if event_time_checks else {}),
+                                **({'verified_assertion_event_time': scoped_assertion[0].get('event_time')}
+                                   if scoped_assertion is not None else {}),
                                 **({'refresh_causal_options': refresh_causal_options} if refresh_causal_options else {})},
             'instruction': 'Use only the supplied frozen source. Independently dispose each offered slot. '
                            'Every objection must cite a frozen support option and use unsupported_claim, '
@@ -677,9 +731,20 @@ class FrozenApplicationCycle:
                            'event_time that does not match its exact support, calendar context, or known precision. '
                            'For anchor=utterance-day the proposal MUST leave local_date and timezone null. '
                            'Use the effective date, zone and period shown in code_validation.event_times '
-                           'to judge meaning. Do not require the author to fill these nulls or duplicate '
-                           'the effective date in the prose; it is stored in the structured field. '
-                           'A null effective event time means the binding evidence may be unavailable. If the '
+                           'to judge meaning. Do not require the author to fill those nulls. '
+                           + (_SOURCE_TEMPORAL_PROSE + _SOURCE_CONTEXT_BOUNDARY
+                              + 'Check every proposition, including inside an identifying clause; '
+                                'a correct citation for the new claim cannot also justify an unrelated older claim. '
+                                'Ask to remove any earlier-only independent assertion, but do not remove '
+                                'a context basis required to ground the new claim or its referent. '
+                              + 'If a source draft leaves a justified occurrence time relative or states a '
+                                'different value or precision, cite its exact temporal option and request '
+                                'the supported value and precision in the existing objection. An effective '
+                                'binding applies only to the occurrence it supports. '
+                              if question is None and allow_non_durable else
+                                _NEW_ASSERTION_BOUNDARY if scoped_assertion is not None else
+                                'Do not require duplicating a date in prose simply because it is structured. ')
+                           + 'A null effective event time means the binding evidence may be unavailable. If the '
                            'proposal omits event_time but a selected temporal phrase and the source message clock '
                            'with a known speaker timezone establish this specific calendar day, object and cite '
                            'the exact phrase. Do not require a clock time for a dated event.'
@@ -713,13 +778,25 @@ class FrozenApplicationCycle:
                               'current source fragment selected by the draft; a not_durable '
                               'slot is discarded, not rewritten. If it includes a real claim, use '
                               'scope_mismatch and request retaining that claim instead.'
-                              if allow_non_durable else ''),
+                              if allow_non_durable else '')
+                           + (SOURCE_CLAIM_INSTRUCTION if source_claims else ''),
             'response': {'accepted': 'slot identifiers',
                          'objections': 'slot, option, reason, repair_hint for every nonaccepted slot',
                          **({'answer_coverage': 'literal positive bindings, otherwise []'}
-                            if question is not None else {})}}
+                            if question is not None else {}),
+                         **({'source_claims': 'literal primary claims for accepted slots, otherwise []'}
+                            if source_claims else {})}}
         review_view = _project_answer_request(request, projection)
         feedback = self._turn(reviewer, gate, request)
+        if source_claims:
+            if type(feedback) is not dict or set(feedback) != {'accepted','objections','source_claims'}:
+                raise ModelError('invalid primary source review shape')
+            objections = self._validate_review({k:feedback[k] for k in ('accepted','objections')}, offered)
+            rejected = verify_source_claims(feedback['source_claims'], snapshot, feedback['accepted'], offered)
+            return objections + [FrozenObjection(slot, option, 'scope_mismatch',
+                'Use only claims supported by the selected primary source; preserve its durable meaning '
+                'and use context only to identify or qualify the same referent.')
+                for slot, option in rejected]
         if question is not None:
             # Fail closed on malformed coverage without requesting another turn.
             if type(feedback) is not dict or set(feedback) != {'accepted', 'objections', 'answer_coverage'}:
@@ -740,7 +817,7 @@ class FrozenApplicationCycle:
             self._audit_answer_coverage(envelope, 'draft', coverage, review_view=review_view)
             return objections
         try:
-            return self._validate_review(feedback, offered)
+            objections = self._validate_review(feedback, offered)
         except ModelError as error:
             # Repair only the verifier's wire response, never the draft or evidence.
             with timing.span('capture_verify_contract_retry'):
@@ -753,7 +830,13 @@ class FrozenApplicationCycle:
                                        'Each repair_hint must be nonempty and at most 1200 characters.',
                     },
                 })
-                return self._validate_review(feedback, offered)
+                objections = self._validate_review(feedback, offered)
+        if scoped_assertion is not None and objections:
+            self._broker.engine._emit('capture_new_assertion_review_repair',
+                reasons=sorted({item.reason for item in objections
+                                if type(item.reason) is str and item.reason in
+                                ('scope_mismatch', 'unsupported_claim', 'missing_meaning')}))
+        return objections
 
     @staticmethod
     def _validate_review(feedback, offered):

@@ -52,3 +52,19 @@ class NativeRepairOutputTest(unittest.TestCase):
                 self.assertFalse(schema['properties']['answer_coverage']['items']['additionalProperties'])
                 _, old = self.exchange(plain, {'operation': operation})
                 self.assertNotIn('answer_coverage', old['properties'])
+
+    def test_primary_source_claim_contract_is_local_to_source_verify(self):
+        standard = {'accepted': [0], 'objections': []}
+        receipt = {'slot': 0, 'claims': [{'output_quote': self.draft['text'], 'primary_option': 0,
+            'primary_quote': 'A delivery is due.', 'context_options': []}]}
+        payload = {**standard, 'source_claims': [receipt]}
+        actual, schema = self.exchange(payload, {'operation':'verify','requires_source_claims':True})
+        self.assertEqual(actual,payload)
+        self.assertEqual(schema['required'],['accepted','objections','source_claims'])
+        self.assertFalse(schema['properties']['source_claims']['items']['additionalProperties'])
+        _, ordinary = self.exchange(standard, {'operation':'verify'})
+        self.assertNotIn('source_claims',ordinary['properties'])
+        with self.assertRaises(ModelError):
+            self.exchange(payload, {'operation':'verify_target','requires_source_claims':True})
+        with self.assertRaises(ModelError):
+            self.exchange(payload, {'operation':'verify','requires_source_claims':True,'requires_answer_coverage':True})
