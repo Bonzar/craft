@@ -427,16 +427,18 @@
   const limitInputs=Object.fromEntries(limitKeys.map(key=>[key,panel.querySelector('#queue-limit-'+key)]));
   const limitPrepare={format:'parallelism-v1'};
   let limitState=null, limitsBusy=false, limitsProbed=false;
+  const limitInteger=n=>Number.isSafeInteger(n)&&n>=1;
+  const limitFits=(n,maximums,key)=>limitInteger(n)&&(maximums===null||
+    (limitInteger(maximums?.[key])&&n<=maximums[key]));
   function parseLimits(value){
     if(!value||value.stage!==queueStage||!rev(value.revision)||
-       !limitKeys.every(key=>Number.isInteger(value.limits?.[key])&&Number.isInteger(value.maximums?.[key])&&
-         value.limits[key]>=1&&value.limits[key]<=value.maximums[key]))throw Error();
+       !limitKeys.every(key=>limitFits(value.limits?.[key],value.maximums,key)))throw Error();
     return value;
   }
   function useLimits(value){
     limitState=parseLimits(value);
     for(const key of limitKeys){
-      limitInputs[key].max=String(limitState.maximums[key]);
+      limitInputs[key].max=limitState.maximums===null?'':String(limitState.maximums[key]);
       limitInputs[key].value=String(limitState.limits[key]);
     }
     limitPanel.hidden=false;
@@ -444,15 +446,13 @@
   }
   function editLimits(){
     const values=Object.fromEntries(limitKeys.map(key=>[key,Number(limitInputs[key]?.value)]));
-    return limitState&&limitKeys.every(key=>Number.isInteger(values[key])&&values[key]>=1&&
-      values[key]<=limitState.maximums[key])?values:null;
+    return limitState&&limitKeys.every(key=>limitFits(values[key],limitState.maximums,key))?values:null;
   }
   function drawLimits(){
     if(!limitSave)return;
     const proposed=editLimits();
-    const fixed=limitState&&limitKeys.every(key=>limitState.maximums[key]===50);
-    for(const input of Object.values(limitInputs))if(input)input.disabled=limitsBusy||fixed;
-    limitSave.disabled=limitsBusy||fixed||!proposed||limitKeys.every(key=>proposed[key]===limitState.limits[key]);
+    for(const input of Object.values(limitInputs))if(input)input.disabled=limitsBusy;
+    limitSave.disabled=limitsBusy||!proposed||limitKeys.every(key=>proposed[key]===limitState.limits[key]);
   }
   async function loadLimits(){
     if(!limitPanel||limitsProbed)return;

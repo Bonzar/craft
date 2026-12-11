@@ -264,8 +264,7 @@ BROWSER_SESSIONS = '/api/v1/processing/sessions'
 BASE_SESSIONS = '/api/v1/queue-sessions'
 BASE_POLICY = '/api/v1/queue-processing-policy'
 BASE_PARALLELISM = '/api/v1/queue-parallelism'
-LIMIT_MAXIMUMS = dict.fromkeys(('questions', 'utterances', 'links'), 50)
-LEGACY_LIMIT_MAXIMUMS = {'questions': 8, 'utterances': 4, 'links': 4}
+LIMIT_KEYS = {'questions', 'utterances', 'links'}
 BROWSER_REMOVE = '/api/v1/processing/items/remove'
 BASE_REMOVE = '/api/v1/queue-items/remove'
 BROWSER_CLEAR = '/api/v1/processing/database/clear-v2'
@@ -360,9 +359,9 @@ def canonical_policy(value):
     return (value['mode'],frozenset(value['included_session_ids']),frozenset(value['excluded_session_ids']),low,high)
 
 
-def valid_limits(value, maximums=LIMIT_MAXIMUMS):
-    if (type(value) is not dict or set(value)!=set(LIMIT_MAXIMUMS)
-            or any(type(n) is not int or not 1<=n<=maximums[k] for k,n in value.items())):
+def valid_limits(value, maximums=None):
+    if (type(value) is not dict or set(value)!=LIMIT_KEYS
+            or any(type(n) is not int or n<1 or (maximums is not None and n>maximums[k]) for k,n in value.items())):
         raise ValueError('invalid queue limits')
     return value
 
@@ -370,8 +369,10 @@ def valid_limits(value, maximums=LIMIT_MAXIMUMS):
 def parallelism_state(value,stage):
     if (type(value) is not dict or set(value)!={'stage','revision','limits','maximums'}
             or value['stage']!=stage or type(value['revision']) is not str
-            or not REVISION.fullmatch(value['revision']) or value['maximums'] not in (LIMIT_MAXIMUMS, LEGACY_LIMIT_MAXIMUMS)):
+            or not REVISION.fullmatch(value['revision'])):
         raise ValueError('invalid Base queue limits')
+    if value['maximums'] is not None:
+        valid_limits(value['maximums'])
     valid_limits(value['limits'], value['maximums'])
     return value
 

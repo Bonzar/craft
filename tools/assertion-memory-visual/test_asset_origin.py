@@ -28,16 +28,21 @@ ORIGINAL = {
 
 
 class QueueCapacityReceiptTest(unittest.TestCase):
-    def test_exact_current_and_legacy_limits_no_invented_ceiling(self):
+    def test_explicit_unlimited_and_compatible_legacy_limits(self):
         for stage in ('test', 'prod'):
-            for maximums in (origin.LIMIT_MAXIMUMS, origin.LEGACY_LIMIT_MAXIMUMS):
-                receipt = {'stage': stage, 'revision': 'a'*32,
-                           'limits': dict(maximums), 'maximums': dict(maximums)}
-                self.assertEqual(origin.parallelism_state(receipt, stage), receipt)
+            receipt = dict(stage=stage, revision='a'*32,
+                           limits=dict(questions=75, utterances=51, links=120), maximums=None)
+            self.assertEqual(origin.parallelism_state(receipt, stage), receipt)
+            legacy = dict(questions=8, utterances=4, links=4)
+            old = dict(receipt, limits=legacy, maximums=legacy)
+            self.assertEqual(origin.parallelism_state(old, stage), old)
+            for bad in (dict(old, limits=receipt['limits']),
+                        dict(receipt, maximums={'questions': 8}),
+                        dict(receipt, limits=dict(legacy, links=0)),
+                        dict(receipt, limits=dict(legacy, links=True))):
                 with self.assertRaises(ValueError):
-                    origin.parallelism_state(dict(receipt, limits=dict(maximums, links=51)), stage)
-                with self.assertRaises(ValueError):
-                    origin.parallelism_state(dict(receipt, maximums=dict(maximums, links=49)), stage)
+                    origin.parallelism_state(bad, stage)
+            self.assertEqual(origin.valid_limits(receipt['limits']), receipt['limits'])
 
 
 class BatchSnapshotTest(unittest.TestCase):
