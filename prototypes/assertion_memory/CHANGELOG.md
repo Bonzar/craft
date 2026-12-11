@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.14](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.13...assertion-memory-v9.2.14) (2026-12-11)
+
+
+### Bug Fixes
+
+* **base:** use one native batch path in TEST and PROD ([#669](https://github.com/Bonzar/craft/issues/669)) ([a968c6a](https://github.com/Bonzar/craft/commit/a968c6a6e420739b2ec4587ee2466f79a7ca4dd4))
+
 ## [9.2.13](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.12...assertion-memory-v9.2.13) (2026-12-11)
 
 
