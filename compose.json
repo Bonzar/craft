@@ -29,10 +29,10 @@
         ],
         "timeout": "4s"
       },
-      "image": "ghcr.io/bonzar/assertion-memory@sha256:12cda9d74288c5e8cfb8d27b02f2ddf8a3624895715627b08b1491e3fa9d70f6",
+      "image": "ghcr.io/bonzar/assertion-memory@sha256:614aaf9ded475a10d7b98709aa3aade3379c2e36c0a1f3e4d9de900946adc119",
       "labels": {
-        "io.bonzar.craft.release": "assertion-memory-v9.2.19",
-        "io.bonzar.craft.source": "9bd85af5f2e1684b21b8743312a8886aa4b0302f"
+        "io.bonzar.craft.release": "assertion-memory-v9.2.20",
+        "io.bonzar.craft.source": "f0198191af80929cea0ef0694097ebf5ac521f0f"
       },
       "networks": {
         "browser": {
