@@ -3,15 +3,15 @@ set -euo pipefail
 mode=${1:-retry}
 [[ "$mode" == retry || "$mode" == promotion ]]
 if [[ "$mode" == retry ]]; then
-  [[ "${GITHUB_RUN_ATTEMPT:-}" =~ ^([2-9]|[1-9][0-9]+)$ ]]
+  [[ "${GITHUB_RUN_ATTEMPT:-}" =~ ^([2-9]|[1-9][0-9]+)$ &&
+     "${GITHUB_EVENT_NAME:-}" == pull_request && "${SOURCE_SHA:-}" == "${GITHUB_SHA:-}" ]]
 else
-  [[ "${GITHUB_RUN_ATTEMPT:-}" =~ ^[1-9][0-9]*$ ]]
+  [[ "${GITHUB_RUN_ATTEMPT:-}" =~ ^[1-9][0-9]*$ && "${GITHUB_EVENT_NAME:-}" == workflow_run ]]
 fi
 [[ "${GITHUB_REPOSITORY:-}" == Bonzar/craft &&
    "${GITHUB_REF:-}" == refs/heads/main &&
    "${GITHUB_REF_PROTECTED:-}" == true &&
-   "${GITHUB_EVENT_NAME:-}" == pull_request &&
-   "${SOURCE_SHA:-}" =~ ^[a-f0-9]{40}$ && "$SOURCE_SHA" == "${GITHUB_SHA:-}" &&
+   "${SOURCE_SHA:-}" =~ ^[a-f0-9]{40}$ &&
    "${ORIGINAL_RELEASE_ID:-}" =~ ^[1-9][0-9]*$ &&
    "${RELEASE_TAG:-}" =~ ^assertion-memory-visual-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ &&
    "${IMAGE:-}" =~ ^ghcr[.]io/bonzar/assertion-memory-visual@sha256:[a-f0-9]{64}$ ]] || exit 1
@@ -36,3 +36,8 @@ jq -e --arg tag "$RELEASE_TAG" --arg source "$SOURCE_SHA" --arg id "$ORIGINAL_RE
 ' "$receipt" >/dev/null
 # The pinned, successfully promoted original run already verified OCI provenance.
 # The immutable receipt above proves this retry is still delivering those precise bytes.
+if [[ "$mode" == promotion ]]; then
+  gh attestation verify "$receipt" --repo Bonzar/craft --deny-self-hosted-runners \
+    --signer-workflow Bonzar/craft/.github/workflows/release-craft-service.yml \
+    --signer-digest "$SOURCE_SHA" --source-digest "$SOURCE_SHA" --source-ref refs/heads/main >/dev/null
+fi
