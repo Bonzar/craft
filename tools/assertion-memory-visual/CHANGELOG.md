@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.3.3](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.3.2...assertion-memory-visual-v7.3.3) (2026-12-11)
+
+
+### Bug Fixes
+
+* **visual:** expose guarded single TEST batch recovery ([f508a2b](https://github.com/Bonzar/craft/commit/f508a2b4130963cb3b543165f9e9212aae1562ee))
+
 ## [7.3.2](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.3.1...assertion-memory-visual-v7.3.2) (2026-12-11)
 
 
