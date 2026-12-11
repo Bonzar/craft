@@ -1,5 +1,13 @@
 # Changelog
 
+## [7.3.1](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.3.0...assertion-memory-visual-v7.3.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **visual:** promote the verified TEST image to PROD in the release workflow ([b518187](https://github.com/Bonzar/craft/commit/b51818742a890459922b31091c90fc8ed0339c0e))
+* **visual:** ship TEST and PROD in the standard release flow ([1a75f27](https://github.com/Bonzar/craft/commit/1a75f279ff8fbdb4034e4639c620e46643ff1868))
+
 ## [7.3.0](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.2.2...assertion-memory-visual-v7.3.0) (2026-12-10)
 
 
