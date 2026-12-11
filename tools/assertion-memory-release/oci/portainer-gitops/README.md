@@ -85,3 +85,35 @@ changed Git hash, **фактически** запущенный digest/healthy �
 
 [Официальный Portainer Git stack](https://docs.portainer.io/user/docker/stacks/add)
 · [Portainer CE create handler](https://github.com/portainer/portainer/blob/develop/api/http/handler/stacks/create_compose_stack.go).
+
+### Base: повтор TEST и штатное подтверждение PROD
+
+Обычный Release Please собирает и публикует Base отдельно от Visual. Если
+доставка уже опубликованного образа на TEST не прошла, откройте исходный
+run Release Please и выберите **Re-run job** у `deliver_test_git` сервиса
+Base. Сборка и публикация не повторяются. Если выключена готовность TEST,
+этот job теперь явно падает с объяснением, а не пропускается. На повторе
+job сверяет исходные ID релиза, commit и digest с подписанной immutable
+квитанцией и OCI provenance, затем обновляет только Base TEST. Старый,
+чужой или неоднозначный релиз не доставляется. Visual и PROD не запускаются.
+
+Успешная обычная доставка Base TEST (в том числе повтор того же job)
+запускает **Base PROD promotion** на защищённом `main`. Тег берётся не из
+ручного ввода, а из проверенной цепочки исходного релизного run, merged
+PR, GitOps TEST pin и immutable подписи. До ожидания штатного reviewer
+job публикует в GitHub Summary точные release/source/image, digest
+конфигурации Linux amd64 и обе Git-вершины. Только после полного применимого приёмочного прогона reviewer через существующий
+доступ к Manager проверяет только фактически работающий Base TEST
+(immutable image pin, config ID, running, healthy) и оставляет указанный
+в Summary комментарий при штатном approval. Не подтверждайте по общему
+health или Git-вершине.
+
+После approval проверяются та же подпись, точные живые Git-вершины и
+неизменившаяся политика PROD, включая запрет обхода администраторами.
+Проверяется автор и точность комментария из GitHub review history.
+Workflow не делает независимый запрос к ВМ: комментарий фиксирует
+наблюдение reviewer, а не машинную аттестацию live. Если любой pin
+изменился, нужен новый запуск. Штатные Base writers сериализованы;
+PROD получает только уже проверенный digest, без force push, и без
+изменений TEST/Visual. После применения отдельно проверьте фактически
+работающие PROD digest и health.
