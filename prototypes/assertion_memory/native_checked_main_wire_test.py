@@ -32,20 +32,27 @@ class Peer:
         if self.role=='generator':
             req=self.req
             prior=next((row for row in req['comparison'] if row['text']==req['draft']['text']),None)
+            options=[row['option'] for row in req['verified_sources']]
+            selected=(options[:1] if self.mode in ('incomplete_create','incomplete_yes') and not prior
+                      and not req.get('repair') else list(reversed(options))
+                      if self.mode=='reordered_create' and not prior else options)
             result=dict(action='repeat' if prior else 'new',candidate=prior['option'] if prior else None,
-                        causes=[row['option'] for row in req['verified_sources']])
+                        causes=selected)
             self._notification({'jsonrpc':'2.0','id':'tool-fixture','method':'item/tool/call',
                 'params':dict(threadId=self.params['threadId'],turnId=self.id,callId='fixture',
                     namespace=None,tool='frozen_validate',arguments={'proposal':result})})
-            assert json.loads(self.tool_response['result']['contentItems'][0]['text'])=={
-                'category':'ready','ready_to_write':True}
+            mechanical=json.loads(self.tool_response['result']['contentItems'][0]['text'])
+            if self.mode in ('incomplete_create','incomplete_yes') and len(options)==2 and selected!=options:
+                assert mechanical['category'] in ('ready','source_create_incomplete_basis')
+            else:
+                assert mechanical=={'category':'ready','ready_to_write':True}
             if self.mode=='label_main_rewrite':
                 result['question']='A Main turn cannot rewrite a fixed label.'
         else:
             if self.mode=='label_main_rewrite':
                 assert not self.req['proposal']['mechanical']['ready_to_write']
                 assert self.params['outputSchema']['properties']['verdict']['properties']['decision']['enum']==['no']
-            else:
+            elif self.mode not in ('incomplete_create','incomplete_yes'):
                 assert self.req['proposal']['mechanical']['ready_to_write'] is True
             label=self.req['proposal'].get('draft',{}).get('question')
             if label is not None:
@@ -53,6 +60,11 @@ class Peer:
                 assert 'The question is not evidence' in self.req['instruction']
                 assert 'question' not in self.params['outputSchema']['properties']
             result={'verdict':{'decision':'yes'}}
+            if self.mode in ('incomplete_create','incomplete_yes') and not self.req['proposal']['mechanical']['ready_to_write']:
+                assert self.req['proposal']['mechanical']['category']=='source_create_incomplete_basis'
+                assert self.params['outputSchema']['properties']['verdict']['properties']['decision']['enum']==['no']
+                if self.mode=='incomplete_create':
+                    result={'verdict':dict(decision='no',reason='unsupported',hint='Use the entire verified basis.')}
             if self.mode=='label_unsupported':
                 assert label=='Who bought the oven?'
                 result={'verdict':dict(decision='no',reason='unsupported',hint=None)}
@@ -78,6 +90,9 @@ class CheckedStockMainWire(TestCase):
             metadata={'verification':'accepted'},
             bases=[dict(event_id=old.id,span={'start':0,'end':len(old.prompt)},meaning=old.prompt)])
         texts=['The oven heats the loaf.','The water in the kettle boils.']
+        multi_basis=phase in ('incomplete_create','incomplete_yes','reordered_create')
+        if multi_basis:
+            texts[0]='The oven heats the loaf. The timer is set to 20 minutes.'
         rows=[r|{'position':i+1,'role':'user','actor_id':'fiction-user','scope':'own','text':texts[i]}
               for i,r in enumerate(self.messages)]
         ids=[r['event']['id'] for r in self.capture(rows)['receipts']]
@@ -100,10 +115,10 @@ class CheckedStockMainWire(TestCase):
         def runner(event_id):
             started.append(event_id)
             if len(started)==1:
-                first=draft(texts[0],0)
+                first=draft(texts[0],*(range(2) if multi_basis else (0,)))
                 if label is not None:
                     first['question']=label
-                yield Cycle(body(first,draft(texts[1],1)))
+                yield Cycle(body(first,draft(texts[1],2 if multi_basis else 1)))
             elif static:
                 # Merely having a compatible method or static output is not native authority.
                 from types import SimpleNamespace
@@ -148,11 +163,11 @@ class CheckedStockMainWire(TestCase):
             self.assertEqual([t.id for t in self.service.thoughts.list_thoughts()],[prior.id])
             self.assertEqual(ledger,[])
             return
-        if phase is not None and phase!='label_valid':
+        if phase is not None and phase not in ('label_valid','incomplete_create','reordered_create'):
             code=({'label_no':'batch_checked_main_repair_unchanged',
                    'label_unsupported':'batch_checked_main_repair_unchanged',
                    'label_malformed':'batch_checked_checker_wire_or_verdict',
-                   'label_main_rewrite':'batch_source_assertion_plan',
+                   'label_main_rewrite':'batch_source_assertion_plan','incomplete_yes':'batch_source_assertion_plan',
                    'label_wrong_scope':'batch_publish_drift_scope_or_material','label_stale':'batch_publish_drift_snapshot_changed'}.get(phase,'batch_checked_'+phase))
             self.assertEqual(tuple(self.status()),('blocked',code))
             self.assertEqual([j.status for j in (self.service.queue.get(e) for e in ids)],['failed','failed'])
@@ -160,7 +175,7 @@ class CheckedStockMainWire(TestCase):
             self.assertEqual([t.id for t in self.service.thoughts.list_thoughts()],[prior.id])
             expected=(['generator','reviewer']*2 if phase in ('label_wrong_scope','label_stale')
                       else ['generator','reviewer','generator'] if phase in ('label_no','label_unsupported')
-                      else ['generator','reviewer'] if label else ['generator'])
+                      else ['generator','reviewer'] if label or phase=='incomplete_yes' else ['generator'])
             self.assertEqual([role for role,_,_ in ledger],expected)
             self.assertEqual(self.service.thoughts.get(prior.id),prior)
             from .storage import MemoryStore
@@ -177,7 +192,7 @@ class CheckedStockMainWire(TestCase):
         saved=self.service.thoughts.get(new)
         self.assertEqual(saved.text,texts[0])
         self.assertEqual(saved.question,label)
-        self.assertEqual([b['event_id'] for b in saved.bases],[ids[0]])
+        self.assertEqual([b['event_id'] for b in saved.bases],[ids[0]]*(2 if multi_basis else 1))
         if label is not None:
             with self.store.transaction() as sql:
                 self.assertEqual(sql.execute('SELECT count(*) FROM memory_thought_reuse_checks WHERE thought_id=?',
@@ -187,9 +202,19 @@ class CheckedStockMainWire(TestCase):
             self.assertEqual(ledger[1][1]['proposal']['draft']['question'],label)
         self.assertEqual(self.service.thoughts.get(prior.id),prior)
         self.assertEqual([b['event_id'] for b in repeat_sources(self.service.thoughts,prior.id)],[ids[1]])
-        self.assertEqual([r for r,_,_ in ledger],['generator','reviewer']*2)
-        self.assertEqual([p['operation'] for _,p,_ in ledger],['assertion_choice_proposal','assertion_choice_verdict']*2)
-        self.assertEqual([p['proposal']['action'] for role,p,_ in ledger if role=='reviewer'],['new','repeat'])
+        pairs=3 if phase=='incomplete_create' else 2
+        self.assertEqual([r for r,_,_ in ledger],['generator','reviewer']*pairs)
+        self.assertEqual([p['operation'] for _,p,_ in ledger],['assertion_choice_proposal','assertion_choice_verdict']*pairs)
+        self.assertEqual([p['proposal']['action'] for role,p,_ in ledger if role=='reviewer'],['new']*(pairs-1)+['repeat'])
+        if phase=='incomplete_create':
+            self.assertEqual(ledger[1][1]['proposal']['mechanical'],
+                             {'category':'source_create_incomplete_basis','ready_to_write':False})
+            self.assertEqual(ledger[2][1]['repair']['mechanical'],ledger[1][1]['proposal']['mechanical'])
+        if multi_basis:
+            self.assertEqual([b['meaning'] for b in saved.bases],
+                             ['The oven heats the loaf. ','The timer is set to 20 minutes.'])
+            self.assertEqual([(b['event_id'],b['span']) for b in saved.bases],
+                             [(ids[0],{'start':0,'end':25}),(ids[0],{'start':25,'end':56})])
         self.assertTrue(all(s==MAIN_PROPOSAL_SCHEMA for role,_,s in ledger if role=='generator'))
         self.assertNotIn('assertion_choice_proposal',OUTPUT_SCHEMAS)
         self.assertEqual(len(self.service.thoughts.list_thoughts()),2)
@@ -227,6 +252,30 @@ class CheckedStockMainWire(TestCase):
     def test_attempt_distinguishes_native_unchanged_repair(self):
         self.check_terminal_diagnostic('label_no','batch_checked_main_repair_unchanged',
                                        'native_repair_unchanged')
+
+    def test_incomplete_create_basis_is_returned_to_main_before_publish(self):
+        self.exercise(phase='incomplete_create')
+
+    def test_incomplete_create_basis_rejects_false_yes_without_publication(self):
+        self.check_terminal_diagnostic('incomplete_yes','batch_source_assertion_plan','native_checker_envelope')
+
+    def test_reordered_same_basis_publishes_original_verified_order(self):
+        self.exercise(phase='reordered_create')
+
+    def test_create_mechanical_requires_exact_unique_source_pins(self):
+        from .native_assertion_check import ClosedCatalog,project_assertion_check
+        raw='One. Two.'
+        make=lambda sources:ClosedCatalog([],sources,exact_read_snapshot='a'*64)
+        verified={'text':'Two stated facts.'}
+        cat=make([(0,'source',raw,0,5),(1,'source',raw,5,9)])
+        diagnose=lambda c,opts:project_assertion_check(c,
+            dict(action='new',candidate=None,causes=opts),verified)['mechanical']
+        self.assertEqual(diagnose(cat,[1,0]),{'ready_to_write':True,'category':'ready'})
+        self.assertEqual(diagnose(cat,[1])['category'],'source_create_incomplete_basis')
+        self.assertFalse(diagnose(cat,[0,1,99])['ready_to_write'])
+        self.assertFalse(diagnose(cat,[0,1,1])['ready_to_write'])
+        duplicate=make([(0,'source',raw,0,5),(1,'source',raw,0,5)])
+        self.assertEqual(diagnose(duplicate,[0,1])['category'],'source_create_incomplete_basis')
 
     def test_stock_main_then_independent_checker_then_atomic_new_and_repeat(self):
         self.exercise()
