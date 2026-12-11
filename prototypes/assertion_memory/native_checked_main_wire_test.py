@@ -152,8 +152,8 @@ class CheckedStockMainWire(TestCase):
             code=({'label_no':'batch_checked_main_repair_unchanged',
                    'label_unsupported':'batch_checked_main_repair_unchanged',
                    'label_malformed':'batch_checked_checker_wire_or_verdict',
-                   'label_main_rewrite':'batch_ModelError',
-                   'label_wrong_scope':'batch_ModelError','label_stale':'batch_ModelError'}.get(phase,'batch_checked_'+phase))
+                   'label_main_rewrite':'batch_source_assertion_plan',
+                   'label_wrong_scope':'batch_publish_drift_scope_or_material','label_stale':'batch_publish_drift_snapshot_changed'}.get(phase,'batch_checked_'+phase))
             self.assertEqual(tuple(self.status()),('blocked',code))
             self.assertEqual([j.status for j in (self.service.queue.get(e) for e in ids)],['failed','failed'])
             self.assertEqual([self.service.queue.get(e).extracted_ids for e in ids],[[],[]])
@@ -270,3 +270,82 @@ class CheckedStockMainWire(TestCase):
 
     def test_labeled_create_stale_prior_rolls_back_stock_batch(self):
         self.exercise(phase='label_stale')
+
+
+class BatchVerdictPeer(Peer):
+    def events(self):
+        r=self.req
+        if self.mode=='no_terminal' and self.role=='reviewer':
+            return
+        if self.role=='generator' and r['draft']['text']==FOCUS:
+            old=next(x for x in r['comparison'] if x['text']==r['draft']['text'])
+            causes=[x['option'] for x in r['verified_sources']]
+            result=dict(action='new',candidate=None,causes=causes) if 'repair' in r else dict(action='repeat',candidate=old['option'],causes=causes)
+            if 'repair' in r:assert r['repair']['reason']=='unresolved'
+        elif self.role=='reviewer' and self.mode=='no' and (r['proposal']['action']=='repeat' or r['proposal'].get('draft',{}).get('text')==FOCUS):
+            assert r['proposal']['mechanical']['ready_to_write']
+            result={'verdict':dict(decision='no',reason='unresolved',hint='Review the selected, grounded choice.')}
+        else:
+            yield from super().events()
+            return
+        yield 'turn/completed',{'threadId':self.params['threadId'],
+           'turn':{'id':self.id,'status':'completed','items':[{'id':'final','type':'agentMessage','phase':'final_answer','text':json.dumps(result)}]}}
+
+FOCUS='The cabinet holds the service checklist.'
+TEXTS=('The workshop lamp uses a 7-watt bulb.',FOCUS,'The workshop pump runs on twelve volts.','The workshop has four labeled drawers.')
+
+class FourSourceVerdictCase(TestCase):
+    def exercise(self,mode):
+        f=stock_fixture.CaptureBatchTest();f.setUp()
+        self.addCleanup(f.doCleanups)
+        raw=f.service.queue.capture_event(f.session,'preexisting-prior',FOCUS,source='fixture://prior',
+                              scope='own',actor='fiction-A')
+        prior=f.service.thoughts.publish(FOCUS,
+             origin={'kind':'source_interpretation','event_id':raw.id,'scope':'own','session_id':f.session},
+             metadata={'verification':'accepted'},bases=[dict(event_id=raw.id,span={'start':0,'end':len(FOCUS)},meaning=FOCUS)])
+        def msg(i,text):
+            return dict(session_id=f.session,message_id='fixture-'+str(i),actor_id=('fiction-A','fiction-B')[i%2],
+                scope='own',role='user',position=i,text=text,source='fixture://batch/'+str(i),
+                delivery={k:f.stream[k] for k in ('stream_id','epoch')}|{'seq':i+1})
+        ids=[r['event']['id'] for r in f.capture([msg(i,text) for i,text in enumerate(TEXTS)])['receipts']]
+        calls=[]
+        opened=[]
+        def lane(role):
+            stats=dict(operations=[],turn_ids={role:[]},tool_results=[])
+            return nullcontext(NativeSession(BatchVerdictPeer(role,calls,mode),role,stats,role,external=True))
+        @contextmanager
+        def cycle(event_id):
+            opened.append(event_id)
+            if len(opened)==1:yield Cycle(body(*(draft(t,i) for i,t in enumerate(TEXTS))))
+            else:
+                with FrozenApplicationCycle(lambda:lane('generator'),lambda:lane('reviewer')) as native:yield native
+        self.assertTrue(run_next(f.config,f.store,lambda:False,capture_cycle=cycle,_native_checked_window=True))
+        jobs=[f.service.queue.get(e).status for e in ids]
+        self.assertEqual(f.service.thoughts.get(prior.id),prior)
+        if mode in ('no','no_terminal'):
+            from .storage import MemoryStore
+            with MemoryStore(f.db) as reopen,reopen.transaction() as db:
+                self.assertEqual(tuple(db.execute('select state,error_code from memory_capture_batches').fetchone()),
+                                 tuple(f.status()))
+                self.assertEqual(db.execute('select count(*) from memory_ingest_receipts').fetchone()[0],4)
+                self.assertEqual(db.execute('select count(*) from memory_thought_versions').fetchone()[0],1)
+                self.assertEqual(db.execute("select count(*) from memory_capture_jobs where error like '%synthetic private%'").fetchone()[0],0)
+        if mode=='no':
+            self.assertEqual(tuple(f.status()),('blocked','batch_semantic_no_unresolved_unresolved'))
+            self.assertEqual(jobs,['failed']*4)
+            self.assertEqual(len(f.service.thoughts.list_thoughts()),1)
+            self.assertEqual([r for r,_,_ in calls],['generator','reviewer']*3)
+        elif mode=='no_terminal':
+            self.assertEqual(tuple(f.status()),('blocked','provider_outcome_unknown'))
+            self.assertEqual(jobs,['failed']*4)
+            self.assertEqual(len(f.service.thoughts.list_thoughts()),1)
+            self.assertEqual([r for r,_,_ in calls],['generator','reviewer'])
+        else:
+            self.assertEqual(tuple(f.status()),('completed',None))
+            self.assertEqual(jobs,['completed']*4)
+            self.assertEqual(len(f.service.thoughts.list_thoughts()),4)
+            self.assertEqual([r['event_id'] for r in repeat_sources(f.service.thoughts,prior.id)],[ids[1]])
+
+    def test_control_yes(self):self.exercise('yes')
+    def test_independent_double_no(self):self.exercise('no')
+    def test_checker_ack_without_terminal_is_not_semantic_no_or_recoverable(self):self.exercise('no_terminal')

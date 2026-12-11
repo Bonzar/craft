@@ -370,6 +370,10 @@ class NativeSession:
                                    transport_observation=observation,
                                    **({'on_turn_started': started} if self.external else {}))
             except Exception as error:
+                if (self.external and active_turn is not None
+                        and observation.get('terminal_status') not in ('completed','failed','interrupted')):
+                    from .batch_failure_reason import note_transport_unknown
+                    note_transport_unknown(error)
                 known = {'provider outcome uncertain': 'provider_outcome_uncertain',
                          'provider completion turn identity mismatch': 'completion_turn_mismatch',
                          'provider turn failed': 'provider_turn_failed',

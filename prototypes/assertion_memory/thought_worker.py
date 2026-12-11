@@ -291,6 +291,7 @@ class ThoughtWorker:
 
     def _source_owned(self, claim):
         self._notify('claimed', 'source', claim.job.id, claim.token)
+        event=None
         try:
             event = self.queue.get_event(claim.job.event_id)
             from .thought_source_policy import event_eligibility
@@ -308,9 +309,16 @@ class ThoughtWorker:
                 self.queue._refresh_generation, lambda key, body: self.queue._save_refresh_generation(claim, key, body)) as replay:
                 self._process_source_claim(claim, event, context, replay, resumed=resumed)
             return self.queue.get(claim.job.id)
-        except LeaseLost:
+        except LeaseLost as error:
+            if getattr(self,'capture_batch_id',None) and event and event.id in getattr(self,'_capture_checked_event_ids',()):
+                from .batch_failure_reason import BatchPublicationDrift
+                raise BatchPublicationDrift('lease_changed') from error
             return self.queue.get(claim.job.id)
         except Exception as error:
+            if getattr(self,'capture_batch_id',None):
+                from .batch_failure_reason import BatchPublicationDrift
+                if isinstance(error,BatchPublicationDrift):
+                    raise
             try:
                 return self.queue._fail(claim, ProtectedContextError() if restricted() else error,
                     retry_without_limit=self.claim_bound_source_extractor_factory is not None)

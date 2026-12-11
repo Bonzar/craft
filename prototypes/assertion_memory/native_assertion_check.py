@@ -4,7 +4,7 @@ from copy import deepcopy
 from .model import ModelError
 from dataclasses import dataclass
 
-ADVISORY_CODES=('does_not_cover','unsupported','citation_missing','unresolved','existing_covers')
+from .batch_failure_reason import ADVISORY_REASONS as ADVISORY_CODES
 def _object(fields):
     return {'type':'object','properties':fields,'required':list(fields),'additionalProperties':False}
 
@@ -253,8 +253,7 @@ class _RepeatApproval:
     _reviewed_text_label: tuple | None = None
 
     def assert_publication(self,db,plan):
-        from .model import ModelError
-        from .thought_store import ThoughtConflict
+        from .batch_failure_reason import BatchPublicationDrift
         if (plan.research is not self._research
                 or self._queue.store is not plan.research.engine.store or not db.in_transaction
                 or _lease_identity(self._claim)!=self._claim_identity
@@ -266,10 +265,10 @@ class _RepeatApproval:
                 or plan.origin.get('event_id')!=self._claim.job.event_id
                 or plan.origin.get('scope')!=self._research.selection.context['scopes'][0]
                 or tuple(_raw_pin(b) for b in plan.repeated_sources)!=self._sources):
-            raise ModelError('sealed repeat does not bind publication')
+            raise BatchPublicationDrift('scope_or_material')
         _assert_repeat_lease(db,self._queue,self._claim)
         if not current_research_catalog(self._research,self._envelope,self._catalog):
-            raise ThoughtConflict('sealed repeat evidence changed before publication')
+            raise BatchPublicationDrift('snapshot_changed')
 
 
 
@@ -339,17 +338,16 @@ class _CreateApproval:
     material_sha256: str
 
     def assert_worker_slot(self, db, queue, claim, event):
-        from .model import ModelError
-        from .thought_store import ThoughtConflict
+        from .batch_failure_reason import BatchPublicationDrift
         if (queue is not self.queue or self.plan.research.engine.store is not queue.store
                 or _lease_identity(claim)!=self.claim_identity
                 or event.id!=claim.job.event_id or event.scope!=self.plan.research.selection.context['scopes'][0]
                 or event.session_id!=self.plan.origin.get('session_id')
                 or _create_material_hash(self.plan)!=self.material_sha256):
-            raise ModelError('sealed create does not bind publication')
+            raise BatchPublicationDrift('scope_or_material')
         _assert_repeat_lease(db,queue,claim)
         if not current_research_catalog(self.plan.research,self.envelope,self.catalog):
-            raise ThoughtConflict('sealed create evidence changed before publication')
+            raise BatchPublicationDrift('snapshot_changed')
 
 
 def _create_material_hash(plan):
@@ -613,6 +611,7 @@ def native_checked_window_slot(worker,event,bound,claim):
 
         proposal=propose()
         feedback=[]
+        repair_feedback=[]
         approval=check(proposal,feedback.append)
         if approval is None and feedback and current_research_catalog(research,envelope,catalog):
             fixed=propose(repair={**feedback[0],'previous':deepcopy(proposal)})
@@ -622,7 +621,12 @@ def native_checked_window_slot(worker,event,bound,claim):
                 fixed_packet=project_assertion_check(catalog,fixed,draft)
                 if fixed_packet==old_packet:
                     raise ModelError('native Main repair did not change the admitted proposal')
-            approval=check(fixed,None)
+            approval=check(fixed,repair_feedback.append)
+        if approval is None:
+            verdicts=feedback+repair_feedback
+            if len(verdicts)==2 and ready(repair_feedback[-1]['mechanical']):
+                from .batch_failure_reason import SemanticBatchRejection
+                raise SemanticBatchRejection([v['reason'] for v in verdicts if ready(v['mechanical'])])
         if approval is None or type(approval) is _CreateApproval:
             return approval
         with _checked_phase('post_check_slot'):
