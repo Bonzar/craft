@@ -7,9 +7,11 @@ import fcntl
 from hashlib import sha256
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 
 SCOPES = {
@@ -190,19 +192,22 @@ def private_sites_profile(stage, tag, caps, catalog):
             'sites_full_catalog':'intake_process' in caps}
 
 def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected_artifact=None,
-            oci_sites_tokens=None):
+            oci_sites_tokens=None,oci=False):
     from compile_functional_release import compile_release
     from policy import digest
     from vm_relay import make_app
     from prototypes.assertion_memory.operation_registry import create_operations
-    if oci_sites_tokens is None:
+    oci=oci or oci_sites_tokens is not None
+    if not oci:
         release,revision,archive=active(root)
         files=manifest_files(release)
     else:
         if (stage not in SCOPES or config_dir is not None or portable_database is None
-                or expected_artifact is None or len(oci_sites_tokens)!=2
-                or any(type(value) is not str or not HEX.fullmatch(value) for value in oci_sites_tokens)
-                or oci_sites_tokens[0]==oci_sites_tokens[1]):
+                or expected_artifact is None
+                or (oci_sites_tokens is not None and (
+                    len(oci_sites_tokens)!=2
+                    or any(type(value) is not str or not HEX.fullmatch(value) for value in oci_sites_tokens)
+                    or oci_sites_tokens[0]==oci_sites_tokens[1]))):
             raise ValueError('Invalid scoped Sites binding')
         release=Path(root)
         files=manifest_files(release)
@@ -218,17 +223,18 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
         raise ValueError('Tag/source pointer mismatch')
     source=json.loads(files['mcp-tool-schema.json'])
     pins=catalog_pins(revision,files,source)
-    if oci_sites_tokens is None:
+    if not oci:
         caps,read,effect,machine,personal_mac=configured(stage,root,config_dir)
     else:
-        read,effect=oci_sites_tokens
-        caps,machine,personal_mac=['baseline_read','intake_process','generate'],(),None
+        read,effect=oci_sites_tokens or (None,None)
+        caps=(['baseline_read','intake_process','generate'] if read else ['baseline_read'])
+        machine,personal_mac=(),None
     if legacy_token in (read,effect) or sha256(legacy_token.encode('ascii')).hexdigest() in machine:
         raise ValueError('Legacy credential cannot authorize private operations')
     reserved={sha256(v.encode('ascii')).hexdigest() for v in (legacy_token,read,effect) if v is not None}
     catalog=compile_release(source,pins,effects=effect is not None)
     profile=private_sites_profile(stage,tag,caps,catalog)
-    profile['durable_query_jobs'] = profile['sites_full_catalog']
+    profile['durable_query_jobs'] = oci or profile['sites_full_catalog']
     if effect is not None:
         without=compile_release(source,pins,effects=False)
         profile['read_catalog_sha256']=without['catalog_sha256']
@@ -236,7 +242,7 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
     generation=release_generation(revision,archive,tag,stage)
 
     def live_identity():
-        if oci_sites_tokens is None and active(root)!=(release,revision,archive):
+        if not oci and active(root)!=(release,revision,archive):
             raise ValueError('Private process is no longer the active release')
         return tag,generation
 
@@ -249,9 +255,22 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
     if native_pause_config is not None:
         reserved.update(sha256(v.encode('ascii')).hexdigest() for v in native_pause_config)
     managed_devices=(configured_machine_registry(stage,root,config_dir,machine,reserved)
-                     if oci_sites_tokens is None else None)
+                     if not oci else None)
     machine_resolver=managed_devices.machine_digests if managed_devices is not None else None
-    paths={f'/memory-mcp-{stage}-tools'}
+    if oci:
+        # Same protected lane-local device authority in every managed OCI lane.
+        # An absent authority denies requests, not a runtime capability toggle.
+        from prototypes.assertion_memory.machine_device_registry import MachineDeviceRegistry
+        registry_path=portable_database.parent/'machine-devices'/'registry.sqlite3'
+        if registry_path.exists() or registry_path.is_symlink():
+            try:
+                managed_devices=MachineDeviceRegistry(registry_path,stage,reserved=tuple(sorted(reserved)))
+            except (OSError,ValueError,sqlite3.Error):
+                # Broken machine authority must not disrupt Visual/Sites or
+                # admit credentials from a different lane.
+                logging.getLogger(__name__).warning('Native machine authority unavailable')
+        machine_resolver=managed_devices.machine_digests if managed_devices is not None else tuple
+    paths={f'/memory-mcp-{stage}-tools'} if read else set()
     if native_pause_config is not None:
         paths.add(native_pause.PATH)
     if machine or machine_resolver is not None:
@@ -333,7 +352,15 @@ def factory(stage,root,config_dir,legacy_token,*,portable_database=None,expected
         app=make_app(profile,catalog,read,live_identity,effect_token=effect,operations=operations,machine_digests=machine,
             fresh_mac_digest=personal_mac if config.auto_process_fresh_mac else None,machine_resolver=machine_resolver)
         handler = (effect_lock(app,root,stage,effect,machine,machine_resolver=machine_resolver)
-                   if oci_sites_tokens is None else app)
+                   if not oci else app)
+        if oci:
+            async def handler(scope,receive,send):
+                if (scope.get('type')=='http' and scope.get('path')==f'/memory-api-{stage}'
+                        and (scope.get('client') or (None,))[0] not in ('127.0.0.1','::1')):
+                    from starlette.responses import JSONResponse
+                    return await JSONResponse({'error':'not_found'},404,
+                        headers={'Cache-Control':'no-store'})(scope,receive,send)
+                return await app(scope,receive,send)
         if native_pause_config is not None:
             from prototypes.assertion_memory.browser_api.queue_dashboard import HostedQueueDashboard
             from prototypes.assertion_memory.dashboard_projection import projection_path

@@ -88,6 +88,8 @@ class Settings:
         database, owner_state = state/'memory.sqlite3', state/'graph-state'
         private_binding = None
         if 'private_operations' in value:
+            if browser_host is not None:
+                raise ValueError('legacy private authority is not a managed OCI runtime setting')
             binding = value['private_operations']
             if (config_stat.st_uid != 0 or type(binding) is not dict
                     or set(binding) != {'release_root','authority_directory','database_path','owner_state_directory'}):
@@ -181,9 +183,12 @@ def main():
             from .private_http_binding import portable_neutral_factory
             factory = portable_neutral_factory(settings.stage,*settings.private_binding,
                                                database,token,artifact=settings.identity)
-        if settings.sites_tokens is not None:
-            from .private_http_binding import oci_sites_factory
-            factory = oci_sites_factory(settings.stage,database,token,settings.identity,settings.sites_tokens)
+        elif settings.browser_service_host is not None:
+            # The stock managed OCI layout uses one Base factory. Sites
+            # credential presence binds Sites only; machine authorization is
+            # independently verified against the lane's existing registry.
+            from .private_http_binding import oci_factory
+            factory = oci_factory(settings.stage,database,token,settings.identity,settings.sites_tokens)
         identity = factory.release_identity if factory is not None else lambda: settings.identity
         parent = None
         failed = False

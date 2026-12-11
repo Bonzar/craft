@@ -14,3 +14,31 @@ Use the same runtime command and base settings as RUNTIME.md. For existing priva
 The deployment system renders these path references, not credentials. ASSERTION_RUNTIME_GENERATION is the admitted archive digest, not the computed wire identity. Loader checks the selected exact current SHA/digest/tag and real installed module path; the operation API and owner graph then use the same existing release-generation calculation. No parallel writer may remain. The portable owner Graph derives its authority from this same service and stops using the legacy TEST dashboard projection/pause carrier. Distinct graph auth, catalog/data secrets and private/owner HTTP boundaries are retained; only existing path-dependent legacy owner-projection/pause bridges are omitted from this mode. The upstream currently required by Mac and Sites must point to the private port with original URLs and auth unchanged; compatibility of actual ingress isn't a result here.
  
 Evidence: real native process/loopback test 4/4 with no private selector (fresh and restart under two isolated layouts). Separate fixture via actual private_host factory + manifest checks + credential separation + deploy.lock (both protocol labels), as non-root substitutes ownership only of its synthetic selector; machine auth registered fictional stream, posted one batch containing two replicas, and Sites-scoped read reported exactly two stored events. Catalog cross-key rejected. No actual protected root-owned fixture/keys/current-pointer deployment with platform supervisor yet. Legacy auto_process_fresh_mac policy in existing factory/relay unchanged, including existing PROD-specific eligibility when explicitly selected; generic batch route verified same behavior both labels. The runtime itself performs no data migrations.
+
+## Stock managed OCI machine intake
+
+Managed TEST and PROD run the same OCI factory and native queue worker.
+The lane is part of scope, release identity, route and registry validation,
+not a review switch. There is no benchmark mode or separate queue. The
+ordinary producer submits catalog-pinned register and capture_batch calls
+to its own Base loopback. Both use the same release verification, protected
+stage-local registry, owner prepare/commit, idempotent receipts and scheduler.
+Sites read/effects credentials do not authorize a machine, and their presence
+or absence does not determine whether machine intake is implemented. Public
+Visual and existing Sites routes and credentials are unchanged.
+
+A missing or invalid `/state/machine-devices/registry.sqlite3` fails closed
+for the machine caller, without creating a registry or starting an owner
+enrollment. Use the existing trusted owner-device bootstrap/prepare/commit
+only if authorized. It is not a listener/profile feature switch. Bootstrap
+the two authorities separately, enroll independently, never copy enrollment
+state or credentials between lanes, and do not change PROD reset policy.
+
+Existing non-OCI `private_operations` paths still retain their legacy
+selector, distinct release trust and legacy effects behavior for upgrade and
+rollback. They are not a second managed OCI mode. Do not transform legacy
+static bearer credentials into owner-device enrollment on startup; migration
+of a legacy caller is a separate owner-authorized enrollment into that
+lane's stock authority. The older PROD-only fresh-Mac direct single-message
+special case remains a compatibility path only for those old registrations;
+new stock machine producers use native batches in either lane.
