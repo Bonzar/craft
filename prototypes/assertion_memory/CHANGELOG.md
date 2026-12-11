@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.16](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.15...assertion-memory-v9.2.16) (2026-12-11)
+
+
+### Bug Fixes
+
+* **base:** recover one reviewed blocked TEST source batch ([#676](https://github.com/Bonzar/craft/issues/676)) ([7f4f071](https://github.com/Bonzar/craft/commit/7f4f071c3e79571dee6dce8362a2279c23ec6f7c))
+
 ## [9.2.15](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.14...assertion-memory-v9.2.15) (2026-12-11)
 
 
