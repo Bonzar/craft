@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.12.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.11.1...craft-platform-manager-v1.12.0) (2026-12-11)
+
+
+### Features
+
+* **manager:** support explicit Sites ingress bindings ([#671](https://github.com/Bonzar/craft/issues/671)) ([3870734](https://github.com/Bonzar/craft/commit/387073439b867de26390f7750709a9286c63d0fb))
+
 ## [1.11.1](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.11.0...craft-platform-manager-v1.11.1) (2026-12-10)
 
 
