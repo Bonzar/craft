@@ -522,6 +522,7 @@ jobs:
     if: >-
       !cancelled() && needs.draft.result == 'success' && needs.prepare.result == 'success' &&
       needs.promote.result == 'success' &&
+      (inputs.product == 'base' || inputs.product == 'visual') &&
       (inputs.product == 'visual' ||
        (inputs.product == 'base' && github.run_attempt == '1' && vars.PORTAINER_TEST_GITOPS_READY == 'true')) &&
       github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' &&
