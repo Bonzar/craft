@@ -116,7 +116,10 @@ utterances and links. An owner can change any lane while Base is running; the
 revision-checked setting survives restart. A decrease changes new admissions,
 not work in flight. The response uses `maximums: null` (no product ceiling);
 only positive integers representable exactly across the JSON/browser boundary
-are accepted. Existing explicit settings are retained during upgrade.
+are accepted. Existing explicit settings are retained during upgrade. New
+owner choices are stored separately from the legacy settings: an older
+release can use its last supported choice without losing the newer choice
+when Base is upgraded again.
 
 
 `codex_job_timeout` ограничивает каждый отдельный вызов модели (включая

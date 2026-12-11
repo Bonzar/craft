@@ -12,7 +12,8 @@ MAXIMUMS = None
 LEGACY_MAXIMUMS = {'questions': 8, 'utterances': 4, 'links': 4}
 INITIAL = '0' * 32
 REVISION = re.compile(r'[0-9a-f]{32}\Z')
-TABLE = 'memory_queue_parallelism'
+TABLE = 'memory_queue_parallelism_v2'
+LEGACY_TABLE = 'memory_queue_parallelism'
 PATH = '/api/v1/queue-parallelism'
 
 
@@ -31,26 +32,17 @@ def validate_wire_maximums(maximums, limits):
         raise ValueError('Invalid queue maximums')
 
 
-def _schema(db):
-    return db.execute('SELECT sql FROM sqlite_master WHERE type=? AND name=?',
-                      ('table', TABLE)).fetchone()
-
-
-def _legacy(schema):
-    if schema is None:
-        return False
-    # Legacy versions used capped BETWEEN constraints. All rows in those
-    # schemas are explicit choices: the old setter never stored untouched defaults.
-    ddl = ''.join(schema[0].lower().split())
-    return any(f'check({lane}between1and' in ddl for lane in DEFAULTS)
+def _exists(db, table):
+    return db.execute('SELECT 1 FROM sqlite_master WHERE type=? AND name=?',
+                      ('table', table)).fetchone() is not None
 
 
 def read_limits(db):
-    present = _schema(db)
-    if present is None:
+    table = TABLE if _exists(db, TABLE) else LEGACY_TABLE
+    if table == LEGACY_TABLE and not _exists(db, LEGACY_TABLE):
         return {**DEFAULTS, 'revision': INITIAL}
     row = db.execute(
-        'SELECT questions,utterances,links,revision FROM memory_queue_parallelism WHERE singleton=1'
+        f'SELECT questions,utterances,links,revision FROM {table} WHERE singleton=1'
     ).fetchone()
     if row is None or any(type(n) is not int or not 1 <= n <= MAX_SAFE_JSON_INTEGER for n in row[:3]):
         raise ValueError('Invalid saved queue limits')
@@ -68,24 +60,22 @@ def set_limits(db, *, limits, expected_revision):
     current = read_limits(db)
     if current['revision'] != expected_revision:
         raise Conflict('Queue limits changed')
-    legacy = _legacy(_schema(db))
-    if current['revision'] != INITIAL and not legacy and all(current[k] == limits[k] for k in DEFAULTS):
+    if current['revision'] != INITIAL and all(current[k] == limits[k] for k in DEFAULTS):
         return current
-    if legacy:
-        db.execute('ALTER TABLE memory_queue_parallelism RENAME TO memory_queue_parallelism_v1')
-    db.execute("""CREATE TABLE IF NOT EXISTS memory_queue_parallelism (
+    # Older signed releases have capped readers of the original table. Keep
+    # that table byte-for-byte unchanged; the v2 owner choice is authoritative
+    # on return to a new release after a rollback.
+    db.execute(f"""CREATE TABLE IF NOT EXISTS {TABLE} (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
         questions INTEGER NOT NULL CHECK(questions>0),
         utterances INTEGER NOT NULL CHECK(utterances>0),
         links INTEGER NOT NULL CHECK(links>0),
         revision TEXT NOT NULL)""")
     revision = uuid4().hex
-    db.execute("""INSERT INTO memory_queue_parallelism VALUES(1,?,?,?,?)
+    db.execute(f"""INSERT INTO {TABLE} VALUES(1,?,?,?,?)
         ON CONFLICT(singleton) DO UPDATE SET questions=excluded.questions,
         utterances=excluded.utterances, links=excluded.links, revision=excluded.revision""",
         (limits['questions'], limits['utterances'], limits['links'], revision))
-    if legacy:
-        db.execute('DROP TABLE memory_queue_parallelism_v1')
     return {**limits, 'revision': revision}
 
 

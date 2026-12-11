@@ -50,7 +50,7 @@ class QueueCapacity(TestCase):
                 self.assertEqual(dict(db.execute("SELECT state,count(*) FROM memory_interactive_queries GROUP BY state")),
                                  {'running': 51, 'queued': 1})
 
-    def test_legacy_override_is_preserved_and_schema_widens_atomically(self):
+    def test_legacy_override_is_read_without_touching_legacy_storage(self):
         with closing(sqlite3.connect(':memory:')) as db:
             db.execute("""CREATE TABLE memory_queue_parallelism (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -73,6 +73,12 @@ class QueueCapacity(TestCase):
             upgraded = set_limits(db, limits=limits, expected_revision=old_revision)
             db.commit()
             self.assertEqual(read_limits(db), {**limits,'revision':upgraded['revision']})
+            self.assertEqual(db.execute('SELECT questions,utterances,links,revision FROM memory_queue_parallelism').fetchone(),
+                             (8,4,4,old_revision))
+            db.execute('BEGIN IMMEDIATE')
+            with self.assertRaises(Conflict):
+                set_limits(db,limits=DEFAULTS,expected_revision=old_revision)
+            db.rollback()
 
     def test_processing_pool_grows_and_shrinks_without_interruption(self):
         with TemporaryDirectory() as scratch:
