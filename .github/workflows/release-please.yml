@@ -7,6 +7,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      replay_visual_test_tag:
+        description: Deliver a published immutable Visual release to TEST only
+        type: string
+        default: ''
       probe_coolify:
         description: Read-only HTTPS/mTLS check of one synthetic TEST Service
         type: boolean
@@ -69,12 +73,13 @@ jobs:
           python3 -B tools/assertion-memory-release/oci/test-release-product-gate.py
           python3 -B tools/assertion-memory-release/oci/test-verify-predraft-run.py
           python3 -B tools/assertion-memory-visual/test_asset_origin.py ReleaseCompanionTest
+          (cd tools/assertion-memory-release/oci/portainer-gitops && python3 -B -m unittest -v test_visual_replay test_gitops)
 
   discover:
     if: >-
       github.repository == 'Bonzar/craft' &&
       (github.event_name != 'workflow_dispatch' ||
-        (!inputs.probe_coolify &&
+        (!inputs.replay_visual_test_tag && !inputs.probe_coolify &&
          ((inputs.recover_product_before_draft_pr == '' && inputs.recover_failed_run == '' &&
            inputs.recover_validator_head == '' && inputs.recover_source_sha == '' && inputs.recover_existing_draft_id == '' &&
            ((inputs.propose_release_prs && inputs.resume_product_draft_pr == '') ||
@@ -202,7 +207,7 @@ jobs:
       github.repository == 'Bonzar/craft' &&
       github.ref == 'refs/heads/main' &&
       github.ref_protected &&
-      inputs.probe_coolify && !inputs.propose_release_prs && inputs.resume_product_draft_pr == '' &&
+      inputs.probe_coolify && !inputs.replay_visual_test_tag && !inputs.propose_release_prs && inputs.resume_product_draft_pr == '' &&
       inputs.recover_product_before_draft_pr == '' && inputs.recover_failed_run == '' &&
       inputs.recover_validator_head == '' && inputs.recover_source_sha == '' && inputs.recover_existing_draft_id == ''
     runs-on: ubuntu-latest
@@ -242,3 +247,30 @@ jobs:
           jq -e --arg uuid "$SERVICE_UUID" 'type == "object" and .uuid == $uuid and
             (.status | type == "string" and length > 0)' "$dir/body" >/dev/null
           echo "Synthetic TEST Service GET verified over HTTPS/mTLS; no release or deploy."
+
+  replay_visual_test:
+    if: >-
+      github.repository == 'Bonzar/craft' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' &&
+      vars.PORTAINER_TEST_GITOPS_READY == 'true' && inputs.replay_visual_test_tag != '' &&
+      !inputs.probe_coolify && !inputs.propose_release_prs &&
+      inputs.resume_product_draft_pr == '' && inputs.recover_product_before_draft_pr == '' &&
+      inputs.recover_failed_run == '' && inputs.recover_validator_head == '' &&
+      inputs.recover_source_sha == '' && inputs.recover_existing_draft_id == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: configured-release-visual-test-gitops
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify signed Visual release and advance only TEST
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST_GITOPS_READY: ${{ vars.PORTAINER_TEST_GITOPS_READY }}
+          VISUAL_TAG: ${{ inputs.replay_visual_test_tag }}
+        run: bash tools/assertion-memory-release/oci/portainer-gitops/replay-visual-test.sh "$VISUAL_TAG"
