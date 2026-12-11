@@ -576,3 +576,43 @@ jobs:
           GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
             GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
             python3 -B tools/assertion-memory-release/oci/portainer-gitops/advance.py "$PRODUCT" "$RELEASE_TAG" "$SOURCE_SHA" "$IMAGE"
+
+  deliver_visual_prod_git:
+    needs: [draft, prepare, deliver_test_git]
+    if: ${{ !cancelled() && inputs.product == 'visual' && needs.draft.result == 'success' && needs.prepare.result == 'success' && needs.deliver_test_git.result == 'success' && github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged && github.sha == github.event.pull_request.merge_commit_sha && github.event.pull_request.head.repo.full_name == 'Bonzar/craft' && github.event.pull_request.head.ref == 'release-please--branches--main--components--assertion-memory-visual' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: craft-visual-prod-gitops
+      cancel-in-progress: false
+    environment: configured-release-visual-prod
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Confirm the identical Visual image on TEST, then deliver to PROD
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VISUAL_PROD_READY: ${{ vars.PORTAINER_VISUAL_PROD_GITOPS_READY }}
+          VISUAL_TEST_ORIGIN: ${{ vars.PORTAINER_VISUAL_TEST_ORIGIN }}
+          RELEASE_TAG: ${{ needs.draft.outputs.tag }}
+          ORIGINAL_RELEASE_ID: ${{ needs.draft.outputs.id }}
+          SOURCE_SHA: ${{ needs.draft.outputs.sha }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+        run: |
+          set -euo pipefail
+          if [[ "$VISUAL_PROD_READY" != true ]]; then
+            echo "::error::Visual PROD delivery is disabled; no deployments changed."
+            exit 1
+          fi
+          bash tools/assertion-memory-release/oci/portainer-gitops/check-visual-retry.sh promotion
+          bash tools/assertion-memory-release/oci/portainer-gitops/verify-visual-test-live.sh
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
+            python3 -B tools/assertion-memory-release/oci/portainer-gitops/advance-visual-prod.py "$RELEASE_TAG" "$SOURCE_SHA" "$IMAGE"

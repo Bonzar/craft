@@ -9,3 +9,8 @@ The public `latest` alias tracks the newest verified release pair.
 Provide the environment selection and asset-origin credential at runtime.
 The image contains the versioned Visual assets and the origin server.
 Publication does not change the Visual gateway or its authorization.
+
+The standard Visual release deploys TEST first. The PROD delivery job uses
+the identical signed image only after TEST serves that version and its
+fingerprinted asset bundle. To retry a failed deployment, rerun only its
+job in the original release run, not the build or publication jobs.

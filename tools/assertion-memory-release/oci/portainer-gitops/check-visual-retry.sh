@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
+mode=${1:-retry}
+[[ "$mode" == retry || "$mode" == promotion ]]
+if [[ "$mode" == retry ]]; then
+  [[ "${GITHUB_RUN_ATTEMPT:-}" =~ ^([2-9]|[1-9][0-9]+)$ ]]
+else
+  [[ "${GITHUB_RUN_ATTEMPT:-}" =~ ^[1-9][0-9]*$ ]]
+fi
 [[ "${GITHUB_REPOSITORY:-}" == Bonzar/craft &&
    "${GITHUB_REF:-}" == refs/heads/main &&
    "${GITHUB_REF_PROTECTED:-}" == true &&
    "${GITHUB_EVENT_NAME:-}" == pull_request &&
-   "${GITHUB_RUN_ATTEMPT:-}" =~ ^([2-9]|[1-9][0-9]+)$ &&
    "${SOURCE_SHA:-}" =~ ^[a-f0-9]{40}$ && "$SOURCE_SHA" == "${GITHUB_SHA:-}" &&
    "${ORIGINAL_RELEASE_ID:-}" =~ ^[1-9][0-9]*$ &&
    "${RELEASE_TAG:-}" =~ ^assertion-memory-visual-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ &&
