@@ -17,17 +17,17 @@ docker cp -L "$container:/opt/craft/visual/current/manifest.json" "$scratch/mani
 expected=$(sha256sum "$scratch/manifest.json" | cut -d ' ' -f1)
 [[ "$expected" =~ ^[a-f0-9]{64}$ ]]
 row=$(jq -er '
-  to_entries | map(select(.key|test("^[A-Za-z0-9_.-]+\\.js$"))) |
-  select(length>=1) | .[0] | [.key,.value] | @tsv' "$scratch/manifest.json")
+  to_entries | map(select(.key|test("^assets/index-[A-Za-z0-9_-]+\\.js$"))) |
+  select(length==1) | .[0] | [.key,.value] | @tsv' "$scratch/manifest.json")
 IFS=$'\t' read -r asset asset_hash <<< "$row"
-[[ "$asset" =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.js$ && "$asset_hash" =~ ^[a-f0-9]{64}$ ]]
+[[ "$asset" =~ ^assets/index-[A-Za-z0-9_-]+\.js$ && "$asset_hash" =~ ^[a-f0-9]{64}$ ]]
 request() {
   curl --disable --fail --silent --show-error --proto '=https' --connect-timeout 4 --max-time 8 \
     --max-filesize 2500000 -H 'Cache-Control: no-cache' "$1" -o "$2"
 }
 for ((n=0; n<40; n++)); do
   if request "$VISUAL_TEST_ORIGIN/visual" "$scratch/entry" &&
-     grep -Fq "/visual/$expected/" "$scratch/entry" &&
+     grep -Fq "/visual/$expected/$asset" "$scratch/entry" &&
      grep -Fq "$RELEASE_TAG" "$scratch/entry" &&
      request "$VISUAL_TEST_ORIGIN/visual/$expected/$asset" "$scratch/asset" &&
      [[ "$(sha256sum "$scratch/asset" | cut -d ' ' -f1)" == "$asset_hash" ]]; then

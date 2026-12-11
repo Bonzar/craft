@@ -125,15 +125,15 @@ class GitOps(unittest.TestCase):
             root=Path(d)
             body=b'actual immutable javascript'
             (root/'asset').write_bytes(body)
-            manifest=json.dumps({'entry.js':hashlib.sha256(body).hexdigest()}).encode()
+            manifest=json.dumps({'assets/index-fixture.js':hashlib.sha256(body).hexdigest()}).encode()
             (root/'manifest').write_bytes(manifest)
             ref=hashlib.sha256(manifest).hexdigest()
             tag='assertion-memory-visual-v7.3.1'
-            (root/'entry').write_text(f'<script src="/visual/{ref}/entry.js"></script>{tag}')
+            (root/'entry').write_text(f'<script src="/visual/{ref}/assets/index-fixture.js"></script>{tag}')
             docker=root/'docker'
             docker.write_text('#!/bin/bash\ncase "$1" in\n pull|rm) :;;\n create) echo fixture;;\n cp) cp "$FIXTURE/manifest" "$4";;\n *) exit 1;;\nesac\n')
             curl=root/'curl'
-            curl.write_text('#!/bin/bash\ncase "${@: -3:1}" in\n */visual) cp "$FIXTURE/entry" "${@: -1}";;\n */entry.js) cp "$FIXTURE/asset" "${@: -1}";;\n *) exit 1;;\nesac\n')
+            curl.write_text('#!/bin/bash\ncase "${@: -3:1}" in\n */visual) cp "$FIXTURE/entry" "${@: -1}";;\n */assets/index-fixture.js) cp "$FIXTURE/asset" "${@: -1}";;\n *) exit 1;;\nesac\n')
             sleep=root/'sleep'
             sleep.write_text('#!/bin/bash\nexit 8\n')
             for tool in (docker,curl,sleep):tool.chmod(0o700)
