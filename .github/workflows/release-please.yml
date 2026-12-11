@@ -53,6 +53,17 @@ on:
 permissions: {}
 
 jobs:
+  retry_fixture:
+    if: >-
+      github.repository == 'Bonzar/craft' &&
+      github.event_name == 'pull_request' && github.event.action != 'closed' &&
+      github.event.pull_request.number == 672 &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'dot/oci-same-run-attest-retry'
+    permissions: {}
+    uses: ./.github/workflows/attestation-retry-fixture-service.yml
+
   validate_release_infrastructure:
     if: >-
       github.repository == 'Bonzar/craft' &&
