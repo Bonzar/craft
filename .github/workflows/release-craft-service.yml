@@ -340,6 +340,7 @@ jobs:
     needs: draft
     if: ${{ !cancelled() && needs.draft.result == 'success' && needs.draft.outputs.created == 'true' && needs.draft.outputs.draft == 'true' }}
     permissions:
+      actions: read
       contents: write
       packages: write
       attestations: write
