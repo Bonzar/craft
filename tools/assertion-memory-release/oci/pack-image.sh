@@ -86,7 +86,8 @@ sys.path.insert(0, "/usr/local/lib/craft-manager/gitops")
 from network_config import inner_dns
 assert inner_dns({}) == ()
 root = Path("/usr/local/share/craft-manager/bootstrap")
-for path in ("compose.base-test-one-call.yaml", "manager/start.sh", "manager/portainer-manifest.json"):
+for path in ("compose.base-test-one-call.yaml", "manager/start.sh", "manager/portainer-manifest.json",
+             "manager/host-buildkit-gc.json"):
     assert (root / path).is_file()
 lane = runpy.run_path(str(root / "manager/render-test-lane.py"))
 assert lane["upstream"]("https://test.private.invalid:443", allow_verified_https=True).scheme == "https"

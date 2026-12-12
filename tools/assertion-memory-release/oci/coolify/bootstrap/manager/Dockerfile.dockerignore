@@ -12,6 +12,7 @@
 !coolify/bootstrap/manager/gitops/manager_egress.py
 !coolify/bootstrap/compose.base-test-one-call.yaml
 !coolify/bootstrap/manager/start.sh
+!coolify/bootstrap/manager/host-buildkit-gc.json
 !coolify/bootstrap/manager/render-test-lane.py
 !coolify/bootstrap/manager/portainer-manifest.json
 !coolify/bootstrap/manager/native-gate-layout.py

@@ -1,9 +1,9 @@
 name: craft-platform
 services:
   manager:
-    build:
-      context: ../..
-      dockerfile: coolify/bootstrap/manager/Dockerfile
+    image: ${CRAFT_MANAGER_PREBUILT_IMAGE:?verified prebuilt Manager image}
+    platform: linux/amd64
+    pull_policy: never
     init: true
     privileged: true
     restart: unless-stopped
