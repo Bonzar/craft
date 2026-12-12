@@ -131,6 +131,60 @@ class FrozenSingleSource:
                                allow_non_durable=allow_non_durable,source_revision=source_revision,
                                comparison_hints=comparison_hints)
 
+    def revise_recovered_group(self,event,verified,rejected_index,feedback,*,arm_dispatch):
+        """Rebuild the whole source-local group after an independent native NO."""
+        from .batch_attempt_diagnostics import boundary
+        from .frozen_application_cycle import FrozenApplicationCycle
+        _,_,_,records,bases=self.engine._source_packet(event)
+        catalog=prepare_support(records,bases)
+        envelope=FrozenSourceEnvelope.bind(event.scope,[(event.id,catalog.wire)])
+        def pin(b):
+            return b.get('event_id'),b.get('span'),b.get('meaning')
+        parts=[]
+        for fragment in catalog.fragments:
+            _,(part,)=catalog.resolve([fragment.option])
+            parts.append((fragment.option,pin(part)))
+        offered=[]
+        for index,(draft,grounds) in enumerate(verified):
+            options=[]
+            for ground in grounds:
+                match=[option for option,basis in parts if basis==pin(ground)]
+                if len(match)!=1:
+                    raise ModelError('recovered group repair requires exact admitted source fragments')
+                options.append(match[0])
+            if not options or len(options)!=len(set(options)):
+                raise ModelError('recovered group repair requires distinct exact source references')
+            offered.append((index,dict(draft,support_fragments=options)))
+
+        arm_dispatch(envelope.digest)
+        with self.admitted_cycle() as cycle:
+            if type(cycle) is not FrozenApplicationCycle:
+                raise ModelError('recovered group repair requires a native cycle')
+            boundary('source_revision_group_child_repair')
+            result=cycle.revise_recovered_group(envelope,offered,rejected_index,feedback)
+            if type(result) is not dict or set(result)!={'thoughts','needs_detail'} or result['needs_detail'] is not None:
+                raise ModelError('invalid recovered group replacement shape')
+            drafts=thought_drafts(result,support_count=len(catalog.fragments))
+            if (len(drafts)!=len(offered) or any(draft.get('question')!=original.get('question')
+                    or draft.get('event_time') is not None for draft,(_,original) in zip(drafts,offered))):
+                raise ModelError('recovered group replacement changed its cardinality, labels or time lane')
+            normalized=lambda value:tuple(value['text'].casefold().split())
+            previous=offered[rejected_index][1]
+            if any(normalized(draft)==normalized(previous) and
+                    set(draft['support_fragments'])==set(previous['support_fragments']) for draft in drafts):
+                boundary('source_revision_group_unchanged')
+                raise ModelError('recovered group resubmitted rejected text and grounds')
+            current=tuple(enumerate(drafts))
+            options=sorted(option for option,_ in parts)
+            boundary('source_revision_group_review')
+            objections=cycle.verify(envelope,current,recovered_source_distinctness=options)
+            if objections:
+                raise ModelError('recovered group replacement is not independently supported and distinct')
+            boundary('source_revision_coverage_wire')
+            if cycle.source_coverage(envelope,current,options):
+                raise ModelError('recovered group replacement omitted supported current meaning')
+            return self.engine._bind_constructed_drafts(drafts,catalog)[0]
+
     def review(self, cycle, envelope, catalog, body, *, question=None, allow_non_durable=False,
                required_basis=(), answer_scope=False, source_revision=None,comparison_hints=None):
         count=len(catalog.fragments)
@@ -430,6 +484,14 @@ class FrozenSingleSource:
                         current[slot]=parse_slot(slot,corrected)
         if source_revision is not None and 0 not in accepted:
             raise ModelError('source revision did not produce a supported replacement')
+        if source_revision is not None and len(accepted)>1:
+            # Every slot already passed its own evidence review. A fresh whole
+            # view can reject an overlapping paraphrase or partial second claim.
+            mark('source_revision_group_review')
+            group=tuple(sorted(accepted.items()))
+            objections=cycle.verify(envelope,group,recovered_source_distinctness=sorted(source_options))
+            if objections:
+                raise ModelError('revised source thoughts are not independently supported and distinct')
         return self.engine._bind_constructed_drafts(
             [accepted[slot] for slot in sorted(accepted)], catalog, question=question)[0]
 

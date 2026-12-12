@@ -15,6 +15,8 @@ _STEPS=frozenset(('plan_selected','ordinary_source_binding','ordinary_prepare','
     'native_checker_wire','native_checker_envelope','native_checker_snapshot','native_repair_unchanged',
     'native_slot_result','native_missing_approval','native_source_draft_revision',
     'source_revision_empty','source_revision_many','source_revision_dated','source_revision_nonlocal_span',
+    'source_revision_group_admission','source_revision_group_review',
+    'source_revision_group_child_repair','source_revision_group_unchanged',
     'source_revision_fixed_question_changed','source_revision_unchanged_text',
     'source_revision_fixed_label_contract','source_revision_repair_draft_contract',
     'source_revision_repair_cardinality','source_revision_repair_missing_primary',
@@ -46,6 +48,7 @@ class Attempt:
     checker_category: str | None = None
     checks: list = field(default_factory=list, repr=False)
     plans: dict = field(default_factory=dict, repr=False)
+    group_checks: list = field(default_factory=list, repr=False)
 
     def finish(self,state,code):
         self.terminal=state if state in ('completed','blocked') else 'terminal_write_unconfirmed'
@@ -65,7 +68,9 @@ def capture_attempt(batch):
         logging.getLogger(__name__).log(
             logging.WARNING if attempt.terminal!='completed' else logging.INFO,
             'Base batch attempt: %s',json.dumps({key:getattr(attempt,key) for key in
-                ('id','batch','slot','route','admission','step','terminal','code','checker_category','checks')},separators=(',',':'),sort_keys=True))
+                ('id','batch','slot','route','admission','step','terminal','code','checker_category','checks')}
+                | ({'group_checks':attempt.group_checks} if attempt.group_checks else {}),
+                separators=(',',':'),sort_keys=True))
 
 
 def plan(slot,route,admission):
@@ -125,3 +130,14 @@ def checker_disposition(disposition):
     if (active is not None and active.route=='native_checked' and active.checks
             and disposition in _CHECK_DISPOSITIONS):
         active.checks[-1]['disposition']=disposition
+
+def recovered_child_check(round_number, member, outcome, *, reason=None, basis_count=None):
+    """Scoped trace remains visible after atomic rollback and normal check caps."""
+    active=_current.get()
+    if (active is None or len(active.group_checks)>=16 or round_number not in (0,1)
+            or type(member) is not int or member<0 or outcome not in ('yes','no')
+            or type(basis_count) is not int or basis_count<1):
+        return
+    from .batch_failure_reason import ADVISORY_REASONS
+    active.group_checks.append(dict(slot=active.slot,round=round_number,member=member,
+        outcome=outcome,reason=reason if reason in ADVISORY_REASONS else None,basis_count=basis_count))
