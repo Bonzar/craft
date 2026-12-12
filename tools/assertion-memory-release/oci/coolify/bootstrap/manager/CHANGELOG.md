@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.12.1](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.12.0...craft-platform-manager-v1.12.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **manager:** preserve acknowledged native turns ([#694](https://github.com/Bonzar/craft/issues/694)) ([b30906c](https://github.com/Bonzar/craft/commit/b30906cf7efe8d21ba8a5b23afd2609669dd390f))
+
 ## [1.12.0](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.11.1...craft-platform-manager-v1.12.0) (2026-12-11)
 
 
