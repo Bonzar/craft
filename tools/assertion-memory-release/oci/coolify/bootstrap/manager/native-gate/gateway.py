@@ -86,6 +86,7 @@ def result(ident, obj):
     return {'jsonrpc':'2.0','id':ident,'result':obj}
 
 _DEADLINE_WAIT = ContextVar('native_gate_deadline_wait', default=None)
+_IDLE_TIMER = ContextVar('native_gate_idle_timer', default=None)
 _REQUEST_WAIT = {
     'initialize': 'initialize_response',
     'thread/start': 'thread_start_response',
@@ -359,6 +360,7 @@ async def _relay(src, dst, policy, direction, *, work_pending=None):
 async def handler(client, upstream, workdir):
     stage = 'upstream_admission'
     wait = _DEADLINE_WAIT.get()
+    timer_config = _IDLE_TIMER.get()
     try:
         gate=Gate(workdir)
         path, identity=restricted_upstream(upstream)
@@ -379,8 +381,21 @@ async def handler(client, upstream, workdir):
         async with unix_connect(sock=sock,uri='ws://localhost',
             proxy=None,open_timeout=5,close_timeout=1,compression=None,max_size=MAX_FRAME,max_queue=4) as provider:
             stage = 'session'
+            def from_provider(raw):
+                was_active = gate.turn is not None
+                accepted = gate.server(raw)
+                active = gate.turn is not None
+                if timer_config is not None and was_active != active:
+                    timer, idle_seconds = timer_config
+                    if not timer.expired():
+                        # Only an admitted start ACK suspends the idle timer.
+                        # Verified terminal completion gives the session a new idle window.
+                        timer.reschedule(None if active else
+                                         asyncio.get_running_loop().time() + idle_seconds)
+                return accepted
+
             tasks=(asyncio.create_task(_relay(client,provider,gate.client,'base_to_native')),
-                   asyncio.create_task(_relay(provider,client,gate.server,'native_to_base',
+                   asyncio.create_task(_relay(provider,client,from_provider,'native_to_base',
                        work_pending=lambda: gate.request is not None or gate.turn is not None)))
             try:
                 await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
@@ -391,6 +406,10 @@ async def handler(client, upstream, workdir):
                     wait[0] = 'upstream_closing' if any(t.done() for t in tasks) else _deadline_waiting_for(gate)
                 raise
             else:
+                if timer_config is not None:
+                    timer, idle_seconds = timer_config
+                    if not timer.expired() and timer.when() is None:
+                        timer.reschedule(asyncio.get_running_loop().time() + idle_seconds)
                 if wait is not None:
                     wait[0] = 'upstream_closing'
             finally:
@@ -419,6 +438,7 @@ async def _serve_session(client, handler, upstream, workdir, *, deadline=900):
     wait = ['upstream_not_ready']
     token = _DEADLINE_WAIT.set(wait)
     timer = asyncio.timeout(deadline)
+    timer_token = _IDLE_TIMER.set((timer, deadline))
     try:
         async with timer:
             await handler(client,upstream,workdir)
@@ -431,6 +451,7 @@ async def _serve_session(client, handler, upstream, workdir, *, deadline=900):
         _report('session', 'session', 'cancelled')
         raise
     finally:
+        _IDLE_TIMER.reset(timer_token)
         _DEADLINE_WAIT.reset(token)
 
 async def run(frontend, upstream, workdir, activated=False, *, listener=None, ready=None):
