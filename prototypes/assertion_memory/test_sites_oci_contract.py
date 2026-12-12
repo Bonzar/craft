@@ -124,7 +124,8 @@ async def exercise(lane='prod',enrolled=False,sites=True):
                     assert (await call(f'/memory-mcp-{opposite}-tools',rh,read)).status_code==404
                     rc, ec = (await call(rp,rh,read)).json(), (await call(ep,eh,effect)).json()
                     assert rc['environment']==ec['environment']==lane
-                    assert 'memory_capture_batch' not in {m['name'] for m in ec['tools']}
+                    assert 'memory_capture_batch' in {m['name'] for m in ec['tools']}
+                    assert 'memory_capture_batch' not in {m['name'] for m in rc['tools']}
                     assert (rc['release'],rc['generation'])==(ec['release'],ec['generation'])
                     assert rc['catalog_sha256']!=ec['catalog_sha256']
                     assert 'memory_capture_message' not in {m['name'] for m in rc['tools']}
