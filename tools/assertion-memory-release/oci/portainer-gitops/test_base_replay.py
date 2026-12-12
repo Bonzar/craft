@@ -82,7 +82,7 @@ esac
                            anonymous_pull="PASS", image=image, image_digest=digest)
 
             def run(*, changes=None, receipt_changes=None, tag_input=tag, immutable=True,
-                    corrupt=False, pages=None, replay=False, branch=None, rules=None):
+                    corrupt=False, pages=None, replay=False, verify=False, branch=None, rules=None):
                 trace.write_text("")
                 (root / "branch").write_text(json.dumps(branch if branch is not None else
                     dict(name="delivery/portainer/base-test", protected=True, commit={"sha": "9" * 40})))
@@ -104,10 +104,14 @@ esac
                     published_at="fixture", immutable=immutable, assets=[
                         dict(id=2, name="craft-oci-receipt.json", state="uploaded",
                              digest="sha256:" + ("0" * 64 if corrupt else hashlib.sha256(raw).hexdigest()))])))
-                command = ["bash", str(ops / ("replay-base-test.sh" if replay else "check-base-retry.sh"))]
+                script = "replay-base-test.sh" if replay else "check-base-retry.sh"
+                if verify:
+                    script = "verify-attested-base.sh"
+                command = ["bash", str(ops / script)]
                 run_env = dict(env, RELEASE_TAG=tag_input)
-                if replay:
+                if replay or verify:
                     command.append(tag_input)
+                if replay:
                     run_env.update(GITHUB_EVENT_NAME="workflow_dispatch",
                                    GITHUB_SHA="c" * 40)
                 result = subprocess.run(command, env=run_env | (changes or {}), capture_output=True)
@@ -117,6 +121,16 @@ esac
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertEqual(events, ["receipt-signature", "release-tag", "oci-signature",
                                       "image-metadata"])
+            prod_retry = dict(GITHUB_EVENT_NAME="workflow_run", GITHUB_JOB="promote_base_prod")
+            ok, events = run(verify=True, changes=prod_retry)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(events, ["receipt-signature", "release-tag", "oci-signature",
+                                      "image-metadata"])
+            for change in (dict(GITHUB_JOB="prepare_base_prod"), dict(GITHUB_RUN_ATTEMPT="0"),
+                           dict(GITHUB_REF_PROTECTED="false")):
+                refused, events = run(verify=True, changes=prod_retry | change)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(events, [])
             for case in (
                 {"changes": {"ORIGINAL_RELEASE_ID": "9"}},
                 {"changes": {"IMAGE": "ghcr.io/bonzar/assertion-memory@sha256:" + "e" * 64}},

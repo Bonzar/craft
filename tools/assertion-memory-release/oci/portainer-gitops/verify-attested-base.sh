@@ -4,7 +4,9 @@ set -euo pipefail
 [[ $# == 1 && "${GITHUB_REPOSITORY:-}" == Bonzar/craft &&
    "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_REF_PROTECTED:-}" == true ]] || exit 1
 case "${GITHUB_EVENT_NAME:-}" in
-  workflow_run) [[ "${GITHUB_RUN_ATTEMPT:-}" == 1 ]] || exit 1 ;;
+  workflow_run)
+    [[ "${GITHUB_RUN_ATTEMPT:-}" == 1 ||
+       ( "${GITHUB_JOB:-}" == promote_base_prod && "${GITHUB_RUN_ATTEMPT:-}" =~ ^[1-9][0-9]*$ ) ]] || exit 1 ;;
   workflow_dispatch) [[ "${GITHUB_RUN_ATTEMPT:-}" =~ ^[1-9][0-9]*$ ]] || exit 1 ;;
   pull_request) [[ "${GITHUB_RUN_ATTEMPT:-}" =~ ^[1-9][0-9]*$ ]] || exit 1 ;;
   *) exit 1 ;;
