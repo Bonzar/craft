@@ -6,19 +6,23 @@ It does not need Docker access from inside the fixture or any model/service
 credentials. Use the existing cached Linux amd64 Base runtime image with
 websockets 15.0.1 and select its exact image ID explicitly.
 
-From repo root, with a Docker CLI addressed to the local sandbox:
+From repo root, check out the exact commit to test. The command reads only
+tracked paths from `HEAD`, never local edits or untracked files. Use a Docker
+CLI addressed to a local sandbox:
 
 ```sh
 test "${BASE_IMAGE#sha256:}" != "${BASE_IMAGE}"
-workspace=$(mktemp -d)
-trap 'rm -rf "$workspace"' EXIT
-cp evals/assertion-memory/worker-cancellation/worker_cancel_witness.py "$workspace/"
-cp tools/assertion-memory-release/oci/coolify/bootstrap/manager/native-gate/gateway.py "$workspace/"
-ln -s "$(pwd)/prototypes" "$workspace/prototypes"
-tar -C "$workspace" -chf - worker_cancel_witness.py gateway.py prototypes |
+fixture=evals/assertion-memory/worker-cancellation/worker_cancel_witness.py
+gateway=tools/assertion-memory-release/oci/coolify/bootstrap/manager/native-gate/gateway.py
+git archive --format=tar HEAD -- "$fixture" "$gateway" prototypes/assertion_memory |
   docker run --rm -i --platform linux/amd64 --pull never --network none \
-    --read-only --tmpfs /tmp --entrypoint /bin/sh "$BASE_IMAGE" -ec \
-    'cd /tmp; tar -xf -; PYTHONPATH=/tmp python3 -B worker_cancel_witness.py'
+    --read-only --tmpfs /tmp --entrypoint /bin/sh "$BASE_IMAGE" -ec '
+      mkdir /tmp/exact
+      cd /tmp/exact
+      tar -xf -
+      PYTHONPATH=/tmp/exact:/tmp/exact/tools/assertion-memory-release/oci/coolify/bootstrap/manager/native-gate \
+        python3 -B evals/assertion-memory/worker-cancellation/worker_cancel_witness.py
+    '
 ```
 
 Expected: the original native turn is ACKed but silent, survives beyond the
