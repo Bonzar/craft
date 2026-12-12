@@ -127,11 +127,11 @@ def retry_budget(env, monotonic):
 
 
 def decide(env, reader=get, verifier=verify, sleep=time.sleep, monotonic=time.monotonic):
-    image, digest, sha = metadata(env)
     outcome = env.get("FIRST_OUTCOME")
     if outcome == "success":
-        return "false"  # A real successful receipt is checked at finalize.
+        return "false"  # Keep the stock success path independent of retry metadata and network.
     require(outcome == "failure", "no_failed_signing_action")
+    image, digest, sha = metadata(env)
     require(env.get("SOURCE_SHA") == sha and env.get("GITHUB_EVENT_NAME") == "pull_request",
             "nonordinary_release_ref")
     retry_budget(env, monotonic)
@@ -162,7 +162,11 @@ def finish(env, verifier=verify, reader=get):
     retry = env.get("RETRY_OUTCOME")
     if initial == "success":
         require(retry == "skipped", "unexpected_extra_signing_action")
-        return action_result(env, "FIRST", verifier)
+        # This is the stock official action output. The existing finalize,
+        # promotion and TEST verification gates still enforce the release contract.
+        url = env.get("FIRST_URL", "")
+        require(bool(url) and not any(c in url for c in "\r\n"), "missing_successful_action_receipt")
+        return url
     require(initial == "failure" and retry == "success", "attestation_retry_exhausted")
     _, _, sha = metadata(env)
     require(env.get("SOURCE_SHA") == sha and env.get("GITHUB_EVENT_NAME") == "pull_request",

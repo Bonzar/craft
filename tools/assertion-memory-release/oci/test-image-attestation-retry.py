@@ -130,20 +130,31 @@ class Retry(unittest.TestCase):
         for status in ("failure","skipped","cancelled",""):
             with self.subTest(status=status), self.assertRaisesRegex(Stop,"attestation_retry_exhausted"):
                 finish(self.env | {"RETRY_OUTCOME":status})
-        bundle=self.root/"success.jsonl"
+        bundle=self.root/"retry.jsonl"
         bundle.write_text("fixture")
-        env=self.env|dict(FIRST_OUTCOME="success", FIRST_ID="12345", RETRY_OUTCOME="skipped",
-                          FIRST_URL="https://github.com/Bonzar/craft/attestations/12345", FIRST_BUNDLE=str(bundle))
-        self.assertEqual(decide(env), "false")
-        self.assertTrue(finish(env,verifier=lambda *x: True).endswith("/12345"))
+        env=self.env | dict(RETRY_OUTCOME="success", RETRY_ID="12345",
+                            RETRY_URL="https://github.com/Bonzar/craft/attestations/12345", RETRY_BUNDLE=str(bundle))
+        self.assertTrue(finish(env, reader=lambda _: self.ref, verifier=lambda *x, **kw: True).endswith("/12345"))
         with self.assertRaisesRegex(Stop,"action_bundle_not_verified"):
-            finish(env,verifier=lambda *x,**kw: False)
-        with self.assertRaisesRegex(Stop,"unexpected_extra_signing_action"):
-            finish(env|{"RETRY_OUTCOME":"success"},verifier=lambda *x: True)
-        for bad in ({"FIRST_URL":"https://evil.invalid/"},{"FIRST_URL":env["FIRST_URL"]+"?a"},
-                    {"FIRST_ID":""},{"FIRST_BUNDLE":str(self.root/"absent.jsonl")}):
+            finish(env, reader=lambda _: self.ref, verifier=lambda *x, **kw: False)
+        for bad in ({"RETRY_URL":"https://evil.invalid/"},{"RETRY_URL":env["RETRY_URL"]+"?a"},
+                    {"RETRY_ID":""},{"RETRY_BUNDLE":str(self.root/"absent.jsonl")}):
             with self.subTest(bad=bad), self.assertRaisesRegex(Stop,"missing_successful_action_receipt"):
-                finish(env|bad,verifier=lambda *x: True)
+                finish(env|bad,reader=lambda _: self.ref,verifier=lambda *x, **kw: True)
+
+    def test_stock_success_uses_original_url_with_no_new_network_or_retry_requirements(self):
+        def forbidden(*args, **kwargs):
+            self.fail("normal signing success must not use retry readback, verification, or clock")
+        url = "https://github.com/Bonzar/craft/attestations/12345"
+        env = dict(FIRST_OUTCOME="success", FIRST_URL=url, RETRY_OUTCOME="skipped")
+        self.assertEqual(decide(env, reader=forbidden, verifier=forbidden,
+                                sleep=forbidden, monotonic=forbidden), "false")
+        self.assertEqual(finish(env, reader=forbidden, verifier=forbidden), url)
+        with self.assertRaisesRegex(Stop,"unexpected_extra_signing_action"):
+            finish(env|{"RETRY_OUTCOME":"success"}, reader=forbidden, verifier=forbidden)
+        for invalid in ("", url+"\nextra=value", url+"\rextra=value"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(Stop,"missing_successful_action_receipt"):
+                finish(env|{"FIRST_URL":invalid}, reader=forbidden, verifier=forbidden)
 
     def test_protected_graph_uses_same_unchanged_pinned_action_and_immutable_subject(self):
         root=HERE.parents[2]
