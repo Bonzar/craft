@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.12.2](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.12.1...craft-platform-manager-v1.12.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **manager:** require a prebuilt image and ship host build cache policy ([#698](https://github.com/Bonzar/craft/issues/698)) ([14bb124](https://github.com/Bonzar/craft/commit/14bb12412328f8a0d8e824c42f84db102c4075dd))
+* **manager:** use native private cache collection semantics ([#700](https://github.com/Bonzar/craft/issues/700)) ([525c32d](https://github.com/Bonzar/craft/commit/525c32d7520762394b07fe00182ff4ae3995789d))
+
 ## [1.12.1](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.12.0...craft-platform-manager-v1.12.1) (2026-12-12)
 
 
