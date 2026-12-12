@@ -222,12 +222,24 @@ class TracedThoughtWorker(ThoughtWorker):
             slot_numbers={event.id:index for index,event in enumerate(events)}
             plans = {}
             checked_events = set()
+            owners={claim.job.event_id:claim for claim in claims}
+            self._prospective_capture=None
+            if self.capture_batch_id and self._checked_window_slot_factory is not None:
+                from .database_clear import revision
+                from .prospective_capture import ProspectiveBatch
+                with self.queue.store.transaction() as db:
+                    self._prospective_capture=ProspectiveBatch(self.queue,self.engine.thoughts,
+                                                               self.capture_batch_id,revision(db))
             for sources in windows.values():
                 check()
                 first = sources[0]
                 with processing_cohort((canonical_session_id(first),)), diagnostic_scope():
+                    prospective=self._prospective_capture
+                    hints={} if prospective is not None and len(sources)>1 else None
                     bound = FrozenSingleSource(self.engine, lambda: self.capture_cycle(first.id)).extract_sources(
-                        sources, self.batch_contexts[first.id], arm_dispatch=dispatch_guard)
+                        sources, self.batch_contexts[first.id], arm_dispatch=dispatch_guard,comparison_hints=hints)
+                    if hints is not None:
+                        prospective.comparison_hints.update(hints)
                 for event in sources:
                     check()
                     context = tuple(self.batch_contexts[event.id])
@@ -243,14 +255,19 @@ class TracedThoughtWorker(ThoughtWorker):
                                        else checked_source_slot_admission(event,drafts))
                             plan(slot_numbers[event.id],'ordinary',admission)
                             plans[event.id] = self._prepare_source_assertions(event,drafts)
+                            prospective=self._prospective_capture
+                            if prospective is not None:
+                                future=any(bound[raw.id] and (self._checked_window_eligibility is None
+                                           or self._checked_window_eligibility(raw,bound[raw.id]))
+                                           for raw in sources[sources.index(event)+1:])
+                                prospective.stage(event,owners[event.id],plans[event.id],needed=future)
                         else:
                             checked_events.add(event.id)
                             if not drafts:
                                 plan(slot_numbers[event.id],'empty','no_drafts')
                                 plans[event.id]=()
                                 continue
-                            from .native_assertion_check import checked_window_slot
-                            owners={claim.job.event_id:claim for claim in claims}
+                            from .native_assertion_check import checked_window_slot,_UpdateApproval
                             plan(slot_numbers[event.id],'native_checked','checked')
                             try:
                                 slot=self._checked_window_slot_factory(self,event,drafts,owners[event.id])
@@ -290,7 +307,21 @@ class TracedThoughtWorker(ThoughtWorker):
                                     raise SemanticBatchRejection([repeated.feedback['reason']]) from None
                                 drafts=revised
                                 prepared[event.id]=(event,context,drafts)
+                            if type(slot) is _UpdateApproval:
+                                revised, frozen, _ = slot.plan.research.assertion
+                                if (len(drafts)!=1 or tuple(drafts[0][1])!=tuple(frozen)
+                                        or drafts[0][0].get('question')!=revised.get('question')):
+                                    raise ModelError('reviewed update changed its source or identity slot')
+                                drafts=[(revised,frozen)]
+                                prepared[event.id]=(event,context,drafts)
                             plans[event.id]=(checked_window_slot(slot,drafts,owners),)
+                            prospective=self._prospective_capture
+                            if prospective is not None:
+                                future=any(bound[raw.id] and (self._checked_window_eligibility is None
+                                           or self._checked_window_eligibility(raw,bound[raw.id]))
+                                           for raw in sources[sources.index(event)+1:])
+                                prospective.stage_checked(event,owners[event.id],slot,needed=future)
+
             self._capture_checked_event_ids = frozenset(checked_events)
             self._capture_assertion_plans = plans
             previous = self.source_extractor_factory
@@ -300,6 +331,11 @@ class TracedThoughtWorker(ThoughtWorker):
                 publication()
                 with source_failure_boundary('atomic_publish'),self.queue.store.transaction(write=True) as db:
                     self.queue._scheduler_schema(db)
+                    prospective=self._prospective_capture
+                    if prospective is not None:
+                        checked=(slot for event_id in sorted(checked_events,key=slot_numbers.__getitem__)
+                                 for slot in plans[event_id])
+                        prospective.prewrite(db,checked,claims)
                     # All supplemental source leases still exist at this preflight.
                     # The same atomic transaction may complete them before their target.
                     for checked_event_id in sorted(checked_events,key=slot_numbers.__getitem__):
@@ -310,6 +346,8 @@ class TracedThoughtWorker(ThoughtWorker):
                         check()
                         publication(slot_numbers[claim.job.event_id])
                         self._source(claim)
+                        if prospective is not None:
+                            prospective.assert_published(claim.job.event_id)
                         if self.queue.get(claim.job.id).status != 'completed':
                             raise ModelError('Capture window cannot publish atomically')
                         active_claims.observe('released','source',claim.job.id,claim.token)
@@ -320,6 +358,7 @@ class TracedThoughtWorker(ThoughtWorker):
             self._verified_capture_ids = frozenset()
             self._capture_checked_event_ids = frozenset()
             self._capture_assertion_plans = None
+            self._prospective_capture=None
 
     def _process_group_followups(self, work, limit, renewal):
         for _ in range(limit):

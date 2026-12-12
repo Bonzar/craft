@@ -174,6 +174,10 @@ jobs:
       image_digest: ${{ steps.publish.outputs.image_digest }}
       attestation_url: ${{ steps.resolve_attestation.outputs.attestation_url }}
     steps:
+      - name: Record conservative signing retry budget
+        id: publish_budget
+        shell: bash
+        run: python3 -c 'import time; print(f"start={int(time.monotonic())}")' >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
@@ -240,6 +244,7 @@ jobs:
           SOURCE_SHA: ${{ needs.pack.outputs.source_sha }}
           IMAGE: ${{ steps.publish.outputs.image }}
           IMAGE_DIGEST: ${{ steps.publish.outputs.image_digest }}
+          PUBLISH_BUDGET_START: ${{ steps.publish_budget.outputs.start }}
           FIRST_OUTCOME: ${{ steps.attest.outcome }}
           FIRST_ID: ${{ steps.attest.outputs.attestation-id }}
           FIRST_URL: ${{ steps.attest.outputs.attestation-url }}
@@ -248,6 +253,7 @@ jobs:
       - name: Re-attest that same immutable image only after bounded confirmed absence
         if: steps.retry_attestation.outputs.retry == 'true'
         id: attest_again
+        timeout-minutes: 2
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-name: ${{ steps.publish.outputs.image_name }}

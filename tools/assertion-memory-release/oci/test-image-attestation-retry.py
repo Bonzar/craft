@@ -20,10 +20,10 @@ class Retry(unittest.TestCase):
                         GITHUB_REF="refs/heads/main", GITHUB_REF_PROTECTED="true",
                         GITHUB_RUN_ATTEMPT="1", GITHUB_EVENT_NAME="pull_request",
                         GITHUB_SHA=self.sha, SOURCE_SHA=self.sha, RUNNER_TEMP=str(self.root),
-                        FIRST_OUTCOME="failure", FIRST_BUNDLE=str(self.root/"new-bundle.jsonl"))
+                        FIRST_OUTCOME="failure", PUBLISH_BUDGET_START="100", FIRST_BUNDLE=str(self.root/"new-bundle.jsonl"))
         self.ref = dict(ref="refs/heads/main", object=dict(type="commit", sha=self.sha))
 
-    def attempt(self, *replies, env=None, verifier=None):
+    def attempt(self, *replies, env=None, verifier=None, monotonic=lambda: 100):
         self.paths, self.sleep, self.verify = [], [], []
         records = iter(replies)
         def read(path):
@@ -35,7 +35,7 @@ class Retry(unittest.TestCase):
         def verified(*args, **kw):
             self.verify.append((args,kw))
             return verifier(*args, **kw) if verifier is not None else True
-        return decide(self.env | (env or {}), reader=read, verifier=verified, sleep=self.sleep.append)
+        return decide(self.env | (env or {}), reader=read, verifier=verified, sleep=self.sleep.append, monotonic=monotonic)
 
     def test_absence_confirmed_one_retry_can_recover_without_repush(self):
         none = {"attestations":[]}
@@ -52,6 +52,31 @@ class Retry(unittest.TestCase):
         checked=[]
         self.assertEqual(finish(env, verifier=lambda *x,**kw: checked.append((x,kw)) or True, reader=lambda _:self.ref), value)
         self.assertEqual(checked,[((self.env["IMAGE"],self.sha,bundle.resolve()), {"source":self.sha})])
+
+    def test_existing_publish_time_or_slow_readback_can_exhaust_retry_budget(self):
+        empty = {"attestations": []}
+        with self.assertRaisesRegex(Stop, "insufficient_retry_budget"):
+            self.attempt(monotonic=lambda: 641)
+        self.assertEqual(self.paths, [])
+        stamps = iter([630, 641])
+        with self.assertRaisesRegex(Stop, "insufficient_retry_budget"):
+            self.attempt(self.ref, empty, empty, empty, self.ref, monotonic=stamps.__next__)
+        self.assertEqual(len(self.paths), 5)
+        with self.assertRaisesRegex(Stop, "missing_retry_budget"):
+            self.attempt(env={"PUBLISH_BUDGET_START": ""})
+        self.assertEqual(self.attempt(self.ref, empty, empty, empty, self.ref,
+                                      monotonic=lambda: 640), "true")
+
+    def test_live_github_deprecation_notice_is_not_pagination(self):
+        notice = ('<https://docs.github.com/en/rest/about-the-rest-api/api-versions>; '
+                  'rel="deprecation"; type="text/html"')
+        def response(header):
+            return 'HTTP/2 200\r\n' + header + '\r\n\r\n{"attestations":[]}'
+        self.assertEqual(parse_http(response('link: ' + notice)), {"attestations": []})
+        for suffix in (', <another-page>; rel="next"', '\r\nLink: <another-page>; rel="next"',
+                       '\r\n <another-page>; rel="next"', '\r\nLink: ' + notice):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(Stop, "ambiguous_pagination"):
+                parse_http(response("Link: " + notice + suffix))
 
     def test_published_or_partial_signature_is_not_a_retry_or_a_receipt(self):
         none={"attestations":[]}

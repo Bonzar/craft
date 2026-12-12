@@ -13,6 +13,10 @@ ISSUER = "https://token.actions.githubusercontent.com"
 REF = "refs/heads/main"
 PRODUCTS = {"base": "assertion-memory", "visual": "assertion-memory-visual"}
 DELAY = (0, 2, 5)
+# Publish has a 15m hard cap. Use at most 12m from the first step,
+# reserving 3m for the retry (120s), exact ref+bundle checks (36s),
+# and step scheduling/cleanup slack (24s).
+LATEST_RETRY_START = 9 * 60
 
 
 class Stop(Exception):
@@ -39,7 +43,12 @@ def parse_http(raw):
     code = status[1]
     require(code not in ("401", "403"), "readback_denied")
     require(code == "200", "unconfirmed_readback")
-    require(not any(line.lower().startswith("link:") for line in lines[1:]), "ambiguous_pagination")
+    links = [line.partition(":")[2].strip() for line in lines[1:]
+             if line.partition(":")[0].strip().lower() == "link"]
+    allowed_notice = ('<https://docs.github.com/en/rest/about-the-rest-api/api-versions>; '
+                      'rel="deprecation"; type="text/html"')
+    require(links in ([], [allowed_notice]) and
+            not any(line[:1].isspace() for line in lines[1:]), "ambiguous_pagination")
     require(len(body) <= 131072, "unreadable_readback")
     return json.loads(body, object_pairs_hook=unique)
 
@@ -110,7 +119,14 @@ def current_main(reader, sha):
             ref["object"].get("sha") == sha, "stale_protected_main")
 
 
-def decide(env, reader=get, verifier=verify, sleep=time.sleep):
+def retry_budget(env, monotonic):
+    stamp = env.get("PUBLISH_BUDGET_START", "")
+    require(re.fullmatch(r"[0-9]{1,14}", stamp), "missing_retry_budget")
+    elapsed = monotonic() - int(stamp)
+    require(0 <= elapsed <= LATEST_RETRY_START, "insufficient_retry_budget")
+
+
+def decide(env, reader=get, verifier=verify, sleep=time.sleep, monotonic=time.monotonic):
     image, digest, sha = metadata(env)
     outcome = env.get("FIRST_OUTCOME")
     if outcome == "success":
@@ -118,6 +134,7 @@ def decide(env, reader=get, verifier=verify, sleep=time.sleep):
     require(outcome == "failure", "no_failed_signing_action")
     require(env.get("SOURCE_SHA") == sha and env.get("GITHUB_EVENT_NAME") == "pull_request",
             "nonordinary_release_ref")
+    retry_budget(env, monotonic)
     current_main(reader, sha)
     path = bundle_path(env, "FIRST")
     partial = bool(env.get("FIRST_ID") or env.get("FIRST_URL") or
@@ -136,6 +153,7 @@ def decide(env, reader=get, verifier=verify, sleep=time.sleep):
             raise Stop("present_but_unverifiable_signature")
         require(not partial, "partial_action_result_not_confirmed")
     current_main(reader, sha)
+    retry_budget(env, monotonic)  # Readback may have consumed the remaining slack.
     return "true"  # Observed bounded empty readback, not a transient-error diagnosis.
 
 

@@ -13,6 +13,20 @@ from datetime import datetime, timezone
 
 
 _PUBLICATION_GUARD = ContextVar('thought_publication_guard', default=None)
+_PROSPECTIVE_MATERIAL = ContextVar('thought_prospective_material', default=None)
+
+
+@contextmanager
+def _require_prospective_material(store, expected):
+    """A private one-write assertion, never an authorization or external field."""
+    proof=[store,expected,False]
+    token=_PROSPECTIVE_MATERIAL.set(proof)
+    try:
+        yield
+        if not proof[2]:
+            raise ThoughtConflict('preplanned material was not published')
+    finally:
+        _PROSPECTIVE_MATERIAL.reset(token)
 
 
 @contextmanager
@@ -131,6 +145,34 @@ def _same_material(current, material):
             key: value for key, value in metadata.items() if key != 'meaning_version'
         })
     return all(getattr(current, key) == value for key, value in material.items())
+
+
+
+def _publication_material(*,text,question,origin,metadata,pinned):
+    """Canonical fields shared by preparation and the atomic writer; no IO."""
+    return dict(text=text,question=question,origin=origin,bases=pinned,metadata=metadata)
+
+
+@dataclass(frozen=True)
+class _ProspectiveThought:
+    old: Thought | None
+    proposed: Thought
+    changed: bool
+
+    @property
+    def digest(self):
+        return _hash(dict(old=asdict(self.old) if self.old else None,
+                          proposed=asdict(self.proposed),changed=self.changed))
+
+
+def _finalize_publication(current,*,thought_id,material,created_at):
+    """No allocating identities, consulting clocks, database writes or provider IO."""
+    if current is not None and current.id!=thought_id:
+        raise ThoughtConflict('cannot publish to a retired alias')
+    if current is not None and _same_material(current,material):
+        return _ProspectiveThought(current,current,False)
+    return _ProspectiveThought(current,Thought(id=thought_id,version=(current.version if current else 0)+1,
+                                  created_at=created_at,**material),True)
 
 
 class ThoughtStore:
@@ -295,6 +337,11 @@ class ThoughtStore:
         _text(text, 'text')
         if question is not None:
             _text(question, 'question')
+        prediction=_PROSPECTIVE_MATERIAL.get()
+        if (thought_id is None and prediction is not None and prediction[0] is self
+                and not prediction[2] and prediction[1].old is None):
+            thought_id=prediction[1].proposed.id
+            expected_version=0
         thought_id = _text(thought_id, 'thought_id') if thought_id is not None else 'thought-' + uuid.uuid4().hex
         if expected_version is not None and (type(expected_version) is not int or expected_version < 0):
             raise ValueError('expected_version must be a nonnegative integer')
@@ -306,7 +353,7 @@ class ThoughtStore:
             raise ValueError('bases must be a list')
         with self.store.transaction(write=True) as c:
             on_publish = _check_publication(c)
-            current = self.get(thought_id)
+            current = self.get(thought_id,include_ineligible=(prediction is not None and prediction[1].old is None))
             if current is not None and current.id != thought_id:
                 raise ThoughtConflict('cannot publish to a retired alias')
             actual = current.version if current else 0
@@ -315,10 +362,23 @@ class ThoughtStore:
             if current is not None and expected_version is None:
                 raise ThoughtConflict('updating a thought requires expected_version')
             pinned = [self._pin_basis(c, basis) for basis in bases]
-            material = dict(text=text, question=question, origin=origin, bases=pinned, metadata=metadata)
-            if current and _same_material(current, material):
-                return current
-            thought = Thought(id=thought_id, version=actual + 1, created_at=datetime.now(timezone.utc).isoformat(), **material)
+            material = _publication_material(text=text,question=question,origin=origin,
+                                             metadata=metadata,pinned=pinned)
+            predicted=_PROSPECTIVE_MATERIAL.get()
+            if predicted is not None and (predicted[0] is not self or predicted[2]):
+                raise ThoughtConflict('unplanned additional thought publication')
+            # Preserve the ordinary no-op path (no timestamp allocation).
+            created_at=(predicted[1].proposed.created_at if predicted is not None else
+                        current.created_at if current is not None and _same_material(current,material)
+                        else datetime.now(timezone.utc).isoformat())
+            projected=_finalize_publication(current,thought_id=thought_id,material=material,created_at=created_at)
+            if predicted is not None:
+                if predicted[1].digest!=projected.digest:
+                    raise ThoughtConflict('preplanned thought material diverged')
+                predicted[2]=True
+            thought=projected.proposed
+            if not projected.changed:
+                return thought
             self._insert(c, thought)
             if on_publish is not None:
                 on_publish(current, thought)

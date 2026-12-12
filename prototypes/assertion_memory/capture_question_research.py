@@ -781,7 +781,25 @@ def _prepare_processing(engine, question, cycle_factory, *, session_id=None,
                 raise ModelError('complete assertion revision requires exact new-source excerpts')
             prior = {'text':target.text, 'version':target.version,
                      'event_time':target.metadata.get('event_time')}
-            revision = cycle.revise_assertion(envelope, prior, draft, excerpts)
+            earlier={i:b for i,b in enumerate(bases) if 'event_id' in b and b['event_id']!=source_event_id}
+            from .frozen_application_cycle import FrozenApplicationCycle
+            if earlier and type(cycle) is FrozenApplicationCycle:
+                def quote(option,basis):
+                    if not (basis.get('span') and isinstance(basis.get('meaning'),str)):
+                        raise ModelError('ordinary revision requires an exact evidence fragment')
+                    return dict(option=option,event_id=basis['event_id'],span=dict(basis['span']),
+                                text=basis['meaning'])
+                sources=dict(
+                    current=[quote(i,b) for i,b in enumerate(bases) if b.get('event_id')==source_event_id],
+                    earlier=[quote(i,b) for i,b in earlier.items()],
+                    predecessor=dict(thought_id=target.id,version=target.version,role='history'))
+                revision=cycle.revise_assertion(envelope,prior,draft,excerpts,revision_sources=sources)
+                retained={row['option'] for row in revision['retained_earlier']}
+                # Current evidence and exact thought pins are independent of this
+                # selection; only Main's independently approved earlier choices apply.
+                bases=[b for i,b in enumerate(bases) if i not in earlier or i in retained]
+            else:
+                revision = cycle.revise_assertion(envelope, prior, draft, excerpts)
             completed = dict(draft, text=revision['text'])
             if not completed.get('event_time') and revision['retain_previous_time'] and prior['event_time']:
                 completed['event_time'] = prior['event_time']

@@ -461,7 +461,11 @@ class ThoughtWorker:
                                 raise LeaseLost('checked repeat slot changed source lease')
                             changed.append(plan.commit(_repeat_approval=repeat_slot.approval))
                         else:
-                            changed.append(plan.commit())
+                            from contextlib import nullcontext
+                            prospective=getattr(self,'_prospective_capture',None)
+                            verify=prospective.writer(event.id,plan) if prospective is not None else nullcontext()
+                            with verify:
+                                changed.append(plan.commit())
                 if affected:
                     self.enqueue_dependents(affected)
             accepted = {row.id: row for row in [*carried, *changed]}
