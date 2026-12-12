@@ -1,5 +1,6 @@
 import { array, bool, nullable, num, object, oneOf, optional, str, uint, unknownValue, vector, sourceKey } from './schema.ts';
 import type { Infer } from './schema.ts';
+import { withPinnedEdgeFragments } from './edge-evidence.mjs';
 const strings = array(str);
 const nullableString = optional(nullable(str), null);
 export const spanSchema = object({ start: uint, end: uint });
@@ -36,7 +37,11 @@ export const nodeSchema = object({answered_questions:optional(strings,[]),id:str
 export type NodeCard = Infer<typeof nodeSchema>;
 const fragmentSchema = object({quote:nullableString,spans:array(spanSchema),offset_unit:optional(str,'unicode_codepoints'),status:oneOf(['exact','ambiguous','missing','invalid'])});
 const endpointSchema = object({id:str,text:str,fragment:fragmentSchema});
-export const edgeSchema = object({id:str,revision:str,kind:str,condition:nullableString,recorded_at:nullableString,from:endpointSchema,to:endpointSchema,unknowns:optional(strings,[])});
+const edgeFields = object({id:str,revision:str,kind:str,condition:nullableString,recorded_at:nullableString,from:endpointSchema,to:endpointSchema,unknowns:optional(strings,[]),source_span:optional(unknownValue,null),target_span:optional(unknownValue,null)});
+export const edgeSchema = {parse(value:unknown){
+  const {source_span,target_span,...edge}=edgeFields.parse(value);
+  return withPinnedEdgeFragments(edge,source_span,target_span);
+}};
 export type EdgeCard = Infer<typeof edgeSchema>;
 export const sourceSchema = object({record_id:str,text:str,offset:uint,next_offset:nullable(uint),total_characters:uint,offset_unit:optional(str,'unicode_codepoints'),saved_text_complete:bool,external_source_complete:optional(nullable(bool),null),highlights:optional(array(spanSchema),[]),context:optional(array(unknownValue),[]),context_truncated:optional(bool,false),unknowns:optional(strings,[]),focus:optional(nullable(spanSchema),null),previous_offset:optional(nullable(uint),null),before_available:optional(bool,false),after_available:optional(bool,false)});
 export type SourcePage = Infer<typeof sourceSchema>;

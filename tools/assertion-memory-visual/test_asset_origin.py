@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 import socket
+import subprocess
 import tempfile
 from threading import Thread
 import unittest
@@ -250,6 +251,10 @@ class OriginTest(unittest.TestCase):
 
 
 class ReleaseCompanionTest(unittest.TestCase):
+    def test_packed_visual_uses_exact_graph_spans(self):
+        test = Path(__file__).with_name('edge-evidence-overlay.test.mjs')
+        subprocess.run(['node', '--test', str(test)], check=True, timeout=30)
+
     def test_current_visual_runtime_fits_immutable_companion(self):
         runtime = load('runtime_companion.py')
         members = {name: Path(__file__).with_name(name).read_bytes() for name in runtime.RUNTIME_FILES}

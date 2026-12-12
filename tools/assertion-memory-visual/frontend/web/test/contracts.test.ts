@@ -13,6 +13,17 @@ test('source edge with missing quote is an explicit missing fragment instead of 
   assert.equal(card.from.fragment.status,'missing');
   assert.equal(card.from.fragment.quote,null);
 });
+test('edge cards highlight the pinned Unicode occurrence and keep legacy quote matches',()=>{
+  const fragment={quote:'шкаф',spans:[{start:2,end:6},{start:17,end:21}],offset_unit:'unicode_codepoints',status:'ambiguous'};
+  const from={id:'a',text:'🔦 шкаф. Запасной шкаф.',fragment};
+  const to={...from,id:'thought-version:storage:1'};
+  const wire={id:'e',revision:'r1',kind:'thought_basis',condition:null,recorded_at:null,from,to};
+  const pinned=edgeSchema.parse({...wire,target_span:{start:17,end:21}});
+  assert.deepEqual(pinned.from.fragment,fragment);
+  assert.equal(pinned.to.id,to.id);
+  assert.deepEqual(pinned.to.fragment,{...fragment,spans:[{start:17,end:21}],status:'exact'});
+  assert.equal(edgeSchema.parse({...wire,target_span:{start:17,end:23}}).to.fragment.status,'invalid');
+});
 test('external graph object with an invalid ordinal is rejected at its boundary',()=>{
   assert.throws(()=>nodeSchema.parse({...nodeResponse() as Record<string,unknown>,ordinal:-1}));
 });
