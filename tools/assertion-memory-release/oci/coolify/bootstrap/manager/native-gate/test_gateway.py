@@ -374,11 +374,26 @@ class Transport(unittest.IsolatedAsyncioTestCase):
                     'failure':'deadline','waiting_for':wanted})
                 self.assertTrue(all(x not in logged.getvalue() for x in (TEXT,THREAD,TURN,WORK,'/private/sock')))
 
-    async def test_unix_deadline_after_turn_ack_reports_completion_wait(self):
+    async def test_unix_active_ack_survives_deadline_then_terminal_restarts_idle_timer(self):
+        await self._active_session_lifecycle('terminal')
+
+    async def test_unix_active_caller_close_releases_upstream_and_fresh_idle(self):
+        await self._active_session_lifecycle('caller_close')
+
+    async def test_unix_active_upstream_disconnect_releases_caller_and_fresh_idle(self):
+        await self._active_session_lifecycle('upstream_disconnect')
+
+    async def test_unix_duplicate_terminal_closes_policy_and_fresh_idle(self):
+        await self._active_session_lifecycle('duplicate')
+
+    async def _active_session_lifecycle(self, mode):
+        g._reported_at.clear()
         with tempfile.TemporaryDirectory(dir='/tmp') as temp:
             path=Path(temp).resolve()
             upstream,frontend=path/'up',path/'front'
             seen=[]
+            finish = asyncio.Event()
+            provider_closed = asyncio.Event()
             async def fake_provider(conn):
                 async for raw in conn:
                     f=g.decode(raw)
@@ -389,7 +404,18 @@ class Transport(unittest.IsolatedAsyncioTestCase):
                     replies={'initialize':{'userAgent':'test/'+g.VERSION},'thread/start':opened(),
                              'mcpServerStatus/list':{'data':[],'nextCursor':None},'turn/start':{'turn':{'id':TURN}}}
                     await conn.send(g.encode(g.result(f['id'],replies[method])))
-                    # Do not emit completion: the actual outer timer must close.
+                    if method == 'turn/start':
+                        if mode == 'caller_close':
+                            await conn.wait_closed()
+                            provider_closed.set()
+                        else:
+                            await finish.wait()
+                            if mode == 'upstream_disconnect':
+                                conn.transport.abort()
+                                return
+                            await conn.send(g.encode(complete()))
+                            if mode == 'duplicate':
+                                await conn.send(g.encode(complete()))
             try:
                 provider=await unix_serve(fake_provider,str(upstream))
             except PermissionError:
@@ -410,14 +436,45 @@ class Transport(unittest.IsolatedAsyncioTestCase):
                             await call(2,'thread/start',thread())
                             await call(3,'mcpServerStatus/list',{'threadId':THREAD,'limit':1,'detail':'toolsAndAuthOnly'})
                             self.assertEqual((await call(4,'turn/start',turn()))['result'],{'turn':{'id':TURN}})
-                            with self.assertRaises(ConnectionClosedError) as closed:
-                                await asyncio.wait_for(base.recv(),2)
-                            self.assertEqual((closed.exception.rcvd.code,closed.exception.rcvd.reason),
-                                             (1008,'native gate deadline'))
+                            # Longer than the original outer deadline; no provider
+                            # events reset it. An admitted turn must remain connected.
+                            await asyncio.sleep(.5)
+                            if mode == 'caller_close':
+                                await base.close()
+                                await asyncio.wait_for(provider_closed.wait(),2)
+                            else:
+                                finish.set()
+                                if mode != 'upstream_disconnect':
+                                    self.assertEqual(g.decode(await asyncio.wait_for(base.recv(),2))['method'],
+                                                     'turn/completed')
+                                if mode == 'terminal':
+                                    terminal_at = asyncio.get_running_loop().time()
+                                    with self.assertRaises(ConnectionClosedError) as closed:
+                                        await asyncio.wait_for(base.recv(),2)
+                                    self.assertEqual((closed.exception.rcvd.code,closed.exception.rcvd.reason),
+                                                     (1008,'native gate deadline'))
+                                    self.assertGreaterEqual(asyncio.get_running_loop().time() - terminal_at,.30)
+                                else:
+                                    await asyncio.wait_for(base.wait_closed(),.25)
+                                    self.assertEqual(base.close_reason,'native method scope rejected')
+                        if mode != 'terminal':
+                            # New Gate and timer on every connection, even after cancellation
+                            # or post-terminal failure. A stale active turn cannot suspend them.
+                            async with unix_connect(str(frontend),uri='ws://localhost') as fresh:
+                                await asyncio.wait_for(fresh.wait_closed(),2)
+                                self.assertEqual((fresh.close_code,fresh.close_reason),
+                                                 (1008,'native gate deadline'))
             self.assertEqual(seen, ['initialize','initialized','thread/start','mcpServerStatus/list','turn/start'])
-            self.assertEqual(json.loads(output.getvalue()),{
+            events = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertEqual(events[-1],{
                 'event':'native_gate_failure','direction':'session','stage':'session',
-                'failure':'deadline','waiting_for':'turn_completion'})
+                'failure':'deadline','waiting_for':'idle'})
+            if mode == 'duplicate':
+                self.assertIn({'event':'native_gate_failure','direction':'native_to_base',
+                               'stage':'decode_or_policy','failure':'policy'},events)
+            if mode == 'upstream_disconnect':
+                self.assertTrue(any(row['direction']=='native_to_base' and row['stage']=='receive'
+                                    for row in events))
             self.assertTrue(all(x not in output.getvalue() for x in (TEXT,THREAD,TURN,str(upstream))))
 
     async def test_unrelated_inner_timeout_is_not_given_a_deadline_wait_state(self):
