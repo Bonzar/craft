@@ -184,9 +184,10 @@ class ThoughtSelection:
             self._attributes[key] = scopes, valid, sessions
         return self._attributes[root]
 
-    def _eligible(self, thought, c):
+    def _eligible(self, thought, c, *, prospective_memo=None):
         from .thought_source_policy import thought_eligibility
-        if not thought_eligibility(self.thoughts, thought, memo=self.thoughts._source_policy_memo)['allowed']:
+        memo=self.thoughts._source_policy_memo if prospective_memo is None else prospective_memo
+        if not thought_eligibility(self.thoughts, thought, memo=memo)['allowed']:
             return False
         saved = thought.metadata.get('selection_context')
         if saved is not None and saved != self.context:

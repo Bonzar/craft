@@ -491,11 +491,12 @@ class DraftRevisionStockWire(TestCase):
 
     def run_case(self,mode):
         owner=self
-        citation_mode=mode in ('citation_only_context','citation_same_pins','citation_unsupported')
+        citation_mode=mode in ('citation_only_context','citation_same_pins','citation_unsupported',
+                               'unsupported_no_delta','unsupported_unrelated')
         context_mode=mode in ('context_green','context_mixed_ordinary','context_rowid','context_fact','context_mutated','context_reorder',
                 'context_lease_stale','context_position_tie','context_position_after','context_position_move',
                 'context_prewrite_drift','context_prewrite_prior_completed','citation_only_context','citation_unsupported',
-                'context_repair_missing_primary','context_repair_draft_contract')
+                'context_repair_missing_primary','context_repair_draft_contract','unsupported_unrelated')
         secondary=mode in ('fixed_label_secondary','fixed_null_secondary','fixed_label_hostile_wire',
                           'context_repair_missing_primary','context_repair_draft_contract')
         label_mode=mode in ('fixed_label','fixed_label_secondary','fixed_label_hostile_wire',
@@ -505,10 +506,10 @@ class DraftRevisionStockWire(TestCase):
         revision_text=('Casey checked the instrument.' if mode=='context_fact' else
                        'Casey reported that the temperature reading was an estimate.' if context_mode else self.corrected)
         original_text=revision_text if citation_mode else self.original
-        initial_reason='citation_missing' if citation_mode and mode!='citation_unsupported' else 'unsupported'
+        initial_reason='citation_missing' if citation_mode and not mode.startswith('unsupported_') and mode!='citation_unsupported' else 'unsupported'
         ledger=[]
         old_turn=[]
-        text1=('Casey, the operator checked the instrument.' if context_mode else
+        text1=('Casey, the operator checked the instrument.' if context_mode and mode!='unsupported_unrelated' else
                'The operator checked the instrument.')
         text2=('The temperature reading was an estimate and the sensor was checked.'
                if mode in ('coverage_adds_second','fixed_label_independent_coverage','fixed_label_conflicting_coverage')
@@ -585,7 +586,7 @@ class DraftRevisionStockWire(TestCase):
                         returned_id=old_turn[0]  # stale approval bound to initial draft's wire turn
                     deny=(not mechanical['ready_to_write'] or old_choice
                           or mode=='second_no' and text==owner.corrected
-                          or mode=='context_fact' and text==revision_text)
+                          or mode in ('context_fact','unsupported_unrelated') and text==revision_text)
                     result={'verdict':dict(decision='no',reason=initial_reason,hint='Keep only what the source supports.')
                             if deny else dict(decision='yes')}
                 elif op=='construct':
@@ -733,7 +734,7 @@ class DraftRevisionStockWire(TestCase):
         revisions=[p for _,p,_ in ledger if p['operation']=='construct']
         self.assertEqual(len(revisions),0 if mode=='lease_lost' else 1)
         if mode in ('green','fixed_label','empty_attempt_if_redundant','origin_clock','context_green','context_mixed_ordinary','context_rowid',
-                    'fixed_label_secondary','fixed_null_secondary','citation_only_context'):
+                    'fixed_label_secondary','fixed_null_secondary','citation_only_context','citation_unsupported'):
             self.assertEqual(tuple(self.status()),('completed',None))
             self.assertEqual([j.status for j in outcomes],['completed']*2)
             self.assertEqual(version_count,2)
@@ -774,8 +775,13 @@ class DraftRevisionStockWire(TestCase):
             if mode in ('origin_actor_drift','origin_scope_drift','origin_clock_drift','origin_witness_drift',
                         'context_mutated','context_reorder','context_lease_stale','context_position_tie','context_position_after','context_position_move'):
                 self.assertEqual(self.status()[1],'batch_source_assertion_plan')
-            if mode=='context_fact' or mode=='citation_unsupported':
+            if mode in ('context_fact','unsupported_unrelated','unsupported_no_delta'):
                 self.assertEqual(self.status()[1],'batch_semantic_no_unsupported')
+                checker=[p['proposal'] for _,p,_ in ledger if p['operation']=='assertion_choice_verdict']
+                self.assertEqual(len(checker),2 if mode=='unsupported_no_delta' else 3)
+                if mode=='unsupported_unrelated':
+                    self.assertEqual(checker[1]['draft']['text'],checker[2]['draft']['text'])
+                    self.assertEqual([b['event_id'] for b in checker[2]['causes']],ids)
             if mode=='citation_same_pins':
                 self.assertEqual(self.status()[1],'batch_semantic_no_citation_missing')
             if mode=='fixed_label_hostile_wire':
@@ -903,7 +909,12 @@ class DraftRevisionStockWire(TestCase):
 
     def test_citation_only_repair_can_keep_text_after_additional_exact_prior_pin(self):self.run_case('citation_only_context')
     def test_citation_only_repair_cannot_reoffer_same_exact_pins(self):self.run_case('citation_same_pins')
-    def test_new_pins_do_not_clear_non_citation_objection_without_changed_text(self):self.run_case('citation_unsupported')
+    def test_unsupported_same_text_can_be_freshly_checked_after_new_relevant_pin(self):
+        self.run_case('citation_unsupported')
+    def test_unsupported_same_text_and_same_pins_cannot_return_to_checker(self):
+        self.run_case('unsupported_no_delta')
+    def test_unsupported_same_text_with_unrelated_pin_can_still_fail_independent_recheck(self):
+        self.run_case('unsupported_unrelated')
     def test_citation_only_pin_permutation_is_not_new_material(self):
         from types import SimpleNamespace
         from .native_assertion_check import source_revision_rejection
@@ -911,8 +922,13 @@ class DraftRevisionStockWire(TestCase):
         draft={'text':'same meaning','question':None}
         first={'event_id':'target','span':{'start':0,'end':2},'meaning':'ab'}
         second={'event_id':'target','span':{'start':2,'end':4},'meaning':'cd'}
+        for reason in ('citation_missing','unsupported'):
+            self.assertEqual(source_revision_rejection(event,[(draft,[second,first])],draft,
+                previous_bases=(first,second),review_reason=reason),'source_revision_unchanged_text')
+        self.assertEqual(source_revision_rejection(event,[(draft,[second,first,first])],draft,
+            previous_bases=(first,),review_reason='unsupported'),'source_revision_unchanged_text')
         self.assertEqual(source_revision_rejection(event,[(draft,[second,first])],draft,
-            previous_bases=(first,second),review_reason='citation_missing'),'source_revision_unchanged_text')
+            previous_bases=(first,),review_reason='does_not_cover'),'source_revision_unchanged_text')
 
     def test_final_structural_repair_discerns_missing_primary_from_invalid_handle(self):
         mapping={'context_repair_missing_primary':'source_revision_repair_missing_primary',

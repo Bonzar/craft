@@ -180,8 +180,14 @@ def project_assertion_check(catalog, proposal, verified_draft=None):
     """Project the same closed-catalog and source-slot diagnostics for both roles."""
     packet=catalog.project(proposal)
     if verified_draft is not None:
+        local_ids=verified_draft.get('_prospective_update_ids')
+        if verified_draft.get('_comparison_advisory')=='source_comparison_unavailable':
+            packet['technical_advisory']='source_comparison_unavailable'
+        if (packet['action']=='update' and local_ids is not None and packet['mechanical']['ready_to_write']
+                and packet['candidate']['thought_id'] not in local_ids):
+            packet['mechanical']={'ready_to_write':False,'category':'assertion_candidate_unavailable'}
         packet['draft']={k:verified_draft[k] for k in ('text','event_time') if k in verified_draft}
-        if packet['action']=='new' and packet['mechanical']['ready_to_write']:
+        if (packet['action']=='new' or packet['action']=='update' and local_ids is not None) and packet['mechanical']['ready_to_write']:
             expected=sorted((event,start,end,raw) for _,event,start,end,raw in catalog._source)
             actual=sorted((row['event_id'],*row['span'],row['text']) for row in packet['causes'])
             if actual!=expected or len(set(expected))!=len(expected):
@@ -201,7 +207,9 @@ def project_assertion_check(catalog, proposal, verified_draft=None):
                     reason='source_question_repeat_incomplete_basis'
                 if reason is not None:
                     packet['mechanical']={'ready_to_write':False,'category':reason}
-        packet['comparison']=[{'option':i,'thought_id':key,'version':v,'text':t}
+        earlier=verified_draft.get('_comparison_material') or {}
+        packet['comparison']=[{'option':i,'thought_id':key,'version':v,'text':t,
+                               **({'source_comparison':deepcopy(earlier[key])} if key in earlier else {})}
                               for i,(key,v,t) in enumerate(catalog._prior,1)]
     return packet
 
@@ -275,8 +283,12 @@ def catalog_from_research(research, envelope, *, validate_live=False):
         except ModelError:
             continue
         if permitted is row and selection.get(identity,row.version)==row:
-            if validate_live and canonical.get(identity)!=row:
-                raise ModelError('assertion prior changed since snapshot')
+            if validate_live:
+                prospective=getattr(selection,'_prospective',None)
+                unchanged=(canonical.get(identity)==row if prospective is None else
+                           prospective[0].canonical_prior(identity,row,prospective[1]))
+                if not unchanged:
+                    raise ModelError('assertion prior changed since snapshot')
             priors.append((identity,row.version,row.text))
     support=research.catalog()
     source=[]
@@ -511,7 +523,7 @@ def _create_material_hash(plan):
 
 
 def review_claimed_create(cycle, envelope, research, proposal, queue, claim, *,
-                          _diagnose=False,_allow_verified_label=False,_feedback=None,_context_fence=None):
+                          _diagnose=False,_allow_verified_label=False,_feedback=None,_context_fence=None,_comparison_advisory=None,_comparison_material=None):
     """Review one already-verified new assertion. No edits/semantic matching."""
     from .capture_question_research import PreparedProcessing
     from .model import ModelError
@@ -557,7 +569,9 @@ def review_claimed_create(cycle, envelope, research, proposal, queue, claim, *,
     verify=(_checked_checker if _diagnose else
             lambda c,m,p,**kw:check_native_assertion(c._review_session(),m,p,**kw))
     approved=verify(cycle,catalog,proposal,
-                                   still_current=still_current,verified_draft=draft,_feedback=_feedback)
+                                   still_current=still_current,verified_draft=(dict(draft,_comparison_advisory=_comparison_advisory,
+                                       _comparison_material=_comparison_material)
+                                       if _comparison_advisory or _comparison_material else draft),_feedback=_feedback)
     from .batch_attempt_diagnostics import checker_disposition
     if not approved:
         return None
@@ -641,7 +655,10 @@ def checked_window_slot(slot, bound, member_ids):
     if type(slot) in (_WindowRepeatSlot,_UpdateApproval):
         target=slot.plan.reused if type(slot) is _WindowRepeatSlot else slot.plan.target
         prior_origin=target.origin.get('event_id') if target is not None else None
-        if not prior_origin or prior_origin in member_ids:
+        projected=getattr(slot.plan.research.selection,'_prospective',None)
+        local_update=(type(slot) is _UpdateApproval and target is not None and projected is not None
+                      and projected[0].is_local_creation(target,slot.plan.research.selection))
+        if not prior_origin or prior_origin in member_ids and not local_update:
             raise ModelError('window mutation requires an independently stored prior')
     return slot
 
@@ -658,7 +675,41 @@ class _UpdateApproval(_CreateApproval):
             raise ThoughtConflict('sealed update target changed before publication')
 
 
-def review_claimed_update(cycle, envelope, research, proposal, queue, claim):
+def _update_candidate(research, target, event):
+    """Only an exact earlier authorized head may be offered for correction."""
+    from .model import ModelError
+    try:
+        if research.existing_answer(target.id)!=target:
+            return False
+    except ModelError:
+        return False
+    origin=target.origin
+    if (target.question is not None or target.metadata.get('event_time') is not None
+            or origin.get('session_id')!=event.session_id or origin.get('event_id')==event.id):
+        return False
+    selection=research.selection
+    projected=getattr(selection,'_prospective',None)
+    if projected is not None and projected[0].is_local_creation(target,selection):
+        return True
+    source=origin.get('event_id')
+    if (not source or origin.get('kind')!='source_interpretation'
+            or not selection.permits_capture_event(source)
+            or selection.get(target.id,target.version)!=target
+            or selection.thoughts.get(target.id)!=target):
+        return False
+    with research.engine.store.transaction() as db:
+        before=db.execute("""SELECT 1 FROM memory_raw_events raw
+            JOIN memory_capture_batch_members member ON member.event_id=raw.id
+            JOIN memory_capture_batches batch ON batch.batch_id=member.batch_id
+            JOIN memory_ingest_receipts prior ON prior.event_id=raw.id AND prior.stream_id=batch.stream_id
+            JOIN memory_ingest_receipts current ON current.event_id=? AND current.stream_id=prior.stream_id
+            WHERE raw.id=? AND raw.scope=? AND raw.session_id=? AND batch.session_id=raw.session_id
+              AND batch.state='completed' AND prior.delivery_seq<current.delivery_seq""",
+            (event.id,source,event.scope,event.session_id)).fetchone()
+    return before is not None
+
+
+def review_claimed_update(cycle, envelope, research, proposal, queue, claim, *, _local_ids=None, _feedback=None, _comparison_material=None):
     """Narrow complete replacement only; partial/temporal revisions stay legacy."""
     from .capture_question_research import PreparedProcessing
     from .model import ModelError
@@ -677,30 +728,70 @@ def review_claimed_update(cycle, envelope, research, proposal, queue, claim):
         raise ModelError('sealed update requires one complete source assertion')
     catalog=catalog_from_research(research,envelope)
     proposal=deepcopy(proposal)
-    packet=catalog.project(proposal)
-    approved=check_native_assertion(cycle._review_session(),catalog,proposal,
-        still_current=lambda opt:research.assertion[0]==draft and current_research_catalog(research,envelope,opt),
-        verified_draft=draft)
-    if not approved or _lease_identity(claim)!=identity or not packet['candidate']:
-        return None
-    if any(x['event_id']!=event.id for x in packet['causes']):
-        return None
-    goods=[{'event_id':x['event_id'],'span':dict(zip(('start','end'),x['span'])),
-            'meaning':x['text']} for x in packet['causes']]
-    if tuple(_raw_pin(b) for b in goods)!=tuple(_raw_pin(b) for b in research.assertion[1]):
-        return None
-    candidate=packet['candidate']
-    target=research.existing_answer(candidate['thought_id'])
-    if (target.version!=candidate['version'] or target.origin.get('session_id')!=event.session_id
-            or target.question is not None or target.text==draft['text']
-            or target.metadata.get('event_time') is not None or draft.get('event_time') is not None):
-        return None
-    # Legacy version write remains authoritative; carry exact previous
-    # version as provenance, but do not generate new prose or other evidence.
-    verified=((draft,[*goods,research.engine._basis(target)]),)
-    plan=PreparedProcessing(research,dict(target.origin),verified=verified,target=target)
-    return _UpdateApproval(plan,envelope,catalog,queue,identity,_create_material_hash(plan),
-                           (target.id,target.version))
+    def reviewed_payload(d):
+        return (dict(d,_prospective_update_ids=_local_ids,_comparison_material=_comparison_material)
+                if _local_ids is not None else d)
+    checked_draft=reviewed_payload(draft)
+    packet=project_assertion_check(catalog,proposal,checked_draft)
+    original_assertion=research.assertion
+    owns_composed=False
+    try:
+        # Only already-admitted exact material can enter the ordinary full
+        # revision cycle. A technical defect still goes to the final Checker
+        # as a full, safe draft/report, never as authorization to edit a foreign row.
+        if (_local_ids is not None and ready(packet['mechanical'])
+                and current_research_catalog(research,envelope,catalog)):
+            chosen=packet['candidate']
+            earlier=research.existing_answer(chosen['thought_id'])
+            if (earlier.id not in _local_ids or earlier.version!=chosen['version']
+                    or not _update_candidate(research,earlier,event)):
+                raise ModelError('update target lost original authority')
+            prior=dict(id=earlier.id,version=earlier.version,text=earlier.text,question=earlier.question,
+                       event_time=earlier.metadata.get('event_time'),
+                       source_comparison=deepcopy((_comparison_material or {}).get(earlier.id)))
+            fresh=cycle.revise_assertion(envelope,prior,draft,[c['text'] for c in packet['causes']])
+            draft=dict(draft,text=fresh['text'])
+            research.assertion=(draft,original_assertion[1],original_assertion[2])
+            checked_draft=reviewed_payload(draft)
+            packet=project_assertion_check(catalog,proposal,checked_draft)
+        approved=check_native_assertion(cycle._review_session(),catalog,proposal,
+            still_current=lambda opt:research.assertion[0]==draft and current_research_catalog(research,envelope,opt),
+            verified_draft=checked_draft,_feedback=_feedback)
+        if not approved or _lease_identity(claim)!=identity or not packet['candidate']:
+            return None
+        if any(x['event_id']!=event.id for x in packet['causes']):
+            return None
+        goods=[{'event_id':x['event_id'],'span':dict(zip(('start','end'),x['span'])),
+                  'meaning':x['text']} for x in packet['causes']]
+        needs=research.assertion[1]
+        if _local_ids is not None:
+            expected=[_raw_pin(b) for b in needs]
+            actual=[_raw_pin(b) for b in goods]
+            if not expected or len(set(expected))!=len(expected) or sorted(actual)!=sorted(expected):
+                return None
+            goods=list(needs)
+        elif tuple(_raw_pin(b) for b in goods)!=tuple(_raw_pin(b) for b in needs):
+            return None
+        candidate=packet['candidate']
+        target=research.existing_answer(candidate['thought_id'])
+        if (_local_ids is not None and (target.id not in _local_ids
+                or not _update_candidate(research,target,event))):
+            return None
+        if (target.version!=candidate['version'] or target.origin.get('session_id')!=event.session_id
+                or target.question is not None or target.text==draft['text']
+                or target.metadata.get('event_time') is not None or draft.get('event_time') is not None):
+            return None
+        # The existing writer carries exact previous version provenance; no
+        # prior quote may be passed off as current evidence.
+        verified=((draft,[*goods,research.engine._basis(target)]),)
+        plan=PreparedProcessing(research,dict(target.origin),verified=verified,target=target)
+        result=_UpdateApproval(plan,envelope,catalog,queue,identity,_create_material_hash(plan),
+                               (target.id,target.version))
+        owns_composed=True
+        return result
+    finally:
+        if not owns_composed:
+            research.assertion=original_assertion
 
 
 class SealedAssertionMainRequest(dict):
@@ -714,6 +805,14 @@ MAIN_PROPOSAL_SCHEMA={
                   'causes':{'type':'array','items':{'type':'integer'}}},
     'required':['action','candidate','causes'],
 }
+
+
+class ProspectiveUpdateMainRequest(dict):
+    """Private marker for a stock Main seeing a leased earlier planned NEW."""
+
+
+PROSPECTIVE_UPDATE_MAIN_SCHEMA=deepcopy(MAIN_PROPOSAL_SCHEMA)
+PROSPECTIVE_UPDATE_MAIN_SCHEMA['properties']['action']['enum'].append('update')
 
 
 def checked_source_slot_admission(event,bound):
@@ -751,11 +850,14 @@ def source_revision_rejection(event, revised, old, *, context_ids=(),previous_ba
     if draft.get('question')!=old.get('question'):
         return 'source_revision_fixed_question_changed'
     if draft['text'].casefold().split()==old['text'].casefold().split():
-        # A genuine citation-only objection can be repaired without rewriting
-        # meaning, but only by presenting a newly selected exact admitted pin.
+        # Retaining wording after an evidence objection is a new proposal
+        # only when the independently verified source revision adds exact
+        # evidence. The fresh Checker still decides relevance and support.
         before={_raw_pin(b) for b in previous_bases}
         after={_raw_pin(b) for b in revised[0][1]}
-        if review_reason!='citation_missing' or not before or not (after-before):
+        if (review_reason not in ('citation_missing','unsupported') or not before
+                or len(before)!=len(previous_bases) or len(after)!=len(revised[0][1])
+                or not (after-before)):
             return 'source_revision_unchanged_text'
     return None
 
@@ -811,6 +913,14 @@ def native_checked_window_slot(worker,event,bound,claim,*,_context_fence=None):
     selection=ThoughtSelection(engine.thoughts,scope=event.scope,recorded_as_of=event.recorded_at,
         session_id=event.session_id,capture_bound=True,agent_bound=True,lexical_retrieval=engine.retrieval,
         source_time=True)
+    prospective=getattr(worker,'_prospective_capture',None)
+    advisory=None
+    comparison_material={}
+    if prospective is not None:
+        prospective.apply(selection,event,claim,current_pins=tuple(_raw_pin(b) for b in required),
+                          admit_local_new=_context_fence is None and draft.get('question') is None)
+        advisory=prospective.comparison_advisory(event,selection)
+        comparison_material=prospective.comparison_material(event,selection)
     scoped=ThoughtEngine(selection,engine.model,engine.candidates,retrieval=engine.retrieval)
     research=QuestionResearch(scoped,draft['text'],assertion=(draft,tuple(bases),required))
     origins={key:_checked_origin_witness(raw.actor,raw.source,raw.metadata) for key,raw in sources.items()}
@@ -821,9 +931,25 @@ def native_checked_window_slot(worker,event,bound,claim,*,_context_fence=None):
                         if _context_fence is not None else {})},b)
                     for b in required])
     research.seed_assertion_candidates()
+    local_ids=()
+    if prospective is not None and _context_fence is None and draft.get('question') is None:
+        projection=getattr(selection,'_prospective',None)
+        if projection is not None:
+            entries=list(projection[1].values())
+            local_ids=tuple(item.material.proposed.id for item in entries[-4:]
+                            if prospective.is_local_creation(item.material.proposed,selection))
+            # A validated comparison sidecar requests this one exact earlier
+            # source, so a shallow lexical miss cannot hide it.
+            for identity in local_ids:
+                if identity not in research.opened:
+                    research.thought_ids.add(identity)
+                    research.read({'action':'thought','id':identity})
     research.seal()
     envelope=research.envelope()
     catalog=catalog_from_research(research,envelope)
+    local_ids=tuple(key for key,_,_ in catalog._prior
+                    if _context_fence is None and draft.get('question') is None
+                    and _update_candidate(research,research.opened[key],event))
     with worker.capture_cycle(event.id) as cycle:
         if type(cycle) is not FrozenApplicationCycle or type(cycle._generator) is not NativeSession:
             raise ModelError('checked native Main requires the stock native capture cycle')
@@ -831,20 +957,26 @@ def native_checked_window_slot(worker,event,bound,claim,*,_context_fence=None):
         def propose(*,repair=None):
             boundary('native_main_wire')
             with _checked_phase('main_wire'):
-                proposal=cycle._generator._sealed_assertion_propose(catalog,draft,repair=repair)
+                proposal=cycle._generator._sealed_assertion_propose(catalog,draft,repair=repair,
+                    **({'_prospective_update_ids':local_ids,'_comparison_material':comparison_material} if local_ids else {}))
             with _checked_phase('main_contract'):
                 if type(proposal) is not dict:
                     raise ModelError('unreadable native Main assertion choice')
-                if proposal.get('action') not in ('new','repeat'):
+                if proposal.get('action') not in (('new','repeat','update') if local_ids else ('new','repeat')):
                     raise ModelError('unsupported native Main assertion action')
             return proposal
 
         def check(proposal,feedback):
             boundary('native_checker_wire')
             with _checked_phase('post_main_binding'):
+                if proposal['action']=='update':
+                    return review_claimed_update(cycle,envelope,research,proposal,queue,claim,
+                        _local_ids=local_ids,_feedback=feedback,_comparison_material=comparison_material)
                 if proposal['action']=='new':
                     return review_claimed_create(cycle,envelope,research,proposal,queue,claim,
-                        _diagnose=True,_allow_verified_label=True,_feedback=feedback,_context_fence=_context_fence)
+                        _diagnose=True,_allow_verified_label=True,_feedback=feedback,_context_fence=_context_fence,
+                        **({'_comparison_advisory':advisory} if advisory else {}),
+                        **({'_comparison_material':comparison_material} if comparison_material else {}))
                 return review_claimed_repeat(cycle,envelope,research,proposal,queue,claim,
                     _diagnose=True,_feedback=feedback,
                     _verified_draft=draft if draft.get('question') is not None else None)
@@ -892,7 +1024,7 @@ def native_checked_window_slot(worker,event,bound,claim,*,_context_fence=None):
             boundary('native_missing_approval')
             return None
         boundary('native_slot_result')
-        if type(approval) in (_CreateApproval,_ContextCreateApproval):
+        if type(approval) in (_CreateApproval,_ContextCreateApproval,_UpdateApproval):
             return approval
         with _checked_phase('post_check_slot'):
             target=research.existing_answer(approval._target[0])
