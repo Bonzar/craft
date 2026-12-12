@@ -172,7 +172,7 @@ jobs:
     outputs:
       image: ${{ steps.publish.outputs.image }}
       image_digest: ${{ steps.publish.outputs.image_digest }}
-      attestation_url: ${{ steps.attest.outputs.attestation-url }}
+      attestation_url: ${{ steps.resolve_attestation.outputs.attestation_url }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -225,8 +225,49 @@ jobs:
             --arg payload "$PAYLOAD_SHA256" '{release_tag:$tag,source_sha:$revision,image:$image,payload_sha256:$payload}' >> "$GITHUB_STEP_SUMMARY"
       - name: Attest the published immutable image through GitHub
         id: attest
+        continue-on-error: true
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-name: ${{ steps.publish.outputs.image_name }}
           subject-digest: ${{ steps.publish.outputs.image_digest }}
           push-to-registry: false
+      - name: Check protected source and exact attestation readback before retry
+        id: retry_attestation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ inputs.product }}
+          SOURCE_SHA: ${{ needs.pack.outputs.source_sha }}
+          IMAGE: ${{ steps.publish.outputs.image }}
+          IMAGE_DIGEST: ${{ steps.publish.outputs.image_digest }}
+          FIRST_OUTCOME: ${{ steps.attest.outcome }}
+          FIRST_ID: ${{ steps.attest.outputs.attestation-id }}
+          FIRST_URL: ${{ steps.attest.outputs.attestation-url }}
+          FIRST_BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: python3 -B tools/assertion-memory-release/oci/image-attestation-retry.py decide
+      - name: Re-attest that same immutable image only after bounded confirmed absence
+        if: steps.retry_attestation.outputs.retry == 'true'
+        id: attest_again
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ steps.publish.outputs.image_name }}
+          subject-digest: ${{ steps.publish.outputs.image_digest }}
+          push-to-registry: false
+      - name: Require the official successful action receipt and verify its exact bundle
+        id: resolve_attestation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ inputs.product }}
+          SOURCE_SHA: ${{ needs.pack.outputs.source_sha }}
+          IMAGE: ${{ steps.publish.outputs.image }}
+          IMAGE_DIGEST: ${{ steps.publish.outputs.image_digest }}
+          FIRST_OUTCOME: ${{ steps.attest.outcome }}
+          FIRST_ID: ${{ steps.attest.outputs.attestation-id }}
+          FIRST_URL: ${{ steps.attest.outputs.attestation-url }}
+          FIRST_BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          RETRY_OUTCOME: ${{ steps.attest_again.outcome }}
+          RETRY_ID: ${{ steps.attest_again.outputs.attestation-id }}
+          RETRY_URL: ${{ steps.attest_again.outputs.attestation-url }}
+          RETRY_BUNDLE: ${{ steps.attest_again.outputs.bundle-path }}
+        run: python3 -B tools/assertion-memory-release/oci/image-attestation-retry.py finish
