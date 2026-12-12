@@ -216,8 +216,11 @@ esac
             self.assertIn("inputs.replay_base_test_tag",
                           flow.split(f"\n  {other}:\n", 1)[1].split("    runs-on:", 1)[0])
         prod = (repo / ".github/workflows/base-prod-gitops.yml").read_text()
-        self.assertIn("github.event.workflow_run.event == 'pull_request'", prod)
+        self.assertIn("github.event_name == 'workflow_dispatch'", prod)
+        self.assertNotIn("workflow_run:", prod)
         self.assertNotIn("replay_base_test", prod)
+        classifier = Path(__file__).with_name("qualify_base_test.py").read_text()
+        self.assertIn("run.get('event') == 'pull_request'", classifier)
 
     def test_workflow_admits_native_retry_and_retains_original_dependencies(self):
         here=Path(__file__).resolve().parents[4]
