@@ -7,7 +7,7 @@
           "reservedSpace": "256MiB",
           "maxUsedSpace": "1GiB",
           "minFreeSpace": "5GiB",
-          "filter": ["private=true"]
+          "all": false
         }
       ]
     }

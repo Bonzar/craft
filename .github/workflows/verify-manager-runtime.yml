@@ -39,3 +39,5 @@ jobs:
           out="$RUNNER_TEMP/craft-manager-runtime"
           bash "$oci/pack-image.sh" "$oci/coolify/bootstrap/manager/Dockerfile" "$out" manager
           python3 -B "$oci/audit-local-image.py" "$out/output/image.tar.gz"
+      - name: Verify host cache collection on the deployed Docker version
+        run: bash tools/assertion-memory-release/oci/coolify/bootstrap/manager/test-host-buildkit-gc.sh
