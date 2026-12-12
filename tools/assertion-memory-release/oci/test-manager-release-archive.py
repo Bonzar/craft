@@ -74,6 +74,7 @@ class ManagerArchive(unittest.TestCase):
             docker = root / "docker"
             docker.write_text('#!/bin/sh\ntouch "$DOCKER_EFFECT"\nexit 91\n')
             docker.chmod(0o755)
+            (root / "private.json").write_text("{}")
             m = root / "manager.tar"
             p = root / "portainer.tar"
             m.write_text("test manager")
@@ -91,11 +92,61 @@ class ManagerArchive(unittest.TestCase):
             }
             for changes in ({"CRAFT_MANAGER_PREBUILT_ARCHIVE_SHA256": "f" * 64},
                             {"CRAFT_PORTAINER_ARCHIVE_SHA256": "f" * 64},
-                            {"CRAFT_PORTAINER_ARCHIVE": ""}):
+                            {"CRAFT_PORTAINER_ARCHIVE": ""},
+                            {"CRAFT_MANAGER_PREBUILT_IMAGE": "", "CRAFT_MANAGER_PREBUILT_ARCHIVE": "",
+                             "CRAFT_MANAGER_PREBUILT_ARCHIVE_SHA256": ""},
+                            {"CRAFT_MANAGER_PREBUILT_ID": ""}):
                 with self.subTest(changes=changes):
+                    effect.unlink(missing_ok=True)
                     proc = subprocess.run(["bash", path], env=env | changes, capture_output=True)
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertFalse(effect.exists())
+
+    def test_stock_launcher_uses_prebuilt_image_and_refuses_an_absent_image(self):
+        path = HERE / "coolify/bootstrap/manager/start.sh"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            docker = root / "docker"
+            docker.write_text("""#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> "$TRACE"
+case "$1" in
+  image)
+    [ "$IMAGE_AVAILABLE" = yes ] || exit 1
+    printf '%s linux/amd64\\n' "$CRAFT_MANAGER_PREBUILT_ID" ;;
+  inspect) printf '%s\\n' "$CRAFT_MANAGER_PREBUILT_ID" ;;
+  compose)
+    case "$*" in
+      *" up -d --no-build --pull never"*|*" exec -T manager "*) ;;
+      *" ps -q manager") printf 'synthetic-manager\\n' ;;
+      *) exit 91 ;;
+    esac ;;
+  *) exit 92 ;;
+esac
+""")
+            docker.chmod(0o755)
+            config = root / "private.json"
+            config.write_text("{}")
+            trace = root / "trace"
+            env = {
+                "PATH": f"{d}:{os.environ['PATH']}", "TRACE": str(trace),
+                "CRAFT_MANAGER_CONFIG_FILE": str(config),
+                "CRAFT_MANAGER_PREBUILT_IMAGE": "craft-platform-manager:" + TAG,
+                "CRAFT_MANAGER_PREBUILT_ID": "sha256:" + "d" * 64,
+            }
+            for available in ("yes", "no"):
+                with self.subTest(available=available):
+                    trace.write_text("")
+                    result = subprocess.run(["bash", path], env=env | {"IMAGE_AVAILABLE": available},
+                                            capture_output=True, timeout=10)
+                    commands = trace.read_text().splitlines()
+                    if available == "yes":
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(sum(" up -d --no-build --pull never" in call for call in commands), 2)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(len(commands), 1)
+                        self.assertTrue(commands[0].startswith("image inspect "))
 
     def test_immutable_policy_token_is_scoped_and_not_published(self):
         workflow = (REPO / ".github/workflows/release-craft-service.yml").read_text()

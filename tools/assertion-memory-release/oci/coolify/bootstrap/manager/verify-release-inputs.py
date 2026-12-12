@@ -12,6 +12,7 @@ FILES = (
     "coolify/bootstrap/manager/gitops/manager_egress.py",
     "coolify/bootstrap/manager/gitops/manager_gitops.py",
     "coolify/bootstrap/manager/gitops/network_config.py",
+    "coolify/bootstrap/manager/host-buildkit-gc.json",
     "coolify/bootstrap/manager/manager.sh",
     "coolify/bootstrap/manager/native-gate-layout.py",
     "coolify/bootstrap/manager/native-gate/gateway.py",

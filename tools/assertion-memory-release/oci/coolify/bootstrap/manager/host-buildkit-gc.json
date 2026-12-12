@@ -1,0 +1,15 @@
+{
+  "builder": {
+    "gc": {
+      "enabled": true,
+      "policy": [
+        {
+          "reservedSpace": "256MiB",
+          "maxUsedSpace": "1GiB",
+          "minFreeSpace": "5GiB",
+          "filter": ["private=true"]
+        }
+      ]
+    }
+  }
+}

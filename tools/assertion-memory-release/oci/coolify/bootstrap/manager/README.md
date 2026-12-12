@@ -1,16 +1,11 @@
 # Craft single-container manager
 
-From the shared bootstrap directory:
-
-```sh
-CRAFT_MANAGER_CONFIG_FILE=/absolute/path/to/manager.json \
-  bash manager/start.sh
-```
+From the shared bootstrap directory, follow the signed Manager installation
+below. The launcher requires a verified prebuilt image and exact image ID.
 
 The one closed, mode-0600 JSON supplies `admin_password`, `server_ca`,
 `server_chain` and `server_key`. The private certificate needs SAN
-`portainer.craft.internal`. The build uses the pinned DinD image and the
-Alpine packages curl and jq. The entrypoint streams a Docker image archive from the approved cached image
+`portainer.craft.internal`. The entrypoint streams a Docker image archive from the approved cached image
 when the nested daemon lacks it. It never pulls Portainer from the network.
 No workload images are imported at bootstrap.
 
@@ -47,7 +42,8 @@ engine before enabling release delivery. Host registry access and healthy
 Portainer alone do not prove this route. Keep the automatic archive workflow
 out of the cutover until its supported transport has been reviewed.
 
-Render with `docker compose -f compose.base-test-one-call.yaml config --services`.
+Pass the verified `CRAFT_MANAGER_PREBUILT_IMAGE` and `CRAFT_MANAGER_CONFIG_FILE`
+to `docker compose -f compose.base-test-one-call.yaml config --services`.
 It must return only manager. Check the full render for no port publication
 or host socket mount. Then require an isolated cold and repeat acceptance:
 one outer container, one inner Portainer, no workloads, same state, healthy
@@ -101,13 +97,12 @@ chosen digest from the deployment network. No host daemon or route changes.
 
 ## Repository sources and release boundary
 
-From this repository, run the entrypoint from the parent bootstrap directory
-(or by its full path). The Compose build context is the OCI directory so the
-image consumes the same GitOps validation modules as the release tests, not
-a second embedded copy. The Dockerfile-specific ignore list allows only these
-modules and the manager runtime sources into the image build context. Keep
-the private JSON outside the checkout; no credential values, runtime addresses
-or deployment state belong in Git.
+Run the entrypoint from the parent bootstrap directory or by its full path.
+GitHub Actions builds Manager through the existing `oci/pack-image.sh` flow.
+For development, build with the Manager Dockerfile and the OCI directory as
+context in Cloud or CI. The Dockerfile-specific ignore list limits the build
+context to the reviewed Manager and GitOps sources. Keep private JSON and
+deployment state outside the checkout.
 
 Before installing on an existing host, use a separately verified manager
 artifact with its source pin, archive checksum (for offline transfer), Linux
@@ -143,6 +138,29 @@ before loading either image, then verifies the selected architecture and
 manager ID before changing Compose state. It loads Portainer only through
 the verified private nested engine. It does not retrieve the two archives
 from public links or interpret their signatures; authenticate them first.
+
+### Outer Docker build cache
+
+The signed Manager image includes
+`/usr/local/share/craft-manager/bootstrap/manager/host-buildkit-gc.json`.
+It targets the host's default `docker` builder on Docker Engine 29.10.1
+with BuildKit 0.35.1. It keeps a 256 MiB cache reserve, targets at most
+1 GiB of cache and tries to leave 5 GiB disk free. It collects eligible
+private build-cache records. Live image references, volumes and the
+signed rollback archive remain managed by their existing owners. Active
+or shared records can leave usage above the GC target.
+
+Before an approved host Docker restart, confirm the target version,
+driver and policy with `docker version` and `docker buildx inspect default`.
+Extract the file from the verified Manager image. Verify the release and
+check the exact resulting `daemon.json` with
+`dockerd --validate --config-file <staged-file>`. If a host config already
+exists, retain it for rollback and merge only `builder.gc` during review.
+Apply the validated config in the approved window. Then compare the effective
+builder policy, signed working image, both lane health checks and rollback
+identity with the preflight. Restore the original host config if verification
+fails. The Manager launcher neither writes the host configuration nor
+restarts host Docker.
 
 ### Native Codex gateway packaged inside Manager
 
