@@ -167,7 +167,7 @@ def make_app(profile, catalog, gateway_token, read_live_release, forward=None, *
         # Same canonical operation descriptions/schema as the machine API. The
         # already authenticated transport routes still separate reads and writes.
         route_tools={cap:[d for d in canonical_descriptors
-                          if d['name']!=BATCH and d['annotations']['readOnlyHint']==(cap=='baseline_read')]
+                          if d['annotations']['readOnlyHint']==(cap=='baseline_read')]
                      for cap in ('baseline_read','intake_process')}
     full_digests={cap:digest(items) for cap,items in route_tools.items()} if full_sites else {}
 
@@ -253,7 +253,7 @@ def make_app(profile, catalog, gateway_token, read_live_release, forward=None, *
                         or not all(HEX.fullmatch(expected_identity[k]) for k in ("generation","catalog_sha256"))):
                     raise ValueError()
                 if not full_sites and name==QUERY and capability=="intake_process" and "generate" in caps:capability="generate"
-                if name==BATCH and not machine:
+                if name==BATCH and not (machine or (full_sites and capability=="intake_process")):
                     raise ValueError()
                 if machine or full_sites:
                     if name not in canonical_validators or not canonical_validators[name].is_valid(args):
