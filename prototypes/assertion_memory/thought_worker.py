@@ -356,15 +356,21 @@ class ThoughtWorker:
         assertions = None
         repeat_slot=None
         update_slot=None
+        recovered_creates=()
         checked_window=event.id in getattr(self,'_capture_checked_event_ids',())
         if checked_window:
             if resumed or _checked_create is not None:
                 raise ValueError('checked window must own its initial slot')
             from .native_assertion_check import _CreateApproval,_ContextCreateApproval,_WindowRepeatSlot,_UpdateApproval
             slots=self._capture_assertion_plans[event.id]
-            if len(slots)>1:
+            expected=getattr(self,'_capture_recovered_create_counts',{}).get(event.id)
+            if expected is not None:
+                if len(slots)!=expected or len(slots)<2 or any(type(slot) is not _CreateApproval for slot in slots):
+                    raise ValueError('recovered checked source group changed')
+                recovered_creates=slots
+            elif len(slots)>1:
                 raise ValueError('checked window requires a single source slot')
-            if slots:
+            if slots and not recovered_creates:
                 slot=slots[0]
                 if type(slot) in (_CreateApproval,_ContextCreateApproval):
                     _checked_create=slot
@@ -374,7 +380,7 @@ class ThoughtWorker:
                     repeat_slot=slot
                 else:
                     raise ValueError('invalid checked window slot')
-            assertions=() if not slots else (slot.plan,)
+            assertions=tuple(item.plan for item in slots)
         try:
             if checked_window:
                 pass
@@ -426,6 +432,14 @@ class ThoughtWorker:
                 _checked_create.assert_worker_slot(c,self.queue,claim,event)
                 if self.engine.reusable_source_thoughts(event.id,_checked_create.plan.origin):
                     raise ThoughtConflict('source already has an accepted publication')
+            if recovered_creates:
+                origin=recovered_creates[0].plan.origin
+                if self.engine.reusable_source_thoughts(event.id,origin):
+                    raise ThoughtConflict('recovered source already has an accepted publication')
+                for entry in recovered_creates:
+                    entry.assert_worker_slot(c,self.queue,claim,event)
+                    if entry.plan.origin!=origin:
+                        raise ThoughtConflict('recovered source origin changed across checked drafts')
             if update_slot is not None:
                 update_slot.assert_worker_slot(c,self.queue,claim,event)
             if any(self.engine.thoughts.get(row.id) != row for row in carried):
@@ -472,6 +486,9 @@ class ThoughtWorker:
             ids = list(accepted)
             if _checked_create is not None and len(ids)!=1:
                 raise ThoughtConflict('sealed create must complete exactly one source slot')
+            if recovered_creates and (len(ids)!=len(recovered_creates) or any(
+                    row.version!=1 or row.origin!=recovered_creates[0].plan.origin for row in accepted.values())):
+                raise ThoughtConflict('recovered source group did not publish exactly its checked new thoughts')
             self.enqueue_changed(work)
             if pending is not None:
                 progress = {'context_ids': [row.id for row in context], 'feedback': pending.feedback,

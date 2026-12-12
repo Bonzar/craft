@@ -75,6 +75,7 @@ class TracedThoughtWorker(ThoughtWorker):
         self.capture_batch_id = None
         self._verified_capture_ids = frozenset()
         self._capture_assertion_plans = None
+        self._capture_recovered_create_counts = {}
 
     def _context(self, event):
         if event.id in self.batch_contexts:
@@ -222,6 +223,7 @@ class TracedThoughtWorker(ThoughtWorker):
             slot_numbers={event.id:index for index,event in enumerate(events)}
             plans = {}
             checked_events = set()
+            recovered_creates={}
             owners={claim.job.event_id:claim for claim in claims}
             self._prospective_capture=None
             if self.capture_batch_id and self._checked_window_slot_factory is not None:
@@ -286,11 +288,54 @@ class TracedThoughtWorker(ThoughtWorker):
                                 original_earlier={raw.id:raw for raw in sources[:sources.index(event)]}
                                 eligible={raw.id:raw for raw in context
                                           if raw.id in original_earlier and raw==original_earlier[raw.id]}
-                                rejection=source_revision_rejection(event,revised,old,context_ids=eligible,
+                                rejection=source_revision_rejection(event,revised[:1],old,context_ids=eligible,
                                     previous_bases=drafts[0][1],review_reason=issue.feedback['reason'])
                                 if rejection is not None:
                                     boundary(rejection)
                                     raise SemanticBatchRejection([issue.feedback['reason']])
+                                if len(revised)>1:
+                                    from .native_assertion_check import _CreateApproval,supports_native_checked_source_slot
+                                    from .batch_attempt_diagnostics import boundary,recovered_child_check
+                                    # The existing prospective cache has one owner/version per
+                                    # source. Do not silently hide a required same-batch preview.
+                                    if (any(not supports_native_checked_source_slot(event,[pair]) for pair in revised)
+                                            or prospective is not None and any(
+                                                type(hint) is tuple and hint[1][0]==event.id
+                                                for hint in prospective.comparison_hints.values())):
+                                        boundary('source_revision_group_admission')
+                                        raise SemanticBatchRejection([issue.feedback['reason']])
+                                    was_repaired=False
+                                    while True:
+                                        result=[]
+                                        try:
+                                            for index,pair in enumerate(revised):
+                                                check()
+                                                entry=self._checked_window_slot_factory(self,event,[pair],owners[event.id])
+                                                if type(entry) is not _CreateApproval:
+                                                    boundary('source_revision_group_admission')
+                                                    raise SemanticBatchRejection([issue.feedback['reason']])
+                                                result.append(checked_window_slot(entry,[pair],owners))
+                                                recovered_child_check(int(was_repaired),index,'yes',basis_count=len(pair[1]))
+                                        except SourceDraftRevisionRequired as repeated:
+                                            recovered_child_check(int(was_repaired),index,'no',
+                                                reason=repeated.feedback['reason'],basis_count=len(pair[1]))
+                                            if was_repaired:
+                                                raise SemanticBatchRejection([repeated.feedback['reason']]) from None
+                                            was_repaired=True
+                                            # Discard all prior child approvals: native recheck
+                                            # must bind every member of the replacement group.
+                                            with diagnostic_scope(),source_failure_boundary('source_review'):
+                                                revised=FrozenSingleSource(self.engine,lambda:self.capture_cycle(event.id)).revise_recovered_group(
+                                                    event,revised,index,repeated.feedback,arm_dispatch=dispatch_guard)
+                                            if len(revised)<2 or any(not supports_native_checked_source_slot(event,[p]) for p in revised):
+                                                boundary('source_revision_group_admission')
+                                                raise SemanticBatchRejection([repeated.feedback['reason']])
+                                            continue
+                                        break
+                                    plans[event.id]=tuple(result)
+                                    recovered_creates[event.id]=len(result)
+                                    prepared[event.id]=(event,context,revised)
+                                    continue
                                 used={b['event_id'] for b in revised[0][1]}-{event.id}
                                 extra={}
                                 if used:
@@ -324,6 +369,7 @@ class TracedThoughtWorker(ThoughtWorker):
 
             self._capture_checked_event_ids = frozenset(checked_events)
             self._capture_assertion_plans = plans
+            self._capture_recovered_create_counts = recovered_creates
             previous = self.source_extractor_factory
             self.source_extractor_factory = lambda _engine: _VerifiedCaptureExtractor(prepared)
             self._verified_capture_ids = frozenset(prepared)
@@ -358,6 +404,7 @@ class TracedThoughtWorker(ThoughtWorker):
             self._verified_capture_ids = frozenset()
             self._capture_checked_event_ids = frozenset()
             self._capture_assertion_plans = None
+            self._capture_recovered_create_counts = {}
             self._prospective_capture=None
 
     def _process_group_followups(self, work, limit, renewal):

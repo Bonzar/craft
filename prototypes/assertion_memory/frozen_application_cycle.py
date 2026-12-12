@@ -640,6 +640,25 @@ class FrozenApplicationCycle:
                           'Return thoughts and needs_detail=null.',
         })
 
+    def revise_recovered_group(self,envelope,offered,rejected_index,feedback):
+        if hasattr(self,'_envelope') or len(offered)<2 or not 0<=rejected_index<len(offered):
+            raise ModelError('complete recovered-group repair requires a fresh sealed source')
+        self._envelope=envelope
+        broker=self._broker=ReadBroker(envelope.payload)
+        broker.seal()
+        return self._turn(self._generator,broker,{
+            'operation':'repair_structure','snapshot_sha256':envelope.digest,
+            'snapshot':json.loads(envelope.payload),'previous_group':offered,
+            'rejected_group_slot':rejected_index,'checker_feedback':feedback,
+            'instruction':'Revise the complete set of independently meaningful source drafts using '
+                          'only the frozen excerpts. The native reviewer rejected the marked draft on '
+                          'its selected evidence; earlier group approval does not overrule that verdict. '
+                          'Use the reason and feedback to correct, qualify or remove unsupported wording, '
+                          'or select exact excerpts that genuinely establish it. Keep other supported '
+                          'distinct meaning and its evidence. Do not create duplicates or new assumptions. '
+                          'Keep slot order, count, and existing labels; return thoughts and needs_detail=null.',
+        })
+
     @staticmethod
     def _turn(session, broker, request):
         listing = broker.dispatch({'jsonrpc': '2.0', 'id': 0, 'method': 'tools/list'})
@@ -716,7 +735,7 @@ class FrozenApplicationCycle:
         })
 
     def verify(self, envelope, offered, *, allow_non_durable=False, event_time_checks=None,
-               refresh_causal_options=None, question=None, historical_report=None):
+               refresh_causal_options=None, question=None, historical_report=None, recovered_source_distinctness=None):
         if envelope is not self._envelope:
             raise ModelError('review source changed after freeze')
         gate = ReadBroker(envelope.payload)
@@ -727,6 +746,8 @@ class FrozenApplicationCycle:
         request = {
             'operation': 'verify', 'snapshot': snapshot,
             'snapshot_sha256': envelope.digest, 'offered': offered,
+            **({'recovered_source_distinctness':recovered_source_distinctness}
+               if recovered_source_distinctness is not None else {}),
             **({'historical_report': historical_report} if historical_report else {}),
             **({'fixed_revision_questions':{'0':self._fixed_revision_question}}
                if hasattr(self,'_fixed_revision_question') and any(slot==0 for slot,_ in offered) else {}),
@@ -746,6 +767,12 @@ class FrozenApplicationCycle:
                               'the supported meaning of the displaced drafts. A repeat, independent claims, '
                               'a genuine joint fact, or uncertainty requires false. '
                               if historical_report else '')
+                           + ('Evaluate these repaired drafts together. Every draft must preserve a distinct, '
+                              'durable assertion grounded in the marked current source. Reject a paraphrase '
+                              'of another draft, a partial restatement with no independent meaning, or a '
+                              'contradiction between them. Shared subject or evidence does not make distinct '
+                              'assertions duplicates. Retain the fixed question only on its specified slot. '
+                              if recovered_source_distinctness is not None else '')
                            + ('The fixed revision question is authoritative for its slot, not source evidence. '
                               'Reject if the resulting assertion does not answer it or the evidence is insufficient. '
                               if hasattr(self,'_fixed_revision_question') and any(slot==0 for slot,_ in offered) else '')

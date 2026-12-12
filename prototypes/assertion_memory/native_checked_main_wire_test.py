@@ -491,6 +491,13 @@ class DraftRevisionStockWire(TestCase):
 
     def run_case(self,mode):
         owner=self
+        child_repair=('coverage_group_fresh_repair','coverage_group_second_native_no',
+                      'coverage_group_child_unchanged','coverage_group_child_partial',
+                      'coverage_group_child_loses_fact')
+        failing_group=('coverage_group_duplicate','coverage_group_atomic_rollback',
+                       *(m for m in child_repair if m!='coverage_group_fresh_repair'))
+        corrected_child='A check of the sensor took place.'
+        coverage_child='The sensor was checked.'
         citation_mode=mode in ('citation_only_context','citation_same_pins','citation_unsupported',
                                'unsupported_no_delta','unsupported_unrelated')
         context_mode=mode in ('context_green','context_mixed_ordinary','context_rowid','context_fact','context_mutated','context_reorder',
@@ -512,7 +519,7 @@ class DraftRevisionStockWire(TestCase):
         text1=('Casey, the operator checked the instrument.' if context_mode and mode!='unsupported_unrelated' else
                'The operator checked the instrument.')
         text2=('The temperature reading was an estimate and the sensor was checked.'
-               if mode in ('coverage_adds_second','fixed_label_independent_coverage','fixed_label_conflicting_coverage')
+               if mode in ('coverage_adds_second','fixed_label_independent_coverage','fixed_label_conflicting_coverage',*failing_group,*child_repair)
                else self.corrected)
         rows=[r|{'position':i,'role':'user','actor_id':'fiction-user','scope':'own','text':text}
               for i,(r,text) in enumerate(zip(self.messages,(text1,text2)))]
@@ -586,6 +593,8 @@ class DraftRevisionStockWire(TestCase):
                         returned_id=old_turn[0]  # stale approval bound to initial draft's wire turn
                     deny=(not mechanical['ready_to_write'] or old_choice
                           or mode=='second_no' and text==owner.corrected
+                          or mode in child_repair and text==coverage_child
+                          or mode=='coverage_group_second_native_no' and text==corrected_child
                           or mode in ('context_fact','unsupported_unrelated') and text==revision_text)
                     result={'verdict':dict(decision='no',reason=initial_reason,hint='Keep only what the source supports.')
                             if deny else dict(decision='yes')}
@@ -608,7 +617,11 @@ class DraftRevisionStockWire(TestCase):
                     result=body(output) if mode!='empty' else body()
                 elif op=='verify':
                     slots=[slot for slot,_ in self.req['offered']]
-                    if secondary and sum(p['operation']=='verify' for _,p,_ in ledger)==1:
+                    if mode=='coverage_group_duplicate' and 'recovered_source_distinctness' in self.req:
+                        result={'accepted':[slots[0]],'objections':[{'slot':slots[1],
+                            'option':self.req['recovered_source_distinctness'][0],'reason':'scope_mismatch',
+                            'repair_hint':'The second draft only paraphrases the first.'}]}
+                    elif secondary and sum(p['operation']=='verify' for _,p,_ in ledger)==1:
                         assert slots==[0]
                         result={'accepted':[],'objections':[{'slot':0,'option':self.req['offered'][0][1]['support_fragments'][0],
                             'reason':'missing_meaning','repair_hint':'Preserve that the reading was only an estimate.'}]}
@@ -622,9 +635,25 @@ class DraftRevisionStockWire(TestCase):
                         result={'accepted':slots,'objections':[]}
                 elif op=='source_coverage':
                     first_coverage=sum(p['operation']=='source_coverage' for _,p,_ in ledger)==1
-                    omitted=(mode=='coverage_gap' or mode in ('coverage_adds_second','fixed_label_independent_coverage',
-                                'fixed_label_conflicting_coverage') and first_coverage)
+                    omitted=(mode=='coverage_gap' or mode=='coverage_group_child_loses_fact'
+                             and any('previous_group' in p for _,p,_ in ledger)
+                             or mode in ('coverage_adds_second','fixed_label_independent_coverage',
+                                'fixed_label_conflicting_coverage',*failing_group,*child_repair) and first_coverage)
                     result={'omissions':[{'option':self.req['primary_options'][0],'hint':'Preserve the grounded qualification.'}]} if omitted else {'omissions':[]}
+                elif op=='repair_structure' and 'previous_group' in self.req:
+                    assert mode in child_repair
+                    assert self.req['rejected_group_slot']==1
+                    assert self.req['checker_feedback']['reason']=='unsupported'
+                    assert self.req['checker_feedback']['hint']=='Keep only what the source supports.'
+                    (one,prior1),(two,prior2)=self.req['previous_group']
+                    assert (one,two)==(0,1)
+                    assert (prior1['text'],prior2['text'])==(revision_text,coverage_child)
+                    assert all(d.get('question') is None for d in (prior1,prior2))
+                    repaired=[dict(prior1),dict(prior2,text=(
+                        coverage_child if mode=='coverage_group_child_unchanged' else corrected_child))]
+                    if mode=='coverage_group_child_partial':
+                        repaired.pop()
+                    result=body(*repaired)
                 elif op=='repair_structure' and mode in ('unsupported_option','foreign_origin','fixed_label_hostile_wire',
                                                'context_repair_missing_primary','context_repair_draft_contract'):
                     if mode=='fixed_label_hostile_wire':
@@ -641,11 +670,13 @@ class DraftRevisionStockWire(TestCase):
                     result={str(x['slot']):draft('The refrigerator is new.',x['option'])
                             for x in self.req['objections']}
                 elif op=='source_coverage_repair' and mode in ('coverage_gap','coverage_adds_second',
-                                    'fixed_label_independent_coverage','fixed_label_conflicting_coverage'):
+                                    'fixed_label_independent_coverage','fixed_label_conflicting_coverage',*failing_group,*child_repair):
                     label=(fixed_label if mode=='fixed_label_conflicting_coverage' else
                             'What else was checked?' if mode=='fixed_label_independent_coverage' else None)
                     assert 'fixed_revision_questions' not in self.req
-                    result=body(draft('The sensor was checked.',self.req['omissions'][0]['option'])|{'question':label})
+                    wording=('The temperature was only estimated.' if mode=='coverage_group_duplicate' else
+                             'The sensor was checked.')
+                    result=body(draft(wording,self.req['omissions'][0]['option'])|{'question':label})
                 else:
                     raise AssertionError(op)
                 yield 'turn/completed',{'threadId':self.params['threadId'],'turn':{'id':returned_id,'status':'completed',
@@ -711,6 +742,17 @@ class DraftRevisionStockWire(TestCase):
               patch.object(binding,'review_claimed_create',reviewed),
               patch.object(binding._RevisionContextFence,'assert_batch',fence_check),
               ExitStack() as fixture):
+            if mode=='coverage_group_atomic_rollback':
+                from .capture_question_research import PreparedProcessing
+                from .model import ModelError
+                stock_commit=PreparedProcessing.commit
+                def reject_second(plan,**kwargs):
+                    if plan.verified[0][0]['text']=='The sensor was checked.':
+                        owner.assertTrue(owner.store._connection.in_transaction)
+                        owner.assertTrue(any(row.text==owner.corrected for row in owner.service.thoughts.list_thoughts()))
+                        raise ModelError('synthetic rollback after first recovered child')
+                    return stock_commit(plan,**kwargs)
+                fixture.enter_context(patch.object(PreparedProcessing,'commit',reject_second))
             if mode=='context_mixed_ordinary':
                 from .thought_processing import TracedThoughtWorker
                 original_init=TracedThoughtWorker.__init__
@@ -733,6 +775,28 @@ class DraftRevisionStockWire(TestCase):
             version_count=sql.execute('SELECT count(*) FROM memory_thought_versions').fetchone()[0]
         revisions=[p for _,p,_ in ledger if p['operation']=='construct']
         self.assertEqual(len(revisions),0 if mode=='lease_lost' else 1)
+        if mode in ('coverage_adds_second','fixed_label_independent_coverage','coverage_group_fresh_repair'):
+            self.assertEqual(tuple(self.status()),('completed',None))
+            self.assertEqual([j.status for j in outcomes],['completed']*2)
+            self.assertEqual(version_count,3)
+            accepted={row.text:row for row in self.service.thoughts.list_thoughts()}
+            expected_child=corrected_child if mode=='coverage_group_fresh_repair' else coverage_child
+            self.assertEqual(set(accepted),{self.previous,self.corrected,expected_child})
+            for text in (self.corrected,expected_child):
+                found=accepted[text]
+                self.assertEqual(found.version,1)
+                self.assertEqual(found.origin['event_id'],ids[1])
+                self.assertEqual(found.origin['actor'],rows[1]['actor_id'])
+                self.assertEqual([(b['event_id'],b['meaning']) for b in found.bases],[(ids[1],text2)])
+            self.assertEqual(accepted[self.corrected].question,fixed_label)
+            self.assertEqual(accepted[expected_child].question,'What else was checked?' if fixed_label else None)
+            emitted=[req['proposal']['draft']['text'] for role,req,_ in ledger
+                     if role=='reviewer' and req['operation']=='assertion_choice_verdict']
+            expected=[self.previous,original_text,self.corrected,coverage_child]
+            if mode=='coverage_group_fresh_repair':
+                expected.extend((self.corrected,corrected_child))
+            self.assertEqual(emitted,expected)
+            return
         if mode in ('green','fixed_label','empty_attempt_if_redundant','origin_clock','context_green','context_mixed_ordinary','context_rowid',
                     'fixed_label_secondary','fixed_null_secondary','citation_only_context','citation_unsupported'):
             self.assertEqual(tuple(self.status()),('completed',None))
@@ -799,6 +863,22 @@ class DraftRevisionStockWire(TestCase):
             self.assertEqual([j.status for j in outcomes],['failed']*2)
             self.assertEqual(version_count,0)
             self.assertEqual([j.extracted_ids for j in outcomes],[[],[]])
+            if mode in failing_group:
+                reviewed=[req['proposal']['draft']['text'] for _,req,_ in ledger
+                          if req['operation']=='assertion_choice_verdict']
+                expected=[self.previous,original_text]
+                if mode!='coverage_group_duplicate':
+                    expected.extend((self.corrected,coverage_child))
+                if mode=='coverage_group_second_native_no':
+                    expected.extend((self.corrected,corrected_child))
+                self.assertEqual(reviewed,expected)
+                self.assertEqual(self.status()[1],{
+                    'coverage_group_duplicate':'batch_source_source_review',
+                    'coverage_group_second_native_no':'batch_semantic_no_unsupported',
+                    'coverage_group_child_unchanged':'batch_source_source_review',
+                    'coverage_group_child_partial':'batch_source_source_review',
+                    'coverage_group_child_loses_fact':'batch_source_source_review',
+                    'coverage_group_atomic_rollback':'batch_source_atomic_publish'}[mode])
     def test_ready_initial_no_then_meaningfully_revised_and_independently_checked(self):self.run_case('green')
     def test_unchanged_revision_cannot_be_resubmitted(self):self.run_case('unchanged')
     def test_regeneration_cannot_turn_rejection_into_empty_success(self):self.run_case('empty')
@@ -816,12 +896,35 @@ class DraftRevisionStockWire(TestCase):
     def test_stale_sealed_approval_material_cannot_publish_revised_claim(self):self.run_case('stale_approval_material')
     def test_fixed_no_prior_pins_avoid_redundant_empty_action_seam(self):self.run_case('empty_attempt_if_redundant')
 
-    def test_revision_guard_report_controls_old_generic_collision(self):
-        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
-            self.run_case('coverage_adds_second')
-        report=json.loads(logs.records[0].getMessage().split(': ',1)[1])
-        self.assertEqual((report['step'],report['code']),
-                         ('source_revision_many','batch_semantic_no_unsupported'))
+    def test_independent_facts_found_during_revision_reach_fresh_native_check(self):
+        self.run_case('coverage_adds_second')
+
+    def test_recovered_group_rejects_duplicate_paraphrase_before_native_choices(self):
+        self.run_case('coverage_group_duplicate')
+
+    def test_recovered_child_no_returns_entire_group_to_main_and_rechecks_both(self):
+        self.run_case('coverage_group_fresh_repair')
+
+    def test_recovered_child_repair_cannot_reoffer_unchanged_rejected_claim(self):
+        self.run_case('coverage_group_child_unchanged')
+
+    def test_recovered_child_repair_cannot_drop_a_slot(self):
+        self.run_case('coverage_group_child_partial')
+
+    def test_recovered_child_repair_cannot_omit_durable_meaning(self):
+        self.run_case('coverage_group_child_loses_fact')
+
+    def test_recovered_group_keeps_no_partial_writes_on_independent_native_no(self):
+        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as captured:
+            self.run_case('coverage_group_second_native_no')
+        terminal=json.loads(captured.records[-1].getMessage().split(': ',1)[1])
+        self.assertEqual([(row['round'],row['member'],row['outcome'],row['reason']) for row in
+                terminal['group_checks']],[(0,0,'yes',None),(0,1,'no','unsupported'),
+                                            (1,0,'yes',None),(1,1,'no','unsupported')])
+
+
+    def test_recovered_group_rolls_back_first_write_if_second_publish_fails(self):
+        self.run_case('coverage_group_atomic_rollback')
 
     def test_revision_guard_disambiguates_unchanged_from_many(self):
         with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
@@ -896,10 +999,7 @@ class DraftRevisionStockWire(TestCase):
     def test_nonconforming_fixed_label_wire_cannot_reach_second_checker(self):self.run_case('fixed_label_hostile_wire')
 
     def test_independent_coverage_label_does_not_inherit_fixed_revision_question(self):
-        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
-            self.run_case('fixed_label_independent_coverage')
-        record=json.loads(logs.records[0].getMessage().split(': ',1)[1])
-        self.assertEqual(record['step'],'source_revision_many')
+        self.run_case('fixed_label_independent_coverage')
 
     def test_coverage_cannot_duplicate_or_replace_fixed_revision_question(self):
         with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
