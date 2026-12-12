@@ -48,3 +48,19 @@ Harness-only checks (no model):
 ```sh
 python3 -m unittest discover -s evals/assertion-memory/unified-processing -v
 ```
+
+## Recovered source group after a Checker rejection
+
+Run the focused synthetic regression from the repository root:
+
+```sh
+python3 -B -m unittest discover -s evals/assertion-memory/unified-processing -p test_recovered_source_group.py -v
+```
+
+The eval uses the stock batch worker, a disposable database and a scripted
+native wire. An independent Checker rejects one of two recovered facts. Main
+receives both drafts and the rejected slot, reason and hint. The worker requests
+fresh independent verdicts for both facts before publishing. The negative
+cases cover partial repair, loss of a supported fact, renewed rejection and
+rollback during publication. The fixture checks the persisted facts and their
+original source attribution. Use a separate live qualification for Sol.
