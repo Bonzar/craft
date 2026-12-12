@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from base_prod_gate import ENV, REF, active_first_attempt, approval, authorize_pin, challenge, describe, policy, push_exact_prod_parent, write
+from base_prod_gate import ENV, REF, active_attempt, active_writer_attempt, approval, authorize_pin, challenge, describe, policy, push_exact_prod_parent, write
 
 ENV_PATH = 'environments/'+ENV
 RUN = '1234'
@@ -156,7 +156,8 @@ class BaseProdGateTest(unittest.TestCase):
         self.assertIn("needs.authorize_base_prod.result == 'success'",writer)
         self.assertNotIn('always()',writer)
         self.assertIn('needs.authorize_base_prod.outputs.pin == needs.prepare_base_prod.outputs.pin',writer)
-        self.assertIn("github.run_attempt == '1'",writer)
+        self.assertIn("github.run_attempt == '1'",approval_job)
+        self.assertNotIn("github.run_attempt == '1'",writer)
         self.assertIn('group: craft-base-gitops',writer)
         self.assertEqual(workflow.count('contents: write'),1)
         release=(root/'.github/workflows/release-please.yml').read_text()
@@ -246,6 +247,26 @@ class BaseProdGateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             authorize_pin(data.__getitem__,before|{'run':'5678'},RUN,SOURCE)
 
+    def test_only_the_approved_writer_can_retry_on_the_same_active_run(self):
+        origin=f'actions/runs/{RUN}'
+        metadata=dict(id=int(RUN),head_sha=SOURCE,head_branch='main',path='.github/workflows/base-prod-gitops.yml',
+                      event='workflow_run',run_attempt=2,status='in_progress')
+        job=dict(run_id=int(RUN),run_attempt=1,head_sha=SOURCE,status='completed')
+        approved=job|dict(name='authorize_base_prod',conclusion='success')
+        writer=job|dict(name='promote_base_prod',conclusion='failure')
+        jobs_path=origin+'/attempts/1/jobs?per_page=100'
+        data={origin:metadata,jobs_path:dict(total_count=2,jobs=[approved,writer])}
+        active_writer_attempt(data.__getitem__,RUN,SOURCE,'2')
+        for change in (dict(status='completed'),dict(run_attempt=3),dict(head_sha='f'*40)):
+            with self.subTest(change=change),self.assertRaises(ValueError):
+                active_writer_attempt((data|{origin:metadata|change}).__getitem__,RUN,SOURCE,'2')
+        for rows in ([writer],[approved,writer,writer],[approved|{'conclusion':'skipped'},writer],
+                     [approved,writer|{'run_attempt':2}],[approved,writer|{'conclusion':'cancelled'}],
+                     [approved,writer|{'conclusion':'success'}],[approved,writer|{'conclusion':'skipped'}]):
+            with self.subTest(rows=rows),self.assertRaises(ValueError):
+                active_writer_attempt((data|{jobs_path:dict(total_count=len(rows),jobs=rows)}).__getitem__,
+                                      RUN,SOURCE,'2')
+
     def test_writer_fences_late_ref_race_cancellation_and_retracted_approval_before_push(self):
         before=describe(*ARGS,TEST,PROD,GATE)
         for mode in ('test_race','prod_race','cancelled','approval_retracted'):
@@ -254,7 +275,7 @@ class BaseProdGateTest(unittest.TestCase):
                 last_prod=('7'*40,PROD[1]) if mode=='prod_race' else PROD
                 def active():
                     if mode=='cancelled':
-                        active_first_attempt(lambda _: {'id':int(RUN),'status':'completed'},RUN,SOURCE)
+                        active_attempt(lambda _: {'id':int(RUN),'status':'completed'},RUN,SOURCE,'1')
                 verdicts=[None, ValueError('approval no longer valid')] if mode=='approval_retracted' else [None]*2
                 with patch('base_prod_gate.observe',return_value=before),patch('base_prod_gate.approval',side_effect=verdicts), \
                         patch('base_prod_gate.policy',return_value=GATE), \

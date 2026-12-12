@@ -60,19 +60,37 @@ def approval(get, run, gate, comment):
             'the authorized reviewer must confirm the scoped live TEST check in the approval comment')
 
 
-def active_first_attempt(get, run, sha):
+def active_attempt(get, run, sha, attempt):
+    require(NUMBER.fullmatch(run) and NUMBER.fullmatch(attempt),
+            'invalid protected PROD workflow run or attempt')
     row=get(f'actions/runs/{run}')
     require(str(row.get('id'))==run and SHA.fullmatch(sha or '')
             and row.get('head_sha')==sha and row.get('head_branch')=='main'
             and row.get('path')=='.github/workflows/base-prod-gitops.yml'
-            and row.get('event')=='workflow_run' and row.get('run_attempt')==1
+            and row.get('event')=='workflow_run' and row.get('run_attempt')==int(attempt)
             and row.get('status')=='in_progress',
             'the exact protected PROD workflow attempt must still be active')
 
 
+def active_writer_attempt(get, run, sha, attempt):
+    active_attempt(get, run, sha, attempt)
+    if attempt=='1':
+        return
+    first=get(f'actions/runs/{run}/attempts/1/jobs?per_page=100')
+    require(first['total_count']==len(first['jobs']),
+            'incomplete first-attempt Base PROD job history')
+    for name, allowed in (('authorize_base_prod', {'success'}),
+                          ('promote_base_prod', {'failure','timed_out'})):
+        jobs=[job for job in first['jobs'] if job['name']==name]
+        require(len(jobs)==1 and jobs[0].get('run_id')==int(run)
+                and jobs[0].get('run_attempt')==1 and jobs[0].get('head_sha')==sha
+                and jobs[0].get('status')=='completed' and jobs[0].get('conclusion') in allowed,
+                'Base PROD retry requires the original successful authorization and a failed writer')
+
+
 def authorize_pin(get, prior, run, sha):
     require(type(prior) is dict and prior.get('run')==run, 'the review pin belongs to another run')
-    active_first_attempt(get, run, sha)
+    active_attempt(get, run, sha, '1')
     gate=policy(get)
     require(prior.get('policy')==gate, 'the protected PROD approval policy changed')
     approval(get,run,gate,challenge(prior))
@@ -195,10 +213,12 @@ def write(root, prior, params, *, check_active=None):
 def main():
     require((len(sys.argv)==8 and sys.argv[1] in ('prepare','apply'))
             or (len(sys.argv)==2 and sys.argv[1]=='authorize'), 'expected fixed Base operation')
+    attempt=os.environ.get('GITHUB_RUN_ATTEMPT','')
     require((os.environ.get('GITHUB_REPOSITORY'),os.environ.get('GITHUB_REF'),
-             os.environ.get('GITHUB_REF_PROTECTED'),os.environ.get('GITHUB_EVENT_NAME'),
-             os.environ.get('GITHUB_RUN_ATTEMPT'))==(REPO,'refs/heads/main','true','workflow_run','1'),
-            'expected first attempt of a protected main automatic continuation')
+             os.environ.get('GITHUB_REF_PROTECTED'),os.environ.get('GITHUB_EVENT_NAME'))
+            ==(REPO,'refs/heads/main','true','workflow_run') and NUMBER.fullmatch(attempt)
+            and (sys.argv[1]=='apply' or attempt=='1'),
+            'expected a protected main automatic continuation with first-attempt authorization')
     run=os.environ['GITHUB_RUN_ID']
     sha=os.environ['GITHUB_SHA']
     if sys.argv[1]=='authorize':
@@ -217,9 +237,9 @@ def main():
             with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
                 print(review_summary(pin),file=f)
         else:
-            active_first_attempt(api,run,sha)
+            active_writer_attempt(api,run,sha,attempt)
             write(root,json.loads(os.environ['BASE_REVIEW_PIN']),params,
-                  check_active=lambda:active_first_attempt(api,run,sha))
+                  check_active=lambda:active_attempt(api,run,sha,attempt))
 
 
 if __name__=='__main__':
