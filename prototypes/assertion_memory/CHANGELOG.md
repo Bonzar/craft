@@ -1,5 +1,13 @@
 # Changelog
 
+## [9.2.21](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.20...assertion-memory-v9.2.21) (2026-12-12)
+
+
+### Bug Fixes
+
+* **base:** preserve checked refinement history across capture batches ([ca58879](https://github.com/Bonzar/craft/commit/ca588797196afcf0bfef6e936c6a36382ac21816))
+* **base:** require independent confirmation of repaired refinement pairs ([7c0eb5c](https://github.com/Bonzar/craft/commit/7c0eb5c83264b4e5c54ec215e43f2dc2b411adc0))
+
 ## [9.2.20](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.19...assertion-memory-v9.2.20) (2026-12-11)
 
 
