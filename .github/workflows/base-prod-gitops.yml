@@ -34,9 +34,15 @@ jobs:
           import os
           from base_prod_gate import api, policy
           policy()
-          reviews=api('actions/runs/'+os.environ['GITHUB_RUN_ID']+'/approvals')
+          run='actions/runs/'+os.environ['GITHUB_RUN_ID']
+          reviews=api(run+'/approvals')
           assert type(reviews) is list, 'Expected readable GitHub approval history'
-          print('Base PROD environment policy, branch policies and run approval history are readable with GITHUB_TOKEN.')
+          attempt=api(run+'/attempts/'+os.environ['GITHUB_RUN_ATTEMPT']+'/jobs?per_page=100')
+          job,=[job for job in attempt['jobs'] if job['name']=='check_production_api_contract']
+          assert job['run_id']==int(os.environ['GITHUB_RUN_ID'])
+          assert job['run_attempt']==int(os.environ['GITHUB_RUN_ATTEMPT'])
+          assert job['head_sha']==os.environ['GITHUB_SHA']
+          print('Base PROD environment policy, branch policies, approval history and attempt jobs are readable with GITHUB_TOKEN.')
           PYCODE
   prepare_base_prod:
     if: >-
@@ -106,7 +112,7 @@ jobs:
       needs.authorize_base_prod.outputs.pin != '' &&
       needs.authorize_base_prod.outputs.pin == needs.prepare_base_prod.outputs.pin &&
       github.repository == 'Bonzar/craft' && github.ref == 'refs/heads/main' &&
-      github.ref_protected && github.event_name == 'workflow_run' && github.run_attempt == '1'
+      github.ref_protected && github.event_name == 'workflow_run'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
