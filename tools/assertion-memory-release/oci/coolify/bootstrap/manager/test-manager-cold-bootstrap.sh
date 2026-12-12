@@ -32,6 +32,7 @@ export CRAFT_PORTAINER_ARCHIVE_SHA256
 CRAFT_PORTAINER_ARCHIVE_SHA256=$(sha256sum < "$CRAFT_PORTAINER_ARCHIVE" | cut -d' ' -f1)
 export CRAFT_MANAGER_PREBUILT_IMAGE="$image" CRAFT_MANAGER_PREBUILT_ID
 CRAFT_MANAGER_PREBUILT_ID=$(docker image inspect --platform linux/amd64 --format '{{.Id}}' "$image")
+docker buildx du --builder default --format '{{.ID}}' | LC_ALL=C sort -u > "$scratch/cache-before"
 # Read-back uses the same release installer a VM normally calls, no network or lane config on the test runtime.
 bash "$bootstrap/manager/start.sh"
 outer=$("${compose[@]}" ps -q manager)
@@ -42,4 +43,6 @@ readback=$("${compose[@]}" exec -T manager /usr/local/bin/craft-manager accept)
 bash "$bootstrap/manager/start.sh"
 [[ "$("${compose[@]}" ps -q manager)" == "$outer" ]]
 [[ "$("${compose[@]}" exec -T manager /usr/local/bin/craft-manager accept)" == "$readback" ]]
-echo 'Exact stock Manager cold and repeat bootstrap passed; the same nested engine and Portainer persisted'
+docker buildx du --builder default --format '{{.ID}}' | LC_ALL=C sort -u > "$scratch/cache-after"
+test -z "$(LC_ALL=C comm -13 "$scratch/cache-before" "$scratch/cache-after")"
+echo 'Exact stock Manager cold and repeat bootstrap passed with no new default-builder cache records'
