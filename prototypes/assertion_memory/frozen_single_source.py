@@ -51,12 +51,13 @@ class FrozenSingleSource:
         result = self.extract_sources((event,), context, arm_dispatch=arm_dispatch)
         return result[event.id]
 
-    def extract_sources(self, events, context, *, arm_dispatch, source_revision=None, revision_window=None):
+    def extract_sources(self, events, context, *, arm_dispatch, source_revision=None, revision_window=None, comparison_hints=None):
         """One frozen model cycle, independent of how many source messages were delivered."""
         return _at_source_phase('source_prepare', self._extract_sources, events, context,
-                                arm_dispatch=arm_dispatch, source_revision=source_revision, revision_window=revision_window)
+                                arm_dispatch=arm_dispatch, source_revision=source_revision, revision_window=revision_window,
+                                comparison_hints=comparison_hints)
 
-    def _extract_sources(self, events, context, *, arm_dispatch, source_revision=None, revision_window=None):
+    def _extract_sources(self, events, context, *, arm_dispatch, source_revision=None, revision_window=None, comparison_hints=None):
         events = tuple(events)
         if not events or len({event.id for event in events}) != len(events):
             raise ModelError('source window requires distinct primary receipts')
@@ -85,7 +86,8 @@ class FrozenSingleSource:
         order = {event.id:i for i,event in enumerate(events)}
         identity = events[0].id
         bound = self.prepare(scope, identity, catalog, catalog.wire, arm_dispatch=arm_dispatch,
-                             allow_non_durable=True, source_revision=source_revision)
+                             allow_non_durable=True, source_revision=source_revision,
+                             comparison_hints=comparison_hints,comparison_events=events)
         for draft, grounds in bound:
             parents = {basis.get('event_id') for basis in grounds} & order.keys()
             if not parents:
@@ -100,7 +102,7 @@ class FrozenSingleSource:
         raise ModelError('published source draft requires a primary receipt')
 
     def prepare(self, scope, identity, catalog, wire, *, arm_dispatch, question=None, on_handoff=None,
-                allow_non_durable=False, source_revision=None):
+                allow_non_durable=False, source_revision=None,comparison_hints=None,comparison_events=()):
         envelope=FrozenSourceEnvelope.bind(scope,[(identity,wire)])
         arm_dispatch(envelope.digest)
         with self.admitted_cycle() as cycle:
@@ -108,20 +110,29 @@ class FrozenSingleSource:
                 if source_revision is not None and (not allow_non_durable or question is not None):
                     raise ModelError('source revision outside the ordinary leased source route')
                 kwargs={} if source_revision is None else {'source_revision':source_revision}
+                if comparison_hints is not None:
+                    from .frozen_application_cycle import FrozenApplicationCycle
+                    if type(cycle) is FrozenApplicationCycle:
+                        kwargs['comparison_sidecar']=True
                 body = (_at_source_phase('provider_construct', cycle.construct, envelope, **kwargs)
                         if allow_non_durable and question is None else cycle.construct(envelope))
             finally:
                 if on_handoff is not None:
                     on_handoff()
+            if comparison_hints is not None and type(body) is dict and 'comparison_refs' in body:
+                from .prospective_capture import comparison_sidecar
+                body=dict(body)
+                comparison_hints.update(comparison_sidecar(body.pop('comparison_refs'),catalog,comparison_events))
             review = self.review
             if allow_non_durable and question is None:
                 from functools import partial
                 review = partial(_at_source_phase, 'source_review', review)
             return review(cycle, envelope, catalog, body, question=question,
-                               allow_non_durable=allow_non_durable,source_revision=source_revision)
+                               allow_non_durable=allow_non_durable,source_revision=source_revision,
+                               comparison_hints=comparison_hints)
 
     def review(self, cycle, envelope, catalog, body, *, question=None, allow_non_durable=False,
-               required_basis=(), answer_scope=False, source_revision=None):
+               required_basis=(), answer_scope=False, source_revision=None,comparison_hints=None):
         count=len(catalog.fragments)
         def mark(step):
             if source_revision is not None:
@@ -214,9 +225,80 @@ class FrozenSingleSource:
         accepted={}
         coverage_passes = 0
         next_slot = len(current)
+        history_reviewed=False
+        pending_history=None
         coverage = getattr(cycle, 'source_coverage', None) if allow_non_durable and question is None else None
+        def history_review():
+            # Comparison pins are not facts or an instruction to create versions.
+            # Only opens an optional, independently verified reconciliation.
+            from .native_assertion_check import _raw_pin
+            pinned={}
+            events={}
+            for option in source_options:
+                _,(basis,)=catalog.resolve([option])
+                events[option]=basis.get('event_id')
+                pinned[_raw_pin(basis)]=option
+            hints=[]
+            for pair in (comparison_hints or {}).values():
+                if type(pair) is not tuple or len(pair)!=2 or any(pin not in pinned for pin in pair):
+                    continue
+                later,earlier=(pinned[pin] for pin in pair)
+                single=lambda options: earlier in options and all(events.get(x)==events[earlier] for x in options)
+                if not any(single(draft['support_fragments']) for draft in accepted.values()):
+                    hints.append(dict(earlier_option=earlier,later_option=later))
+            return hints,events
         while current or coverage is not None:
             if not current:
+                if comparison_hints:
+                    from .frozen_application_cycle import FrozenApplicationCycle
+                    if type(cycle) is FrozenApplicationCycle:
+                        flagged,owners=history_review()
+                        if flagged:
+                            if not history_reviewed and len(flagged)==1:
+                                history_reviewed=True
+                                listing=flagged[0]
+                                earlier,later=listing['earlier_option'],listing['later_option']
+                                later_event=owners[later]
+                                # A comparison referring to an earlier source without its own
+                                # approved draft cannot enroll downstream prospective history
+                                # unless this complete pair is independently approved.
+                                comparison=comparison_hints.pop(later_event)
+                                member_events={owners[earlier],later_event}
+                                affected={
+                                    slot:d for slot,d in accepted.items()
+                                    if any(o in (earlier,later) for o in d['support_fragments'])
+                                    and all(owners.get(o) in member_events for o in d['support_fragments'])}
+                                if 0<len(affected)<=2 and all(d.get('question') is None and d.get('event_time') is None
+                                                              for d in affected.values()):
+                                    result=cycle.reconcile_report_history(envelope,listing,
+                                                                        deepcopy(list(affected.values())))
+                                    try:
+                                        proposed=source_rows(parse({k:v for k,v in result.items()
+                                            if k!='history_disposition'},allow_empty=True)) if (
+                                            type(result) is dict and result.get('history_disposition')=='refinement') else []
+                                    except ModelError:
+                                        # Only a returned, malformed optional proposal is
+                                        # discarded. Provider/lease failures must propagate.
+                                        proposed=[]
+                                    def side(d,option):
+                                        chosen=d['support_fragments']
+                                        return option in chosen and all(owners.get(o)==owners[option] for o in chosen)
+                                    if (len(proposed)==2 and all(d.get('question') is None and d.get('event_time') is None
+                                                                for d in proposed)
+                                            and sum(side(d,earlier) for d in proposed)==1
+                                            and sum(side(d,later) for d in proposed)==1):
+                                        # Keep the original approved slots until the whole
+                                        # proposed replacement passes independent verification.
+                                        earlier_slot=next(next_slot+i for i,d in enumerate(proposed) if side(d,earlier))
+                                        current_slot=next(next_slot+i for i,d in enumerate(proposed) if side(d,later))
+                                        pending_history=(tuple(affected),{'slot':earlier_slot,
+                                            'current_slot':current_slot,'earlier_option':earlier,'later_option':later,
+                                            'displaced_drafts':deepcopy(list(affected.items()))},later_event,comparison)
+                                        for d in proposed:
+                                            current[next_slot]=d
+                                            attempts[next_slot]=0
+                                            next_slot+=1
+                                        continue
                 gaps = checked_call('source_revision_coverage_wire',_at_source_phase,'coverage_review',
                                     coverage,envelope,tuple(sorted(accepted.items())),sorted(source_options))
                 if not gaps:
@@ -227,7 +309,7 @@ class FrozenSingleSource:
                 coverage_passes += 1
                 if source_revision is not None and 0 not in accepted:
                     raise ModelError('source revision did not produce a supported replacement')
-                added = source_rows(parse(cycle.add_source_meanings(envelope, gaps)))
+                added = source_rows(parse(cycle.add_source_meanings(envelope,gaps)))
                 if source_revision is not None:
                     fixed=source_revision['previous']['question']
                     if fixed is not None and any(row.get('question')==fixed for row in added):
@@ -248,6 +330,8 @@ class FrozenSingleSource:
             offered=tuple((slot, deepcopy(draft)) for slot,draft in current.items())
             drop_allowed = allow_non_durable and question is None and bool(source_options)
             review_args = {'allow_non_durable': True} if drop_allowed else {}
+            if pending_history is not None:
+                review_args['historical_report']=pending_history[1]
             if answer_scope:
                 review_args['question'] = question
             event_times = [{
@@ -258,8 +342,10 @@ class FrozenSingleSource:
                 review_args['event_time_checks'] = event_times
             if required:
                 review_args['refresh_causal_options'] = [opt for options in required.values() for opt in options]
-            objections=tuple(checked_call('source_revision_verify_contract',cycle.verify,
-                                           envelope,offered,**review_args))
+            verdict=checked_call('source_revision_verify_contract',cycle.verify,
+                                 envelope,offered,**review_args)
+            objections,pair_approved=(verdict if pending_history is not None else (verdict,False))
+            objections=tuple(objections)
             with timing.span('capture_bind_verdict'):
                 rejected={}
                 dropped=set()
@@ -284,6 +370,17 @@ class FrozenSingleSource:
                         rejected[ref.slot]=ref
                     else:
                         raise ModelError('unbound frozen source objection')
+                if pending_history is not None:
+                    replaced,_historical_report,later_event,comparison=pending_history
+                    pending_history=None
+                    if not pair_approved or rejected or dropped:
+                        # Neither proposal member may escape a failed replacement.
+                        # The next pass reviews coverage of the unchanged drafts.
+                        current={}
+                        continue
+                    comparison_hints[later_event]=comparison
+                    for slot in replaced:
+                        del accepted[slot]
                 accepted.update((slot,draft) for slot,draft in current.items()
                                 if slot not in rejected and slot not in dropped)
                 if dropped:
