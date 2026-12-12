@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.3.0](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.22...assertion-memory-v9.3.0) (2026-12-12)
+
+
+### Features
+
+* **base:** expose existing batch intake to authenticated hosted writers ([#705](https://github.com/Bonzar/craft/issues/705)) ([39640ca](https://github.com/Bonzar/craft/commit/39640ca0b50259d0f71bed80438c77f4a9a430be))
+
 ## [9.2.22](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.21...assertion-memory-v9.2.22) (2026-12-12)
 
 
