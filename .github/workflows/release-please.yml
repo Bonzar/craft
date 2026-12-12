@@ -73,6 +73,7 @@ jobs:
         run: bash tools/assertion-memory-release/oci/portainer-gitops/base-test-target.sh
       - run: |
           python3 tools/assertion-memory-release/oci/test-release-service-matrix.py
+          python3 -B tools/assertion-memory-release/oci/test-image-attestation-retry.py
           python3 tools/assertion-memory-release/oci/test-public-latest.py
           python3 -B tools/assertion-memory-release/oci/test-manager-release-archive.py
           python3 -B tools/assertion-memory-release/oci/test-seal-manager-draft.py
