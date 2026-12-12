@@ -144,62 +144,25 @@ class BaseProdGateTest(unittest.TestCase):
                 push_exact_prod_parent(str(root),expected)
                 self.assertEqual(git(remote,'rev-parse',ref),candidate)
 
-    def test_waiting_gate_job_does_not_reserve_test_writer_mutex_or_have_write_permission(self):
+    def test_only_explicit_dispatch_writes_and_shares_test_mutex(self):
         root=Path(__file__).resolve().parents[4]
         workflow=(root/'.github/workflows/base-prod-gitops.yml').read_text()
-        approval_job,writer=workflow.split('  authorize_base_prod:\n',1)[1].split('  promote_base_prod:\n',1)
-        self.assertIn('environment: configured-release-base-prod',approval_job)
-        self.assertIn('contents: read',approval_job)
-        self.assertNotIn('contents: write',approval_job)
-        self.assertNotIn('concurrency:',approval_job)
-        self.assertNotIn(' apply ',approval_job)
-        self.assertIn("needs.authorize_base_prod.result == 'success'",writer)
-        self.assertNotIn('always()',writer)
-        self.assertIn('needs.authorize_base_prod.outputs.pin == needs.prepare_base_prod.outputs.pin',writer)
-        self.assertIn("github.run_attempt == '1'",approval_job)
-        self.assertNotIn("github.run_attempt == '1'",writer)
+        contract,writer=workflow.split('  promote_base_prod:\n',1)
+        self.assertIn('workflow_dispatch:',contract)
+        self.assertNotIn('workflow_run:',contract)
+        self.assertNotIn('authorize_base_prod:',workflow)
+        self.assertNotIn('environment:',workflow)
+        self.assertNotIn('contents: write',contract)
+        self.assertIn("github.event_name == 'workflow_dispatch'",writer)
+        self.assertIn("github.run_attempt == '1'",writer)
         self.assertIn('group: craft-base-gitops',writer)
         self.assertEqual(workflow.count('contents: write'),1)
+        self.assertLess(writer.index(' preflight'),writer.index(' apply '))
         release=(root/'.github/workflows/release-please.yml').read_text()
         replay=release.split('  replay_base_test:\n',1)[1]
         self.assertIn('group: craft-base-gitops',replay)
         deliver=(root/'.github/workflows/release-craft-service.yml').read_text().split('  deliver_test_git:\n',1)[1]
         self.assertIn("'craft-base-gitops'",deliver)
-
-    def test_waiting_older_prod_does_not_drop_next_signed_test_under_pending_replacement(self):
-        root=Path(__file__).resolve().parents[4]
-        workflow=(root/'.github/workflows/base-prod-gitops.yml').read_text()
-        review,writer=workflow.split('  authorize_base_prod:\n',1)[1].split('  promote_base_prod:\n',1)
-        delivery=(root/'.github/workflows/release-craft-service.yml').read_text().split('  deliver_test_git:\n',1)[1]
-        hooks=workflow.split('permissions: {}',1)[0]
-        self.assertIn('workflows: ["Release Please"]',hooks)
-        self.assertIn('types: [completed]',hooks)
-        self.assertIn("github.event_name == 'workflow_run'",review)
-        self.assertIn("github.event_name == 'workflow_run'",writer)
-        self.assertIn('needs: [prepare_base_prod, authorize_base_prod]',writer)
-        self.assertIn("needs.authorize_base_prod.result == 'success'",writer)
-        self.assertIn("needs.promote.result == 'success'",delivery)
-        self.assertIn("'craft-base-gitops'",delivery)
-
-        # GitHub's default group has one running and one pending member. A new
-        # arrival replaces its existing pending member, but a job not admitted
-        # to the group (including review-only) is not a member at all.
-        def arrival(running,pending,name,in_group):
-            if not in_group:return running,pending,None
-            if running is None:return name,pending,None
-            return running,name,pending
-
-        gate_uses_group='concurrency:' in review
-        running,pending,_=arrival(None,None,'old-waits-for-owner',gate_uses_group)
-        running,pending,dropped=arrival(running,pending,'newer-signed-test-1',True)
-        self.assertEqual((running,pending,dropped),('newer-signed-test-1',None,None))
-        self.assertEqual(arrival(running,pending,'newer-signed-test-2',True),
-                         ('newer-signed-test-1','newer-signed-test-2',None))
-        # Counterfactual legacy behavior actually demonstrates the drop.
-        old,pending,_=arrival(None,None,'old-waits-for-owner',True)
-        old,pending,_=arrival(old,pending,'newer-signed-test-1',True)
-        self.assertEqual(arrival(old,pending,'newer-signed-test-2',True)[2],
-                         'newer-signed-test-1')
 
     def test_late_approved_older_pin_cannot_overwrite_newer_prod(self):
         older=describe(*ARGS,TEST,PROD,GATE)
