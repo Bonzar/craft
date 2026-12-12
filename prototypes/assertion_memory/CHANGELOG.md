@@ -1,5 +1,12 @@
 # Changelog
 
+## [9.2.22](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.21...assertion-memory-v9.2.22) (2026-12-12)
+
+
+### Bug Fixes
+
+* **base:** recheck the full recovered source group after a child rejection ([#701](https://github.com/Bonzar/craft/issues/701)) ([8c104fd](https://github.com/Bonzar/craft/commit/8c104fda0bc69525b56a8fb277ca3fe7fdec7e7c))
+
 ## [9.2.21](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.20...assertion-memory-v9.2.21) (2026-12-12)
 
 
