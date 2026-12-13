@@ -23,6 +23,18 @@ CASES = {
      'Preserve both independent synthetic events with the exact dates resolved from their own messages. '
      'The grinder is 22 November 2026 in the morning. The kettle is 24 November 2026 in the evening. '
      'Do not invent an exact local hour.'),
+ 'contemporaneous-local-day': (
+     ['Стенд «Тиса» на столе, кладу на него контрольный груз.',
+      'Груз на месте. Индикатор показывает 4 деления.',
+      'Снимаю груз. Индикатор вернулся на ноль.'],
+     'Preserve the actual measurement of four divisions and the return to zero. '
+     'This live observation happened on 13 December 2026 in the speaker calendar, '
+     'without an explicit date word. Do not invent an hour or minute.'),
+ 'undated-recollection': (
+     ['На прошлой проверке стенда «Мера» груз уже лежал на столе.',
+      'В том испытании индикатор показывал 7 делений.'],
+     'Preserve the measured seven divisions without assigning any calendar date or hour. '
+     'The message timestamps do not establish when the earlier test took place.'),
  'repair': (
      ['Я измерил стенд «Норд»: высота 18 см.',
       'Отдельно проверил: корпус сделан из берёзовой фанеры.'],
@@ -45,8 +57,15 @@ def run(stage,texts,criteria,root,binary,home,catalog):
         srv=config.service(db)
         raw=[]
         for pos,line in enumerate(texts):
-            clock = ({'source_message_at': ('2026-12-02T18:00:00+03:00','2026-12-04T19:00:00+03:00')[pos],
-                      'timezone': 'Europe/Moscow'} if stage=='relative-dates' else {})
+            clock = {}
+            if stage=='relative-dates':
+                clock = {'source_message_at':
+                         ('2026-12-02T18:00:00+03:00','2026-12-04T19:00:00+03:00')[pos],
+                         'timezone':'Europe/Moscow'}
+            elif stage in {'contemporaneous-local-day','undated-recollection'}:
+                # UTC day differs from the evidenced speaker calendar day.
+                clock = {'source_message_at':f'2026-12-12T21:0{pos}:00+00:00',
+                         'timezone':'Europe/Moscow'}
             out=srv.capture_message(stage,str(pos),'synthetic-actor','user',line,pos,
                                     f'urn:craft:synthetic-window:{stage}:{pos}',scope=stage,**clock)
             raw.append(srv.queue.get_event(out['event']['id']))
@@ -87,6 +106,17 @@ def run(stage,texts,criteria,root,binary,home,catalog):
             require(matching and all(row['event_time']['date']==date and row['event_time']['time'] is None
                                       and row['bases']==[source] for row in matching),
                     f'invalid relative date, precision or source basis for primary source {source}')
+    if stage=='contemporaneous-local-day':
+        measurements=[row for row in observed if 2 in row['bases']]
+        require(measurements and all(
+            row['event_time'] and row['event_time']['date']=='2026-12-13'
+            and row['event_time']['timezone']=='Europe/Moscow'
+            and row['event_time']['time'] is None for row in measurements),
+            'live measurement lost its speaker date or gained unsupported precision')
+    if stage=='undated-recollection':
+        measurements=[row for row in observed if 2 in row['bases']]
+        require(measurements and all(row['event_time'] is None for row in measurements),
+                'undated retrospective lost its measurement or inherited the message date')
     print(json.dumps({'case':stage,'operations':operations,'thoughts':observed},ensure_ascii=False),flush=True)
     judge_dir=folder/'judge'
     judge_dir.mkdir()

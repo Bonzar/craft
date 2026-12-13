@@ -810,9 +810,12 @@ class FrozenApplicationCycle:
                            'to judge meaning. Do not require the author to fill these nulls or duplicate '
                            'the effective date in the prose; it is stored in the structured field. '
                            'A null effective event time means the binding evidence may be unavailable. If the '
-                           'proposal omits event_time but a selected temporal phrase and the source message clock '
-                           'with a known speaker timezone establish this specific calendar day, object and cite '
-                           'the exact phrase. Do not require a clock time for a dated event.'
+                           'proposal omits event_time and selected support establishes a specific calendar date, '
+                           'object and cite the exact evidence. For an occurrence established by the dialogue '
+                           'sequence as happening during the conversation, the supporting utterance clock with a '
+                           'known speaker timezone supplies its local day even without an explicit time phrase. '
+                           'Do not infer a date from the clock or present tense alone for general or undated '
+                           'retrospective claims. Do not require a clock time for a dated event.'
                            + ATTRIBUTION_AND_SCOPE + OBSERVATION_CONTEXT
                            + (_ANSWER_RESPONSIVENESS_REVIEW + _ANSWER_SCOPE
                               + ' If the draft omits a supported detail needed to answer a requested facet, use missing_meaning '
