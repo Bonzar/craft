@@ -403,9 +403,11 @@ jobs:
             [[ "$SOURCE_SHA" == "$GITHUB_SHA" ]]
             PG75_TEST_MOUNT_SHA256=$(python3 -B -c 'from hashlib import sha256; from prototypes.assertion_memory.pg75_test_init import role_document; print(sha256(role_document()).hexdigest())')
             [[ "$PG75_TEST_CONFIG_SHA256" =~ ^[a-f0-9]{64}$ && "$PG75_TEST_MOUNT_SHA256" =~ ^[a-f0-9]{64}$ ]]
-            [[ "$PG75_PROD_CONFIG_SHA256" =~ ^[a-f0-9]{64}$ && "$PG75_PROD_MOUNT_SHA256" =~ ^[a-f0-9]{64}$ ]]
-            [[ "$PG75_TEST_CONFIG_SHA256" != "$PG75_PROD_CONFIG_SHA256" &&
-               "$PG75_TEST_MOUNT_SHA256" != "$PG75_PROD_MOUNT_SHA256" ]]
+            if [[ -n "$PG75_PROD_CONFIG_SHA256" || -n "$PG75_PROD_MOUNT_SHA256" ]]; then
+              [[ "$PG75_PROD_CONFIG_SHA256" =~ ^[a-f0-9]{64}$ && "$PG75_PROD_MOUNT_SHA256" =~ ^[a-f0-9]{64}$ ]]
+              [[ "$PG75_TEST_CONFIG_SHA256" != "$PG75_PROD_CONFIG_SHA256" &&
+                 "$PG75_TEST_MOUNT_SHA256" != "$PG75_PROD_MOUNT_SHA256" ]]
+            fi
             binding=$(jq -ce '
               select(keys == ["ledger_sha256","payload_manifest_sha256"]) |
               select(all(.[]; type == "string" and test("^[a-f0-9]{64}$")))' <<< "$PG75_BINDING")
@@ -416,9 +418,11 @@ jobs:
               .storage_profile_test = ($binding + {authorization:"base-actions-v1",stage:"test",
                 profile:"scoped_update",ledger_version:78,source_sha:.source_sha,image_digest:.image_digest,
                 config_sha256:$config,mount_sha256:$mount}) |
-              .storage_profile_prod = ($binding + {authorization:"pending-managed-migration",stage:"prod",
-                profile:"postgresql",ledger_version:78,source_sha:.source_sha,image_digest:.image_digest,
-                config_sha256:$prod_config,mount_sha256:$prod_mount})' "$receipt" > "$receipt.pg"
+              if $prod_config != "" then
+                .storage_profile_prod = ($binding + {authorization:"pending-managed-migration",stage:"prod",
+                  profile:"postgresql",ledger_version:78,source_sha:.source_sha,image_digest:.image_digest,
+                  config_sha256:$prod_config,mount_sha256:$prod_mount})
+              else . end' "$receipt" > "$receipt.pg"
             mv "$receipt.pg" "$receipt"
           else
             [[ -z "$PG75_BINDING" ]]
