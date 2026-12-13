@@ -95,7 +95,7 @@ def verify(config_bytes, release, generation):
         raise ValueError('attested Base payload coverage differs')
     ledger.sort()
     encoded = (json.dumps(ledger, separators=(',',':'))+'\n').encode()
-    if ([version for version,_ in ledger] != list(range(1,77))
+    if ([version for version,_ in ledger] != list(range(1,78))
             or sha256(encoded).hexdigest()!=profile.get('ledger_sha256')):
         raise ValueError('attested Base PostgreSQL ledger differs')
     return profile['mount_sha256'], ledger
