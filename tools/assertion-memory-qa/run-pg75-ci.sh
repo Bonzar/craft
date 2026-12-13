@@ -56,7 +56,7 @@ sql -d postgres -c "CREATE DATABASE $database"
   done
   echo 'COMMIT;'
   cat "$fixture/review-grants.sql"
-  cat "$fixture/worker-grants.sql"
+  cat "$fixture/worker-grants.sql" "$fixture/native-group-grants.sql"
   cat <<'SQL'
 CREATE ROLE pg74_scoped_worker_fixture_test LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 GRANT USAGE ON SCHEMA pg72_data_test TO pg74_scoped_worker_fixture_test;
@@ -68,7 +68,7 @@ SQL
 (
   cd "$payload"
   export PYTHONPATH="$payload:$qa"
-  export ASSERTION_PG74_UPDATE_FIXTURE="$work/socket" ASSERTION_PACKAGED_SCOPED_UPDATE=1 ASSERTION_PACKAGED_PG_LEDGER=76
+  export ASSERTION_PG74_UPDATE_FIXTURE="$work/socket" ASSERTION_PACKAGED_SCOPED_UPDATE=1 ASSERTION_PACKAGED_PG_LEDGER=77
   python3 -B - <<'PY'
 from unittest import TextTestRunner, defaultTestLoader
 from test_pg74_scoped_scheduler_fixture import ScopedSchedulerFixture

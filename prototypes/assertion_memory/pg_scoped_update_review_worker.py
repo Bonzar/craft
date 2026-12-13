@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import re
 
+from .pg_current_group_worker import run_group
 from .pg_current_update_worker import run_checked_update
 from .pg_stock_intake_review import _sql
 
@@ -17,6 +18,8 @@ class ScopedUpdateReviewWorker:
     model: object
     main: object
     checker: object
+    new_cycle: object = None
+    new_main: object = None
 
     def __post_init__(self):
         if (not re.fullmatch('[a-z_][a-z_0-9]{0,57}_test',self.schema)
@@ -34,8 +37,12 @@ class ScopedUpdateReviewWorker:
         if is_pausing():
             return False
         candidate=self._dispatch('next')
-        if candidate is None or is_pausing():
+        if is_pausing():
             return False
+        if candidate is None:
+            return self.new_cycle is not None and run_group(
+                self.capture_connect,self.schema,None,self.new_cycle,(self.new_main,self.checker),
+                native_scope=(self.session,self.scope))=='committed'
         batch,receipt=candidate['batch_id'],candidate['receipt_sha256']
 
         def claim():

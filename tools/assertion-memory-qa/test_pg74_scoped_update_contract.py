@@ -99,6 +99,10 @@ class ScopedUpdateContract(unittest.TestCase):
                                  [row[0] for row in entries] if expected_ack is None else expected_ack)
                 return [row['event']['id'] for row in result['result']['receipts']]
 
+        if os.environ.get('ASSERTION_PACKAGED_NATIVE_GROUP') == '1':
+            self.verify_native_group(connect, schema, scope, admit)
+            return
+
         seed=sha256(b'pg74-update-contract-seed').hexdigest()
         [origin,_]=asyncio.run(admit(seed,[
             (1,'source fixture','user','The kettle is green.\nThe stool is blue.'),
@@ -146,8 +150,10 @@ class ScopedUpdateContract(unittest.TestCase):
 
         if self.exercise_scope is not None:
             self.exercise_scope(connect,schema,scope,thought,inputs,corrections,admit)
-            if self.migration == 76:
+            if self.migration >= 76:
                 self.verify_context_readback(connect, schema, scope, identity, admit)
+            if self.migration >= 77:
+                self.verify_native_group(connect, schema, scope, admit, first=6)
             return
 
         # This stock worker can only consume an already-routable attributed pair.
@@ -171,6 +177,71 @@ class ScopedUpdateContract(unittest.TestCase):
             self.assertEqual((card['text'],quote['event_id'],quote['meaning']), (text,event,text))
             self.assertEqual(quote['span'],{'start':0,'end':len(text)})
             self.assertEqual((prior['thought_id'],prior['version']), (thought,version-1))
+
+    def verify_native_group(self, connect, schema, scope, admit, *, first=1):
+        from pg72_background_regression import ScriptedSources
+        from prototypes.assertion_memory.pg_scoped_update_review_worker import ScopedUpdateReviewWorker
+
+        class NativeSources(ScriptedSources):
+            def construct(self, envelope):
+                records, = json.loads(envelope.payload)['slots'].values()
+                self.records = records
+                return dict(thoughts=[dict(text='The kettle is green.',question=None,support_fragments=[0]),
+                                      dict(text='The stool is blue.',question=None,support_fragments=[1])],
+                            needs_detail=None)
+
+        key = sha256(b'pg77-native-group').hexdigest()
+        entries = [(first,'source fixture','user','The kettle is green.'),
+                   (first+1,'source fixture','user','The stool is blue.')]
+        context = {'image_caption':'Synthetic caption kept outside the transcript.'}
+        ids = asyncio.run(admit(key, entries, held=True, context=context))
+        def connect_capture():
+            return connect('pg72_capture_test')
+
+        def sql(observer, statement, values=()):
+            return observer.execute(statement, values).fetchall()
+        with connect() as db:
+            roles = sql(db, "SELECT has_function_privilege('pg72_query_test',%s,'EXECUTE')",
+                        (f'{schema}.claim_native_user_group(text,text,int)',))
+            self.assertEqual(roles, [(False,)])
+            with connect_capture() as capture:
+                self.assertEqual(sql(capture, f'SELECT * FROM {schema}.claim_native_user_group(%s,%s,120)',
+                                     (scope[0], 'foreign-scope')), [])
+            with db.transaction():
+                db.execute(f'SELECT event_id FROM {schema}.memory_capture_jobs WHERE event_id=%s FOR UPDATE', (ids[0],))
+                # A blocked member must not let a concurrent claim partially transition the others.
+                with connect_capture() as capture:
+                    capture.execute("SET lock_timeout='200ms'")
+                    self.assertEqual(sql(capture, f'SELECT * FROM {schema}.claim_native_user_group(%s,%s,120)', scope), [])
+            self.assertEqual(sql(db, f'SELECT status,attempts FROM {schema}.memory_capture_jobs WHERE event_id=ANY(%s) ORDER BY event_id', (ids,)),
+                             [('waiting_origin',0),('waiting_origin',0)])
+        cycle = NativeSources()
+        worker = ScopedUpdateReviewWorker(schema,connect_capture,lambda:connect('pg74_scoped_worker_fixture_test'),
+            *scope,'1'*64,None,None,lambda _:dict(verdict={'decision':'yes'}),
+            lambda:nullcontext(cycle),lambda *_:dict(action='new',candidate=None,causes=[0]))
+        worked = worker.step(lambda:False)
+        with connect() as db:
+            self.assertTrue(worked, sql(db, f'SELECT state,error_code FROM {schema}.memory_capture_batches'))
+
+        self.assertFalse(worker.step(lambda:False))
+        with connect() as db:
+            self.assertEqual(sql(db, f'SELECT state FROM {schema}.memory_capture_batches WHERE batch_id=%s', (key,)),
+                             [('completed',)])
+            cards = sql(db, f'''SELECT p.event_id,v.version,v.payload::jsonb
+                FROM {schema}.memory_private_capture_thoughts p JOIN {schema}.memory_thought_versions v
+                ON (v.thought_id,v.version)=(p.thought_id,p.version) WHERE p.event_id=ANY(%s)''', (ids,))
+            self.assertEqual(len(cards),2)
+            by_event = {event:(version,card) for event,version,card in cards}
+            for index,(event,entry) in enumerate(zip(ids,entries,strict=True)):
+                version,card = by_event[event]
+                self.assertEqual((version,card['bases'][0]['event_id'],card['bases'][0]['meaning']),
+                                 (1,event,entry[3]))
+                self.assertEqual(card['origin'].get('source_context'), context if index == 0 else None)
+                self.assertEqual(card['origin']['source_message_at'],f'2035-04-02T00:00:0{entry[0]}.000000+00:00')
+            self.assertEqual(sql(db, f'SELECT count(*) FROM {schema}.memory_capture_slots WHERE batch_id IS NOT NULL'), [(0,)])
+            self.assertEqual(sql(db, f"SELECT metadata::jsonb->'source_context' FROM {schema}.memory_raw_events WHERE id=%s",
+                                 (ids[0],)), [(context,)])
+        print('PG77 native case: two members claimed and published together, foreign scope denied, slots released.')
 
     async def verify_scoped_query(self, connect, schema, scope, identity, relay, lane, fingerprint):
         from prototypes.assertion_memory.pg_background_runtime import BackgroundScheduler

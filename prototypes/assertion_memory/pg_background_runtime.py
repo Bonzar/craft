@@ -36,10 +36,11 @@ class BackgroundScheduler:
             raise
 
     @asynccontextmanager
-    async def lifespan(self):
+    async def lifespan(self, *, query_only=False):
         async with asyncio.TaskGroup() as group:
             group.create_task(self.serve('query','review_question_jobs',run_exact_query))
-            group.create_task(self.serve('maintenance','review_consolidation_jobs',consolidate_exact))
+            if not query_only:
+                group.create_task(self.serve('maintenance','review_consolidation_jobs',consolidate_exact))
             try:
                 yield
             finally:

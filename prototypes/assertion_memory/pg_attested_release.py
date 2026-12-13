@@ -54,7 +54,7 @@ def verify(config_bytes, release, generation):
     if (any(doc.get(k) != v for k,v in dict(repo='Bonzar/craft',product='base',
             release_tag=tag,source_sha=source,image_digest=image_digest,payload_sha256=generation,
             image='ghcr.io/bonzar/assertion-memory@'+image_digest,anonymous_pull='PASS').items())
-        or any(profile.get(k) != v for k,v in dict(stage='test',profile='scoped_update',ledger_version=76,
+        or any(profile.get(k) != v for k,v in dict(stage='test',profile='scoped_update',ledger_version=77,
             authorization='base-actions-v1',source_sha=source,image_digest=image_digest,
             payload_manifest_sha256=sha256(files).hexdigest(),
             config_sha256=sha256(config_bytes).hexdigest()).items())

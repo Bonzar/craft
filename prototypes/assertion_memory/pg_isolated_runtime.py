@@ -108,6 +108,7 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
     pg = settings.connections
     scheduler = None
     background = None
+    scoped_queries = ()
     failed = False
 
     def fail():
@@ -141,9 +142,20 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
             raise ValueError('test provider cannot enter signed scoped UPDATE startup')
         model,main,checker=scoped_update_inference(settings.model['capture_app_server_socket'],
                                                   settings.model['capture_app_server_workdir'])
+        hosted = settings.browser_service_host is not None
+        new_cycle = new_main = None
+        if hosted:
+            new_cycle = external_cycle_factory(settings.model['capture_app_server_socket'],
+                                               settings.model['capture_app_server_workdir'])
+            def new_main(catalog, draft):
+                with new_cycle() as active:
+                    return active._generator._sealed_assertion_propose(catalog,draft)
+            from .pg_background_runtime import BackgroundScheduler
+            scoped_queries = tuple(BackgroundScheduler(pg,settings.schema,session,scope,model,fail)
+                                   for session,scope in settings.scopes)
         scheduler=SourceScheduler(tuple(ScopedUpdateReviewWorker(
             settings.schema,pg['capture'],pg['scoped_update'],session,scope,
-            settings.identity[1],model,main,checker) for session,scope in settings.scopes))
+            settings.identity[1],model,main,checker,new_cycle,new_main) for session,scope in settings.scopes))
 
     relay_path = PACKAGE / 'tools/assertion-memory-hosted-mcp'
     sys.path.insert(0, str(relay_path))
@@ -156,7 +168,8 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
     machine = make_bound_review(relay, stage='test', schema=settings.schema, issuer=pg['capture_issuer'],
                                 exact_scope=frozenset(settings.scopes), identity=settings.identity,
                                 machine_resolver=lambda: (settings.fingerprint,),
-                                variable_held=settings.mode in ('variable_held','scoped_update'))
+                                variable_held=settings.mode in ('variable_held','scoped_update'),
+                                query_issuer=pg['query_issuer'] if scoped_queries else None)
     reader = PGSourceOnlyReview(pg['visual'], settings.schema, stage='test', scope=settings.scope,
                                session_id=settings.session, identity=settings.identity, additional_scopes=settings.additional_scopes)
     password = os.environ.pop('ASSERTION_RUNTIME_OWNER_PASSWORD', None)
@@ -186,6 +199,8 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
                     worker.add_done_callback(worker_exited)
                 if background is not None:
                     await stack.enter_async_context(background.lifespan())
+                for query in scoped_queries:
+                    await stack.enter_async_context(query.lifespan(query_only=True))
                 await stack.enter_async_context(browser_listener(browser, settings.browser_port, on_failure=fail,
                                                                service_host=settings.browser_service_host))
                 yield

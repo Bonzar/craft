@@ -59,6 +59,7 @@ pg75_bootstrap=(
   tools/assertion-memory-qa/fixtures/pg75/schema-grants.sql
   tools/assertion-memory-qa/fixtures/pg75/review-grants.sql
   tools/assertion-memory-qa/fixtures/pg75/worker-grants.sql
+  tools/assertion-memory-qa/fixtures/pg75/native-group-grants.sql
 )
 committed_runtime=("${application_runtime[@]}" "${hosted_release_files[@]}" "${pg75_bootstrap[@]}")
 git archive "$sha" -- "${committed_runtime[@]}" | tar -x -C "$stage"

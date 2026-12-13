@@ -51,8 +51,8 @@ def publish(path, value, *, uid):
 def migration_rows():
     paths = sorted((PACKAGE/'prototypes/assertion_memory/db_adapters/postgres_migrations').glob('*.sql'))
     rows = [(int(path.name[:4]),sha256(path.read_bytes()).hexdigest(),path) for path in paths]
-    if [row[0] for row in rows]!=list(range(1,77)):
-        raise ValueError('expected clean TEST ledger 1 through 76')
+    if [row[0] for row in rows]!=list(range(1,78)):
+        raise ValueError('expected clean TEST ledger 1 through 77')
     return rows
 
 
@@ -108,6 +108,7 @@ def provision():
                 review = (FIXTURES/'review-grants.sql').read_text().split('INSERT INTO pg72_data_test.memory_ingest_streams',1)[0]
                 db.execute(review.removeprefix('BEGIN; SET LOCAL ROLE pg72_setup_test;\n'))
                 db.execute((FIXTURES/'worker-grants.sql').read_text())
+                db.execute((FIXTURES/'native-group-grants.sql').read_text())
                 db.execute('RESET ROLE')
                 db.execute('CREATE ROLE pg74_scoped_worker_fixture_test LOGIN NOINHERIT')
                 db.execute('GRANT USAGE ON SCHEMA pg72_data_test TO pg74_scoped_worker_fixture_test')

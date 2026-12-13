@@ -208,7 +208,7 @@ class IsolatedLaunch(unittest.TestCase):
     def test_pg75_actions_profile_binds_mount_and_ledger_without_legacy_signer(self):
         self.scoped_75_fixture()
         self.profile['pg_release_attestation'] = True
-        self.profile['storage']['postgres']['migration_version'] = 76
+        self.profile['storage']['postgres']['migration_version'] = 77
         self.profile['browser_service_host'] = 'base-internal'
         self.profile['public_origin'] = 'https://base.example.test'
         self.connect.return_value = {'scoped_update':object()}
