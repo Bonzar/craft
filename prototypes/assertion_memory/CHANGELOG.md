@@ -1,5 +1,13 @@
 # Changelog
 
+## [9.3.1](https://github.com/Bonzar/craft/compare/assertion-memory-v9.3.0...assertion-memory-v9.3.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **base:** preserve producer source context separately ([#710](https://github.com/Bonzar/craft/issues/710)) ([1ff200f](https://github.com/Bonzar/craft/commit/1ff200f18f5e8f4578dffeba19e0d85cfe063b41))
+* **base:** retain rejected source drafts as unverified ([#707](https://github.com/Bonzar/craft/issues/707)) ([0100378](https://github.com/Bonzar/craft/commit/0100378451b3865578fd6a3bc6949426a9531a3a))
+
 ## [9.3.0](https://github.com/Bonzar/craft/compare/assertion-memory-v9.2.22...assertion-memory-v9.3.0) (2026-12-12)
 
 
