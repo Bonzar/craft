@@ -276,9 +276,12 @@ def create_http_app(config: ServiceConfig, token: str, public_host: str, *, port
                     from .mcp_server import _eligible_processing_work
                     launcher=WorkerLauncher(config)
                     def reconcile():
-                        # A lost batch wake must not periodically wake unselected legacy work.
-                        if config.auto_process_fresh_mac or (config.provider != 'none'
-                                and _eligible_processing_work(config,batches_only=True)):
+                        # A lost wake may be retried for a signed batch or an explicitly admitted
+                        # source, but never widen the owner selection or revive failed work.
+                        if config.provider != 'none' and (
+                                _eligible_processing_work(config,batches_only=True)
+                                or _eligible_processing_work(config,include_batches=False,
+                                                             require_approved_selection=True)):
                             launcher.start()
                     await stack.enter_async_context(reconcile_processing(reconcile))
                 if neutral is not None and (jobs := getattr(neutral[1], 'query_jobs', None)) is not None:

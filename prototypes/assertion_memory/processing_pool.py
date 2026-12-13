@@ -67,7 +67,7 @@ class ProcessingPool:
                  maintenance_workers=DEFAULTS['links'],lane_limits=None):
         if type(source_workers) is not int or source_workers<1:
             raise ValueError('source_workers outside admitted range')
-        if type(maintenance_workers) is not int or maintenance_workers<1:
+        if maintenance_workers is not None and (type(maintenance_workers) is not int or maintenance_workers<1):
             raise ValueError('maintenance_workers outside admitted range')
         if type(limit) is not int or limit<0:raise ValueError('limit must be nonnegative')
         if min(idle_seconds,poll_seconds,heartbeat_seconds,write_retry_seconds,write_retry_poll_seconds)<=0:raise ValueError('positive pool intervals required')
@@ -78,12 +78,14 @@ class ProcessingPool:
         self.write_retry_seconds=write_retry_seconds;self.write_retry_poll_seconds=write_retry_poll_seconds
         self._condition=threading.Condition();self._construction=threading.Lock();self._stop=False
         self._completed=0;self._reserved=0;self._peak=0;self._errors=[]
-        self._capacities={'source':source_workers,'maintenance':maintenance_workers}
+        self._capacities={'source':source_workers}
+        if maintenance_workers is not None:self._capacities['maintenance']=maintenance_workers
         self._lane_names={};self._next_index=0
         self._lane_reserved=dict.fromkeys(self._capacities,0)
         self._lane_limits=lane_limits
         self._idle={}
         self._last_work=time.monotonic();self._last_beat=0.0;self.threads=[]
+        self._idle_stop=False
         self._heartbeat_busy=False;self._spawn_deferred=set()
 
     def _ceiling(self,lane):
@@ -147,6 +149,18 @@ class ProcessingPool:
                 self._condition.wait(self.poll_seconds)
             return False
 
+    def _latch_idle_stop(self):
+        # Called while holding _condition. A worker can observe all lanes idle
+        # between supervisor samples. Once observed, don't admit another turn.
+        if (not self._stop and self._reserved==0
+                and set(self._lane_names.values())==self._capacities.keys()
+                and all(self._idle.values()) and not self.claims.snapshot()
+                and time.monotonic()-self._last_work>=self.idle_seconds):
+            self._idle_stop=True
+            self._stop=True
+            self._condition.notify_all()
+        return self._idle_stop
+
     def _finish(self,index,worked,deadline=None):
         with self._condition:
             self._reserved-=1
@@ -154,6 +168,7 @@ class ProcessingPool:
             self._idle[index]=not worked and deadline is None
             if worked:self._completed+=1;self._last_work=time.monotonic()
             if self.limit and self._completed>=self.limit:self._stop=True
+            self._latch_idle_stop()
             self._condition.notify_all()
 
     def _open_worker(self,resources,index,lane):
@@ -245,10 +260,7 @@ class ProcessingPool:
                     if self.is_pausing():reason='paused';break
                     if self.limit and self._completed>=self.limit:reason='limit';break
                     if not self._stop:self._grow()
-                    idle=(self._reserved==0 and len(set(self._lane_names.values()))==len(self._capacities)
-                          and all(self._idle.values()) and not self.claims.snapshot())
-                    if idle and time.monotonic()-self._last_work>=self.idle_seconds:
-                        self._stop=True;self._condition.notify_all();break
+                    if self._latch_idle_stop():break
                     self._condition.wait(self.poll_seconds)
         except BaseException as error:
             _LOG.error('Processing supervisor failed: error_type=%s',type(error).__name__)
@@ -259,4 +271,4 @@ class ProcessingPool:
         if failure is not None:raise failure
         if self._errors:raise self._errors[0]
         return {'reason':reason,'completed':self._completed,'source_workers':self.source_workers,
-                'maintenance_workers':self._capacities['maintenance'],'peak_reserved':self._peak}
+                'maintenance_workers':self._capacities.get('maintenance',0),'peak_reserved':self._peak}

@@ -167,6 +167,24 @@ def needs_wake(db):
                       "OR (state='pending'"+scope+") LIMIT 1",args).fetchone() is not None
 
 
+def pending_dispatchable(db):
+    if not batch_table_exists(db):
+        return None
+    scope,args=_session_scope(db,alias='b.')
+    # Preserve the ordered context of one session and avoid simultaneous
+    # native publications against the same semantic scope. No provider I/O
+    # holds this SQLite transaction or occupies the supervisor thread.
+    return db.execute("SELECT b.batch_id,b.session_id,b.member_digest FROM memory_capture_batches b "
+                      "WHERE b.state='pending'"+scope+" AND NOT EXISTS ("
+                      "SELECT 1 FROM memory_capture_batches w WHERE w.state='dispatching' AND ("
+                      "w.session_id=b.session_id OR EXISTS ("
+                      "SELECT 1 FROM memory_capture_batch_members bm JOIN memory_raw_events be ON be.id=bm.event_id "
+                      "JOIN memory_capture_batch_members wm ON wm.batch_id=w.batch_id "
+                      "JOIN memory_raw_events we ON we.id=wm.event_id "
+                      "WHERE bm.batch_id=b.batch_id AND be.scope=we.scope))) "
+                      "ORDER BY b.rowid LIMIT 1",args).fetchone()
+
+
 def fence_interrupted(db):
     if batch_table_exists(db):
         db.execute("UPDATE memory_capture_jobs SET status='failed',lease_token=NULL,lease_until=NULL,"
@@ -206,9 +224,7 @@ def run_next(config, store, is_pausing, *, capture_cycle=None, _native_checked_w
     with _batch_transaction(store,'claim_transaction') as db:
         if processing_paused(db) or not batch_table_exists(db):
             return False
-        scope,args=_session_scope(db)
-        batch=db.execute("SELECT batch_id,session_id,member_digest FROM memory_capture_batches "
-                         "WHERE state='pending'"+scope+" ORDER BY rowid LIMIT 1",args).fetchone()
+        batch=pending_dispatchable(db)
         if batch is None:
             return False
         batch_id,session,membership=batch

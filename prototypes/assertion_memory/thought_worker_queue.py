@@ -8,6 +8,10 @@ from .queue import LeaseLost
 from .thought_processing_selection import normalize_session_ids,current_cohort,maintenance_predicate,pending_cohort
 
 
+_CLAIM_DUE = ("((w.status='pending' AND w.available_at<=?) "
+              "OR (w.status='running' AND w.lease_until<=?))")
+
+
 class ThoughtWorkQueue:
     def __init__(self, queue, processing_session_ids=None):
         self.queue, self.store = queue, queue.store
@@ -89,21 +93,34 @@ class ThoughtWorkQueue:
                 (thought.version, generation, action, now, thought.id))
             return True
 
+    def _claim_scope(self, c, thought_id):
+        eligible, args = maintenance_predicate(c, self.processing_session_ids, 'w')
+        if thought_id is not None:
+            return eligible + ' AND w.thought_id=?', [*args, thought_id]
+        return eligible, args
+
     def claim(self, *, is_pausing=None, thought_id=None):
+        # Only preflight availability. The write transaction authorizes the claim
+        # again and still cleans up expired leases that have exhausted retries.
+        with self.store.transaction() as c:
+            if processing_paused(c):
+                return None
+            now = self.queue._time()
+            eligible, args = self._claim_scope(c, thought_id)
+            if c.execute("SELECT 1 FROM memory_thought_work w WHERE " + _CLAIM_DUE
+                         + " AND " + eligible + " LIMIT 1", (now, now, *args)).fetchone() is None:
+                return None
         with self.store.transaction(write=True) as c:
             # SQLite write admission may have waited past the pause request.
             if processing_paused(c) or (is_pausing is not None and is_pausing()):
                 return None
             now = self.queue._time()
-            eligible,args = maintenance_predicate(c,self.processing_session_ids,'w')
-            if thought_id is not None:
-                eligible += ' AND w.thought_id=?'
-                args = [*args, thought_id]
+            eligible, args = self._claim_scope(c, thought_id)
             c.execute("UPDATE memory_thought_work AS w SET status='failed',lease_token=NULL,lease_until=NULL,"
                 "error='Thought lease expired too many times' WHERE w.status='running' AND w.lease_until<=? AND w.attempts>=? AND "+eligible,
                 (now,self.queue._max_attempts,*args))
-            row = c.execute("SELECT w.* FROM memory_thought_work w WHERE ((w.status='pending' AND w.available_at<=?) "
-                "OR (w.status='running' AND w.lease_until<=?)) AND "+eligible+" ORDER BY w.available_at,w.thought_id LIMIT 1",(now,now,*args)).fetchone()
+            row = c.execute("SELECT w.* FROM memory_thought_work w WHERE " + _CLAIM_DUE
+                + " AND " + eligible + " ORDER BY w.available_at,w.thought_id LIMIT 1",(now,now,*args)).fetchone()
             if row is None:
                 return None
             task = dict(row)

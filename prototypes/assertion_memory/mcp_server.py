@@ -226,10 +226,11 @@ def _processing_selector(config, db=None):
     return config.processing_session_ids
 
 
-def _eligible_processing_work(config, *, include_batches=True, batches_only=False):
+def _eligible_processing_work(config, *, include_batches=True, batches_only=False,
+                              require_approved_selection=False):
     """Model-free read probe; capture from an unselected session cannot wake work."""
     if not Path(config.db).is_file():
-        return config.processing_session_ids is None and not batches_only
+        return config.processing_session_ids is None and not batches_only and not require_approved_selection
     from .thought_processing_selection import processing_deadline
     uri='file:'+quote(str(Path(config.db).resolve()),safe='/')+'?mode=ro'
     connection=sqlite3.connect(uri,uri=True,timeout=5)
@@ -239,6 +240,10 @@ def _eligible_processing_work(config, *, include_batches=True, batches_only=Fals
         connection.execute('BEGIN')
         now=datetime.now(timezone.utc).isoformat(timespec='microseconds')
         selector = () if batches_only else _processing_selector(config,connection)
+        if require_approved_selection:
+            from .processing_control import paused
+            if selector is None or paused(connection):
+                return False
         if config.capture_app_server_session is not None:
             if batches_only or selector != (config.capture_app_server_session,):
                 return False
