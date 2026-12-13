@@ -168,8 +168,11 @@ class Settings:
                             or storage.postgres is None or storage.postgres.migration_version!=(77 if attested_pg else 75)):
                         raise ValueError('PG75 requires the signed isolated TEST scoped UPDATE profile')
                 if attested_pg and (not scoped_update or browser_host is None
-                                    or {'private_token_file','hosted_sites'} & value.keys()):
+                                    or 'private_token_file' in value):
                     raise ValueError('release attestation requires PG75 TEST scoped UPDATE')
+                if 'hosted_sites' in value and not attested_pg:
+                    raise ValueError('sealed private review cannot expose hosted routes')
+                sites_tokens = hosted_sites_tokens(value, config_stat, browser_host)
                 if sealed and not attested_pg:
                     from .pg_sealed_profile import verify_seal
                     verify_seal(release,digest)
@@ -197,12 +200,11 @@ class Settings:
                     options['attested_ledger']=ledger
                 db=check_candidate(storage,connections,**options)
                 if sealed:
-                    if 'hosted_sites' in value:raise ValueError('sealed private review cannot expose hosted routes')
                     if (isolated_postgres or admitted_pg) and not storage_preflight:
                         from .pg_isolated_runtime import IsolatedPGSettings
                         return IsolatedPGSettings.from_verified(value, state, origin, ports,
                                                               (release,digest), storage.postgres.schema,
-                                                              connections, admitted=admitted_pg,
+                                                              connections, admitted=admitted_pg, sites_tokens=sites_tokens,
                                                               **({'attested_browser_host':browser_host} if attested_pg else {}))
                     if not storage_preflight:
                         raise ValueError('sealed PostgreSQL private lifecycle verified; normal product admission incomplete')
@@ -237,20 +239,24 @@ class Settings:
                     or config_stat.st_nlink != 1):
                 raise ValueError('expected one protected Base token source')
             token_file = expected
-        sites_tokens = None
-        if 'hosted_sites' in value:
-            sites = value['hosted_sites']
-            if (private_binding is not None or type(sites) is not dict
-                    or set(sites) != {'read_token', 'effects_token'}
-                    or config_stat.st_uid not in (0, os.geteuid()) or config_stat.st_nlink != 1
-                    or config_stat.st_mode & 0o077 or browser_host is None
-                    or any(type(v) is not str or not re.fullmatch(r'[a-f0-9]{64}',v) for v in sites.values())
-                    or sites['read_token']==sites['effects_token']):
-                raise ValueError('Invalid protected hosted Sites settings')
-            sites_tokens=(sites['read_token'],sites['effects_token'])
+        sites_tokens = hosted_sites_tokens(value, config_stat, browser_host, private_binding=private_binding)
         return cls(value['stage'], state, origin, *ports,
                    ServiceConfig(db=str(database), _deployment_stage=value['stage'], **service), (release, digest), private_binding,
                    owner_state, token_file, browser_host, sites_tokens)
+
+
+def hosted_sites_tokens(value, config_stat, browser_host, *, private_binding=None):
+    if 'hosted_sites' not in value:
+        return None
+    sites = value['hosted_sites']
+    if (private_binding is not None or type(sites) is not dict
+            or set(sites) != {'read_token', 'effects_token'}
+            or config_stat.st_uid not in (0, os.geteuid()) or config_stat.st_nlink != 1
+            or config_stat.st_mode & 0o077 or browser_host is None
+            or any(type(v) is not str or not re.fullmatch(r'[a-f0-9]{64}', v) for v in sites.values())
+            or sites['read_token'] == sites['effects_token']):
+        raise ValueError('Invalid protected hosted Sites settings')
+    return sites['read_token'], sites['effects_token']
 
 
 @contextmanager

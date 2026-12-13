@@ -42,7 +42,7 @@ class PGSourceOnlyReview:
     def generation_matches(self,expected):
         return self.sync_generation()==expected
 
-    def snapshot(self,*,limit,offset):
+    def snapshot(self,*,limit,offset,scope_filter=None):
         if type(limit) is not int or not 1<=limit<=50 or type(offset) is not int or not 0<=offset<=1000000:
             raise ValueError('invalid private queue page')
         try:
@@ -53,6 +53,8 @@ class PGSourceOnlyReview:
                 paused,revision,stamp=c.fetchone()
                 rows=[]
                 for session,scope in self.scopes:
+                    if scope_filter is not None and scope_filter != scope:
+                        continue
                     c.execute(f'SELECT * FROM {self.schema}.read_private_queue_cards(%s,%s,%s)',
                               (session,scope,SOURCE))
                     rows.extend((session,scope,row) for row in c.fetchall())

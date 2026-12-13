@@ -116,7 +116,7 @@ class ScopedUpdateContract(unittest.TestCase):
         with connect() as observer:
             thought,=observer.execute(f"""SELECT thought_id FROM {schema}.memory_private_capture_thoughts
                      WHERE event_id=%s AND version=1""",(origin,)).fetchone()
-        if os.environ.get('ASSERTION_PACKAGED_SCOPED_QUERY') == '1':
+        if os.environ.get('ASSERTION_PACKAGED_SCOPED_QUERY') == '1' or os.environ.get('ASSERTION_PACKAGED_PG_SITES') == '1':
             asyncio.run(self.verify_scoped_query(connect, schema, scope, identity, relay, lane, fingerprint))
             return
         corrections = self.corrections
@@ -305,19 +305,53 @@ class ScopedUpdateContract(unittest.TestCase):
         from prototypes.assertion_memory.pg_background_runtime import BackgroundScheduler
         from prototypes.assertion_memory.pg_current_exact_query import run_exact_query
 
+        sites = os.environ.get('ASSERTION_PACKAGED_PG_SITES') == '1'
         sql = psycopg.sql.SQL('INSERT INTO {}.memory_scoped_query_grants VALUES (%s,%s,%s,%s,true)')
-        selector = sha256(f'base-machine-grant-v1:test:{fingerprint}'.encode()).hexdigest()
+        read_token, effects_token = '1'*64, '2'*64
+        grant_fingerprint = sha256(effects_token.encode()).hexdigest() if sites else fingerprint
+        selector = sha256(f'base-machine-grant-v1:test:{grant_fingerprint}'.encode()).hexdigest()
         with connect() as fixture_owner:
             fixture_owner.execute(sql.format(psycopg.sql.Identifier(schema)), (selector, 'test', *scope))
-        app = make_bound_review(relay, stage='test', schema=schema,
-            issuer=lambda:connect('pg72_capture_issuer_test'), exact_scope=scope, identity=identity,
-            machine_resolver=lambda:(fingerprint,), variable_held=True,
-            query_issuer=lambda:connect('pg72_query_issuer_test'))
-        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://fixture.invalid',
-                               headers={'Authorization':'Bearer '+lane['bearer']}) as client:
-            async def send(operation, arguments, **extra):
-                return await client.post('/memory-api-test', json=dict(
-                    request_id=str(uuid4()), operation=operation, arguments=arguments, **extra))
+        if sites:
+            from starlette.responses import PlainTextResponse
+            from prototypes.assertion_memory.pg_sites_ingress import make_pg_sites
+            from prototypes.assertion_memory.pg_visual_queue_review import PGSourceOnlyReview
+            from prototypes.assertion_memory.sites_browser_lane import attach_hosted_sites
+
+            reader = PGSourceOnlyReview(lambda:connect('pg72_visual_test'),schema,stage='test',
+                                       scope=scope[1],session_id=scope[0],identity=identity)
+            private = make_pg_sites(relay, reader, lambda:connect('pg72_query_issuer_test'),
+                                    (read_token,effects_token), fingerprint)
+            app = attach_hosted_sites(PlainTextResponse('owner browser', status_code=404),private,'test')
+        else:
+            app = make_bound_review(relay, stage='test', schema=schema,
+                issuer=lambda:connect('pg72_capture_issuer_test'), exact_scope=scope, identity=identity,
+                machine_resolver=lambda:(fingerprint,), variable_held=True,
+                query_issuer=lambda:connect('pg72_query_issuer_test'))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://fixture.invalid') as client:
+            async def send(operation, arguments, *, path=None, headers=None, **extra):
+                default_path = '/memory-mcp-test-effects' if sites else '/memory-api-test'
+                default_headers = ({'x-memory-mcp-test-effects-auth':'Bearer '+effects_token} if sites
+                                   else {'Authorization':'Bearer '+lane['bearer']})
+                return await client.post(path or default_path, headers=default_headers if headers is None else headers,
+                    json=dict(request_id=str(uuid4()), operation=operation, arguments=arguments, **extra))
+            if sites:
+                read_path = '/memory-mcp-test-tools'
+                read_headers = {'x-memory-mcp-test-read-auth':'Bearer '+read_token}
+                read_catalog = await send('catalog', {}, path=read_path, headers=read_headers)
+                read_catalog.raise_for_status()
+                self.assertEqual([tool['name'] for tool in read_catalog.json()['tools']], ['memory_status'])
+                expected_read = {key:read_catalog.json()[key] for key in ('release','generation','catalog_sha256')}
+                overview = await send('memory_status', {'scope':scope[1]}, path=read_path,
+                                      headers=read_headers, expected=expected_read)
+                overview.raise_for_status()
+                self.assertEqual(overview.json()['result']['backend'], 'postgresql')
+                self.assertEqual((await send('catalog', {}, headers={'Authorization':'Bearer '+effects_token})).status_code,401)
+                self.assertEqual((await send('catalog', {}, headers={
+                    'x-memory-mcp-test-effects-auth':'Bearer '+read_token})).status_code,401)
+                self.assertEqual((await send('memory_query', {}, path=read_path, headers=read_headers,
+                                             expected=expected_read)).status_code,400)
+                self.assertEqual((await send('catalog', {}, path='/memory-api-test')).status_code,404)
             catalog = (await send('catalog', {})).json()
             expected = {key:catalog[key] for key in ('release','generation','catalog_sha256')}
             request = dict(query='What color is the kettle?', request_session_id=scope[0],
@@ -344,6 +378,13 @@ class ScopedUpdateContract(unittest.TestCase):
             self.assertEqual(final.json()['result']['query_state'], 'completed')
             self.assertEqual(final.json()['result']['answer'], 'The kettle is green.')
             print('Hosted PG query: scope enforced, replay stable, worker completed, exact answer read back.')
+            if sites:
+                self.assertEqual([tool['name'] for tool in catalog['tools']], ['memory_query'])
+                quote, = final.json()['result']['thought']['bases']
+                span = quote['span']
+                self.assertEqual(quote['meaning'], 'The kettle is green.\nThe stool is blue.'[span['start']:span['end']])
+                self.assertEqual(quote['meaning'], 'The kettle is green.\n')
+                print('Sites PG: read/effects separated; native status and exact cited answer passed.')
 
     def verify_context_readback(self, connect, schema, scope, identity, admit, *, first):
         from prototypes.assertion_memory.pg_visual_queue_review import PGSourceOnlyReview
