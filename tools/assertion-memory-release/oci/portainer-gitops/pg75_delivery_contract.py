@@ -1,20 +1,31 @@
 """Render the ordinary, protected Base TEST PostgreSQL delivery."""
 from pathlib import Path
+from posixpath import normpath
 
 from pg75_evidence import NAMES, validate
 
 
-SETTINGS = dict(type='bind', source='/run/craft-runtime/test/base/settings.json',
-                target='/run/craft-base-settings.json', read_only=True,
-                bind={'create_host_path':False})
+SETTINGS_TARGET = '/run/craft-base-settings.json'
+SQLITE_SETTINGS = dict(type='bind', source='/run/craft-runtime/test/base/settings.json',
+                       target=SETTINGS_TARGET, read_only=True, bind={'create_host_path':False})
+PG_SETTINGS = SQLITE_SETTINGS | {'source':'/run/craft-runtime/test/base/settings.pg77.json'}
 EXPECTED_STORAGE = 'ASSERTION_RUNTIME_EXPECT_STORAGE=postgresql'
 PG_SERVICES = {'base','base-pg','base-pg-init','base-pg-proof'}
 
 
 def mounted(volumes, target):
-    return [entry for entry in volumes if
-            (isinstance(entry,dict) and entry.get('target') == target)
-            or (isinstance(entry,str) and target in entry.split(':')[1:2])]
+    matches = []
+    for entry in volumes:
+        if isinstance(entry, dict):
+            destination = entry.get('target')
+        elif isinstance(entry, str):
+            destination = entry.split(':', 2)[1] if ':' in entry else entry
+        else:
+            continue
+        if isinstance(destination, str) and destination.startswith('/') \
+                and normpath('/' + destination.lstrip('/')) == target:
+            matches.append(entry)
+    return matches
 
 
 def volume(source, target, readonly=False):
@@ -27,11 +38,19 @@ def attach_pg75_services(compose, tag, source, image, proof, *, previous_image):
     services = compose['services']
     svc = services['base']
     environment, mounts = svc.get('environment'), svc.get('volumes')
+    first_transition = set(services) == {'base'}
+    expected_settings = SQLITE_SETTINGS if first_transition else PG_SETTINGS
     if (not isinstance(environment,list) or any(not isinstance(item,str) for item in environment)
             or [item for item in environment if item.split('=',1)[0]=='ASSERTION_RUNTIME_CONFIG']
-                != ['ASSERTION_RUNTIME_CONFIG=/run/craft-base-settings.json']
-            or not isinstance(mounts,list) or mounted(mounts,SETTINGS['target']) != [SETTINGS]):
+                != ['ASSERTION_RUNTIME_CONFIG=' + SETTINGS_TARGET]
+            or not isinstance(mounts,list) or mounted(mounts, SETTINGS_TARGET) != [expected_settings]):
         raise ValueError('expected protected Base TEST settings bind')
+    if first_transition:
+        mounts[mounts.index(SQLITE_SETTINGS)] = PG_SETTINGS
+    else:
+        init_mounts = services['base-pg-init'].get('volumes')
+        if not isinstance(init_mounts, list) or mounted(init_mounts, SETTINGS_TARGET) != [PG_SETTINGS]:
+            raise ValueError('expected protected Base TEST settings bind in init')
     expectation = [item for item in environment if item.split('=',1)[0]=='ASSERTION_RUNTIME_EXPECT_STORAGE']
     if expectation not in ([], [EXPECTED_STORAGE]):
         raise ValueError('unexpected Base TEST storage override')
@@ -93,6 +112,6 @@ def attach_pg75_services(compose, tag, source, image, proof, *, previous_image):
     services['base-pg-init']=dict(image=image,network_mode='none',user='0:0',
         read_only=True,security_opt=['no-new-privileges:true'],
         entrypoint=['/usr/local/bin/python3','-B','-m','prototypes.assertion_memory.pg75_test_init'],
-        volumes=[socket_mount,volume(roles,'/run/craft-pg75-test'),SETTINGS],
+        volumes=[socket_mount,volume(roles,'/run/craft-pg75-test'),PG_SETTINGS],
         environment={'CRAFT_TEST_CONFIG_SHA256':config_sha},
         depends_on={'base-pg':{'condition':'service_healthy'},'base-pg-proof':completed})
