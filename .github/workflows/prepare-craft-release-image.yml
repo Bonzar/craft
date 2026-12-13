@@ -117,6 +117,10 @@ jobs:
           git -C "$src" tag "$RELEASE_TAG" "$SOURCE_SHA"
           cd "$src"
           bash "$recipes/pack-image.sh" "$recipe" "$RUNNER_TEMP/craft-image" "$PRODUCT"
+      - name: Verify PostgreSQL durable publication from the exact Base archive
+        if: inputs.product == 'base'
+        shell: bash
+        run: tools/assertion-memory-qa/run-pg75-ci.sh "$RUNNER_TEMP/craft-image/context/payload"
       - name: Check opted-in PostgreSQL storage proof before Base attestation
         if: inputs.product == 'base'
         shell: bash

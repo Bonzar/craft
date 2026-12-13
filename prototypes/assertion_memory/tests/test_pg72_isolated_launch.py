@@ -55,6 +55,15 @@ class IsolatedLaunch(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.load(isolated_postgres=True)
 
+    def test_delivery_rejects_sqlite_before_resolving_any_connection(self):
+        self.environment['ASSERTION_RUNTIME_EXPECT_STORAGE'] = 'postgresql'
+        del self.profile['pg_isolated_scope']
+        self.profile['storage'] = {'version':1,'backend':'sqlite'}
+        with self.assertRaisesRegex(ValueError,'delivery requires signed TEST PostgreSQL storage'):
+            self.load()
+        self.seal.assert_not_called()
+        self.connect.assert_not_called()
+
     def test_isolated_profile_uses_no_prod_or_wide_fingerprint_binding(self):
         self.profile['pg_isolated_scope']['fingerprint'] = 'a'
         with self.assertRaisesRegex(ValueError,'protected synthetic lane'):

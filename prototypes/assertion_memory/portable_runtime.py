@@ -136,6 +136,13 @@ class Settings:
         digest = environ['ASSERTION_RUNTIME_GENERATION']
         if not re.fullmatch(r'assertion-memory-v[0-9]+\.[0-9]+\.[0-9]+', release) or not re.fullmatch(r'[0-9a-f]{64}', digest):
             raise ValueError('expected admitted Base release identity')
+        expected_storage = environ.get('ASSERTION_RUNTIME_EXPECT_STORAGE')
+        if expected_storage is not None:
+            configured_storage = value.get('storage')
+            if (expected_storage != 'postgresql' or value['stage'] != 'test' or not admitted_pg
+                    or type(configured_storage) is not dict
+                    or configured_storage.get('backend') != 'postgresql'):
+                raise ValueError('delivery requires signed TEST PostgreSQL storage')
         if 'storage' in value or storage_preflight:
             from .runtime_storage import storage_blueprint
             storage=storage_blueprint(state,value.get('storage',{'version':1,'backend':'sqlite'}),stage=value['stage'])
@@ -150,6 +157,8 @@ class Settings:
                     raise ValueError('signed PostgreSQL startup requires the resident worker ledger')
                 lane=value.get('pg_isolated_scope')
                 scoped_update=type(lane) is dict and lane.get('mode')=='scoped_update'
+                if expected_storage is not None and not scoped_update:
+                    raise ValueError('delivery requires the PG75 scoped UPDATE profile')
                 if scoped_update or storage.postgres is not None and storage.postgres.migration_version==75:
                     if (not scoped_update or not admitted_pg or storage.stage!='test'
                             or storage.postgres is None or storage.postgres.migration_version!=75):
@@ -182,6 +191,8 @@ class Settings:
                                                               connections, admitted=admitted_pg)
                     if not storage_preflight:
                         raise ValueError('sealed PostgreSQL private lifecycle verified; normal product admission incomplete')
+                    if scoped_update:
+                        db = db | {'backend':'postgresql'}
                     return db|{'review_only':True,'normal_product_admission':False}
                 return PortablePGReadiness.assess(storage,db,hosted_enabled='hosted_sites' in value).public_receipt(db)
             if storage_preflight or isolated_postgres or admitted_pg:
