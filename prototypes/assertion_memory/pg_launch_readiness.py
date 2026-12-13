@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import stat
 
 from .pg_preflight_pins import PG47, REVISION_ROUTINES, ISSUER, WORKER
@@ -259,7 +260,7 @@ def check_candidate(blueprint, connections, *, historical=False, scoped_update=F
                     'exact_stage_live_model_release_acceptance'))}
 
 
-def mounted_connections(stage, *, mount=Path('/run/secrets/base-postgres.json'), unix_only=False, expected_digest=None, scoped_update=False):
+def mounted_connections(stage, *, mount=Path('/run/secrets/base-postgres.json'), unix_only=False, expected_digest=None, scoped_update=False, provisioned_test=False):
     """Separate read-only secret mount from the non-secret stage settings."""
     def distinct(pairs):
         fields=dict(pairs)
@@ -298,6 +299,22 @@ def mounted_connections(stage, *, mount=Path('/run/secrets/base-postgres.json'),
                     or not 1<=int(info['port'])<=65535
                     or (not info['host'].startswith('/') and (unix_only or info.get('sslmode')!='verify-full'))):
                 raise ValueError('expected one explicit protected database endpoint')
+        if provisioned_test:
+            from .pg75_test_init import BINDINGS, ROLES, role_document
+            if stage!='test' or not scoped_update or raw!=role_document():
+                raise ValueError('invalid initialized TEST role document')
+            password_file = BINDINGS/'role-passwords.json'
+            with os.fdopen(os.open(password_file,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK),'rb') as stream:
+                info = os.fstat(stream.fileno())
+                if (info.st_uid!=os.geteuid() or not stat.S_ISREG(info.st_mode)
+                        or info.st_nlink!=1 or stat.S_IMODE(info.st_mode)!=0o600):
+                    raise ValueError('unsafe initialized TEST role credentials')
+                passwords = json.loads(stream.read(16384),object_pairs_hook=distinct)
+            if set(passwords)!=set(ROLES.values()) or any(not re.fullmatch('[a-f0-9]{64}',value)
+                                                         for value in passwords.values()):
+                raise ValueError('invalid initialized TEST role credentials')
+            for info in parsed.values():
+                info['password'] = passwords[info['user']]
         if len({(info['host'],info['port'],info['dbname']) for info in parsed.values()})!=1:
             raise ValueError('stage roles require one database endpoint')
     except Exception:

@@ -217,7 +217,8 @@ class IsolatedLaunch(unittest.TestCase):
             admitted = self.load()
             verify.assert_called_once_with(self.config.read_bytes(),*admitted.identity)
         self.seal.assert_not_called()
-        self.connect.assert_called_once_with('test',unix_only=True,expected_digest='e'*64,scoped_update=True)
+        self.connect.assert_called_once_with('test',unix_only=True,expected_digest='e'*64,scoped_update=True,
+                                            mount=Path('/run/craft-pg75-test/base-postgres.json'),provisioned_test=True)
         self.assertEqual(self.check.call_args.kwargs['attested_ledger'],ledger)
         self.assertEqual(admitted.browser_service_host,'base-internal')
 

@@ -53,7 +53,14 @@ while IFS= read -r -d '' path; do
     *.py) application_runtime+=("$path") ;;
   esac
 done < <(git ls-tree -rz --name-only "$sha" -- prototypes/assertion_memory)
-committed_runtime=("${application_runtime[@]}" "${hosted_release_files[@]}")
+pg75_bootstrap=(
+  tools/assertion-memory-qa/fixtures/pg75/roles.sql
+  tools/assertion-memory-qa/fixtures/pg75/schema.sql
+  tools/assertion-memory-qa/fixtures/pg75/schema-grants.sql
+  tools/assertion-memory-qa/fixtures/pg75/review-grants.sql
+  tools/assertion-memory-qa/fixtures/pg75/worker-grants.sql
+)
+committed_runtime=("${application_runtime[@]}" "${hosted_release_files[@]}" "${pg75_bootstrap[@]}")
 git archive "$sha" -- "${committed_runtime[@]}" | tar -x -C "$stage"
 # Explicit marker from this committed tree, never a build flag or host marker.
 browser_contract=tools/assertion-memory-qa/BASE_BROWSER_LISTENER_CONTRACT

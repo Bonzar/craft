@@ -186,6 +186,7 @@ class Settings:
                 if attested_pg:
                     from .pg_attested_release import verify
                     binding['expected_digest'], ledger = verify(raw,release,digest)
+                    binding.update(mount=Path('/run/craft-pg75-test/base-postgres.json'),provisioned_test=True)
                 elif admitted_pg:
                     from .pg_launch_admission import verify_launch_admission
                     binding['expected_digest']=verify_launch_admission(path,raw,(release,digest))

@@ -380,7 +380,6 @@ jobs:
           TRANSFER_SHA256: ${{ needs.prepare.outputs.transfer_sha256 }}
           PG75_BINDING: ${{ needs.prepare.outputs.pg75_binding }}
           PG75_TEST_CONFIG_SHA256: ${{ vars.BASE_PG75_TEST_CONFIG_SHA256 }}
-          PG75_TEST_MOUNT_SHA256: ${{ vars.BASE_PG75_TEST_MOUNT_SHA256 }}
           PG75_PROD_CONFIG_SHA256: ${{ vars.BASE_PG75_PROD_CONFIG_SHA256 }}
           PG75_PROD_MOUNT_SHA256: ${{ vars.BASE_PG75_PROD_MOUNT_SHA256 }}
         run: |
@@ -402,6 +401,7 @@ jobs:
           if [[ "$PRODUCT" == base ]] && git cat-file -e "$SOURCE_SHA:$marker"; then
             [[ "$(git show "$SOURCE_SHA:$marker")" == 'pg75/scoped_update/test' ]]
             [[ "$SOURCE_SHA" == "$GITHUB_SHA" ]]
+            PG75_TEST_MOUNT_SHA256=$(python3 -B -c 'from hashlib import sha256; from prototypes.assertion_memory.pg75_test_init import role_document; print(sha256(role_document()).hexdigest())')
             [[ "$PG75_TEST_CONFIG_SHA256" =~ ^[a-f0-9]{64}$ && "$PG75_TEST_MOUNT_SHA256" =~ ^[a-f0-9]{64}$ ]]
             [[ "$PG75_PROD_CONFIG_SHA256" =~ ^[a-f0-9]{64}$ && "$PG75_PROD_MOUNT_SHA256" =~ ^[a-f0-9]{64}$ ]]
             [[ "$PG75_TEST_CONFIG_SHA256" != "$PG75_PROD_CONFIG_SHA256" &&
@@ -632,13 +632,14 @@ jobs:
           IMAGE: ${{ needs.prepare.outputs.image }}
         run: |
           set -euo pipefail
+          storage=()
           marker=.github/release-services/base/pg75-test.profile
           if [[ "$PRODUCT" == base ]] && git cat-file -e "$SOURCE_SHA:$marker"; then
             [[ "$(git show "$SOURCE_SHA:$marker")" == 'pg75/scoped_update/test' ]]
-            python3 -B tools/assertion-memory-release/oci/portainer-gitops/pg75_delivery_contract.py
+            storage=(--pg75-test)
           fi
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           echo "::add-mask::$auth"
           GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
             GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
-            python3 -B tools/assertion-memory-release/oci/portainer-gitops/advance.py "$PRODUCT" "$RELEASE_TAG" "$SOURCE_SHA" "$IMAGE"
+            python3 -B tools/assertion-memory-release/oci/portainer-gitops/advance.py "$PRODUCT" "$RELEASE_TAG" "$SOURCE_SHA" "$IMAGE" "${storage[@]}"
