@@ -30,8 +30,8 @@ def canonical(document):
 def migration_ledger(manifest):
     rows = sorted((int(match[1]), checksum) for path, checksum in manifest.items()
                   if (match := MIGRATION.fullmatch(str(path))))
-    if [version for version, _ in rows] not in (list(range(1, 76)), list(range(1, 77)), list(range(1, 78))):
-        raise ValueError('PG75 requires contiguous migrations 1 through 75, 76 or 77')
+    if [version for version, _ in rows] not in (list(range(1, 76)), list(range(1, 77)), list(range(1, 78)), list(range(1, 79))):
+        raise ValueError('PG75 requires contiguous migrations 1 through 75, 76, 77 or 78')
     return rows
 
 

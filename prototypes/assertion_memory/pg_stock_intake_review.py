@@ -32,7 +32,7 @@ def _sql(connect,statement,args=(),fetchall=False):
         return c.fetchall() if fetchall else c.fetchone()
 
 
-def _pack(row,batch):
+def _pack(row,batch,*,allow_unknown_clock=False):
     body={key:row[key] for key in _FIELDS}
     if any(type(v) is not str or not v or (len(v)>2048 if k!='text' else len(v)>1_000_000)
            for k,v in body.items()):
@@ -40,12 +40,16 @@ def _pack(row,batch):
     offset=row.get('position')
     if offset is not None and (type(offset) is not int or offset<0):raise ValueError('invalid source position')
     ts=row.get('source_message_at')
-    if type(ts) is not str:raise ValueError('authoritative source clock claim required')
-    basis=row.get('source_message_clock_basis') or {'kind':'producer','field':'source_message_at','value':ts,
-          'source':row['source'],'message_id':row['message_id']}
-    if type(basis) is not dict or basis.get('kind')!='producer' or basis.get('message_id',row['message_id'])!=row['message_id']:
-        raise ValueError('source clock does not refer to exact member')
-    metadata=dict(capture_batch_id=batch,source_message_at=ts,source_message_clock_basis=basis)
+    metadata=dict(capture_batch_id=batch)
+    if ts is not None or not allow_unknown_clock:
+        if type(ts) is not str:raise ValueError('authoritative source clock claim required')
+        basis=row.get('source_message_clock_basis') or {'kind':'producer','field':'source_message_at','value':ts,
+              'source':row['source'],'message_id':row['message_id']}
+        if type(basis) is not dict or basis.get('kind')!='producer' or basis.get('message_id',row['message_id'])!=row['message_id']:
+            raise ValueError('source clock does not refer to exact member')
+        metadata.update(source_message_at=ts,source_message_clock_basis=basis)
+    elif row.get('source_message_clock_basis') is not None:
+        raise ValueError('source clock basis requires an explicit timestamp')
     if 'timezone' in row:metadata['timezone']=row['timezone']
     metadata=normalize(metadata,source=row['source'])|{'role':row['role'],'message_id':row['message_id']}
     values=[row[k] for k in ('session_id','message_id','actor_id','text','source','scope','role')]+[offset]
@@ -100,11 +104,29 @@ class _ScopedOperations:
         return await self.registry.invoke(name, args)
 
 
+def scoped_query_selector(principal, session, scope):
+    """Derive a distinct grant key for an exact pair without changing its IDs."""
+    material = json.dumps(['base-scoped-query-v1', principal, session, scope],
+                          ensure_ascii=False,separators=(',', ':')).encode('utf-8')
+    return sha256(material).hexdigest()
+
+
 class ScopedPGQueryJobs:
-    def __init__(self, issuer, schema, scopes):
+    def __init__(self, issuer, schema, scopes, primary_scope=None):
         self.issuer = issuer
         self.schema = schema
         self.scopes = scopes
+        self.primary_scope = primary_scope
+        if primary_scope is not None and primary_scope not in scopes:
+            raise ValueError('primary query scope is outside attested scopes')
+
+    def selectors(self, principal):
+        return [self.selector(principal,pair) for pair in self.scopes]
+
+    def selector(self, principal, pair):
+        if len(self.scopes) == 1 or pair == self.primary_scope:
+            return principal
+        return scoped_query_selector(principal,*pair)
 
     async def __call__(self, *, query, scope, request_session_id, query_job_id,
                        query_request_id, valid_as_of, recorded_as_of):
@@ -113,14 +135,17 @@ class ScopedPGQueryJobs:
             raise PermissionError('authenticated query principal required')
         if valid_as_of is not None or recorded_as_of is not None:
             raise ValueError('current scoped queries only')
+        selector = None
         if query_job_id is None:
-            if (request_session_id, scope) not in self.scopes:
+            pair = (request_session_id, scope)
+            if pair not in self.scopes:
                 raise PermissionError('explicit admitted query scope required')
+            selector = self.selector(principal,pair)
             wire = json.dumps(dict(query=query, scope=scope, request_session_id=request_session_id),
                               sort_keys=True, separators=(',', ':'))
             admitted = await asyncio.to_thread(
                 _sql, self.issuer, f'SELECT {self.schema}.admit_scoped_query(%s,%s,%s)',
-                (principal, wire, uuid4().hex if query_request_id is None else query_request_id))
+                (selector, wire, uuid4().hex if query_request_id is None else query_request_id))
             if not admitted or admitted[0] is None:
                 raise PermissionError('scoped query admission refused')
             query_job_id, = admitted
@@ -128,8 +153,15 @@ class ScopedPGQueryJobs:
             raise ValueError('poll with only query_job_id')
         if not re.fullmatch('[a-f0-9]{32}', query_job_id):
             raise ValueError('invalid query job ID')
-        row = await asyncio.to_thread(_sql, self.issuer,
-            f'SELECT * FROM {self.schema}.read_scoped_query(%s,%s)', (principal, query_job_id))
+        if selector is not None or len(self.scopes) == 1:
+            row = await asyncio.to_thread(_sql, self.issuer,
+                f'SELECT * FROM {self.schema}.read_scoped_query(%s,%s)', (selector or principal, query_job_id))
+        else:
+            selectors = self.selectors(principal)
+            row = await asyncio.to_thread(_sql, self.issuer,
+                f'''SELECT job.* FROM unnest(%s::text[]) AS allowed(selector)
+                    CROSS JOIN LATERAL {self.schema}.read_scoped_query(allowed.selector,%s) job''',
+                (selectors, query_job_id))
         if row is None:
             return dict(query_job_id=query_job_id, query_state='not_found', answer_accepted=False)
         state, payload = row
@@ -142,7 +174,7 @@ class ScopedPGQueryJobs:
 
 
 def make_bound_review(relay, *, stage, schema, issuer, exact_scope, identity, machine_resolver,
-                      variable_held=False, query_issuer=None):
+                      variable_held=False, query_issuer=None, primary_query_scope=None):
     if stage!='test' or not re.fullmatch('[a-z_][a-z_0-9]{0,57}_test',schema) or not callable(machine_resolver):
         raise ValueError('protected TEST-only machine review required')
     scopes=exact_scope if type(exact_scope) is frozenset else frozenset((exact_scope,))
@@ -176,7 +208,7 @@ def make_bound_review(relay, *, stage, schema, issuer, exact_scope, identity, ma
             'delivery':{'stream_id':stream,'epoch':epoch,
              'acked_through':admitted['acked_through'] if admitted['replayed'] else seq+i}}
             for i,body in enumerate(admitted['events'])]}
-    query = ScopedPGQueryJobs(query_issuer, schema, scopes) if query_issuer is not None else None
+    query = ScopedPGQueryJobs(query_issuer, schema, scopes, primary_query_scope) if query_issuer is not None else None
     operations = _ScopedOperations(submit, query)
     catalog_object = {'tools': {
         name: dict(canonicalInputSchema=descriptor['inputSchema'], description=descriptor['description'],

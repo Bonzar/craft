@@ -1,6 +1,6 @@
 """Explicit isolated startup through the portable executable, with the PG72 seal."""
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import importlib
 import os
 from pathlib import Path
@@ -16,6 +16,7 @@ from .browser_listener import browser_listener
 from .pg_sealed_profile import PACKAGE
 from .pg_source_scheduler_review import SourceScheduler
 from .pg_stock_intake_review import ProtectedPGAttributedReview, _sql, make_bound_review
+from .pg_sites_ingress import make_pg_sites
 from .pg_visual_queue_review import PGSourceOnlyReview, review_browser_app
 
 
@@ -37,14 +38,18 @@ class IsolatedPGSettings:
     browser_service_host: str | None = None
     additional_scopes: tuple[tuple[str,str], ...] = ()
 
+    sites_tokens: tuple[str,str] | None = field(default=None,repr=False)
+
     @property
     def scopes(self):
         return ((self.session,self.scope),*self.additional_scopes)
 
     @classmethod
-    def from_verified(cls, value, state, origin, ports, identity, schema, connections, *, admitted=False, attested_browser_host=None):
+    def from_verified(cls, value, state, origin, ports, identity, schema, connections, *, admitted=False, attested_browser_host=None, sites_tokens=None):
         if (value['stage'] != 'test' or (attested_browser_host is None and origin != 'https://visual.test')
-                or {'private_operations', 'private_token_file', 'hosted_sites'} & value.keys()
+                or {'private_operations', 'private_token_file'} & value.keys()
+                or ('hosted_sites' in value) != (sites_tokens is not None)
+                or (sites_tokens is not None and (not admitted or attested_browser_host is None))
                 or ('browser_service_host' in value and attested_browser_host is None)):
             raise ValueError('isolated PostgreSQL requires a private loopback TEST fixture')
         lane = value['pg_isolated_scope']
@@ -52,7 +57,7 @@ class IsolatedPGSettings:
             raise ValueError('explicit PostgreSQL lane required')
         lane = dict(lane)
         extra = lane.pop('additional_scopes', [])
-        if (type(extra) is not list or len(extra)>15
+        if (type(extra) is not list or len(extra)>511
                 or any(type(pair) is not list or len(pair)!=2 or
                        any(type(name) is not str or not name.strip() or len(name)>200 or not name.isprintable()
                            for name in pair) for pair in extra)
@@ -77,10 +82,13 @@ class IsolatedPGSettings:
             if (set(model) != keys or model['provider'] != 'codex'
                     or not all(isinstance(model[k], str) and model[k].startswith('/') for k in keys - {'provider'})):
                 raise ValueError('expected explicit isolated App Server binding')
+        if sites_tokens is not None and lane['mode'] != 'scoped_update':
+            raise ValueError('hosted Sites requires attested PostgreSQL scoped UPDATE')
         if lane['mode']=='scoped_update' and model.get('provider')!='codex':
             raise ValueError('scoped UPDATE requires the approved native App Server binding')
         return cls(state, origin, *ports, identity, schema, connections, model=model,
-                   browser_service_host=attested_browser_host, additional_scopes=additional, **lane)
+                   browser_service_host=attested_browser_host, additional_scopes=additional,
+                   sites_tokens=sites_tokens, **lane)
 
 
 def external_cycle_factory(socket,workdir,*,stats=None,turn_timeout=120):
@@ -108,7 +116,7 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
     pg = settings.connections
     scheduler = None
     background = None
-    scoped_queries = ()
+    scoped_queries = None
     failed = False
 
     def fail():
@@ -150,9 +158,8 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
             def new_main(catalog, draft):
                 with new_cycle() as active:
                     return active._generator._sealed_assertion_propose(catalog,draft)
-            from .pg_background_runtime import BackgroundScheduler
-            scoped_queries = tuple(BackgroundScheduler(pg,settings.schema,session,scope,model,fail)
-                                   for session,scope in settings.scopes)
+            from .pg_background_runtime import ScopedQueryScheduler
+            scoped_queries = ScopedQueryScheduler(pg,settings.schema,settings.scopes,model,fail)
         scheduler=SourceScheduler(tuple(ScopedUpdateReviewWorker(
             settings.schema,pg['capture'],pg['scoped_update'],session,scope,
             settings.identity[1],model,main,checker,new_cycle,new_main) for session,scope in settings.scopes))
@@ -169,9 +176,16 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
                                 exact_scope=frozenset(settings.scopes), identity=settings.identity,
                                 machine_resolver=lambda: (settings.fingerprint,),
                                 variable_held=settings.mode in ('variable_held','scoped_update'),
-                                query_issuer=pg['query_issuer'] if scoped_queries else None)
+                                query_issuer=pg['query_issuer'] if scoped_queries else None,
+                                primary_query_scope=settings.scopes[0])
     reader = PGSourceOnlyReview(pg['visual'], settings.schema, stage='test', scope=settings.scope,
                                session_id=settings.session, identity=settings.identity, additional_scopes=settings.additional_scopes)
+    sites = None
+    if settings.sites_tokens is not None:
+        if not scoped_queries:
+            raise ValueError('hosted Sites requires the resident PostgreSQL query scheduler')
+        sites = make_pg_sites(relay, reader, pg['query_issuer'], settings.sites_tokens, settings.fingerprint,
+                             capture_issuer=pg['capture_issuer'],wake=scheduler.activity.set)
     password = os.environ.pop('ASSERTION_RUNTIME_OWNER_PASSWORD', None)
 
     def worker_exited(task):
@@ -190,6 +204,9 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
                 raise ValueError('isolated owner enrollment credential required')
             owner = OwnerStore(owner_path, password)
         browser = review_browser_app(reader, owner, settings.origin, pg['owner'])
+        if sites is not None:
+            from .sites_browser_lane import attach_hosted_sites
+            browser = attach_hosted_sites(browser, sites, 'test')
 
         @asynccontextmanager
         async def lifespan(_):
@@ -199,8 +216,8 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
                     worker.add_done_callback(worker_exited)
                 if background is not None:
                     await stack.enter_async_context(background.lifespan())
-                for query in scoped_queries:
-                    await stack.enter_async_context(query.lifespan(query_only=True))
+                if scoped_queries is not None:
+                    await stack.enter_async_context(scoped_queries.lifespan())
                 await stack.enter_async_context(browser_listener(browser, settings.browser_port, on_failure=fail,
                                                                service_host=settings.browser_service_host))
                 yield

@@ -10,7 +10,7 @@ ROLES=('api','workers','queue_read','visual')
 _PG_GAPS=('schema_and_authoritative_grants','native_api_store','native_worker_store',
           'native_queue_read','native_visual_read')
 PG_CANDIDATE_MIGRATION=45
-PG_PREFLIGHT_MIGRATIONS=frozenset((32,44,PG_CANDIDATE_MIGRATION,46,47,49,72,73,74,75,76,77))
+PG_PREFLIGHT_MIGRATIONS=frozenset((32,44,PG_CANDIDATE_MIGRATION,46,47,49,72,73,74,75,76,77,78))
 
 
 @dataclass(frozen=True)

@@ -208,11 +208,12 @@ class IsolatedLaunch(unittest.TestCase):
     def test_pg75_actions_profile_binds_mount_and_ledger_without_legacy_signer(self):
         self.scoped_75_fixture()
         self.profile['pg_release_attestation'] = True
-        self.profile['storage']['postgres']['migration_version'] = 77
+        self.profile['storage']['postgres']['migration_version'] = 78
         self.profile['browser_service_host'] = 'base-internal'
         self.profile['public_origin'] = 'https://base.example.test'
+        self.profile['hosted_sites'] = {'read_token':'1'*64,'effects_token':'2'*64}
         self.connect.return_value = {'scoped_update':object()}
-        ledger = [(75,'c'*64)]
+        ledger = [(78,'c'*64)]
         with patch('prototypes.assertion_memory.pg_attested_release.verify',
                    return_value=('e'*64, ledger)) as verify:
             admitted = self.load()
@@ -222,6 +223,17 @@ class IsolatedLaunch(unittest.TestCase):
                                             mount=Path('/run/craft-pg75-test/base-postgres.json'),provisioned_test=True)
         self.assertEqual(self.check.call_args.kwargs['attested_ledger'],ledger)
         self.assertEqual(admitted.browser_service_host,'base-internal')
+
+        self.assertEqual(admitted.sites_tokens, ('1'*64,'2'*64))
+        self.assertNotIn('2'*64, repr(admitted))
+
+    def test_legacy_pg_seal_does_not_admit_hosted_sites(self):
+        self.scoped_75_fixture()
+        self.profile['pg_launch_admission'] = True
+        self.profile['hosted_sites'] = {'read_token':'1'*64,'effects_token':'2'*64}
+        with self.assertRaisesRegex(ValueError, 'sealed private review cannot expose hosted routes'):
+            self.load()
+        self.connect.assert_not_called()
 
     def test_pg75_requires_review_seal_and_separate_verified_mount(self):
         self.scoped_75_fixture()
