@@ -34,11 +34,13 @@ class IsolatedPGSettings:
     mode: str
     model: dict
     background: bool = False
+    browser_service_host: str | None = None
 
     @classmethod
-    def from_verified(cls, value, state, origin, ports, identity, schema, connections, *, admitted=False):
-        if (value['stage'] != 'test' or origin != 'https://visual.test'
-                or {'private_operations', 'private_token_file', 'browser_service_host', 'hosted_sites'} & value.keys()):
+    def from_verified(cls, value, state, origin, ports, identity, schema, connections, *, admitted=False, attested_browser_host=None):
+        if (value['stage'] != 'test' or (attested_browser_host is None and origin != 'https://visual.test')
+                or {'private_operations', 'private_token_file', 'hosted_sites'} & value.keys()
+                or ('browser_service_host' in value and attested_browser_host is None)):
             raise ValueError('isolated PostgreSQL requires a private loopback TEST fixture')
         lane = value['pg_isolated_scope']
         fields = {'session','scope','fingerprint','mode'}
@@ -59,7 +61,8 @@ class IsolatedPGSettings:
                 raise ValueError('expected explicit isolated App Server binding')
         if lane['mode']=='scoped_update' and model.get('provider')!='codex':
             raise ValueError('scoped UPDATE requires the approved native App Server binding')
-        return cls(state, origin, *ports, identity, schema, connections, model=model, **lane)
+        return cls(state, origin, *ports, identity, schema, connections, model=model,
+                   browser_service_host=attested_browser_host, **lane)
 
 
 def external_cycle_factory(socket,workdir,*,stats=None,turn_timeout=120):
@@ -147,7 +150,7 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
         owner_path = settings.state / 'graph-state'
         owner_file = owner_path / 'viewer.sqlite3'
         if owner_file.exists() or owner_file.is_symlink():
-            if password is not None:
+            if password is not None and settings.browser_service_host is None:
                 raise ValueError('isolated owner enrollment is only allowed on first start')
             owner = ExistingOwnerStore(owner_path)
         else:
@@ -164,7 +167,8 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
                     worker.add_done_callback(worker_exited)
                 if background is not None:
                     await stack.enter_async_context(background.lifespan())
-                await stack.enter_async_context(browser_listener(browser, settings.browser_port, on_failure=fail))
+                await stack.enter_async_context(browser_listener(browser, settings.browser_port, on_failure=fail,
+                                                               service_host=settings.browser_service_host))
                 yield
 
         lifecycle = Starlette(lifespan=lifespan)

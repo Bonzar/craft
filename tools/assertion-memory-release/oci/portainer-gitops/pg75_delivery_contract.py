@@ -8,8 +8,8 @@ from advance import no_duplicates
 
 PG_TEST_BINDS = {
     '/run/craft-base-settings.json': 'settings.json',
-    '/run/pg-launch-admission.json': 'pg-launch-admission.json',
-    '/run/pg-launch-admission.sig': 'pg-launch-admission.sig',
+    '/run/craft-base-release': 'release-proof',
+    '/run/craft-base-release-trust': 'release-trust',
     '/run/secrets/base-postgres.json': 'postgres/base-postgres.json',
     '/run/craft-base-postgres': 'postgres/socket',
 }

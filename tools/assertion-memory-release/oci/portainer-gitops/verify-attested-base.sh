@@ -48,11 +48,10 @@ case "${CRAFT_BASE_STORAGE_PROFILE:-stock}" in
     [[ "$GITHUB_EVENT_NAME" == pull_request && "${GITHUB_JOB:-}" == deliver_test_git ]] || exit 1
     jq -e '
       . as $base | .storage_profile_test |
-      type=="object" and .schema_version==1 and .product=="base" and .stage=="test" and
-      .profile=="scoped_update" and .qualification=="live-postgresql-pass" and .ledger_version==75 and
+      type=="object" and .stage=="test" and .authorization=="base-actions-v1" and
+      .profile=="scoped_update" and .ledger_version==75 and
       .source_sha==$base.source_sha and .image_digest==$base.image_digest and
-      .payload_sha256==$base.payload_sha256 and
-      ([.payload_manifest_sha256, .ledger_sha256, .observed_seal_sha256, .native_evaluation_sha256] |
+      ([.payload_manifest_sha256, .ledger_sha256, .config_sha256, .mount_sha256] |
        all(type=="string" and test("^[0-9a-f]{64}$")))' "$receipt" >/dev/null
     ;;
   *) exit 1 ;;

@@ -16,6 +16,9 @@ on:
         required: true
         type: string
     outputs:
+      pg75_binding:
+        description: Manifest and migration digests for the selected Base TEST payload
+        value: ${{ jobs.pack.outputs.pg75_binding }}
       archive_artifact_id:
         description: Verified saved-image artifact ID for manager archive publication
         value: ${{ jobs.pack.outputs.artifact_id }}
@@ -60,6 +63,7 @@ jobs:
       payload_sha256: ${{ steps.pack.outputs.payload_sha256 }}
       transfer_sha256: ${{ steps.pack.outputs.transfer_sha256 }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      pg75_binding: ${{ steps.pg75_binding.outputs.binding }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -121,7 +125,8 @@ jobs:
         if: inputs.product == 'base'
         shell: bash
         run: tools/assertion-memory-qa/run-pg75-ci.sh "$RUNNER_TEMP/craft-image/context/payload"
-      - name: Check opted-in PostgreSQL storage proof before Base attestation
+      - name: Bind the opted-in PostgreSQL manifest before Base attestation
+        id: pg75_binding
         if: inputs.product == 'base'
         shell: bash
         env:
@@ -135,10 +140,11 @@ jobs:
           fi
           [[ "$(git show "$SOURCE_SHA:$marker")" == 'pg75/scoped_update/test' ]]
           work="$RUNNER_TEMP/craft-image"
-          python3 -B tools/assertion-memory-release/pg75_release_preflight.py \
+          binding=$(python3 -B tools/assertion-memory-release/pg75_release_preflight.py \
             --archive "$work/packaged/assertion-memory-qa-$SOURCE_SHA.tar.gz" \
             --transfer "$work/output/image.tar.gz" --source "$SOURCE_SHA" \
-            --payload-sha256 "$PAYLOAD_SHA256" --stage test --release-gate
+            --payload-sha256 "$PAYLOAD_SHA256" --stage test)
+          printf 'binding=%s\n' "$(jq -ce '{payload_manifest_sha256,ledger_sha256}' <<< "$binding")" >> "$GITHUB_OUTPUT"
       - name: Audit the exact saved image before artifact handoff
         shell: bash
         run: |

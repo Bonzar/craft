@@ -378,6 +378,9 @@ jobs:
           ATTESTATION_URL: ${{ needs.prepare.outputs.attestation_url }}
           PAYLOAD_SHA256: ${{ needs.prepare.outputs.payload_sha256 }}
           TRANSFER_SHA256: ${{ needs.prepare.outputs.transfer_sha256 }}
+          PG75_BINDING: ${{ needs.prepare.outputs.pg75_binding }}
+          PG75_TEST_CONFIG_SHA256: ${{ vars.BASE_PG75_TEST_CONFIG_SHA256 }}
+          PG75_TEST_MOUNT_SHA256: ${{ vars.BASE_PG75_TEST_MOUNT_SHA256 }}
         run: |
           set -euo pipefail
           bash tools/assertion-memory-release/oci/require-draft.sh >/dev/null
@@ -393,6 +396,24 @@ jobs:
             '{schema_version:1,repo:$repo,product:$prod,draft_release_id:($id|tonumber),release_tag:$tag,
               source_sha:$sha,image:$image,image_digest:$digest,provenance:$provenance,
               payload_sha256:$payload,transfer_sha256:$transfer,anonymous_pull:"PASS"}' > "$RUNNER_TEMP/craft-oci-receipt.json"
+          marker=.github/release-services/base/pg75-test.profile
+          if [[ "$PRODUCT" == base ]] && git cat-file -e "$SOURCE_SHA:$marker"; then
+            [[ "$(git show "$SOURCE_SHA:$marker")" == 'pg75/scoped_update/test' ]]
+            [[ "$SOURCE_SHA" == "$GITHUB_SHA" ]]
+            [[ "$PG75_TEST_CONFIG_SHA256" =~ ^[a-f0-9]{64}$ && "$PG75_TEST_MOUNT_SHA256" =~ ^[a-f0-9]{64}$ ]]
+            binding=$(jq -ce '
+              select(keys == ["ledger_sha256","payload_manifest_sha256"]) |
+              select(all(.[]; type == "string" and test("^[a-f0-9]{64}$")))' <<< "$PG75_BINDING")
+            receipt="$RUNNER_TEMP/craft-oci-receipt.json"
+            jq --argjson binding "$binding" --arg config "$PG75_TEST_CONFIG_SHA256" \
+              --arg mount "$PG75_TEST_MOUNT_SHA256" '
+              .storage_profile_test = ($binding + {authorization:"base-actions-v1",stage:"test",
+                profile:"scoped_update",ledger_version:75,source_sha:.source_sha,image_digest:.image_digest,
+                config_sha256:$config,mount_sha256:$mount})' "$receipt" > "$receipt.pg"
+            mv "$receipt.pg" "$receipt"
+          else
+            [[ -z "$PG75_BINDING" ]]
+          fi
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: ${{ runner.temp }}/craft-oci-receipt.json
@@ -406,6 +427,13 @@ jobs:
           DRAFT_RELEASE_ID: ${{ needs.draft.outputs.id }}
           KEEP_GITHUB_LATEST: ${{ inputs.recover_failed_run != '' }}
         run: |
+          marker=.github/release-services/base/pg75-test.profile
+          if [[ "$PRODUCT" == base ]] && git cat-file -e "$SOURCE_SHA:$marker"; then
+            gh attestation verify "$RUNNER_TEMP/craft-oci-receipt.json" --repo Bonzar/craft \
+              --signer-workflow Bonzar/craft/.github/workflows/release-craft-service.yml \
+              --source-digest "$SOURCE_SHA" --signer-digest "$GITHUB_SHA" \
+              --source-ref refs/heads/main --deny-self-hosted-runners
+          fi
           bash tools/assertion-memory-release/oci/seal-draft.sh "$RUNNER_TEMP/craft-oci-receipt.json"
 
 
@@ -509,6 +537,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Promote only the verified finalized product digest
+        if: needs.prepare.outputs.pg75_binding == ''
         env:
           GH_TOKEN: ${{ github.token }}
           PRODUCT: ${{ inputs.product }}
@@ -563,6 +592,7 @@ jobs:
           ORIGINAL_RELEASE_ID: ${{ needs.draft.outputs.id }}
           SOURCE_SHA: ${{ needs.draft.outputs.sha }}
           IMAGE: ${{ needs.prepare.outputs.image }}
+          PG75_READY_RECEIPT: ${{ vars.BASE_PG75_TEST_READY_RECEIPT_SHA256 }}
         run: |
           set -euo pipefail
           marker=.github/release-services/base/pg75-test.profile
@@ -574,6 +604,9 @@ jobs:
           IFS=$'\t' read -r release source image receipt <<< "$tuple"
           [[ "$release" == "$ORIGINAL_RELEASE_ID" && "$source" == "$SOURCE_SHA" &&
              "$source" == "$GITHUB_SHA" && "$image" == "$IMAGE" ]]
+          if [[ "${CRAFT_BASE_STORAGE_PROFILE:-stock}" == pg75-test ]]; then
+            [[ "$PG75_READY_RECEIPT" =~ ^sha256:[a-f0-9]{64}$ && "$receipt" == "$PG75_READY_RECEIPT" ]]
+          fi
       - name: Check the sealed Visual release against the original job outputs
         if: inputs.product == 'visual' && github.run_attempt != '1'
         shell: bash

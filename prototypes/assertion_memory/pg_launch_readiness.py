@@ -77,12 +77,16 @@ MISSING=('portable_capture_registration_rearm_and_general_batches',
          'exact_stage_live_model_release_acceptance')
 
 
-def _package(*, historical, migration):
+def _package(*, historical, migration, attested_ledger=None):
     if historical or migration not in (47,72,73,74,75):
         raise ValueError('unsupported PostgreSQL launch migration pin')
     ledger=list(PG47)
     directory=Path(__file__).with_name('db_adapters')/'postgres_migrations'
-    if migration in (72,73,74,75):
+    if attested_ledger is not None:
+        if migration!=75 or [version for version,_ in attested_ledger]!=list(range(1,76)):
+            raise ValueError('invalid attested PostgreSQL ledger')
+        ledger=attested_ledger
+    elif migration in (72,73,74,75):
         from .pg_sealed_profile import migration_pin
         ledger=migration_pin()
     for version,digest in ledger:
@@ -92,7 +96,7 @@ def _package(*, historical, migration):
     return ledger
 
 
-def check_candidate(blueprint, connections, *, historical=False, scoped_update=False):
+def check_candidate(blueprint, connections, *, historical=False, scoped_update=False, attested_ledger=None):
     """Confirm actual ordinary logins and their guarded private capabilities."""
     target=blueprint.postgres
     sealed=target is not None and target.migration_version in (72,73,74,75)
@@ -149,7 +153,7 @@ def check_candidate(blueprint, connections, *, historical=False, scoped_update=F
     if not historical and stage!='test':
         raise ValueError('PostgreSQL candidate is only packaged for TEST')
     schema=target.schema  # validated identifier by StorageBlueprint
-    ledger=_package(historical=historical,migration=target.migration_version)
+    ledger=_package(historical=historical,migration=target.migration_version,attested_ledger=attested_ledger)
     if target.migration_version!=len(ledger):
         raise ValueError('PostgreSQL launch migration pin differs')
     roles=set()

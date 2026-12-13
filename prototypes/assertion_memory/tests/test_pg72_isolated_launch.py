@@ -205,6 +205,22 @@ class IsolatedLaunch(unittest.TestCase):
         self.seal.assert_not_called()
         self.connect.assert_not_called()
 
+    def test_pg75_actions_profile_binds_mount_and_ledger_without_legacy_signer(self):
+        self.scoped_75_fixture()
+        self.profile['pg_release_attestation'] = True
+        self.profile['browser_service_host'] = 'base-internal'
+        self.profile['public_origin'] = 'https://base.example.test'
+        self.connect.return_value = {'scoped_update':object()}
+        ledger = [(75,'c'*64)]
+        with patch('prototypes.assertion_memory.pg_attested_release.verify',
+                   return_value=('e'*64, ledger)) as verify:
+            admitted = self.load()
+            verify.assert_called_once_with(self.config.read_bytes(),*admitted.identity)
+        self.seal.assert_not_called()
+        self.connect.assert_called_once_with('test',unix_only=True,expected_digest='e'*64,scoped_update=True)
+        self.assertEqual(self.check.call_args.kwargs['attested_ledger'],ledger)
+        self.assertEqual(admitted.browser_service_host,'base-internal')
+
     def test_pg75_requires_review_seal_and_separate_verified_mount(self):
         self.scoped_75_fixture()
         self.profile['pg_launch_admission']=True

@@ -92,11 +92,15 @@ class Settings:
         value = json.loads(raw, object_pairs_hook=_distinct)
         required = {'stage', 'state_directory', 'public_origin', 'browser_port', 'private_port', 'service'}
         optional = {'private_operations', 'private_token_file', 'browser_service_host', 'hosted_sites', 'storage'}
-        admitted_pg = type(value) is dict and 'pg_launch_admission' in value
+        attested_pg = type(value) is dict and 'pg_release_attestation' in value
+        admitted_pg = type(value) is dict and ('pg_launch_admission' in value or attested_pg)
+        if Path('/run/craft-base-release').exists() and not attested_pg:
+            raise ValueError('mounted release evidence requires explicit PG75 TEST admission')
         if admitted_pg:
-            if value['pg_launch_admission'] is not True or isolated_postgres:
+            flag = 'pg_release_attestation' if attested_pg else 'pg_launch_admission'
+            if value[flag] is not True or isolated_postgres:
                 raise ValueError('expected one explicit PostgreSQL launch path')
-            required |= {'pg_launch_admission'}
+            required.add(flag)
         if isolated_postgres or admitted_pg:
             required |= {'pg_isolated_scope', 'storage'}
         if type(value) is not dict or not required <= set(value) <= required | optional:
@@ -163,7 +167,10 @@ class Settings:
                     if (not scoped_update or not admitted_pg or storage.stage!='test'
                             or storage.postgres is None or storage.postgres.migration_version!=75):
                         raise ValueError('PG75 requires the signed isolated TEST scoped UPDATE profile')
-                if sealed:
+                if attested_pg and (not scoped_update or browser_host is None
+                                    or {'private_token_file','hosted_sites'} & value.keys()):
+                    raise ValueError('release attestation requires PG75 TEST scoped UPDATE')
+                if sealed and not attested_pg:
                     from .pg_sealed_profile import verify_seal
                     verify_seal(release,digest)
                 if not storage_preflight and not sealed:
@@ -175,12 +182,18 @@ class Settings:
                 if storage.version!=2:
                     raise ValueError('explicit versioned PostgreSQL target required')
                 binding={}
-                if admitted_pg:
+                ledger = None
+                if attested_pg:
+                    from .pg_attested_release import verify
+                    binding['expected_digest'], ledger = verify(raw,release,digest)
+                elif admitted_pg:
                     from .pg_launch_admission import verify_launch_admission
                     binding['expected_digest']=verify_launch_admission(path,raw,(release,digest))
                 options={'scoped_update':True} if scoped_update else {}
                 connections=mounted_connections(storage.stage, unix_only=isolated_postgres or admitted_pg,
                                                 **binding, **options)
+                if ledger is not None:
+                    options['attested_ledger']=ledger
                 db=check_candidate(storage,connections,**options)
                 if sealed:
                     if 'hosted_sites' in value:raise ValueError('sealed private review cannot expose hosted routes')
@@ -188,7 +201,8 @@ class Settings:
                         from .pg_isolated_runtime import IsolatedPGSettings
                         return IsolatedPGSettings.from_verified(value, state, origin, ports,
                                                               (release,digest), storage.postgres.schema,
-                                                              connections, admitted=admitted_pg)
+                                                              connections, admitted=admitted_pg,
+                                                              **({'attested_browser_host':browser_host} if attested_pg else {}))
                     if not storage_preflight:
                         raise ValueError('sealed PostgreSQL private lifecycle verified; normal product admission incomplete')
                     if scoped_update:
