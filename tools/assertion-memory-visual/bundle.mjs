@@ -7,6 +7,7 @@ import {patchKaeruView} from './kaeru-view-overlay.mjs';
 import {patchReaderRelations,readerRelationsCss} from './reader-relations-overlay.mjs';
 import {patchGraphBoot} from './graph-boot-overlay.mjs';
 import {patchGraphNodeRemoval,nodeRemovalCss} from './graph-node-removal-overlay.mjs';
+import {patchGraphNodeCorrection} from './graph-node-correction-overlay.mjs';
 import {patchEdgeEvidence} from './edge-evidence-overlay.mjs';
 export async function versionableBundle(dir,releaseTag=null) {
   const pins=JSON.parse(await readFile(join(dir,'asset-hashes.json')));
@@ -31,6 +32,6 @@ export async function versionableBundle(dir,releaseTag=null) {
   files[cssName]=Buffer.from(patched.css+'\n'+nodeRemovalCss+'\n'+readerRelationsCss);
   files['index.html']=Buffer.from(patched.html.replace(/((?:src|href)=")\/assets\//g,'$1./assets/'));
   const renderer=patchReaderRelations(patchKaeruView(patchGraphNodeRemoval(patchOwnerLive(patchGraphBoot(patched.script,script),script))));
-  files[mainName]=Buffer.from(patchAnsweredQuestion(patchEdgeEvidence(renderer)).replace('/'+matches[0][1],'./'+matches[0][1].split('/').at(-1)));
+  files[mainName]=Buffer.from(patchAnsweredQuestion(patchEdgeEvidence(patchGraphNodeCorrection(renderer))).replace('/'+matches[0][1],'./'+matches[0][1].split('/').at(-1)));
   return files;
 }
