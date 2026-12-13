@@ -84,13 +84,19 @@ class ThoughtService(MemoryService):
         from .thought_selection import ThoughtSelection
         projection = (self.thoughts if scope is None and session_id is None else
                       ThoughtSelection(self.thoughts, scope=scope, session_id=session_id, current_only=True))
-        with read_only_embeddings():
-            found = self.engine.retrieval.search(projection, query, (), limit, (),
-                                                 question_texts=projection.questions)
-        return {'matches': [{'thought_id': row.id, 'version': row.version, 'preview': row.text[:700],
-                             'preview_truncated': len(row.text) > 700}
-                            for row in found.thoughts],
-                'scope': scope, 'session_id': session_id}
+        from .thought_corrections import CurrentCardProjection
+        with self.thoughts.store.transaction() as connection, read_only_embeddings():
+            current=CurrentCardProjection(projection, connection)
+            found=self.engine.retrieval.search(current, query, (), limit, (), question_texts=current.questions)
+            matches=[]
+            for row in found.thoughts:
+                correction=current.correction(row.id,row.version)
+                result={'thought_id':row.id,'version':row.version,'preview':row.text[:700],
+                        'preview_truncated':len(row.text)>700}
+                if correction is not None:
+                    result['correction_revision']=correction['correction_revision']
+                matches.append(result)
+        return {'matches':matches,'scope':scope,'session_id':session_id}
 
     def ready_query(self, query, scope=None, valid_as_of=None, recorded_as_of=None, *, request_session_id=None):
         """Serve an already checked result without invoking model navigation."""
@@ -217,18 +223,28 @@ class ThoughtService(MemoryService):
             from .thought_status import query_diagnostics
             return query_diagnostics(self,result,scope)
 
-    def source(self, record_id, start=None, end=None, *, section='overview', offset=0, limit=6000, snapshot_id=None):
-        thought = self.thoughts.get(record_id, snapshot_id)
+    def source(self, record_id, start=None, end=None, *, section='overview', offset=0, limit=6000,
+               snapshot_id=None, correction_revision=None):
+        from .thought_corrections import effective, select
+        with self.thoughts.store.transaction() as connection:
+            thought=self.thoughts.get(record_id,snapshot_id)
+            if thought is not None:
+                revision=0 if snapshot_id is not None and correction_revision is None else correction_revision
+                correction=select(connection,thought.id,thought.version,revision)
         if thought is None:
-            return super().source(record_id, start, end, section=section, offset=offset,
-                                  limit=limit, snapshot_id=snapshot_id)
+            if correction_revision is not None:
+                raise ValueError('correction revision requires a thought')
+            return super().source(record_id,start,end,section=section,offset=offset,limit=limit,snapshot_id=snapshot_id)
+        if correction is not None and section!='extraction_history':
+            thought=effective(thought,correction)
+        correction_args={} if correction is None else {'correction_revision':correction['correction_revision']}
         if (start is None) != (end is None):
             raise ValueError('thought span requires start and end')
         if start is not None:
             if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(thought.text) or end-start > 6000:
                 raise ValueError('thought span is outside text or exceeds 6000 characters')
             return {'thought_id': thought.id, 'version': thought.version, 'text': thought.text[start:end],
-                    'start': start, 'end': end, 'origin': thought.origin, 'response_complete': True}
+                    'start': start, 'end': end, 'origin': thought.origin, 'response_complete': True, **correction_args}
         if section == 'text':
             value = thought.text
         elif section == 'overview':
@@ -245,7 +261,7 @@ class ThoughtService(MemoryService):
         else:
             raise ValueError('unknown thought section')
         return _text_page(value, 'memory_source', {'record_id': record_id,
-            'section': section, 'snapshot_id': thought.version}, offset, limit, plain=section == 'text')
+            'section': section, 'snapshot_id': thought.version, **correction_args}, offset, limit, plain=section == 'text')
 
     def history(self, view_id, *, offset=0, limit=6000, section='overview', snapshot_id=None, **kwargs):
         versions = self.thoughts.versions(view_id)

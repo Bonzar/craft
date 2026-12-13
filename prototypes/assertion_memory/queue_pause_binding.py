@@ -104,7 +104,7 @@ def _policy(profile):
     policy=json.loads(_checked_file(marker,1024,owner=0),object_pairs_hook=unique)
     required={'version','lane','read_sha256','write_sha256','owner_sha256','signer_sha256'}
     fingerprints=('read_sha256','write_sha256','owner_sha256','signer_sha256')
-    if (type(policy) is not dict or set(policy)!=required
+    if (type(policy) is not dict or set(policy)-{'owner_correction_entitlement'}!=required
             or type(policy['version']) is not int or policy['version']!=1
             or policy['lane']!=profile.lane
             or any(type(policy[k]) is not str or not HEX.fullmatch(policy[k]) for k in fingerprints)):
@@ -199,9 +199,11 @@ def _configure(config_path, port, legacy_token):
         from .queue_owner_domain import owner_operations
         from .queue_processing_policy import PATH as POLICY
         from .queue_pause_proof import reserve_once
+        from .correction_entitlement import parse_correction_entitlement
+        entitlement=parse_correction_entitlement(policy,bound_lane=p.lane,bound_owner=owner)
         perform=owner_operations(database=p.db,release_lease=lambda:release_lease(p,uid=uid),
                                  identity=identity,stage=p.lane,fresh_only=config.auto_process_fresh_mac,
-                                 baseline=config.processing_session_ids)
+                                 baseline=config.processing_session_ids,correction_entitlement=entitlement)
 
         def handle(action,path,*,stage,proof,**args):
             return perform(action,args,authorize=lambda db:reserve_once(
@@ -246,6 +248,23 @@ def _configure(config_path, port, legacy_token):
                 write_sha256=write_fp,actor_sha256=owner,
                 verify_owner=make_owner_verifier(bytes.fromhex(key),owner,lane=p.lane,path=nodes.PREVIEW_PATH),
                 prepare=lambda:None,change=node_preview,port=port,path=nodes.PREVIEW_PATH)})
+        if entitlement is not None:
+            from .thought_corrections import PATH as CORRECT, PREPARE_PATH as CORRECT_PREPARE
+            def correct(*,stage,proof,**args):
+                def authorize(db):
+                    reserve_once(db,stage=stage,expected_revision=args['expected_revision'],proof=proof,path=CORRECT)
+                    return proof
+                return perform('graph_node_signed_correct',args,authorize=authorize)
+            handler.queue_item_routes[CORRECT_PREPARE]=make_queue_pause_rest(stage=p.lane,enabled=True,
+                read_sha256=read_fp,write_sha256=write_fp,actor_sha256=owner,
+                verify_owner=make_owner_verifier(bytes.fromhex(key),owner,lane=p.lane,path=CORRECT_PREPARE),
+                prepare=lambda:None,port=port,path=CORRECT_PREPARE,
+                change=lambda *,stage,proof,thought_id,expected_revision:perform(
+                    'graph_node_correction_prepare',{'thought_id':thought_id},authorize=lambda db:proof))
+            handler.queue_item_routes[CORRECT]=make_queue_pause_rest(stage=p.lane,enabled=True,
+                read_sha256=read_fp,write_sha256=write_fp,actor_sha256=owner,
+                verify_owner=make_owner_verifier(bytes.fromhex(key),owner,lane=p.lane,path=CORRECT),
+                prepare=lambda:None,change=correct,port=port,path=CORRECT)
         return handler
     return bind
 

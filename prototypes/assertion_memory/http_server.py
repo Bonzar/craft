@@ -104,7 +104,7 @@ class AuthenticatedMemoryApp:
     async def _dispatch(self, scope, receive, send):
         if scope['type'] == 'http':
             path=scope.get('path','')
-            if path in (QUEUE_REMOVE_PATH,QUEUE_PREVIEW_PATH,GRAPH_REMOVE,GRAPH_REMOVE_PREVIEW):
+            if path in (QUEUE_REMOVE_PATH,QUEUE_PREVIEW_PATH,GRAPH_REMOVE,GRAPH_REMOVE_PREVIEW,'/api/v1/graph-nodes/correct','/api/v1/graph-nodes/correct/prepare'):
                 handler=getattr(self.queue_pause,'queue_item_routes',{}).get(path)
                 if handler is None:
                     return await _error_response(404,'not found',scope,receive,send)

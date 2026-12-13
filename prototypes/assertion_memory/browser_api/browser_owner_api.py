@@ -29,8 +29,9 @@ from .device_owner_http import PATH as DEVICE_PATH, DeviceOwnerHTTP
 
 PREFIX = '/api/v1/processing/'
 GRAPH_NODE_CONTROL='graph-nodes/remove'
+from .correction_owner_api import CONTROL as GRAPH_CORRECTION_CONTROL
 BATCH_RETRY_CONTROL='items/retry-batch'
-CONTROLS = ('pause','sessions','items/source-preview','items/remove','database/clear-v2',GRAPH_NODE_CONTROL,BATCH_RETRY_CONTROL)
+CONTROLS = ('pause','sessions','items/source-preview','items/remove','database/clear-v2',GRAPH_NODE_CONTROL,BATCH_RETRY_CONTROL,GRAPH_CORRECTION_CONTROL)
 DIRECT = '/api/v1/events-direct'
 EXACT = frozenset(PREFIX+c+s for c in CONTROLS for s in ('','/prepare')) | {DEVICE_PATH,DEVICE_PATH+'/prepare'}
 FORBIDDEN = {b'authorization', b'forwarded', b'x-real-ip', b'x-memory-environment', b'x-memory-lane'}
@@ -119,7 +120,7 @@ class Tickets:
         del self.pending[token]
 
 class BrowserOwnerAPI:
-    def __init__(self, *, stage, perform, queue_snapshot, clear_enabled=False, dashboard_live=True, clock=time.time, node_removal=None, single_clear=False, clear_ready=None, node_removal_ready=None, batch_retry=False):
+    def __init__(self, *, stage, perform, queue_snapshot, clear_enabled=False, dashboard_live=True, clock=time.time, node_removal=None, single_clear=False, clear_ready=None, node_removal_ready=None, batch_retry=False, correction_bridge=None):
         if stage not in ('test','prod') or not callable(perform) or not callable(queue_snapshot) or type(dashboard_live) is not bool:
             raise ValueError('Expected explicit Base browser API lane')
         self.batch_retry=stage=='test' and batch_retry is True
@@ -130,6 +131,11 @@ class BrowserOwnerAPI:
         if node_removal is not None and not callable(node_removal):
             raise ValueError('Expected a verified private Base graph node bridge')
         self.node_removal=node_removal
+        from .correction_owner_api import CorrectionOwnerBridge
+        if correction_bridge is not None and (type(correction_bridge) is not CorrectionOwnerBridge
+                or correction_bridge.stage!=stage):
+            raise ValueError('Expected admitted same-lane correction bridge')
+        self.correction_bridge=correction_bridge
         self.tickets=Tickets(clock)
         self._device_owner=None
         if any(callback is not None and not callable(callback) for callback in (clear_ready,node_removal_ready)):
@@ -171,6 +177,7 @@ class BrowserOwnerAPI:
                 for k in CONTROLS if (k!='database/clear-v2' or self.stage=='test' or self.clear_enabled)
                 and (k!=BATCH_RETRY_CONTROL or self.batch_retry)
                 and (k!=GRAPH_NODE_CONTROL or self.node_removal is not None)
+                and (k!=GRAPH_CORRECTION_CONTROL or self.correction_bridge is not None)
                 and not (k=='database/clear-v2' and self.single_clear)
                 for suffix,method in (('/prepare','POST'),('','PUT'))]
         if self.single_clear:
@@ -220,6 +227,9 @@ class BrowserOwnerAPI:
         name=request.url.path.removeprefix(PREFIX)
         prepare=name.endswith('/prepare')
         name=name.removesuffix('/prepare')
+        if name==GRAPH_CORRECTION_CONTROL:
+            from .correction_owner_api import control_correction
+            return await control_correction(request,bridge=self.correction_bridge,prepare=prepare,tickets=self.tickets)
         data=await body(request,limit=8192,unique=True)
         credential=request.cookies.get(COOKIE,'')
         owner=ticket_hash(credential)
