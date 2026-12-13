@@ -47,10 +47,21 @@ application_runtime=(
 while IFS= read -r -d '' path; do
   case "$path" in
     */tests/*|*/test_*|*_test.py|*/experiments/*|*/offline_test_process.py) ;;
+    prototypes/assertion_memory/db_adapters/postgres_migrations/[0-9][0-9][0-9][0-9]_*.sql)
+      [[ "${path#prototypes/assertion_memory/db_adapters/postgres_migrations/}" =~ ^[0-9]{4}_[a-z0-9_]+[.]sql$ ]] || exit 1
+      application_runtime+=("$path") ;;
     *.py) application_runtime+=("$path") ;;
   esac
 done < <(git ls-tree -rz --name-only "$sha" -- prototypes/assertion_memory)
-committed_runtime=("${application_runtime[@]}" "${hosted_release_files[@]}")
+pg75_bootstrap=(
+  tools/assertion-memory-qa/fixtures/pg75/roles.sql
+  tools/assertion-memory-qa/fixtures/pg75/schema.sql
+  tools/assertion-memory-qa/fixtures/pg75/schema-grants.sql
+  tools/assertion-memory-qa/fixtures/pg75/review-grants.sql
+  tools/assertion-memory-qa/fixtures/pg75/worker-grants.sql
+  tools/assertion-memory-qa/fixtures/pg75/native-group-grants.sql
+)
+committed_runtime=("${application_runtime[@]}" "${hosted_release_files[@]}" "${pg75_bootstrap[@]}")
 git archive "$sha" -- "${committed_runtime[@]}" | tar -x -C "$stage"
 # Explicit marker from this committed tree, never a build flag or host marker.
 browser_contract=tools/assertion-memory-qa/BASE_BROWSER_LISTENER_CONTRACT

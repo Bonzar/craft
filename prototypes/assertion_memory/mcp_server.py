@@ -463,7 +463,9 @@ def create_server(config: ServiceConfig, *, background: bool = True, store: Memo
 
 
 def _register_write_tools(mcp, service, launcher, background, *, capture_query_jobs=None,
-                          deferred_capture_query_session=None):
+                          deferred_capture_query_session=None, _private_pg_capture=None):
+    if _private_pg_capture is not None and (service is not None or launcher is not None or background or not callable(_private_pg_capture)):
+        raise ValueError('Protected PG router cannot share ordinary runtime bindings')
     @mcp.tool()
     async def memory_ingest_register(producer_id: str, session_id: str, replace_epoch: str | None = None,
             previous_stream_id: str | None = None, previous_epoch: str | None = None) -> dict:
@@ -543,7 +545,7 @@ def _register_write_tools(mcp, service, launcher, background, *, capture_query_j
             machine operation does not wait for future members or know what occasion they represent.
             """
             from .capture_batch import capture
-            value = capture(service,batch_id,messages)
+            value = capture(service,batch_id,messages) if _private_pg_capture is None else _private_pg_capture(batch_id,messages)
             if background:
                 value['processing'] = launcher.start()
             return value

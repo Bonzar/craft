@@ -128,3 +128,8 @@ are currently redeployable after Actions artifact expiry. Verify at least
 one independent compatible prior GitHub version before arming the first
 host scope. Preserve unknown local residues rather than treat them as usable
 rollback copies or quietly delete them.
+
+For an isolated PostgreSQL migration, release rollback does not establish
+that the prior SQLite snapshot can safely accept writes. Use the
+[storage rollback decision and recovery procedure](../assertion-memory-qa/PG72-ISOLATED.md#operator-decision-before-restoring-sqlite-service)
+before starting a SQLite writer.
