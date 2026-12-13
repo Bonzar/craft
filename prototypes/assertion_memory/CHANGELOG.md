@@ -1,5 +1,13 @@
 # Changelog
 
+## [9.3.2](https://github.com/Bonzar/craft/compare/assertion-memory-v9.3.1...assertion-memory-v9.3.2) (2026-12-13)
+
+
+### Bug Fixes
+
+* **base:** infer dates for contemporaneous events ([2bd8afd](https://github.com/Bonzar/craft/commit/2bd8afd9a39b9c6ec6433ae8cdb1e17341a498e0))
+* **base:** wake queued work and parallelize independent batches ([260e0be](https://github.com/Bonzar/craft/commit/260e0be2c1243cd162ebc7669fdee7799b660d91))
+
 ## [9.3.1](https://github.com/Bonzar/craft/compare/assertion-memory-v9.3.0...assertion-memory-v9.3.1) (2026-12-13)
 
 
