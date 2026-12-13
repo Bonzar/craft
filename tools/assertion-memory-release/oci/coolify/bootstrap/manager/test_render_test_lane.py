@@ -15,52 +15,6 @@ S.loader.exec_module(lane)
 
 
 class RenderTests(unittest.TestCase):
-    def test_postgres_evidence_requires_both_protected_bundles(self):
-        with tempfile.TemporaryDirectory() as root:
-            inputs = Path(root).resolve()
-            self.assertEqual(lane.pg_test_evidence_mounts(inputs), [])
-            proof = inputs / 'release-proof'
-            trust = inputs / 'release-trust'
-            proof.mkdir(mode=0o755)
-            proof.chmod(0o755)
-            with self.assertRaises((OSError, ValueError)):
-                lane.pg_test_evidence_mounts(inputs)
-            trust.mkdir(mode=0o755)
-            trust.chmod(0o755)
-            for filename in ('craft-oci-receipt.json', 'oci-manifest.json',
-                             'receipt.bundle.jsonl', 'image.bundle.jsonl'):
-                (proof / filename).touch(mode=0o644)
-                (proof / filename).chmod(0o644)
-            (trust / 'gh').touch(mode=0o755)
-            (trust / 'trusted-root.jsonl').touch(mode=0o644)
-            (trust / 'gh').chmod(0o755)
-            (trust / 'trusted-root.jsonl').chmod(0o644)
-            real_stat = Path.stat
-
-            def protected_owner(path, *args, **kwargs):
-                meta = real_stat(path, *args, **kwargs)
-                if proof in (path, path.parent) or trust in (path, path.parent):
-                    values = list(meta)
-                    values[4] = 0
-                    return os.stat_result(values)
-                return meta
-
-            with patch.object(Path, 'stat', protected_owner):
-                actual = lane.pg_test_evidence_mounts(inputs)
-                self.assertEqual(actual, [
-                    {'type': 'bind', 'source': str(path),
-                     'target': '/run/craft-runtime/test/base/' + path.name,
-                     'read_only': True, 'bind': {'create_host_path': False}}
-                    for path in (proof, trust)
-                ])
-                (trust / 'gh').chmod(0o775)
-                with self.assertRaisesRegex(ValueError, 'file must be protected'):
-                    lane.pg_test_evidence_mounts(inputs)
-                (trust / 'gh').unlink()
-                (trust / 'gh').symlink_to(trust / 'trusted-root.jsonl')
-                with self.assertRaisesRegex(ValueError, 'file must be protected'):
-                    lane.pg_test_evidence_mounts(inputs)
-
     @unittest.skipUnless(shutil.which("jq"), "Manager runtime requires jq")
     def test_manager_startup_parses_the_same_explicit_sites_shape(self):
         shell = Path(__file__).with_name("manager.sh").read_text()

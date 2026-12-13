@@ -1,33 +1,52 @@
+from hashlib import sha256
 import json
 from pathlib import Path
 import unittest
 from unittest.mock import MagicMock, patch
 
-from pg75_delivery_contract import EXPECTED_STORAGE, PG_TEST_BINDS, require_pg_test_layout
+from advance import advance
+from pg75_delivery_contract import EXPECTED_STORAGE, PG_SERVICES, SETTINGS
+from pg75_evidence import NAMES, encode
 from pg75_test_smoke import verify_readback, verify_running
 
 
-IMAGE='ghcr.io/bonzar/assertion-memory@sha256:'+'b'*64
+MANIFEST=b'{"schemaVersion":2}'
+IMAGE='ghcr.io/bonzar/assertion-memory@sha256:'+sha256(MANIFEST).hexdigest()
+OLD_IMAGE='ghcr.io/bonzar/assertion-memory@sha256:'+'b'*64
 SOURCE='c'*40
 
 
 class PG75Delivery(unittest.TestCase):
-    def test_stage_binds_and_explicit_backend_required(self):
-        configuration='ASSERTION_RUNTIME_CONFIG=/run/craft-base-settings.json'
-        svc=dict(environment=[configuration],volumes=[])
-        with self.assertRaisesRegex(ValueError,'bind missing'):
-            require_pg_test_layout(svc)
-        svc['volumes']=[dict(type='bind',target=target,read_only=True,
-                             bind={'create_host_path':False},
-                             source='/run/craft-runtime/test/base/'+relative)
-                        for target,relative in PG_TEST_BINDS.items()]
-        with self.assertRaisesRegex(ValueError,'explicitly require'):
-            require_pg_test_layout(svc)
-        svc['environment'].append(EXPECTED_STORAGE)
-        require_pg_test_layout(svc)
-        svc['volumes'][-1]['source']=svc['volumes'][-1]['source'].replace('/test/','/prod/')
-        with self.assertRaisesRegex(ValueError,'bind missing'):
-            require_pg_test_layout(svc)
+    def test_first_delivery_bootstraps_evidence_and_postgres_in_one_projection(self):
+        tag = 'assertion-memory-v9.3.3'
+        receipt = dict(repo='Bonzar/craft',product='base',release_tag=tag,source_sha=SOURCE,
+                       image=IMAGE,image_digest=IMAGE.rsplit('@',1)[1],anonymous_pull='PASS',
+                       storage_profile_test=dict(stage='test',authorization='base-actions-v1',
+                           profile='scoped_update',ledger_version=77,source_sha=SOURCE,
+                           image_digest=IMAGE.rsplit('@',1)[1],config_sha256='c'*64))
+        proof = dict(zip(NAMES,map(encode,(json.dumps(receipt).encode(),MANIFEST,b'{}\n',b'{}\n'))))
+        service = dict(image=OLD_IMAGE,labels={'io.bonzar.craft.release':'assertion-memory-v9.3.2',
+                                               'io.bonzar.craft.source':'a'*40},
+                       environment=['ASSERTION_RUNTIME_CONFIG=/run/craft-base-settings.json'],
+                       volumes=[SETTINGS])
+        fixture = dict(services=dict(base=service))
+        raw = json.dumps(fixture).encode()
+        updated = advance(raw,'base',tag,SOURCE,IMAGE,pg75_evidence=proof)
+        services = json.loads(updated)['services']
+        self.assertEqual(set(services),PG_SERVICES)
+        self.assertEqual(services['base']['image'],IMAGE)
+        self.assertIn(EXPECTED_STORAGE,services['base']['environment'])
+        self.assertEqual(services['base-pg-init']['depends_on']['base-pg-proof'],
+                         {'condition':'service_completed_successfully'})
+        self.assertEqual(services['base-pg']['network_mode'],'none')
+        self.assertTrue(all(mount['read_only'] for mount in services['base']['volumes']))
+        self.assertEqual(advance(updated,'base',tag,SOURCE,IMAGE,pg75_evidence=proof),updated)
+        bad = proof | {'oci-manifest.json':encode(b'different')}
+        with self.assertRaisesRegex(ValueError,'exact release'):
+            advance(raw,'base',tag,SOURCE,IMAGE,pg75_evidence=bad)
+        service['volumes'] = [SETTINGS | {'source':SETTINGS['source'].replace('/test/','/prod/')}]
+        with self.assertRaisesRegex(ValueError,'protected Base TEST settings'):
+            advance(json.dumps(fixture).encode(),'base',tag,SOURCE,IMAGE,pg75_evidence=proof)
 
     def test_preflight_rejects_sqlite(self):
         socket=Path('/safe/test/socket')

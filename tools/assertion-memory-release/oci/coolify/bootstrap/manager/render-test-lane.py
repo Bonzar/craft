@@ -58,40 +58,6 @@ def exact_path(path, *, directory, protected=False):
     return path
 
 
-def pg_test_evidence_mounts(inputs):
-    """Admit fixed TEST proof and verifier directories from the runtime owner."""
-    bundles = {
-        'release-proof': ('craft-oci-receipt.json', 'oci-manifest.json',
-                          'receipt.bundle.jsonl', 'image.bundle.jsonl'),
-        'release-trust': ('gh', 'trusted-root.jsonl'),
-    }
-    paths = [inputs / name for name in bundles]
-    if not any(path.exists() or path.is_symlink() for path in paths):
-        return []
-    mounts = []
-    for name, files in bundles.items():
-        directory = inputs / name
-        if (directory.resolve(strict=True) != directory
-                or re.search(r'[\x00-\x1f\x7f$]', str(directory))):
-            raise ValueError('expected canonical PostgreSQL TEST evidence path')
-        meta = directory.stat()
-        if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022 or not meta.st_mode & 0o001:
-            raise ValueError('PostgreSQL TEST evidence directory must be protected')
-        if {entry.name for entry in directory.iterdir()} != set(files):
-            raise ValueError('incomplete or unexpected PostgreSQL TEST evidence')
-        for name_in_bundle in files:
-            path = directory / name_in_bundle
-            meta = path.lstat()
-            access = 0o005 if name_in_bundle == 'gh' else 0o004
-            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_nlink != 1
-                    or meta.st_mode & 0o022 or meta.st_mode & access != access):
-                raise ValueError('PostgreSQL TEST evidence file must be protected and readable by Base')
-        mounts.append(dict(type='bind', source=str(directory),
-                           target=f'/run/craft-runtime/test/base/{name}',
-                           read_only=True, bind={'create_host_path': False}))
-    return mounts
-
-
 def stage_port(stage):
     if stage not in ('test', 'prod'):
         raise ValueError('invalid release stage')
@@ -364,8 +330,6 @@ def render(config, stage='test'):
     if managed:
         mounts.append(dict(type='bind', source=str(provider_directory), target='/run/craft-native-provider',
                            read_only=True, bind={'create_host_path': False}))
-    if stage == 'test':
-        mounts.extend(pg_test_evidence_mounts(inputs))
     manager = {'volumes': mounts}
     if bind_ip is not None:
         manager['ports'] = [dict(target=port, published=str(port) if gateway is not None else '443', host_ip=bind_ip, protocol='tcp')]

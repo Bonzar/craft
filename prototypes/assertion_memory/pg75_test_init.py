@@ -56,10 +56,29 @@ def migration_rows():
     return rows
 
 
+def verify_settings(path, expected):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        meta = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid not in (0, 10000)
+                or meta.st_nlink != 1 or meta.st_mode & 0o077):
+            raise ValueError('expected protected TEST PostgreSQL settings file')
+        raw = stream.read(65537)
+    if (len(raw) > 65536 or not re.fullmatch(r'[a-f0-9]{64}', expected)
+            or sha256(raw).hexdigest() != expected):
+        raise ValueError('protected TEST PostgreSQL settings differ from the signed release')
+    profile = json.loads(raw)
+    if (profile.get('stage') != 'test' or profile.get('pg_release_attestation') is not True
+            or profile.get('pg_isolated_scope', {}).get('mode') != 'scoped_update'
+            or profile.get('storage', {}).get('backend') != 'postgresql'
+            or profile.get('storage', {}).get('postgres', {}).get('migration_version') != 77):
+        raise ValueError('expected signed TEST PostgreSQL 77 settings')
+
+
 def provision():
     import psycopg
     from psycopg import sql
 
+    verify_settings('/run/craft-base-settings.json', os.environ.get('CRAFT_TEST_CONFIG_SHA256', ''))
     os.umask(0o077)
     info = BINDINGS.stat()
     if (os.geteuid()!=0 or BINDINGS.resolve()!=BINDINGS or info.st_uid!=0 or info.st_mode&0o022):

@@ -52,46 +52,6 @@ migration are pending.
 
 ## Optional TEST GitOps in the same call
 
-### Protected PostgreSQL evidence for Base TEST
-
-The TEST runtime owner provisions two fixed directories beside
-`runtime-test/base/settings.json`. The signed Manager launcher validates
-and mounts them read-only into its nested engine. Both directories must
-be present together and owned by root. The files must be readable by
-Base UID 10000 and the independently provisioned `gh` must be executable.
-
-| Directory | Exact files |
-| --- | --- |
-| `runtime-test/base/release-proof` | `craft-oci-receipt.json`, `oci-manifest.json`, `receipt.bundle.jsonl`, `image.bundle.jsonl` |
-| `runtime-test/base/release-trust` | `gh`, `trusted-root.jsonl` |
-
-The existing protected Base release signs the immutable release receipt
-and OCI manifest separately. Stage their original bytes and matching
-GitHub attestation bundles for the one published digest. Verify the
-verifier binary and TUF trust snapshot independently of the candidate
-image. The signed TEST profile binds the payload ledger, exact settings
-hash and role document hash. Keep private settings out of published
-artifacts and use only their checked hash for the release.
-
-The Manager mounts make the directories visible to the nested Docker
-daemon. The protected `delivery/portainer/base-test` Compose must also
-mount them at `/run/craft-base-release` and
-`/run/craft-base-release-trust`, read-only with
-`bind.create_host_path: false`. Enable
-`ASSERTION_RUNTIME_EXPECT_STORAGE=postgresql` in the same approved
-delivery commit that pins the PG image and its fixed PostgreSQL sidecars.
-Adding the proof mounts alone to a running SQLite service can cause a
-startup refusal.
-
-The existing Portainer bootstrap creates absent stacks and checks
-existing settings. It does not stage host evidence or rewrite the live
-Base TEST stack. The current PG GitOps writer expects the above Base
-layout already in the protected ref. An approved first cutover needs
-both TEST host provisioning through the signed Manager release and a
-scoped fast-forward writer for the exact TEST delivery commit. Keep TEST
-on its existing layout until those operations and the ledger fix are
-coordinated.
-
 To enable the scoped GitOps bootstrap add `"test":{"base":{},"visual":{}}`
 to the same closed JSON. Profile values are passed privately to Portainer as
 stack environment, never to Git; fill the maps with the existing isolated TEST

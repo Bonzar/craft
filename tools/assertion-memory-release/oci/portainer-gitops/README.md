@@ -4,9 +4,11 @@ GitHub публикует и проверяет образ штатной цеп
 продвигает **только** Git-источник соответствующего TEST:
 `refs/heads/delivery/portainer/base-test` или
 `refs/heads/delivery/portainer/visual-test`. Источник содержит единственный
-обычный файл `compose.json`; меняются только `services.<product>.image`
-(exact GHCR digest) и две метки `io.bonzar.craft.release` и
-`io.bonzar.craft.source`. Источник не содержит секретов, `latest`,
+обычный файл `compose.json`. При обычном обновлении образа меняются
+`services.<product>.image` (точный GHCR digest) и две метки
+`io.bonzar.craft.release` и `io.bonzar.craft.source`. Для допуска Base TEST
+к PostgreSQL применяется фиксированное расширение ниже.
+Источник не содержит секретов, `latest`,
 локальный реестр, publish port для панели или отдельный receiver.
 Существующий менеджер сам опрашивает Git исходящим HTTPS каждые пять минут.
 PROD не подключается, не обновляется и не должен подписываться на эти refs.
@@ -120,3 +122,34 @@ Workflow сопоставляет инициатора с действующим
 одним fast-forward коммитом. После доставки Portainer применяет версию
 отдельно. При временной ошибке проверьте текущий Git pin и запустите
 новый dispatch того же релиза; GitHub re-run не переносит авторизацию.
+
+### Первый защищённый переход Base TEST на PostgreSQL
+
+Обычный `deliver_test_git` после проверки неизменяемого Base-релиза
+получает публичную квитанцию, исходные байты OCI-манифеста и два
+attestation bundle. Он публикует один fast-forward в
+`delivery/portainer/base-test`. Коммит содержит точный digest Base,
+`ASSERTION_RUNTIME_EXPECT_STORAGE=postgresql` и фиксированные
+PostgreSQL init-сервисы. Предварительный коммит с включением PostgreSQL
+или пустыми bind не нужен.
+
+Portainer запускает `base-pg-proof` из отдельно закреплённого
+инфраструктурного образа. У него собственная сеть для загрузки
+проверяющего CLI и TUF-цепочки, два выделенных тома, read-only root,
+без capabilities, Docker socket, Base settings и ключей GitHub.
+Компонент сверяет SHA квитанции и манифеста, затем проверяет оба
+bundle с ожидаемыми workflow, исходным SHA и защищённым `main`.
+Доказательства и проверяющий CLI записываются как root-owned файлы
+в тома конкретного OCI digest. Base монтирует эти тома только для
+чтения и повторяет офлайн-проверку при запуске.
+
+`base-pg-init` ждёт успешного proof-init и готовности отдельного
+PostgreSQL. До записи в БД он сверяет байты существующей защищённой
+конфигурации TEST с SHA-256 из подписанной квитанции и требует профиль
+TEST PostgreSQL 77 `scoped_update`. Владелец закрытых входов Manager
+предоставляет утверждённый `runtime-test/base/settings.json` с SHA-256,
+закреплённым в `BASE_PG75_TEST_CONFIG_SHA256` и квитанции текущего релиза.
+Настройки остаются в прежнем закрытом bind.
+Несовпадение останавливает запуск и не переключает его на SQLite.
+Эта цепочка не изменяет конфигурацию PROD и не запускает модельные
+проверки.
