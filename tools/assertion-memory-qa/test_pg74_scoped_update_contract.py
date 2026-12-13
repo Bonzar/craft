@@ -358,6 +358,8 @@ class ScopedUpdateContract(unittest.TestCase):
                            scope=scope[1], query_request_id='exact-scoped-query')
             denied = await send('memory_query', request | {'scope':'other'}, expected=expected)
             self.assertGreaterEqual(denied.status_code, 400)
+            if sites:
+                request = {k:v for k,v in request.items() if k not in ('scope', 'request_session_id')}
             queued = await send('memory_query', request, expected=expected)
             queued.raise_for_status()
             result = queued.json()['result']

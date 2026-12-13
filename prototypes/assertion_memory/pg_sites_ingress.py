@@ -10,11 +10,26 @@ class _SitesOperations:
     def __init__(self, reader, query):
         self.reader = reader
         self.registry = OperationRegistry()
-        _register_read_tools(self.registry, self, None, query_jobs=query)
+        self.query = query
+        _register_read_tools(self.registry, self, None, query_jobs=self.query_jobs)
+
+    async def query_jobs(self, **arguments):
+        # The existing client may omit scope and session. A signed single
+        # scope is an unambiguous default; the database still checks its grant.
+        if (arguments['query_job_id'] is None and arguments['request_session_id'] is None
+                and arguments['scope'] is None and len(self.reader.scopes) == 1):
+            ((arguments['request_session_id'], arguments['scope']),) = self.reader.scopes
+        return await self.query(**arguments)
 
     def descriptors(self):
-        return {name: descriptor for name, descriptor in self.registry.descriptors().items()
-                if name in ('memory_status', 'memory_query')}
+        declared = self.registry.descriptors()
+        return {
+            'memory_status': dict(declared['memory_status'],
+                description='Read the native source queue overview within the authorized PostgreSQL scope.'),
+            'memory_query': dict(declared['memory_query'],
+                description='Submit a current scoped question or poll its durable job by ID. '
+                            'Omit session and scope only when the signed lane binds a single scope.'),
+        }
 
     async def invoke(self, name, args):
         if name not in ('memory_status', 'memory_query'):
