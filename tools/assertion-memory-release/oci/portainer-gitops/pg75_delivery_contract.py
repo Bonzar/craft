@@ -47,3 +47,4 @@ if __name__ == '__main__':
     if set(compose['services']) != {'base'}:
         raise ValueError('expected one pre-provisioned Base TEST service')
     require_pg_test_layout(compose['services']['base'])
+    raise ValueError('PG75 requires verified host preparation before the Base TEST ref can advance')

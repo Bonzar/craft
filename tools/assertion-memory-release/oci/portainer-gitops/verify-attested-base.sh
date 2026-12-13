@@ -42,7 +42,7 @@ image=$(jq -er --arg tag "$tag" --arg source "$source" --argjson id "$release_id
 # PG75 evidence is accepted only from the ordinary Base TEST deliver job.
 case "${CRAFT_BASE_STORAGE_PROFILE:-stock}" in
   stock)
-    jq -e 'has("storage_profile_test") | not' "$receipt" >/dev/null
+    jq -e '(has("storage_profile_test") or has("storage_profile_prod")) | not' "$receipt" >/dev/null
     ;;
   pg75-test)
     [[ "$GITHUB_EVENT_NAME" == pull_request && "${GITHUB_JOB:-}" == deliver_test_git ]] || exit 1
