@@ -24,16 +24,19 @@ def no_duplicates(pairs):
 def digest_ref(package,image):
     return re.fullmatch(r'ghcr\.io/bonzar/'+re.escape(package)+r'@sha256:[a-f0-9]{64}',image)
 
-def advance(raw,product,tag,source,image,*,pg75_test=False):
+def advance(raw,product,tag,source,image,*,pg75_evidence=None):
     package=PACKAGES[product]
     target=version(tag,package)
-    if not SHA.fullmatch(source) or not digest_ref(package,image) or len(raw)>100_000:
+    pg75_test = pg75_evidence is not None
+    if not SHA.fullmatch(source) or not digest_ref(package,image) or len(raw)>(400_000 if pg75_test else 100_000):
         raise ValueError('invalid release identity')
     d=json.loads(raw,object_pairs_hook=no_duplicates)
     if not isinstance(d,dict):raise ValueError('expected TEST service document')
     names=set(d.get('services',{}))
+    if pg75_test:
+        from pg75_delivery_contract import PG_SERVICES, attach_pg75_services
     if (pg75_test and product!='base') or (names!={product} and
-        not (pg75_test and names=={'base','base-pg','base-pg-init'})):
+        not (pg75_test and names==PG_SERVICES)):
         raise ValueError('expected one fixed TEST service or admitted Base PG75 shape')
     svc=d['services'][product]
     if svc.get('build') is not None or not digest_ref(package,svc.get('image','')):
@@ -46,19 +49,18 @@ def advance(raw,product,tag,source,image,*,pg75_test=False):
         if (labels[SOURCE_LABEL],svc['image'])!=(source,image):raise ValueError('immutable TEST release changed')
         if not pg75_test:
             return raw
-        if names=={'base','base-pg','base-pg-init'}:
+        if names==PG_SERVICES:
             before=json.dumps(d,sort_keys=True)
-            from pg75_delivery_contract import attach_pg75_services
-            attach_pg75_services(d)
+            attach_pg75_services(d,tag,source,image,pg75_evidence,previous_image=image)
             if before!=json.dumps(d,sort_keys=True):
                 raise ValueError('immutable PostgreSQL TEST layout changed')
             return raw
         raise ValueError('immutable TEST storage profile changed')
+    previous_image=svc['image']
     svc['image']=image
     labels.update({VERSION_LABEL:tag,SOURCE_LABEL:source})
     if pg75_test:
-        from pg75_delivery_contract import attach_pg75_services
-        attach_pg75_services(d)
+        attach_pg75_services(d,tag,source,image,pg75_evidence,previous_image=previous_image)
     return (json.dumps(d,ensure_ascii=True,indent=2,sort_keys=True)+'\n').encode()
 
 def main():
@@ -66,9 +68,16 @@ def main():
     p.add_argument('product',choices=PACKAGES);p.add_argument('tag')
     p.add_argument('source');p.add_argument('image')
     p.add_argument('--remote',default='https://github.com/Bonzar/craft.git')
-    p.add_argument('--pg75-test',action='store_true')
+    p.add_argument('--pg75-evidence',type=Path)
     a=p.parse_args()
     ref='refs/heads/delivery/portainer/'+a.product+'-test'
+    if a.pg75_evidence is not None and (
+        a.remote!='https://github.com/Bonzar/craft.git' or
+        tuple(os.environ.get(key) for key in ('GITHUB_REPOSITORY','GITHUB_REF','GITHUB_REF_PROTECTED',
+                                              'GITHUB_EVENT_NAME','GITHUB_JOB','GITHUB_SHA')) !=
+        ('Bonzar/craft','refs/heads/main','true','pull_request','deliver_test_git',a.source)
+    ):
+        raise ValueError('PostgreSQL TEST delivery requires the ordinary protected release job')
     # Production CLI accepts only the project URL. Tests exercise an explicit
     # local bare Git fixture without a network or an activated manager.
     if a.remote!='https://github.com/Bonzar/craft.git' and (not Path(a.remote).is_absolute() or not Path(a.remote).is_dir()):
@@ -83,7 +92,7 @@ def main():
         if paths!=['compose.json'] or not git('ls-tree',old,'compose.json').startswith(b'100644 blob '):
             raise ValueError('unexpected TEST delivery ref layout')
         raw=git('show',old+':compose.json')
-        new=advance(raw,a.product,a.tag,a.source,a.image,pg75_test=a.pg75_test)
+        new=advance(raw,a.product,a.tag,a.source,a.image,pg75_evidence=None if a.pg75_evidence is None else json.loads(a.pg75_evidence.read_bytes(),object_pairs_hook=no_duplicates))
         if raw==new:
             print('TEST delivery ref already at exact release');return
         git('checkout','-q','--detach',old)

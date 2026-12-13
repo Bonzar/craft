@@ -1,71 +1,74 @@
-"""Check the pre-provisioned PG75 binds inside the ordinary Base TEST release."""
-import base64
-import json
-import subprocess
+"""Render the ordinary, protected Base TEST PostgreSQL delivery."""
 from pathlib import Path
 
-from advance import no_duplicates
+from pg75_evidence import NAMES, validate
 
 
-PG_TEST_BINDS = {
-    '/run/craft-base-settings.json': 'settings.json',
-    '/run/craft-base-release': 'release-proof',
-    '/run/craft-base-release-trust': 'release-trust',
-}
+SETTINGS = dict(type='bind', source='/run/craft-runtime/test/base/settings.json',
+                target='/run/craft-base-settings.json', read_only=True,
+                bind={'create_host_path':False})
 EXPECTED_STORAGE = 'ASSERTION_RUNTIME_EXPECT_STORAGE=postgresql'
+PG_SERVICES = {'base','base-pg','base-pg-init','base-pg-proof'}
 
 
-def require_pg_test_layout(service):
-    """Provisioning remains with the existing protected TEST runtime owner."""
-    environment = service.get('environment')
-    if (not isinstance(environment,list)
-            or 'ASSERTION_RUNTIME_CONFIG=/run/craft-base-settings.json' not in environment
-            or any(not isinstance(item,str) for item in environment)):
-        raise ValueError('expected existing Base TEST runtime configuration')
-    volumes = service.get('volumes', [])
-    for target, relative in PG_TEST_BINDS.items():
-        matching = [volume for volume in volumes if
-                    (isinstance(volume,dict) and volume.get('target') == target)
-                    or (isinstance(volume,str) and target in volume.split(':')[1:2])]
-        if (len(matching)!=1 or not isinstance(matching[0],dict)
-                or matching[0].get('type')!='bind' or matching[0].get('read_only') is not True
-                or matching[0].get('source')!='/run/craft-runtime/test/base/'+relative):
-            raise ValueError('protected Base TEST PostgreSQL bind missing: '+target)
-        if relative != 'settings.json' and matching[0].get('bind') != {'create_host_path':False}:
-            raise ValueError('PostgreSQL TEST mount must refuse missing host paths: '+target)
-    existing = [item for item in environment
-                if item.split('=',1)[0]=='ASSERTION_RUNTIME_EXPECT_STORAGE']
-    if existing != [EXPECTED_STORAGE]:
-        raise ValueError('protected Base TEST must explicitly require PostgreSQL before delivery')
+def mounted(volumes, target):
+    return [entry for entry in volumes if
+            (isinstance(entry,dict) and entry.get('target') == target)
+            or (isinstance(entry,str) and target in entry.split(':')[1:2])]
 
 
-def attach_pg75_services(compose):
-    """Render only fixed TEST sidecars in the same Base stack."""
+def volume(source, target, readonly=False):
+    return dict(type='volume',source=source,target=target,read_only=readonly)
+
+
+def attach_pg75_services(compose, tag, source, image, proof, *, previous_image):
+    """Project the verified release and its TEST-only prerequisites together."""
+    release_sha, config_sha = validate(proof, tag, source, image)
     services = compose['services']
     svc = services['base']
-    require_pg_test_layout(svc)
-    names = ('craft-base-pg75-test-data','craft-base-pg75-test-socket','craft-base-pg75-test-roles')
-    data,socket,roles = names
-    def volume(source,target,readonly=False):
-        return dict(type='volume',source=source,target=target,read_only=readonly)
-    mounts = (volume(socket,'/run/craft-base-postgres',True),
-              volume(roles,'/run/craft-pg75-test',True))
-    for mount in mounts:
-        matches = [x for x in svc['volumes'] if isinstance(x,dict) and x.get('target')==mount['target']]
-        if not matches:
-            svc['volumes'].append(mount)
-        elif matches!=[mount]:
-            raise ValueError('conflicting Base TEST PostgreSQL volume')
-    deps = {'base-pg-init':{'condition':'service_completed_successfully'}}
-    if svc.get('depends_on', deps)!=deps:
-        raise ValueError('conflicting Base TEST init dependency')
-    svc['depends_on']=deps
+    environment, mounts = svc.get('environment'), svc.get('volumes')
+    if (not isinstance(environment,list) or any(not isinstance(item,str) for item in environment)
+            or [item for item in environment if item.split('=',1)[0]=='ASSERTION_RUNTIME_CONFIG']
+                != ['ASSERTION_RUNTIME_CONFIG=/run/craft-base-settings.json']
+            or not isinstance(mounts,list) or mounted(mounts,SETTINGS['target']) != [SETTINGS]):
+        raise ValueError('expected protected Base TEST settings bind')
+    expectation = [item for item in environment if item.split('=',1)[0]=='ASSERTION_RUNTIME_EXPECT_STORAGE']
+    if expectation not in ([], [EXPECTED_STORAGE]):
+        raise ValueError('unexpected Base TEST storage override')
+    if not expectation:
+        environment.append(EXPECTED_STORAGE)
+
     volumes=compose.setdefault('volumes',{})
-    for name in names:
-        expected={'name':name}
-        if volumes.setdefault(name,expected)!=expected:
+    data,socket,roles = ('craft-base-pg75-test-data','craft-base-pg75-test-socket','craft-base-pg75-test-roles')
+    names = {kind:f'craft-base-test-{kind}-'+image.rsplit(':',1)[1] for kind in ('release-proof','release-trust')}
+    for kind, name in names.items():
+        destination = '/run/craft-base-' + kind
+        previous = f'craft-base-test-{kind}-'+previous_image.rsplit(':',1)[1]
+        prior = mounted(mounts, destination)
+        if prior not in ([], [volume(previous, destination, True)]):
+            raise ValueError('conflicting Base TEST evidence mount')
+        if not prior:
+            mounts.append(volume(name, destination, True))
+        elif previous != name:
+            mounts[mounts.index(prior[0])] = volume(name, destination, True)
+            if volumes.pop(previous, None) != {'name':previous}:
+                raise ValueError('unexpected Base TEST evidence volume definition')
+    for name in (data,socket,roles,*names.values()):
+        if volumes.setdefault(name,{'name':name})!={'name':name}:
             raise ValueError('unexpected Base TEST PostgreSQL volume definition')
-    server = Path(__file__).with_name('pg75-test-postgres.sh').read_text()
+    socket_mount = volume(socket,'/run/craft-base-postgres',True)
+    for mount in (socket_mount, volume(roles,'/run/craft-pg75-test',True)):
+        prior = mounted(mounts,mount['target'])
+        if not prior:
+            mounts.append(mount)
+        elif prior != [mount]:
+            raise ValueError('conflicting Base TEST PostgreSQL volume')
+
+    completed = {'condition':'service_completed_successfully'}
+    deps = {'base-pg-init':completed}
+    if svc.setdefault('depends_on',deps)!=deps:
+        raise ValueError('conflicting Base TEST init dependency')
+    server = Path(__file__).with_name('pg75-test-postgres.sh').read_text().replace('$','$$')
     services['base-pg']=dict(
         image='docker.io/library/postgres@sha256:c7a16500f728a9c09731e772f228ee7a29615585e8019772f05b620522f62d03',
         network_mode='none',read_only=True,tmpfs=['/tmp'],
@@ -73,17 +76,23 @@ def attach_pg75_services(compose):
         volumes=[volume(data,'/var/lib/postgresql/data'),volume(socket,'/run/craft-base-postgres')],
         healthcheck=dict(test=['CMD','pg_isready','-h','/run/craft-base-postgres','-U','postgres'],
                          interval='2s',timeout='2s',retries=30))
-    services['base-pg-init']=dict(image=svc['image'],network_mode='none',user='0:0',
+    network = 'base-pg-proof-egress'
+    if compose.setdefault('networks',{}).setdefault(network,{'driver':'bridge'}) != {'driver':'bridge'}:
+        raise ValueError('unexpected Base TEST evidence network')
+    producer = Path(__file__).with_name('pg75-test-evidence.sh').read_text().replace('$','$$')
+    services['base-pg-proof']=dict(
+        image='docker.io/curlimages/curl@sha256:43ebaa53d3806db6b1ce4353b6b26ae638ec1c167ee351524b05690f988bb20d',
+        platform='linux/amd64',user='0:0',read_only=True,tmpfs=['/tmp:exec','/root'],networks=[network],
+        security_opt=['no-new-privileges:true'],cap_drop=['ALL'],
+        entrypoint=['/bin/sh','-ec',producer],
+        volumes=[volume(name,'/'+kind) for kind,name in names.items()],
+        environment=dict(CRAFT_RECEIPT_SHA=release_sha,
+                         CRAFT_IMAGE_SHA=image.rsplit(':',1)[1],CRAFT_SOURCE_SHA=source,
+                         **dict(zip(('CRAFT_RECEIPT','CRAFT_MANIFEST','CRAFT_RECEIPT_BUNDLE','CRAFT_IMAGE_BUNDLE'),
+                                    (proof[name] for name in NAMES)))))
+    services['base-pg-init']=dict(image=image,network_mode='none',user='0:0',
         read_only=True,security_opt=['no-new-privileges:true'],
         entrypoint=['/usr/local/bin/python3','-B','-m','prototypes.assertion_memory.pg75_test_init'],
-        volumes=[mounts[0],volume(roles,'/run/craft-pg75-test')],
-        depends_on={'base-pg':{'condition':'service_healthy'}})
-
-
-if __name__ == '__main__':
-    path='repos/Bonzar/craft/contents/compose.json?ref=delivery%2Fportainer%2Fbase-test'
-    response=json.loads(subprocess.check_output(['gh','api',path]))
-    compose=json.loads(base64.b64decode(response['content']),object_pairs_hook=no_duplicates)
-    if set(compose['services']) not in ({'base'},{'base','base-pg','base-pg-init'}):
-        raise ValueError('expected one pre-provisioned Base TEST service')
-    require_pg_test_layout(compose['services']['base'])
+        volumes=[socket_mount,volume(roles,'/run/craft-pg75-test'),SETTINGS],
+        environment={'CRAFT_TEST_CONFIG_SHA256':config_sha},
+        depends_on={'base-pg':{'condition':'service_healthy'},'base-pg-proof':completed})

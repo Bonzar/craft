@@ -593,6 +593,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Check the sealed Base release and fixed protected TEST target
+        id: admit_base_test
         if: inputs.product == 'base'
         shell: bash
         env:
@@ -612,6 +613,10 @@ jobs:
           IFS=$'\t' read -r release source image receipt <<< "$tuple"
           [[ "$release" == "$ORIGINAL_RELEASE_ID" && "$source" == "$SOURCE_SHA" &&
              "$source" == "$GITHUB_SHA" && "$image" == "$IMAGE" ]]
+          if [[ "${CRAFT_BASE_STORAGE_PROFILE:-}" == pg75-test ]]; then
+            [[ "$receipt" =~ ^sha256:[a-f0-9]{64}$ ]]
+            printf 'receipt_digest=%s\n' "$receipt" >> "$GITHUB_OUTPUT"
+          fi
       - name: Check the sealed Visual release against the original job outputs
         if: inputs.product == 'visual' && github.run_attempt != '1'
         shell: bash
@@ -630,13 +635,18 @@ jobs:
           SOURCE_SHA: ${{ needs.draft.outputs.sha }}
           RELEASE_TAG: ${{ needs.draft.outputs.tag }}
           IMAGE: ${{ needs.prepare.outputs.image }}
+          VERIFIED_BASE_RECEIPT_DIGEST: ${{ steps.admit_base_test.outputs.receipt_digest }}
         run: |
           set -euo pipefail
           storage=()
           marker=.github/release-services/base/pg75-test.profile
           if [[ "$PRODUCT" == base ]] && git cat-file -e "$SOURCE_SHA:$marker"; then
             [[ "$(git show "$SOURCE_SHA:$marker")" == 'pg75/scoped_update/test' ]]
-            storage=(--pg75-test)
+            evidence=$(mktemp)
+            trap 'rm -f "$evidence"' EXIT
+            python3 -B tools/assertion-memory-release/oci/portainer-gitops/pg75_evidence.py \
+              "$RELEASE_TAG" "$SOURCE_SHA" "$IMAGE" "$VERIFIED_BASE_RECEIPT_DIGEST" > "$evidence"
+            storage=(--pg75-evidence "$evidence")
           fi
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           echo "::add-mask::$auth"
