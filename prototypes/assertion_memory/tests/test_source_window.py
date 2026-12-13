@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from unittest import TestCase
 
 from prototypes.assertion_memory.frozen_single_source import FrozenSingleSource
+from prototypes.assertion_memory.frozen_source_envelope import FrozenObjection
 from prototypes.assertion_memory.model import ModelError
 from prototypes.assertion_memory.thought_engine import ThoughtEngine
 
@@ -107,3 +108,29 @@ class SourceWindowTest(TestCase):
     def test_window_never_mixes_distinct_storage_scopes(self):
         with self.assertRaisesRegex(ModelError,'crosses'):
             self.extract(Cycle(body()),[Raw('x','один'),Raw('y','два',scope='outside')])
+
+
+    def test_terminal_frozen_objection_retains_draft_only_for_its_utterance(self):
+        disputed = draft('The loaf weighs 520 g.', 1)
+        class Disagreement(Cycle):
+            def verify(self, envelope, offered, **_):
+                return tuple(FrozenObjection(slot,1,'unsupported_claim','Use the mass actually reported.')
+                             for slot,row in offered if row['text']==disputed['text'])
+
+            def repair(self, digest, objections):
+                return {ref.slot:body(disputed) for ref in objections}
+
+        @contextmanager
+        def admitted():
+            yield Disagreement(body(draft('The oven is hot.', 0), disputed))
+
+        observations = []
+        rows = FrozenSingleSource(TraceEngine(),admitted).extract_sources(
+            [Raw('first','Oven is hot.'),Raw('second','I have not weighed the loaf.')], (),
+            arm_dispatch=lambda _: None, observe_rejection=lambda event,obs: observations.append((event,obs)))
+        self.assertEqual(rows['first'][0][0]['text'],'The oven is hot.')
+        self.assertEqual(rows['second'],[])
+        [(event,(lane,record,bases,reasons))] = observations
+        self.assertEqual((event,lane,record['text'],reasons),
+                         ('second','frozen_source',disputed['text'],('unsupported_claim',)))
+        self.assertEqual(bases[0]['event_id'],'second')

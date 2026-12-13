@@ -121,6 +121,8 @@ class CaptureQueue:
             """)
             if 'created_at' not in {r[1] for r in connection.execute('PRAGMA table_info(memory_capture_jobs)')}:
                 connection.execute('ALTER TABLE memory_capture_jobs ADD COLUMN created_at TEXT')
+            from .source_review_observations import install as install_source_review_observations
+            install_source_review_observations(connection)
             from .source_reprocessing import schema
             schema(connection)
             from .source_admission import install

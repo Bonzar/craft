@@ -569,6 +569,11 @@ class MemoryService:
         if event:
             response = {'event':asdict(event),'job':asdict(self.queue.get(event.id)),
                         'extraction_history':self.queue.extraction_history(event.id)}
+            with self.store.transaction() as db:
+                from .source_review_observations import read
+                observations=read(db,event.id)
+            if observations:
+                response['review_observations']=observations
         else:
             refs = assertion.metadata.get('evidence_refs',[])
             response = {'assertion':asdict(assertion),
@@ -604,11 +609,13 @@ class MemoryService:
 
     def _source_manifest(self,record_id,event,assertion):
         counts={}
-        sections = ('metadata','extraction_history') if event else ('metadata','references','edges')
+        sections = ('metadata','extraction_history','review_observations') if event else ('metadata','references','edges')
         cursors = [_continuation('memory_source',record_id=record_id,section='text',offset=0,limit=PAGE_CHARACTERS)]
         for section in sections:
             page = self._source_section(record_id,event,assertion,section,0,PAGE_CHARACTERS,None)
             counts[section]=page['item_count']
+            if section=='review_observations' and not counts[section]:
+                continue
             cursors.append(_continuation('memory_source',record_id=record_id,section=section,
                 offset=0,limit=PAGE_CHARACTERS,snapshot_id=page.get('snapshot_id')))
         if event:
@@ -618,6 +625,8 @@ class MemoryService:
                 'reference_count':len(assertion.metadata.get('evidence_refs',[])) if assertion else 0,
                 'edge_count':counts.get('edges',0),
                 'extraction_history_count':counts.get('extraction_history',0),
+                **({'review_observation_count':counts['review_observations']}
+                   if counts.get('review_observations') else {}),
                 'response_complete':False,'continuations':cursors,
                 'notice':'Source bodies, metadata and restrictions require the listed continuations.'}
 
@@ -632,6 +641,12 @@ class MemoryService:
             history = self.queue.extraction_history(event.id)
             snapshot_id = max((row['id'] for row in history),default=0) if snapshot_id is None else snapshot_id
             value = [row for row in history if row['id'] <= snapshot_id]
+        elif section == 'review_observations' and event:
+            with self.store.transaction() as db:
+                from .source_review_observations import read
+                rows=read(db,event.id)
+            snapshot_id = max((row['id'] for row in rows),default=0) if snapshot_id is None else snapshot_id
+            value = [row for row in rows if row['id'] <= snapshot_id]
         elif section == 'edges' and assertion:
             with self.store.transaction() as connection:
                 maximum = connection.execute('SELECT coalesce(max(rowid),0) FROM memory_edges').fetchone()[0]

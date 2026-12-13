@@ -1011,6 +1011,9 @@ def native_checked_window_slot(worker,event,bound,claim,*,_context_fence=None):
                 if fixed_packet==old_packet:
                     checker_disposition('repair_unchanged')
                     boundary('native_repair_unchanged')
+                    if ready(feedback[0]['mechanical']):
+                        from .batch_failure_reason import SemanticBatchRejection
+                        raise SemanticBatchRejection([feedback[0]['reason']])
                     raise ModelError('native Main repair did not change the admitted proposal')
             approval=check(fixed,repair_feedback.append)
         elif approval is None and feedback:
