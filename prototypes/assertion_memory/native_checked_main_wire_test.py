@@ -66,10 +66,10 @@ class Peer:
                 assert self.params['outputSchema']['properties']['verdict']['properties']['decision']['enum']==['no']
                 if self.mode in ('incomplete_create','incomplete_twice'):
                     result={'verdict':dict(decision='no',reason='unsupported',hint='Use the entire verified basis.')}
-            if self.mode=='label_unsupported':
+            if self.mode=='label_unsupported' and label is not None:
                 assert label=='Who bought the oven?'
                 result={'verdict':dict(decision='no',reason='unsupported',hint=None)}
-            if self.mode in ('label_no','stale_before_repair'):
+            if (self.mode=='label_no' and label is not None) or self.mode=='stale_before_repair':
                 result={'verdict':dict(decision='no',reason='does_not_cover',hint=None)}
             if self.mode=='label_malformed':
                 result['question']='A checker cannot rewrite a fixed label.'
@@ -180,10 +180,27 @@ class CheckedStockMainWire(TestCase):
             self.assertEqual([t.id for t in self.service.thoughts.list_thoughts()],[prior.id])
             self.assertEqual(ledger,[])
             return
+        if phase in ('label_no','label_unsupported'):
+            self.assertEqual(tuple(self.status()),('completed',None))
+            first,sibling=(self.service.queue.get(e) for e in ids)
+            self.assertEqual((first.status,sibling.status),('completed','completed'))
+            self.assertEqual(first.extracted_ids,[])
+            self.assertEqual(sibling.extracted_ids,[prior.id])
+            [observation]=self.service.source(ids[0])['review_observations']
+            self.assertEqual(observation['draft']['text'],texts[0])
+            self.assertEqual(observation['draft']['question'],label)
+            self.assertEqual(observation['status'],'unverified')
+            self.assertEqual(observation['review'],'disagreed')
+            self.assertEqual(observation['reasons'],['unsupported' if phase=='label_unsupported' else 'does_not_cover'])
+            self.assertEqual([b['event_id'] for b in observation['bases']],[ids[0]])
+            raw_history=self.service.source(ids[0],section='review_observations')
+            self.assertEqual(json.loads(raw_history['content']),[observation])
+            self.assertEqual(self.service.thoughts.list_thoughts(),[prior])
+            self.assertFalse(run_next(self.config,self.store,lambda:False,capture_cycle=runner,
+                                     _native_checked_window=True))
+            return
         if phase is not None and phase not in ('label_valid','incomplete_create','reordered_create'):
-            code=({'label_no':'batch_checked_main_repair_unchanged',
-                   'label_unsupported':'batch_checked_main_repair_unchanged',
-                   'label_malformed':'batch_checked_checker_wire_or_verdict',
+            code=({'label_malformed':'batch_checked_checker_wire_or_verdict',
                    'label_main_rewrite':'batch_source_assertion_plan','incomplete_yes':'batch_source_assertion_plan',
                    'incomplete_twice':'batch_source_assertion_plan','post_yes_pin':'batch_source_assertion_plan',
                    'stale_after_checker':'batch_source_assertion_plan','stale_before_repair':'batch_source_assertion_plan',
@@ -193,7 +210,6 @@ class CheckedStockMainWire(TestCase):
             self.assertEqual([self.service.queue.get(e).extracted_ids for e in ids],[[],[]])
             self.assertEqual([t.id for t in self.service.thoughts.list_thoughts()],[prior.id])
             expected=(['generator','reviewer']*2 if phase in ('label_wrong_scope','label_stale','incomplete_twice')
-                      else ['generator','reviewer','generator'] if phase in ('label_no','label_unsupported')
                       else ['generator','reviewer'] if label or phase in ('incomplete_yes','post_yes_pin','stale_after_checker','stale_before_repair') else ['generator'])
             self.assertEqual([role for role,_,_ in ledger],expected)
             self.assertEqual(self.service.thoughts.get(prior.id),prior)
@@ -290,8 +306,12 @@ class CheckedStockMainWire(TestCase):
                          'yes_mechanically_disallowed'))
 
     def test_attempt_distinguishes_native_unchanged_repair(self):
-        self.check_terminal_diagnostic('label_no','batch_checked_main_repair_unchanged',
-                                       'native_repair_unchanged')
+        with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
+            self.exercise(phase='label_no')
+        terminal=json.loads(logs.records[-1].getMessage().split(': ',1)[1])
+        self.assertEqual((terminal['terminal'],terminal['code']),('completed',None))
+        self.assertEqual(terminal['review_disagreements'],[dict(slot=0,lane='native_checked',
+            step='native_repair_unchanged',reasons=['does_not_cover'])])
 
     def test_incomplete_create_basis_is_returned_to_main_before_publish(self):
         self.exercise(phase='incomplete_create')
@@ -366,10 +386,10 @@ class CheckedStockMainWire(TestCase):
     def test_fixed_source_question_gets_explicit_checker_review_and_no_alias(self):
         self.exercise(phase='label_valid')
 
-    def test_unsupported_fixed_source_question_rolls_back(self):
+    def test_unsupported_fixed_source_question_is_not_published_as_fact(self):
         self.exercise(phase='label_unsupported')
 
-    def test_explicit_checker_no_for_fixed_source_question_rolls_back(self):
+    def test_explicit_checker_no_for_fixed_source_question_is_saved_as_unverified(self):
         self.exercise(phase='label_no')
 
     def test_checker_malformed_attempt_to_rewrite_fixed_source_question_rolls_back(self):
@@ -448,13 +468,17 @@ class FourSourceVerdictCase(TestCase):
                 self.assertEqual(tuple(db.execute('select state,error_code from memory_capture_batches').fetchone()),
                                  tuple(f.status()))
                 self.assertEqual(db.execute('select count(*) from memory_ingest_receipts').fetchone()[0],4)
-                self.assertEqual(db.execute('select count(*) from memory_thought_versions').fetchone()[0],1)
+                self.assertEqual(db.execute('select count(*) from memory_thought_versions').fetchone()[0],4 if mode=='no' else 1)
                 self.assertEqual(db.execute("select count(*) from memory_capture_jobs where error like '%synthetic private%'").fetchone()[0],0)
         if mode=='no':
-            self.assertEqual(tuple(f.status()),('blocked','batch_semantic_no_unresolved_unresolved'))
-            self.assertEqual(jobs,['failed']*4)
-            self.assertEqual(len(f.service.thoughts.list_thoughts()),1)
-            self.assertEqual([r for r,_,_ in calls],['generator','reviewer']*3)
+            self.assertEqual(tuple(f.status()),('completed',None))
+            self.assertEqual(jobs,['completed']*4)
+            self.assertEqual(len(f.service.thoughts.list_thoughts()),4)
+            [observation]=f.service.source(ids[1])['review_observations']
+            self.assertEqual(observation['reasons'],['unresolved'])
+            self.assertEqual(observation['status'],'unverified')
+            self.assertEqual(repeat_sources(f.service.thoughts,prior.id),())
+            self.assertGreater(len(calls),6)
         elif mode=='no_terminal':
             self.assertEqual(tuple(f.status()),('blocked','provider_outcome_unknown'))
             self.assertEqual(jobs,['failed']*4)
@@ -832,22 +856,34 @@ class DraftRevisionStockWire(TestCase):
                 self.assertTrue(all(p['offered'][0][1]['question']==fixed_label for p in actual))
                 self.assertTrue(all(p['draft'].get('question')==fixed_label for p in packets[1:]))
             self.assertNotIn('assertion_choice_proposal',operations)
-        else:
-            self.assertEqual(self.status()[0],'blocked')
-            if mode=='stale_approval_material':
-                self.assertEqual(self.status()[1],'batch_publish_drift_snapshot_changed')
-            if mode in ('origin_actor_drift','origin_scope_drift','origin_clock_drift','origin_witness_drift',
-                        'context_mutated','context_reorder','context_lease_stale','context_position_tie','context_position_after','context_position_move'):
-                self.assertEqual(self.status()[1],'batch_source_assertion_plan')
+        elif mode in ('citation_same_pins','context_fact','weak_format','coverage_group_second_native_no',
+                        'unchanged','second_no','unrelated','unsupported_no_delta','unsupported_unrelated'):
+            self.assertEqual(tuple(self.status()),('completed',None))
+            self.assertEqual([j.status for j in outcomes],['completed']*2)
+            self.assertEqual(version_count,1)
+            self.assertEqual(outcomes[1].extracted_ids,[])
+            [observation]=self.service.source(ids[1])['review_observations']
+            self.assertEqual(observation['status'],'unverified')
+            self.assertTrue(any(b['event_id']==ids[1] for b in observation['bases']))
+            if mode=='coverage_group_second_native_no':
+                self.assertEqual(observation['reasons'],['unsupported'])
             if mode in ('context_fact','unsupported_unrelated','unsupported_no_delta'):
-                self.assertEqual(self.status()[1],'batch_semantic_no_unsupported')
+                self.assertEqual(observation['reasons'],['unsupported'])
                 checker=[p['proposal'] for _,p,_ in ledger if p['operation']=='assertion_choice_verdict']
                 self.assertEqual(len(checker),2 if mode=='unsupported_no_delta' else 3)
                 if mode=='unsupported_unrelated':
                     self.assertEqual(checker[1]['draft']['text'],checker[2]['draft']['text'])
                     self.assertEqual([b['event_id'] for b in checker[2]['causes']],ids)
             if mode=='citation_same_pins':
-                self.assertEqual(self.status()[1],'batch_semantic_no_citation_missing')
+                self.assertEqual(observation['reasons'],['citation_missing'])
+        else:
+            self.assertEqual(self.status()[0],'blocked')
+            self.assertNotIn('review_observations',self.service.source(ids[1]))
+            if mode=='stale_approval_material':
+                self.assertEqual(self.status()[1],'batch_publish_drift_snapshot_changed')
+            if mode in ('origin_actor_drift','origin_scope_drift','origin_clock_drift','origin_witness_drift',
+                        'context_mutated','context_reorder','context_lease_stale','context_position_tie','context_position_after','context_position_move'):
+                self.assertEqual(self.status()[1],'batch_source_assertion_plan')
             if mode=='fixed_label_hostile_wire':
                 self.assertEqual(self.status()[1],'batch_source_source_review')
                 self.assertEqual(sum(p['operation']=='assertion_choice_verdict' for _,p,_ in ledger),2)
@@ -930,8 +966,8 @@ class DraftRevisionStockWire(TestCase):
         with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
             self.run_case('unchanged')
         report=json.loads(logs.records[0].getMessage().split(': ',1)[1])
-        self.assertEqual((report['step'],report['code']),
-                         ('source_revision_unchanged_text','batch_semantic_no_unsupported'))
+        self.assertEqual(report['review_disagreements'],[dict(slot=1,lane='native_checked',
+            step='source_revision_unchanged_text',reasons=['unsupported'])])
 
     def test_revision_guard_keeps_text_and_source_values_out_of_categories(self):
         from types import SimpleNamespace
@@ -1058,5 +1094,4 @@ class DraftRevisionStockWire(TestCase):
         with self.assertLogs('prototypes.assertion_memory.batch_attempt_diagnostics',level='WARNING') as logs:
             self.run_case('unrelated')
         record=json.loads(logs.records[0].getMessage().split(': ',1)[1])
-        self.assertEqual((record['code'],record['step']),
-                         ('batch_source_source_review','source_revision_verify_unresolved'))
+        self.assertEqual(record['review_disagreements'][0]['step'],'source_revision_verify_unresolved')

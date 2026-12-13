@@ -489,6 +489,13 @@ class ThoughtWorker:
             if recovered_creates and (len(ids)!=len(recovered_creates) or any(
                     row.version!=1 or row.origin!=recovered_creates[0].plan.origin for row in accepted.values())):
                 raise ThoughtConflict('recovered source group did not publish exactly its checked new thoughts')
+            observations=getattr(self,'_capture_advisory',{}).get(event.id,())
+            if observations:
+                from .source_review_observations import record
+                for observation in observations:
+                    saved=record(c,event,observation,self.queue._time())
+                    self.engine._emit('source_review_disagreement',event_id=event.id,
+                                      lane=saved['lane'],reasons=saved['reasons'])
             self.enqueue_changed(work)
             if pending is not None:
                 progress = {'context_ids': [row.id for row in context], 'feedback': pending.feedback,

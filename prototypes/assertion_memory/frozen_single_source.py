@@ -51,13 +51,13 @@ class FrozenSingleSource:
         result = self.extract_sources((event,), context, arm_dispatch=arm_dispatch)
         return result[event.id]
 
-    def extract_sources(self, events, context, *, arm_dispatch, source_revision=None, revision_window=None, comparison_hints=None):
+    def extract_sources(self, events, context, *, arm_dispatch, source_revision=None, revision_window=None, comparison_hints=None, observe_rejection=None):
         """One frozen model cycle, independent of how many source messages were delivered."""
         return _at_source_phase('source_prepare', self._extract_sources, events, context,
                                 arm_dispatch=arm_dispatch, source_revision=source_revision, revision_window=revision_window,
-                                comparison_hints=comparison_hints)
+                                comparison_hints=comparison_hints, observe_rejection=observe_rejection)
 
-    def _extract_sources(self, events, context, *, arm_dispatch, source_revision=None, revision_window=None, comparison_hints=None):
+    def _extract_sources(self, events, context, *, arm_dispatch, source_revision=None, revision_window=None, comparison_hints=None, observe_rejection=None):
         events = tuple(events)
         if not events or len({event.id for event in events}) != len(events):
             raise ModelError('source window requires distinct primary receipts')
@@ -85,9 +85,15 @@ class FrozenSingleSource:
         catalog = prepare_support(records + earlier[1:], bases + earlier_support[1:])
         order = {event.id:i for i,event in enumerate(events)}
         identity = events[0].id
+        def retain_rejected(draft, grounds, reason):
+            parents = {basis.get('event_id') for basis in grounds} & order.keys()
+            if not parents:
+                _at_source_phase('result_binding', self._missing_primary_receipt)
+            observe_rejection(max(parents,key=order.__getitem__),('frozen_source',draft,grounds,(reason,)))
         bound = self.prepare(scope, identity, catalog, catalog.wire, arm_dispatch=arm_dispatch,
                              allow_non_durable=True, source_revision=source_revision,
-                             comparison_hints=comparison_hints,comparison_events=events)
+                             comparison_hints=comparison_hints,comparison_events=events,
+                             retain_rejected=retain_rejected if observe_rejection is not None else None)
         for draft, grounds in bound:
             parents = {basis.get('event_id') for basis in grounds} & order.keys()
             if not parents:
@@ -102,7 +108,7 @@ class FrozenSingleSource:
         raise ModelError('published source draft requires a primary receipt')
 
     def prepare(self, scope, identity, catalog, wire, *, arm_dispatch, question=None, on_handoff=None,
-                allow_non_durable=False, source_revision=None,comparison_hints=None,comparison_events=()):
+                allow_non_durable=False, source_revision=None,comparison_hints=None,comparison_events=(),retain_rejected=None):
         envelope=FrozenSourceEnvelope.bind(scope,[(identity,wire)])
         arm_dispatch(envelope.digest)
         with self.admitted_cycle() as cycle:
@@ -129,7 +135,7 @@ class FrozenSingleSource:
                 review = partial(_at_source_phase, 'source_review', review)
             return review(cycle, envelope, catalog, body, question=question,
                                allow_non_durable=allow_non_durable,source_revision=source_revision,
-                               comparison_hints=comparison_hints)
+                               comparison_hints=comparison_hints,retain_rejected=retain_rejected)
 
     def revise_recovered_group(self,event,verified,rejected_index,feedback,*,arm_dispatch):
         """Rebuild the whole source-local group after an independent native NO."""
@@ -186,7 +192,7 @@ class FrozenSingleSource:
             return self.engine._bind_constructed_drafts(drafts,catalog)[0]
 
     def review(self, cycle, envelope, catalog, body, *, question=None, allow_non_durable=False,
-               required_basis=(), answer_scope=False, source_revision=None,comparison_hints=None):
+               required_basis=(), answer_scope=False, source_revision=None,comparison_hints=None,retain_rejected=None):
         count=len(catalog.fragments)
         def mark(step):
             if source_revision is not None:
@@ -450,6 +456,12 @@ class FrozenSingleSource:
                 continue
             if any(attempts[slot]>=3 for slot in rejected):
                 mark('source_revision_verify_unresolved')
+                if retain_rejected is not None:
+                    for slot,ref in rejected.items():
+                        [(draft,grounds)]=self.engine._bind_constructed_drafts(
+                            [current[slot]],catalog,question=question)[0]
+                        retain_rejected(draft,grounds,ref.reason)
+                    return verified() if accepted else []
                 raise SourceDraftRepairPending('frozen source repair exhausted',verified(),
                     [{'role':'frozen_residual','slot':ref.slot,'option':ref.option,'reason':ref.reason,
                       'snapshot_sha256':envelope.digest} for ref in rejected.values()])

@@ -75,6 +75,7 @@ class TracedThoughtWorker(ThoughtWorker):
         self.capture_batch_id = None
         self._verified_capture_ids = frozenset()
         self._capture_assertion_plans = None
+        self._capture_advisory = {}
         self._capture_recovered_create_counts = {}
 
     def _context(self, event):
@@ -190,10 +191,11 @@ class TracedThoughtWorker(ThoughtWorker):
         if self.capture_cycle is None:
             raise ModelError('Atomic source windows require the ordinary App Server extraction cycle')
         from .frozen_single_source import FrozenSingleSource, source_failure_boundary
-        from .batch_attempt_diagnostics import boundary, plan, publication
+        from .batch_attempt_diagnostics import boundary, plan, publication, review_disagreement
         from .native_assertion_check import (checked_source_slot_admission,SourceDraftRevisionRequired,
                                              source_revision_rejection,_RevisionContextFence,_ContextCreateApproval)
         from .batch_failure_reason import SemanticBatchRejection
+        from .thought_engine import SourceDraftRepairPending
         from .thought_source_policy import event_eligibility
 
         with source_failure_boundary('source_context'):
@@ -238,8 +240,12 @@ class TracedThoughtWorker(ThoughtWorker):
                 with processing_cohort((canonical_session_id(first),)), diagnostic_scope():
                     prospective=self._prospective_capture
                     hints={} if prospective is not None and len(sources)>1 else None
+                    def observe(event_id, observation):
+                        self._capture_advisory.setdefault(event_id,[]).append(observation)
+                        review_disagreement(slot_numbers[event_id],observation[0],observation[3])
                     bound = FrozenSingleSource(self.engine, lambda: self.capture_cycle(first.id)).extract_sources(
-                        sources, self.batch_contexts[first.id], arm_dispatch=dispatch_guard,comparison_hints=hints)
+                        sources, self.batch_contexts[first.id], arm_dispatch=dispatch_guard,comparison_hints=hints,
+                        observe_rejection=observe if self.capture_batch_id else None)
                     if hints is not None:
                         prospective.comparison_hints.update(hints)
                 for event in sources:
@@ -271,87 +277,101 @@ class TracedThoughtWorker(ThoughtWorker):
                                 continue
                             from .native_assertion_check import checked_window_slot,_UpdateApproval
                             plan(slot_numbers[event.id],'native_checked','checked')
+                            rejected_drafts=drafts
                             try:
-                                slot=self._checked_window_slot_factory(self,event,drafts,owners[event.id])
-                            except SourceDraftRevisionRequired as issue:
-                                # Re-enter normal source verification on exactly this member.
-                                # Never publish the rejected draft, drop it, or use an ordinary
-                                # path that avoids a fresh checked Main/Checker decision.
-                                old=drafts[0][0]
-                                with diagnostic_scope():
-                                    regenerated=FrozenSingleSource(self.engine,lambda:self.capture_cycle(event.id)).extract_sources(
-                                        (event,),self.batch_contexts[first.id],arm_dispatch=dispatch_guard,
-                                        revision_window=sources,source_revision={
-                                            'previous':{k:old[k] for k in ('text','question','event_time') if k in old},
-                                            'checker':issue.feedback})
-                                revised=regenerated[event.id]
-                                original_earlier={raw.id:raw for raw in sources[:sources.index(event)]}
-                                eligible={raw.id:raw for raw in context
-                                          if raw.id in original_earlier and raw==original_earlier[raw.id]}
-                                rejection=source_revision_rejection(event,revised[:1],old,context_ids=eligible,
-                                    previous_bases=drafts[0][1],review_reason=issue.feedback['reason'])
-                                if rejection is not None:
-                                    boundary(rejection)
-                                    raise SemanticBatchRejection([issue.feedback['reason']])
-                                if len(revised)>1:
-                                    from .native_assertion_check import _CreateApproval,supports_native_checked_source_slot
-                                    from .batch_attempt_diagnostics import boundary,recovered_child_check
-                                    # The existing prospective cache has one owner/version per
-                                    # source. Do not silently hide a required same-batch preview.
-                                    if (any(not supports_native_checked_source_slot(event,[pair]) for pair in revised)
-                                            or prospective is not None and any(
-                                                type(hint) is tuple and hint[1][0]==event.id
-                                                for hint in prospective.comparison_hints.values())):
-                                        boundary('source_revision_group_admission')
-                                        raise SemanticBatchRejection([issue.feedback['reason']])
-                                    was_repaired=False
-                                    while True:
-                                        result=[]
-                                        try:
-                                            for index,pair in enumerate(revised):
-                                                check()
-                                                entry=self._checked_window_slot_factory(self,event,[pair],owners[event.id])
-                                                if type(entry) is not _CreateApproval:
-                                                    boundary('source_revision_group_admission')
-                                                    raise SemanticBatchRejection([issue.feedback['reason']])
-                                                result.append(checked_window_slot(entry,[pair],owners))
-                                                recovered_child_check(int(was_repaired),index,'yes',basis_count=len(pair[1]))
-                                        except SourceDraftRevisionRequired as repeated:
-                                            recovered_child_check(int(was_repaired),index,'no',
-                                                reason=repeated.feedback['reason'],basis_count=len(pair[1]))
-                                            if was_repaired:
-                                                raise SemanticBatchRejection([repeated.feedback['reason']]) from None
-                                            was_repaired=True
-                                            # Discard all prior child approvals: native recheck
-                                            # must bind every member of the replacement group.
-                                            with diagnostic_scope(),source_failure_boundary('source_review'):
-                                                revised=FrozenSingleSource(self.engine,lambda:self.capture_cycle(event.id)).revise_recovered_group(
-                                                    event,revised,index,repeated.feedback,arm_dispatch=dispatch_guard)
-                                            if len(revised)<2 or any(not supports_native_checked_source_slot(event,[p]) for p in revised):
-                                                boundary('source_revision_group_admission')
-                                                raise SemanticBatchRejection([repeated.feedback['reason']])
-                                            continue
-                                        break
-                                    plans[event.id]=tuple(result)
-                                    recovered_creates[event.id]=len(result)
-                                    prepared[event.id]=(event,context,revised)
-                                    continue
-                                used={b['event_id'] for b in revised[0][1]}-{event.id}
-                                extra={}
-                                if used:
-                                    from .database_clear import revision
-                                    with self.queue.store.transaction() as db:
-                                        fence=_RevisionContextFence(self.queue,self.capture_batch_id,revision(db),
-                                            event,owners[event.id],
-                                            tuple((raw,owners[raw.id]) for raw in sources if raw.id in used)).seal(db)
-                                    extra['_context_fence']=fence
-                                check()
                                 try:
-                                    slot=self._checked_window_slot_factory(self,event,revised,owners[event.id],**extra)
-                                except SourceDraftRevisionRequired as repeated:
-                                    raise SemanticBatchRejection([repeated.feedback['reason']]) from None
-                                drafts=revised
-                                prepared[event.id]=(event,context,drafts)
+                                    slot=self._checked_window_slot_factory(self,event,drafts,owners[event.id])
+                                except SourceDraftRevisionRequired as issue:
+                                    # Re-enter normal source verification on exactly this member.
+                                    # Never publish the rejected draft, drop it, or use an ordinary
+                                    # path that avoids a fresh checked Main/Checker decision.
+                                    old=drafts[0][0]
+                                    with diagnostic_scope():
+                                        regenerated=FrozenSingleSource(self.engine,lambda:self.capture_cycle(event.id)).extract_sources(
+                                            (event,),self.batch_contexts[first.id],arm_dispatch=dispatch_guard,
+                                            revision_window=sources,source_revision={
+                                                'previous':{k:old[k] for k in ('text','question','event_time') if k in old},
+                                                'checker':issue.feedback})
+                                    revised=regenerated[event.id]
+                                    original_earlier={raw.id:raw for raw in sources[:sources.index(event)]}
+                                    eligible={raw.id:raw for raw in context
+                                              if raw.id in original_earlier and raw==original_earlier[raw.id]}
+                                    rejection=source_revision_rejection(event,revised[:1],old,context_ids=eligible,
+                                        previous_bases=drafts[0][1],review_reason=issue.feedback['reason'])
+                                    if rejection is not None:
+                                        boundary(rejection)
+                                        raise SemanticBatchRejection([issue.feedback['reason']])
+                                    if len(revised)>1:
+                                        from .native_assertion_check import _CreateApproval,supports_native_checked_source_slot
+                                        from .batch_attempt_diagnostics import boundary,recovered_child_check
+                                        # The existing prospective cache has one owner/version per
+                                        # source. Do not silently hide a required same-batch preview.
+                                        if (any(not supports_native_checked_source_slot(event,[pair]) for pair in revised)
+                                                or prospective is not None and any(
+                                                    type(hint) is tuple and hint[1][0]==event.id
+                                                    for hint in prospective.comparison_hints.values())):
+                                            boundary('source_revision_group_admission')
+                                            raise SemanticBatchRejection([issue.feedback['reason']])
+                                        was_repaired=False
+                                        while True:
+                                            result=[]
+                                            try:
+                                                for index,pair in enumerate(revised):
+                                                    check()
+                                                    entry=self._checked_window_slot_factory(self,event,[pair],owners[event.id])
+                                                    if type(entry) is not _CreateApproval:
+                                                        boundary('source_revision_group_admission')
+                                                        raise SemanticBatchRejection([issue.feedback['reason']])
+                                                    result.append(checked_window_slot(entry,[pair],owners))
+                                                    recovered_child_check(int(was_repaired),index,'yes',basis_count=len(pair[1]))
+                                            except SourceDraftRevisionRequired as repeated:
+                                                recovered_child_check(int(was_repaired),index,'no',
+                                                    reason=repeated.feedback['reason'],basis_count=len(pair[1]))
+                                                if was_repaired:
+                                                    rejected_drafts=[pair]
+                                                    raise SemanticBatchRejection([repeated.feedback['reason']]) from None
+                                                was_repaired=True
+                                                # Discard all prior child approvals: native recheck
+                                                # must bind every member of the replacement group.
+                                                with diagnostic_scope(),source_failure_boundary('source_review'):
+                                                    revised=FrozenSingleSource(self.engine,lambda:self.capture_cycle(event.id)).revise_recovered_group(
+                                                        event,revised,index,repeated.feedback,arm_dispatch=dispatch_guard)
+                                                if len(revised)<2 or any(not supports_native_checked_source_slot(event,[p]) for p in revised):
+                                                    boundary('source_revision_group_admission')
+                                                    raise SemanticBatchRejection([repeated.feedback['reason']])
+                                                continue
+                                            break
+                                        plans[event.id]=tuple(result)
+                                        recovered_creates[event.id]=len(result)
+                                        prepared[event.id]=(event,context,revised)
+                                        continue
+                                    used={b['event_id'] for b in revised[0][1]}-{event.id}
+                                    extra={}
+                                    if used:
+                                        from .database_clear import revision
+                                        with self.queue.store.transaction() as db:
+                                            fence=_RevisionContextFence(self.queue,self.capture_batch_id,revision(db),
+                                                event,owners[event.id],
+                                                tuple((raw,owners[raw.id]) for raw in sources if raw.id in used)).seal(db)
+                                        extra['_context_fence']=fence
+                                    check()
+                                    try:
+                                        slot=self._checked_window_slot_factory(self,event,revised,owners[event.id],**extra)
+                                    except SourceDraftRevisionRequired as repeated:
+                                        rejected_drafts=revised
+                                        raise SemanticBatchRejection([repeated.feedback['reason']]) from None
+                                    drafts=revised
+                                    prepared[event.id]=(event,context,drafts)
+                            except (SemanticBatchRejection,SourceDraftRepairPending) as rejected:
+                                reasons=(rejected.reasons if isinstance(rejected,SemanticBatchRejection)
+                                         else tuple(ref['reason'] for ref in rejected.feedback))
+                                self._capture_advisory.setdefault(event.id,[]).extend(
+                                    ('native_checked',draft,bases,reasons) for draft,bases in rejected_drafts)
+                                # No verified slot was approved. Leave the original draft out
+                                # of re-use, prospective heads and dependency publication.
+                                review_disagreement(slot_numbers[event.id],'native_checked',reasons)
+                                plans[event.id]=()
+                                continue
                             if type(slot) is _UpdateApproval:
                                 revised, frozen, _ = slot.plan.research.assertion
                                 if (len(drafts)!=1 or tuple(drafts[0][1])!=tuple(frozen)
@@ -404,6 +424,7 @@ class TracedThoughtWorker(ThoughtWorker):
             self._verified_capture_ids = frozenset()
             self._capture_checked_event_ids = frozenset()
             self._capture_assertion_plans = None
+            self._capture_advisory = {}
             self._capture_recovered_create_counts = {}
             self._prospective_capture=None
 
@@ -449,8 +470,11 @@ class TracedThoughtWorker(ThoughtWorker):
                 arm_frozen_dispatch(db, claim.job.id, claim.job.phase, digest)
 
         class ClaimedSource(FrozenSingleSource):
-            def extract(self, event, context):
-                return super().extract(event, context, arm_dispatch=arm_dispatch)
+            def extract(adapter, event, context):
+                def observe(event_id, observation):
+                    self._capture_advisory.setdefault(event_id,[]).append(observation)
+                return adapter.extract_sources((event,),context,arm_dispatch=arm_dispatch,
+                                               observe_rejection=observe)[event.id]
 
         yield ClaimedSource(self.engine, lambda: self.capture_cycle(event.id))
 
@@ -462,9 +486,13 @@ class TracedThoughtWorker(ThoughtWorker):
                                else claim.job.error)},
                            lambda db: self._cancel_source(db, claim)) as trace:
             check_processing_cancelled()
-            result = super()._source(claim)
-            trace.finish('completed' if result.status == 'completed' else 'retry_required')
-            return result
+            try:
+                result = super()._source(claim)
+                trace.finish('completed' if result.status == 'completed' else 'retry_required')
+                return result
+            finally:
+                if self.capture_batch_id is None:
+                    self._capture_advisory.pop(claim.job.event_id,None)
 
     def _next_pair_review(self):
         if self.followup_cycle is None:

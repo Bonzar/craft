@@ -49,6 +49,7 @@ class Attempt:
     checks: list = field(default_factory=list, repr=False)
     plans: dict = field(default_factory=dict, repr=False)
     group_checks: list = field(default_factory=list, repr=False)
+    review_disagreements: list = field(default_factory=list, repr=False)
 
     def finish(self,state,code):
         self.terminal=state if state in ('completed','blocked') else 'terminal_write_unconfirmed'
@@ -66,10 +67,11 @@ def capture_attempt(batch):
         # The caller's outcome transaction has either committed or unwound.
         # Never include exception text, model outputs, spans or token values.
         logging.getLogger(__name__).log(
-            logging.WARNING if attempt.terminal!='completed' else logging.INFO,
+            logging.WARNING if attempt.terminal!='completed' or attempt.review_disagreements else logging.INFO,
             'Base batch attempt: %s',json.dumps({key:getattr(attempt,key) for key in
                 ('id','batch','slot','route','admission','step','terminal','code','checker_category','checks')}
-                | ({'group_checks':attempt.group_checks} if attempt.group_checks else {}),
+                | ({'group_checks':attempt.group_checks} if attempt.group_checks else {})
+                | ({'review_disagreements':attempt.review_disagreements} if attempt.review_disagreements else {}),
                 separators=(',',':'),sort_keys=True))
 
 
@@ -141,3 +143,14 @@ def recovered_child_check(round_number, member, outcome, *, reason=None, basis_c
     from .batch_failure_reason import ADVISORY_REASONS
     active.group_checks.append(dict(slot=active.slot,round=round_number,member=member,
         outcome=outcome,reason=reason if reason in ADVISORY_REASONS else None,basis_count=basis_count))
+
+
+def review_disagreement(slot, lane, reasons):
+    active = _current.get()
+    if active is None or len(active.review_disagreements) >= 128:
+        return
+    from .source_review_observations import _REASON_CODES, _REVIEW_LANES
+    if (type(slot) is int and 0 <= slot < 128 and lane in _REVIEW_LANES
+            and reasons and not set(reasons)-_REASON_CODES):
+        active.review_disagreements.append(dict(slot=slot,lane=lane,
+            step=active.step if lane=='native_checked' else None,reasons=list(dict.fromkeys(reasons))))

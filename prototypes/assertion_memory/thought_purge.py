@@ -17,7 +17,7 @@ from .thought_source_policy import event_eligibility, thought_eligibility
 
 _PURGE = 'post-migration-storage-v1'
 _BAD = {'empty_content', 'failed_review', 'service_scope_root', 'no_legacy_bases'}
-_RAW_OWNERS = ('memory_event_positions', 'memory_extraction_runs', 'memory_capture_jobs',
+_RAW_OWNERS = ('memory_event_positions', 'memory_extraction_runs', 'memory_capture_jobs', 'memory_source_review_observations',
     'memory_message_receipts', 'memory_ingest_receipts', 'native_occurrence_receipts',
     'memory_source_audits', 'memory_source_audit_requests', 'memory_source_context_changes',
     'memory_source_generation_events')

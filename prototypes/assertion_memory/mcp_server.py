@@ -767,7 +767,7 @@ def _register_source_tools(mcp,service):
     @mcp.tool()
     async def memory_source(
         record_id: str, start: int | None = None, end: int | None = None,
-        section: Literal['overview','text','metadata','references','edges','extraction_history'] = 'overview',
+        section: Literal['overview','text','metadata','references','edges','extraction_history','review_observations'] = 'overview',
         offset: int = 0, limit: int = 6000, snapshot_id: int | None = None,
     ) -> dict:
         """Retrieve original event/extraction history or an assertion's resolved evidence references and
