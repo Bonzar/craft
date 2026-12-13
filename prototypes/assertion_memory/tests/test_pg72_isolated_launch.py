@@ -208,12 +208,12 @@ class IsolatedLaunch(unittest.TestCase):
     def test_pg75_actions_profile_binds_mount_and_ledger_without_legacy_signer(self):
         self.scoped_75_fixture()
         self.profile['pg_release_attestation'] = True
-        self.profile['storage']['postgres']['migration_version'] = 77
+        self.profile['storage']['postgres']['migration_version'] = 78
         self.profile['browser_service_host'] = 'base-internal'
         self.profile['public_origin'] = 'https://base.example.test'
         self.profile['hosted_sites'] = {'read_token':'1'*64,'effects_token':'2'*64}
         self.connect.return_value = {'scoped_update':object()}
-        ledger = [(77,'c'*64)]
+        ledger = [(78,'c'*64)]
         with patch('prototypes.assertion_memory.pg_attested_release.verify',
                    return_value=('e'*64, ledger)) as verify:
             admitted = self.load()

@@ -107,6 +107,9 @@ class ScopedUpdateContract(unittest.TestCase):
             self.verify_native_group(connect, schema, scope, admit)
             return
 
+        if os.environ.get('ASSERTION_PACKAGED_SITES_CAPTURE') == '1':
+            asyncio.run(self.verify_sites_capture_readback(connect,schema,scope,identity,relay,fingerprint))
+            return
         seed=sha256(b'pg74-update-contract-seed').hexdigest()
         [origin,_]=asyncio.run(admit(seed,[
             (1,'source fixture','user','The kettle is green.\nThe stool is blue.'),
@@ -301,6 +304,111 @@ class ScopedUpdateContract(unittest.TestCase):
                                  (ids[0],)), [(context,)])
         print('PG77 native case: two members claimed and published together, foreign scope denied, slots released.')
 
+    async def verify_sites_capture_readback(self, connect, schema, scope, identity, relay, fingerprint):
+        from starlette.responses import PlainTextResponse
+        from prototypes.assertion_memory.pg_current_group_worker import run_group
+        from prototypes.assertion_memory.pg_sites_ingress import make_pg_sites
+        from prototypes.assertion_memory.pg_visual_queue_review import PGSourceOnlyReview
+        from prototypes.assertion_memory.sites_browser_lane import attach_hosted_sites
+
+        read, effects = '1'*64, '2'*64
+        selector = sha256(('base-machine-grant-v1:test:'+sha256(effects.encode()).hexdigest()).encode()).hexdigest()
+        sid,scope_key = scope
+        actor,source,epoch = 'source fixture','capture://isolated/user','sites-fixture'
+        text = 'The synthetic gate is open.'
+        with connect() as db:
+            stream, = db.execute("SELECT 'sites-'||encode(sha256(convert_to(jsonb_build_array(%s::text,%s::text,%s::text)::text,'UTF8')),'hex')",
+                                 (selector,sid,scope_key)).fetchone()
+            db.execute(f'INSERT INTO {schema}.memory_ingest_streams(stream_id,producer_id,session_id,epoch) VALUES (%s,%s,%s,%s)',
+                       (stream,'base-sites-internal',sid,epoch))
+            db.execute(f"INSERT INTO {schema}.memory_ingest_principal_grants VALUES ('test',%s,%s,%s,%s,%s,true)",
+                       (selector,'base-sites-internal',sid,stream,epoch))
+            db.execute(f'INSERT INTO {schema}.memory_review_single_lane VALUES (%s,%s,%s)',(selector,sid,scope_key))
+            db.execute(f"INSERT INTO {schema}.memory_private_attribution_grants VALUES ('test',%s,%s,%s,'user',%s,%s,true)",
+                       (selector,stream,epoch,actor,source))
+            db.execute(f"INSERT INTO {schema}.memory_scoped_query_grants VALUES (%s,'test',%s,%s,true)",
+                       (selector,sid,scope_key))
+            foreign='event-'+'f'*64
+            db.execute(f'INSERT INTO {schema}.memory_raw_events VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                       (foreign,sid,'outside','Foreign text.',actor,source,'foreign-scope','2035-01-01T00:00:00+00:00','{}'))
+
+        reader = PGSourceOnlyReview(lambda:connect('pg72_visual_test'),schema,stage='test',
+                                   scope=scope_key,session_id=sid,identity=identity)
+        wakes = []
+        private = make_pg_sites(relay,reader,lambda:connect('pg72_query_issuer_test'),(read,effects),fingerprint,
+                                capture_issuer=lambda:connect('pg72_capture_issuer_test'),wake=lambda:wakes.append(True))
+        app = attach_hosted_sites(PlainTextResponse('owner browser',status_code=404),private,'test')
+        async with AsyncClient(transport=ASGITransport(app=app),base_url='http://fixture.invalid') as client:
+            async def send(part, operation, arguments, **extra):
+                route,token = ('tools',read) if part=='read' else ('effects',effects)
+                return await client.post('/memory-mcp-test-'+route,
+                    headers={'x-memory-mcp-test-'+part+'-auth':'Bearer '+token},
+                    json=dict(request_id=str(uuid4()),operation=operation,arguments=arguments,**extra))
+            catalogs = {part:(await send(part,'catalog',{})).json() for part in ('read','effects')}
+            pins = {part:{key:doc[key] for key in ('release','generation','catalog_sha256')} for part,doc in catalogs.items()}
+            args = dict(session_id=sid,scope=scope_key,message_id='sites-native-single',actor_id=actor,
+                        role='user',text=text,source=source)
+            self.assertEqual((await send('read','memory_capture_message',args,expected=pins['read'])).status_code,400)
+            self.assertGreaterEqual((await send('effects','memory_capture_message',args|{'scope':'foreign-scope'},
+                                               expected=pins['effects'])).status_code,400)
+            stored = await send('effects','memory_capture_message',args,expected=pins['effects'])
+            stored.raise_for_status()
+            event = stored.json()['result']['event']
+            self.assertNotIn('source_message_at',event['metadata'])
+            self.assertFalse(stored.json()['result']['replayed'])
+            repeated = (await send('effects','memory_capture_message',args,expected=pins['effects'])).json()['result']
+            self.assertEqual(repeated['event']['id'],event['id'])
+            self.assertTrue(repeated['replayed'])
+            self.assertGreaterEqual((await send('effects','memory_capture_message',args|{'text':'mutated'},
+                                               expected=pins['effects'])).status_code,400)
+            ignored = await send('effects','memory_process',{},expected=pins['effects'])
+            self.assertTrue(ignored.json()['result']['resident_worker'])
+            self.assertTrue(wakes)
+            source_reply = await send('read','memory_source',dict(record_id=event['id'],start=0,end=len(text)),expected=pins['read'])
+            source_reply.raise_for_status()
+            self.assertEqual(source_reply.json()['result']['span']['text'],text)
+            self.assertGreaterEqual((await send('read','memory_source',dict(record_id=foreign),
+                                               expected=pins['read'])).status_code,400)
+
+            class SeedCycle:
+                def construct(self, _envelope):
+                    return dict(thoughts=[dict(text=text,question=None,support_fragments=[0])],needs_detail=None)
+
+                def verify(self, *_args, **_kwargs):
+                    return ()
+
+                def source_coverage(self, *_args):
+                    return []
+
+            cycle = lambda:nullcontext(SeedCycle())
+            main = lambda *_:dict(action='new',candidate=None,causes=[0])
+            checker = lambda _:dict(verdict={'decision':'yes'})
+            live_socket = os.environ.get('ASSERTION_PG_SITES_CAPTURE_LIVE')
+            if live_socket:
+                from prototypes.assertion_memory.pg_isolated_runtime import external_cycle_factory
+                from prototypes.assertion_memory.turn_source.external_cycle import scoped_update_inference
+                workdir = '/var/lib/craft-codex-base-test-empty'
+                cycle=external_cycle_factory(live_socket,workdir)
+                _,_,checker=scoped_update_inference(live_socket,workdir)
+                def main(catalog,draft):
+                    with cycle() as active:
+                        return active._generator._sealed_assertion_propose(catalog,draft)
+                with Path(os.environ['PG77_ATTEMPT_MARKER']).open('x') as marker:
+                    marker.write(os.environ['PG77_RELEASE_SOURCE']+'\n')
+            committed = await asyncio.to_thread(run_group,lambda:connect('pg72_capture_test'),schema,None,cycle,
+                                                (main,checker),native_scope=scope)
+            self.assertEqual(committed,'committed')
+        with connect() as db:
+            result, = db.execute(f'SELECT v.payload::jsonb FROM {schema}.memory_thought_versions v '
+                                 f'JOIN {schema}.memory_private_capture_thoughts a USING(thought_id,version) '
+                                 'WHERE a.event_id=%s',(event['id'],)).fetchone()
+            quote, = result['bases']
+            self.assertEqual((quote['event_id'],quote['span'],quote['meaning']),
+                             (event['id'],dict(start=0,end=len(text)),text))
+            self.assertEqual(db.execute(f'SELECT count(*) FROM {schema}.memory_capture_slots WHERE batch_id IS NOT NULL').fetchone(),(0,))
+        print(json.dumps(dict(native_capture='completed',live_model=bool(live_socket),event=event['id'],quote=quote,
+                              byte_exact_readback=True,foreign_denied=True,stable_replay=True,producer_clock_fabricated=False)))
+
     async def verify_scoped_query(self, connect, schema, scope, identity, relay, lane, fingerprint):
         from prototypes.assertion_memory.pg_background_runtime import BackgroundScheduler
         from prototypes.assertion_memory.pg_current_exact_query import run_exact_query
@@ -321,7 +429,8 @@ class ScopedUpdateContract(unittest.TestCase):
             reader = PGSourceOnlyReview(lambda:connect('pg72_visual_test'),schema,stage='test',
                                        scope=scope[1],session_id=scope[0],identity=identity)
             private = make_pg_sites(relay, reader, lambda:connect('pg72_query_issuer_test'),
-                                    (read_token,effects_token), fingerprint)
+                                    (read_token,effects_token), fingerprint,
+                                    capture_issuer=lambda:connect('pg72_capture_issuer_test'),wake=lambda:None)
             app = attach_hosted_sites(PlainTextResponse('owner browser', status_code=404),private,'test')
         else:
             app = make_bound_review(relay, stage='test', schema=schema,
@@ -340,7 +449,7 @@ class ScopedUpdateContract(unittest.TestCase):
                 read_headers = {'x-memory-mcp-test-read-auth':'Bearer '+read_token}
                 read_catalog = await send('catalog', {}, path=read_path, headers=read_headers)
                 read_catalog.raise_for_status()
-                self.assertEqual([tool['name'] for tool in read_catalog.json()['tools']], ['memory_status'])
+                self.assertEqual({tool['name'] for tool in read_catalog.json()['tools']}, {'memory_status','memory_source'})
                 expected_read = {key:read_catalog.json()[key] for key in ('release','generation','catalog_sha256')}
                 overview = await send('memory_status', {'scope':scope[1]}, path=read_path,
                                       headers=read_headers, expected=expected_read)
@@ -381,7 +490,8 @@ class ScopedUpdateContract(unittest.TestCase):
             self.assertEqual(final.json()['result']['answer'], 'The kettle is green.')
             print('Hosted PG query: scope enforced, replay stable, worker completed, exact answer read back.')
             if sites:
-                self.assertEqual([tool['name'] for tool in catalog['tools']], ['memory_query'])
+                self.assertEqual({tool['name'] for tool in catalog['tools']},
+                                 {'memory_query','memory_capture_message','memory_process'})
                 quote, = final.json()['result']['thought']['bases']
                 span = quote['span']
                 self.assertEqual(quote['meaning'], 'The kettle is green.\nThe stool is blue.'[span['start']:span['end']])

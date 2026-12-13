@@ -184,7 +184,8 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
     if settings.sites_tokens is not None:
         if not scoped_queries:
             raise ValueError('hosted Sites requires the resident PostgreSQL query scheduler')
-        sites = make_pg_sites(relay, reader, pg['query_issuer'], settings.sites_tokens, settings.fingerprint)
+        sites = make_pg_sites(relay, reader, pg['query_issuer'], settings.sites_tokens, settings.fingerprint,
+                             capture_issuer=pg['capture_issuer'],wake=scheduler.activity.set)
     password = os.environ.pop('ASSERTION_RUNTIME_OWNER_PASSWORD', None)
 
     def worker_exited(task):

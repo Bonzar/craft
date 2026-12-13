@@ -51,8 +51,8 @@ def publish(path, value, *, uid):
 def migration_rows():
     paths = sorted((PACKAGE/'prototypes/assertion_memory/db_adapters/postgres_migrations').glob('*.sql'))
     rows = [(int(path.name[:4]),sha256(path.read_bytes()).hexdigest(),path) for path in paths]
-    if [row[0] for row in rows]!=list(range(1,78)):
-        raise ValueError('expected clean TEST ledger 1 through 77')
+    if [row[0] for row in rows]!=list(range(1,79)):
+        raise ValueError('expected clean TEST ledger 1 through 78')
     return rows
 
 
@@ -70,8 +70,8 @@ def verify_settings(path, expected):
     if (profile.get('stage') != 'test' or profile.get('pg_release_attestation') is not True
             or profile.get('pg_isolated_scope', {}).get('mode') != 'scoped_update'
             or profile.get('storage', {}).get('backend') != 'postgresql'
-            or profile.get('storage', {}).get('postgres', {}).get('migration_version') != 77):
-        raise ValueError('expected signed TEST PostgreSQL 77 settings')
+            or profile.get('storage', {}).get('postgres', {}).get('migration_version') != 78):
+        raise ValueError('expected signed TEST PostgreSQL 78 settings')
 
 
 def provision():

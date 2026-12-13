@@ -32,7 +32,7 @@ def _sql(connect,statement,args=(),fetchall=False):
         return c.fetchall() if fetchall else c.fetchone()
 
 
-def _pack(row,batch):
+def _pack(row,batch,*,allow_unknown_clock=False):
     body={key:row[key] for key in _FIELDS}
     if any(type(v) is not str or not v or (len(v)>2048 if k!='text' else len(v)>1_000_000)
            for k,v in body.items()):
@@ -40,12 +40,16 @@ def _pack(row,batch):
     offset=row.get('position')
     if offset is not None and (type(offset) is not int or offset<0):raise ValueError('invalid source position')
     ts=row.get('source_message_at')
-    if type(ts) is not str:raise ValueError('authoritative source clock claim required')
-    basis=row.get('source_message_clock_basis') or {'kind':'producer','field':'source_message_at','value':ts,
-          'source':row['source'],'message_id':row['message_id']}
-    if type(basis) is not dict or basis.get('kind')!='producer' or basis.get('message_id',row['message_id'])!=row['message_id']:
-        raise ValueError('source clock does not refer to exact member')
-    metadata=dict(capture_batch_id=batch,source_message_at=ts,source_message_clock_basis=basis)
+    metadata=dict(capture_batch_id=batch)
+    if ts is not None or not allow_unknown_clock:
+        if type(ts) is not str:raise ValueError('authoritative source clock claim required')
+        basis=row.get('source_message_clock_basis') or {'kind':'producer','field':'source_message_at','value':ts,
+              'source':row['source'],'message_id':row['message_id']}
+        if type(basis) is not dict or basis.get('kind')!='producer' or basis.get('message_id',row['message_id'])!=row['message_id']:
+            raise ValueError('source clock does not refer to exact member')
+        metadata.update(source_message_at=ts,source_message_clock_basis=basis)
+    elif row.get('source_message_clock_basis') is not None:
+        raise ValueError('source clock basis requires an explicit timestamp')
     if 'timezone' in row:metadata['timezone']=row['timezone']
     metadata=normalize(metadata,source=row['source'])|{'role':row['role'],'message_id':row['message_id']}
     values=[row[k] for k in ('session_id','message_id','actor_id','text','source','scope','role')]+[offset]
@@ -116,6 +120,9 @@ class ScopedPGQueryJobs:
         if primary_scope is not None and primary_scope not in scopes:
             raise ValueError('primary query scope is outside attested scopes')
 
+    def selectors(self, principal):
+        return [self.selector(principal,pair) for pair in self.scopes]
+
     def selector(self, principal, pair):
         if len(self.scopes) == 1 or pair == self.primary_scope:
             return principal
@@ -150,7 +157,7 @@ class ScopedPGQueryJobs:
             row = await asyncio.to_thread(_sql, self.issuer,
                 f'SELECT * FROM {self.schema}.read_scoped_query(%s,%s)', (selector or principal, query_job_id))
         else:
-            selectors = [self.selector(principal,pair) for pair in self.scopes]
+            selectors = self.selectors(principal)
             row = await asyncio.to_thread(_sql, self.issuer,
                 f'''SELECT job.* FROM unnest(%s::text[]) AS allowed(selector)
                     CROSS JOIN LATERAL {self.schema}.read_scoped_query(allowed.selector,%s) job''',

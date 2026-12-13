@@ -40,7 +40,7 @@ def validate(proof, tag, source, image):
             or any(receipt.get(key) != value for key, value in required.items())
             or any(profile.get(key) != value for key, value in dict(
                 stage='test', authorization='base-actions-v1', profile='scoped_update',
-                ledger_version=77, source_sha=source, image_digest=image_digest).items())
+                ledger_version=78, source_sha=source, image_digest=image_digest).items())
             or not HEX.fullmatch(profile.get('config_sha256', ''))):
         raise ValueError('Base TEST proof does not identify the exact release')
     return sha256(files[NAMES[0]]).hexdigest(), profile['config_sha256']

@@ -22,7 +22,7 @@ class PG75Delivery(unittest.TestCase):
         receipt = dict(repo='Bonzar/craft',product='base',release_tag=tag,source_sha=SOURCE,
                        image=IMAGE,image_digest=IMAGE.rsplit('@',1)[1],anonymous_pull='PASS',
                        storage_profile_test=dict(stage='test',authorization='base-actions-v1',
-                           profile='scoped_update',ledger_version=77,source_sha=SOURCE,
+                           profile='scoped_update',ledger_version=78,source_sha=SOURCE,
                            image_digest=IMAGE.rsplit('@',1)[1],config_sha256='c'*64))
         proof = dict(zip(NAMES,map(encode,(json.dumps(receipt).encode(),MANIFEST,b'{}\n',b'{}\n'))))
         service = dict(image=OLD_IMAGE,labels={'io.bonzar.craft.release':'assertion-memory-v9.3.2',

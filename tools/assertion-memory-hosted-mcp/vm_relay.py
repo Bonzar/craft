@@ -94,11 +94,11 @@ def make_app(profile, catalog, gateway_token, read_live_release, forward=None, *
     if type(scoped_pg_sites) is not bool or scoped_pg_sites and (
             lane != 'test' or not effects or not profile.get('sites_full_catalog') or
             machine_digests or machine_resolver is not None or
-            set(manifest) != {'memory_status', QUERY} or
-            manifest['memory_status'].get('readOnlyHint') is not True or
-            manifest[QUERY].get('readOnlyHint') is not False):
+            set(manifest) != {'memory_status','memory_source', QUERY, *EFFECTS} or
+            any(item.get('readOnlyHint') is not (name in ('memory_status','memory_source'))
+                for name,item in manifest.items())):
         raise ValueError('invalid scoped PG Sites profile')
-    effect_tools = {QUERY} if scoped_pg_sites else EFFECTS
+    effect_tools = EFFECTS | {QUERY} if scoped_pg_sites else EFFECTS
     if effects and (not isinstance(effect_token,str) or not HEX.fullmatch(effect_token) or effect_token==gateway_token
             or {name for name,meta in manifest.items() if 'intake_process' in meta.get('capability_projections',{})}!=effect_tools):
         raise ValueError('invalid effect authority')

@@ -68,7 +68,7 @@ SQL
 (
   cd "$payload"
   export PYTHONPATH="$payload:$qa"
-  export ASSERTION_PG74_UPDATE_FIXTURE="$work/socket" ASSERTION_PACKAGED_SCOPED_UPDATE=1 ASSERTION_PACKAGED_PG_LEDGER=77
+  export ASSERTION_PG74_UPDATE_FIXTURE="$work/socket" ASSERTION_PACKAGED_SCOPED_UPDATE=1 ASSERTION_PACKAGED_PG_LEDGER=78
   python3 -B - <<'PY'
 from unittest import TextTestRunner, defaultTestLoader
 from test_pg74_scoped_scheduler_fixture import ScopedSchedulerFixture
