@@ -1,8 +1,9 @@
 """The stock worker derives the qualified route from trusted portable TEST stage."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 import json
 from pathlib import Path
+import sqlite3
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -48,11 +49,19 @@ class NativePortableWorker(TestCase):
     def dispatch(self,cycle,stage='test'):
         config=self.portable(stage)
 
+        def terminal_batch():
+            # This predicate runs on the supervisor and native source lanes.
+            # Each read owns its connection and sees only committed batch state.
+            uri = Path(config.db).absolute().as_uri() + '?mode=ro'
+            with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+                row = db.execute('SELECT state FROM memory_capture_batches WHERE batch_id=?',
+                                 (self.batch_id,)).fetchone()
+                return row is not None and row[0] in ('completed', 'blocked')
+
         def ordinary_pool(cfg,lock,idle_handoff,*,limit):
-            # Stop after the stock batch has reached a terminal state, before follow-up
-            # work unrelated to this proof can reach any provider.
+            # Stop after the batch commits, before unrelated follow-up work.
             return thought_processing._run_pool(cfg,lock,idle_handoff,limit,
-                lambda:self.status()[0] in ('completed','blocked'),lambda:False)
+                                                terminal_batch,lambda:False)
         with patch.object(capture_app_server_entry,'configured_capture_cycle',return_value=cycle), \
              patch.object(thought_processing,'run_pool',ordinary_pool):
             run_worker(config)

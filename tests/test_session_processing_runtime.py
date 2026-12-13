@@ -49,6 +49,30 @@ class SessionProcessingRuntimeTest(unittest.TestCase):
                 for invalid in ('selected',[None],['']):
                     with self.assertRaises(ValueError):ServiceConfig(str(path),'none',processing_session_ids=invalid)
 
+    def test_periodic_wake_rechecks_only_explicitly_admitted_unpaused_sources(self):
+        from prototypes.assertion_memory.processing_control import INITIAL, set_control
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'fixture.sqlite3'
+            default=ServiceConfig(str(path),'codex',model='gpt-6.2-sol')
+            selected=ServiceConfig(str(path),'codex',model='gpt-6.2-sol',
+                                   processing_session_ids=('selected',))
+            options={'include_batches':False,'require_approved_selection':True}
+            with MemoryStore(path) as store:
+                queue=CaptureQueue(store)
+                queue.capture_event('other','first','Other.',source='fixture')
+                self.assertFalse(_eligible_processing_work(default,**options))
+                self.assertFalse(_eligible_processing_work(selected,**options))
+                event=queue.capture_event('selected','second','Selected.',source='fixture')
+                self.assertTrue(_eligible_processing_work(selected,**options))
+                self.assertFalse(_eligible_processing_work(default,**options))
+                with store.transaction(write=True) as db:
+                    _, revision=set_control(db,paused=True,expected_revision=INITIAL)
+                self.assertFalse(_eligible_processing_work(selected,**options))
+                with store.transaction(write=True) as db:
+                    set_control(db,paused=False,expected_revision=revision)
+                    db.execute("UPDATE memory_capture_jobs SET status='failed' WHERE event_id=?",(event.id,))
+                self.assertFalse(_eligible_processing_work(selected,**options))
+
     def test_recovery_and_idle_handoff_keep_unselected_leases_byte_for_byte(self):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/'fixture.sqlite3';config=ServiceConfig(str(path),'codex',model='gpt-6.1-sol',processing_session_ids=('selected',))

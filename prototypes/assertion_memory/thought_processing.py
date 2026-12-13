@@ -688,22 +688,48 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
                 with store.transaction(write=True) as db:
                     claims.renew(db)
 
+        from .queue_parallelism import processing_capacity
+
+        # Native batch phase uses the source limit, without interleaving ordinary
+        # source publication from another path. It shares the supervisor's flock.
+        if not limit:
+            from .capture_batch import pending_dispatchable, run_next
+
+            def native_ready(local):
+                with local.transaction() as db:
+                    return not processing_paused(db) and pending_dispatchable(db) is not None
+
+            @contextmanager
+            def batch_factory(_lane, _observer):
+                with MemoryStore(config.db) as local, processing_cancellation(is_cancelling):
+                    class BatchWorker:
+                        model=True
+
+                        def run_once(self):
+                            if not native_ready(local):
+                                return None
+                            return True if run_next(config,local,is_pausing,capture_cycle=capture_cycle) else None
+
+                        def seconds_until_work(self, *, with_model):
+                            return 0 if native_ready(local) else None
+                    yield BatchWorker()
+
         completed = 0
         while not is_pausing():
             with store.transaction() as db:
                 selector=_processing_selector(config,db)
-            if not limit:
-                from .capture_batch import run_next
-                with processing_cancellation(is_cancelling):
-                    if run_next(config,store,is_pausing,capture_cycle=capture_cycle):
-                        continue
+            if not limit and native_ready(store):
+                batch_capacity=processing_capacity(config)
+                batch_capacity['maintenance_workers']=None
+                pool=ProcessingPool(batch_factory,idle_seconds=config.worker_idle_seconds,
+                                    is_pausing=is_pausing,**batch_capacity)
+                pool.run()
+                continue
             if selector == ():
                 if idle_handoff(lock, lambda: _deadline(store,config)):
                     return
                 continue
             remaining = limit-completed if limit else 0
-            from .queue_parallelism import processing_capacity
-
             capacity = processing_capacity(config)
             pool = ProcessingPool(factory, limit=remaining,
                 idle_seconds=min(config.worker_idle_seconds,1.0) if config.auto_process_fresh_mac else config.worker_idle_seconds,
