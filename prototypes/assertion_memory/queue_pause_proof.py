@@ -30,6 +30,7 @@ class ProvenOwner:
     nonce: str
     lane: str = 'test'
     path: str = PATH
+    body_sha256: str | None = None
 
 
 def canonical(body, p):
@@ -49,7 +50,8 @@ def make_owner_verifier(secret, owner, *, lane='test', path=PATH, clock=time.tim
     from .queue_parallelism import PATH as PARALLELISM
     from .queue_item_removal import PATH as REMOVE, PREVIEW_PATH
     from .graph_node_removal import PATH as GRAPH_REMOVE, PREVIEW_PATH as GRAPH_PREVIEW
-    if (path not in (PATH,SESSIONS,REMOVE,PREVIEW_PATH,POLICY,CLEAR,GRAPH_REMOVE,GRAPH_PREVIEW,PARALLELISM) or lane not in ('test','prod') or type(secret) is not bytes or len(secret) != 32
+    from .thought_corrections import PATH as GRAPH_CORRECT, PREPARE_PATH as GRAPH_CORRECT_PREPARE
+    if (path not in (GRAPH_CORRECT_PREPARE,GRAPH_CORRECT,PATH,SESSIONS,REMOVE,PREVIEW_PATH,POLICY,CLEAR,GRAPH_REMOVE,GRAPH_PREVIEW,PARALLELISM) or lane not in ('test','prod') or type(secret) is not bytes or len(secret) != 32
             or type(owner) is not str or not HEX.fullmatch(owner)):
         raise ValueError('Invalid TEST owner proof authority')
 
@@ -70,7 +72,7 @@ def make_owner_verifier(secret, owner, *, lane='test', path=PATH, clock=time.tim
                 or not UNIX.fullmatch(issued) or not UNIX.fullmatch(expires)
                 or not NONCE.fullmatch(nonce) or not HEX.fullmatch(sig)):
             raise ProofRejected()
-        proof = ProvenOwner(who, revision, int(issued), int(expires), nonce, lane, path)
+        proof = ProvenOwner(who, revision, int(issued), int(expires), nonce, lane, path, sha256(body).hexdigest())
         if not _fresh(proof, int(clock())) or not hmac.compare_digest(
                 hmac.digest(secret, canonical(body, proof), 'sha256').hex(), sig):
             raise ProofRejected()

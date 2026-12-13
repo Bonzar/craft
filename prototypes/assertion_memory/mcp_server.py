@@ -774,6 +774,7 @@ def _register_source_tools(mcp,service):
         record_id: str, start: int | None = None, end: int | None = None,
         section: Literal['overview','text','metadata','references','edges','extraction_history','review_observations'] = 'overview',
         offset: int = 0, limit: int = 6000, snapshot_id: int | None = None,
+        correction_revision: int | None = None,
     ) -> dict:
         """Retrieve original event/extraction history or an assertion's resolved evidence references and
         graph edges. Paired Python character offsets return only that raw span and compact source
@@ -781,7 +782,9 @@ def _register_source_tools(mcp,service):
         sources return text/metadata/reference/edge/history continuations. A completed requested span
         covers only that interval; source_text_complete distinguishes full-source coverage.
         """
-        return service.source(record_id,start,end,section=section,offset=offset,limit=limit,snapshot_id=snapshot_id)
+        extras={} if correction_revision is None else {'correction_revision':correction_revision}
+        return service.source(record_id,start,end,section=section,offset=offset,limit=limit,
+                              snapshot_id=snapshot_id,**extras)
 
     @mcp.tool()
     async def memory_history(

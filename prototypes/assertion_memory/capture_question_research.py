@@ -514,7 +514,7 @@ def prepare_assertion(engine, event, verified_pair, cycle_factory, *, context_li
         agent_bound=True, lexical_retrieval=engine.retrieval, source_time=True)
     selected = ThoughtEngine(selection, engine.model, engine.candidates, retrieval=engine.retrieval)
     selected._emit = engine._emit
-    origin = engine._source_packet(event)[2]
+    origin = dict(engine._source_packet(event)[2], scope=event.scope)
     boundary('ordinary_prepare')
     return _prepare_processing(selected, draft['text'], cycle_factory, session_id=event.session_id,
         source_event_id=event.id, context_limit=context_limit,

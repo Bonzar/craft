@@ -30,13 +30,16 @@ def make_queue_pause_rest(*, stage, enabled=False, read_sha256=None,
     from .queue_parallelism import PATH as PARALLELISM, validate_limits, validate_wire_maximums
     from .database_clear import PATH as CLEAR,RESET_HEADER,RESET_FORMAT,REARM_STATES
     from . import graph_node_removal as nodes
+    from .thought_corrections import PATH as CORRECT, PREPARE_PATH as CORRECT_PREPARE
+    correction_mode=path==CORRECT
+    correction_prepare=path==CORRECT_PREPARE
     node_mode=path in (nodes.PATH,nodes.PREVIEW_PATH)
     clear_mode=path==CLEAR
     policy_mode=path==POLICY
     parallel_mode=path==PARALLELISM
     session_mode=path==SESSIONS or policy_mode
     item_mode=path in (REMOVE,PREVIEW_PATH)
-    if path!=PATH and not (clear_mode or session_mode or item_mode or node_mode or parallel_mode):
+    if path!=PATH and not (clear_mode or session_mode or item_mode or node_mode or parallel_mode or correction_mode or correction_prepare):
         return None
     if stage not in ('test','prod') or enabled is not True:
         return None
@@ -61,7 +64,7 @@ def make_queue_pause_rest(*, stage, enabled=False, read_sha256=None,
                 or scope.get('raw_path', path.encode()) != path.encode() or scope.get('query_string')):
             return await reply(404, {'error': 'not_found'})
         method = scope.get('method')
-        if method not in (('PUT',) if item_mode or node_mode else ('GET', 'PUT')):
+        if method not in (('PUT',) if item_mode or node_mode or correction_mode or correction_prepare else ('GET', 'PUT')):
             return await reply(405, {'error': 'method_not_allowed'})
         try:
             peer = ipaddress.ip_address(scope['client'][0])
@@ -93,21 +96,32 @@ def make_queue_pause_rest(*, stage, enabled=False, read_sha256=None,
                 async with asyncio.timeout(3):
                     while True:
                         event = await receive()
-                        if event.get('type') != 'http.request' or len(body)+len(event.get('body', b'')) > (16_384 if session_mode else 1024):
+                        if event.get('type') != 'http.request' or len(body)+len(event.get('body', b'')) > (128_000 if correction_mode else 16_384 if session_mode else 1024):
                             raise ValueError()
                         body.extend(event.get('body', b''))
                         if not event.get('more_body'):
                             break
                 request = json.loads(body, object_pairs_hook=unique)
                 field='limits' if parallel_mode else 'policy' if policy_mode else 'selected_session_ids' if session_mode else 'paused'
-                fields=({'thought_id','thought_version','expected_revision'} if node_mode else
+                fields=({'stage','thought_id','expected_revision'} if correction_prepare else
+                        {'stage','scope','thought_id','thought_version','expected_revision',
+                         'expected_correction_revision','request_id','changes'} if correction_mode else
+                        {'thought_id','thought_version','expected_revision'} if node_mode else
                         {'expected_revision'} if clear_mode else
                         {'queue_id','item_id','expected_revision'} if item_mode else {field,'expected_revision'})
                 if (type(request) is not dict or set(request) != fields
                         or type(request['expected_revision']) is not str
                         or not REVISION.fullmatch(request['expected_revision'])):
                     raise ValueError()
-                if node_mode:
+                if correction_prepare:
+                    nodes.check_request(request['thought_id'],1)
+                    if request['stage']!=stage or request['expected_revision']!='0'*32:
+                        raise ValueError()
+                elif correction_mode:
+                    nodes.check_request(request['thought_id'], request['thought_version'])
+                    if request['stage'] != stage:
+                        raise ValueError()
+                elif node_mode:
                     nodes.check_request(request['thought_id'],request['thought_version'])
                     if path==nodes.PREVIEW_PATH and request['expected_revision']!='0'*32:
                         raise ValueError()
@@ -139,6 +153,19 @@ def make_queue_pause_rest(*, stage, enabled=False, read_sha256=None,
             args['proof'] = proof
         try:
             state = await asyncio.to_thread(prepare if method == 'GET' else change, **args)
+            if correction_prepare:
+                if (set(state)!={'stage','thought_id','thought_version','scope','correction_revision','revision'}
+                        or state['stage']!=stage or state['thought_id']!=args['thought_id']
+                        or not REVISION.fullmatch(state['revision'])):
+                    raise ValueError()
+                return await reply(200,state)
+            if correction_mode:
+                if (type(state) is not dict or set(state)!={'stage','thought_id','thought_version','correction_revision'}
+                        or state['stage']!=stage or state['thought_id']!=args['thought_id']
+                        or state['thought_version']!=args['thought_version']
+                        or type(state['correction_revision']) is not int or state['correction_revision']<1):
+                    raise ValueError()
+                return await reply(200,state)
             required={'stage','revision','selected_session_ids','sessions'} if session_mode else {'stage','revision','paused'}
             if policy_mode:
                 required={'stage','revision','policy','sessions'}
@@ -162,7 +189,7 @@ def make_queue_pause_rest(*, stage, enabled=False, read_sha256=None,
                 required={'stage','revision',field,'capture_rearm'}|({'scope'} if method=='GET' else set())
             if (type(state) is not dict or set(state) != required or state['stage'] != stage
                     or not item_mode and (type(state['revision']) is not str or not REVISION.fullmatch(state['revision']))
-                    or not (session_mode or item_mode or clear_mode or node_mode or parallel_mode) and type(state['paused']) is not bool
+                    or not (session_mode or item_mode or clear_mode or node_mode or parallel_mode or correction_mode or correction_prepare) and type(state['paused']) is not bool
                     or clear_mode and (state['capture_rearm'] not in REARM_STATES or type(state[field]) is not bool or method=='PUT' and state[field] is not True
                          or method=='GET' and (type(state['scope']) is not str or not HEX.fullmatch(state['scope'])))):
                 raise ValueError()
