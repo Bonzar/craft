@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.12.3](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.12.2...craft-platform-manager-v1.12.3) (2026-12-13)
+
+
+### Bug Fixes
+
+* **base:** mount staged PG77 TEST settings at cutover ([bd492d6](https://github.com/Bonzar/craft/commit/bd492d6d1950d5a13afc957cea89994996a92078))
+* **base:** provision signed PostgreSQL TEST handoff ([b206d87](https://github.com/Bonzar/craft/commit/b206d8753aadce7db50045363b07e1051b642907))
+* **base:** run hosted Base TEST on PostgreSQL ([74ed6d7](https://github.com/Bonzar/craft/commit/74ed6d75d8e96a45a6efc84455fba84a5b495fa5))
+
 ## [1.12.2](https://github.com/Bonzar/craft/compare/craft-platform-manager-v1.12.1...craft-platform-manager-v1.12.2) (2026-12-12)
 
 
