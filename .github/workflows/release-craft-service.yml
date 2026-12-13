@@ -414,10 +414,10 @@ jobs:
               --arg mount "$PG75_TEST_MOUNT_SHA256" \
               --arg prod_config "$PG75_PROD_CONFIG_SHA256" --arg prod_mount "$PG75_PROD_MOUNT_SHA256" '
               .storage_profile_test = ($binding + {authorization:"base-actions-v1",stage:"test",
-                profile:"scoped_update",ledger_version:75,source_sha:.source_sha,image_digest:.image_digest,
+                profile:"scoped_update",ledger_version:76,source_sha:.source_sha,image_digest:.image_digest,
                 config_sha256:$config,mount_sha256:$mount}) |
               .storage_profile_prod = ($binding + {authorization:"pending-managed-migration",stage:"prod",
-                profile:"postgresql",ledger_version:75,source_sha:.source_sha,image_digest:.image_digest,
+                profile:"postgresql",ledger_version:76,source_sha:.source_sha,image_digest:.image_digest,
                 config_sha256:$prod_config,mount_sha256:$prod_mount})' "$receipt" > "$receipt.pg"
             mv "$receipt.pg" "$receipt"
           else

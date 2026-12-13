@@ -144,7 +144,8 @@ jobs:
             --archive "$work/packaged/assertion-memory-qa-$SOURCE_SHA.tar.gz" \
             --transfer "$work/output/image.tar.gz" --source "$SOURCE_SHA" \
             --payload-sha256 "$PAYLOAD_SHA256" --stage test)
-          printf 'binding=%s\n' "$(jq -ce '{payload_manifest_sha256,ledger_sha256}' <<< "$binding")" >> "$GITHUB_OUTPUT"
+          binding=$(jq -ce 'select(.ledger_version == 76) | {payload_manifest_sha256,ledger_sha256}' <<< "$binding")
+          printf 'binding=%s\n' "$binding" >> "$GITHUB_OUTPUT"
       - name: Audit the exact saved image before artifact handoff
         shell: bash
         run: |

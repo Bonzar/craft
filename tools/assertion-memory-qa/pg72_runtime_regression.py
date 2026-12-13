@@ -32,6 +32,9 @@ def setup(mode, action):
             storage=dict(version=2,backend='postgresql',postgres=dict(stage='test',schema='pg72_data_test',
                 schema_version=1,adapter_version='base-pg-core-contract-v1',migration_version=72)))))
         return
+    if mode == 'extra_scope':
+        lane['bearer'] = fixture('legacy_pair')['bearer']
+        fingerprint = sha256(lane['bearer'].encode()).hexdigest()
     selector = sha256(f'base-machine-grant-v1:test:{fingerprint}'.encode()).hexdigest()
     session, scope, stream, epoch = (lane[key] for key in ('session','scope','stream','epoch'))
     print(f"""
@@ -142,7 +145,7 @@ async def verify(mode, owner_password):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action',choices=('config','seed','start-scripted','verify'))
-    parser.add_argument('mode',choices=('legacy_pair','variable_held'))
+    parser.add_argument('mode',choices=('legacy_pair','variable_held','extra_scope'))
     args = parser.parse_args()
     if args.action in ('config','seed'):
         setup(args.mode,args.action)

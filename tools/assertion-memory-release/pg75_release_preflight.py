@@ -30,8 +30,8 @@ def canonical(document):
 def migration_ledger(manifest):
     rows = sorted((int(match[1]), checksum) for path, checksum in manifest.items()
                   if (match := MIGRATION.fullmatch(str(path))))
-    if [version for version, _ in rows] != list(range(1, 76)):
-        raise ValueError('PG75 requires exactly migrations 1 through 75')
+    if [version for version, _ in rows] not in (list(range(1, 76)), list(range(1, 77))):
+        raise ValueError('PG75 requires contiguous migrations 1 through 75 or 76')
     return rows
 
 
@@ -125,7 +125,7 @@ def stage(archive, transfer, source, payload_hash, stage_name):
         'product': 'base', 'stage': 'test', 'profile': 'scoped_update',
         'source_sha': source, 'payload_sha256': payload_hash,
         'payload_manifest_sha256': manifest_hash, 'image_digest': oci,
-        'image_config_digest': config, 'ledger_version': 75,
+        'image_config_digest': config, 'ledger_version': len(ledger),
         'ledger_sha256': hashlib.sha256(canonical(ledger)).hexdigest(),
         'observed_seal_sha256': seal, 'qualification': 'pending'
     }

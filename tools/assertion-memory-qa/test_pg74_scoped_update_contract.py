@@ -73,15 +73,18 @@ class ScopedUpdateContract(unittest.TestCase):
         def worker(cycle):
             return ProtectedPGAttributedReview(schema,lambda:connect('pg72_capture_test'),cycle,*scope)
 
-        async def admit(key, entries, *, held, expected_ack=None):
+        async def admit(key, entries, *, held, expected_ack=None, selected=lane, approved=None, context=None):
+            selected_scope = (selected['session'],selected['scope'])
             app = make_bound_review(relay,stage='test',schema=schema,
-                issuer=lambda:connect('pg72_capture_issuer_test'),exact_scope=scope,
+                issuer=lambda:connect('pg72_capture_issuer_test'),exact_scope=approved or scope,
                 identity=identity,machine_resolver=lambda:(fingerprint,),variable_held=held)
-            messages = [dict(session_id=scope[0],scope=scope[1],message_id=f'correction-contract-{i}',
+            messages = [dict(session_id=selected_scope[0],scope=selected_scope[1],message_id=f'correction-contract-{i}',
                     actor_id=actor,role=role,text=text,source='capture://isolated/'+role,position=i,timezone='UTC',
                     source_message_at=f'2035-04-02T00:00:0{i}+00:00',
-                    delivery=dict(stream_id=lane['stream'],epoch=lane['epoch'],seq=i))
+                    delivery=dict(stream_id=selected['stream'],epoch=selected['epoch'],seq=i))
                  for i,actor,role,text in entries]
+            if context is not None:
+                messages[0]['source_context'] = context
             async with AsyncClient(transport=ASGITransport(app=app),base_url='http://fixture.invalid',
                                    headers={'Authorization':'Bearer '+lane['bearer']}) as client:
                 async def send(operation, arguments, **extra):
@@ -140,6 +143,8 @@ class ScopedUpdateContract(unittest.TestCase):
 
         if self.exercise_scope is not None:
             self.exercise_scope(connect,schema,scope,thought,inputs,corrections,admit)
+            if self.migration == 76:
+                self.verify_context_readback(connect, schema, scope, identity, admit)
             return
 
         # This stock worker can only consume an already-routable attributed pair.
@@ -163,6 +168,44 @@ class ScopedUpdateContract(unittest.TestCase):
             self.assertEqual((card['text'],quote['event_id'],quote['meaning']), (text,event,text))
             self.assertEqual(quote['span'],{'start':0,'end':len(text)})
             self.assertEqual((prior['thought_id'],prior['version']), (thought,version-1))
+
+    def verify_context_readback(self, connect, schema, scope, identity, admit):
+        from prototypes.assertion_memory.pg_visual_queue_review import PGSourceOnlyReview
+
+        with patch.dict(os.environ, {'ASSERTION_PG72_FIXTURE_RUN':'update-contract'}):
+            primary, additional = fixture('legacy_pair'), fixture('extra_scope')
+        second_scope = (additional['session'], additional['scope'])
+        approved = frozenset((scope, second_scope))
+        context = {'session_start': {'local_date':'2035-04-01', 'local_time':'09:04',
+                                     'timezone':None},
+                   'image_caption':'A drawing of an oak tree'}
+        payloads = [(primary, 5, 'The garden gate is open.'),
+                    (additional, 1, 'The watering can is empty.')]
+        cards = {}
+        for lane, seq, body in payloads:
+            batch = sha256(lane['session'].encode()).hexdigest()
+            entries = [(seq, 'source fixture', 'user', body)]
+            [event] = asyncio.run(admit(batch, entries, held=True, selected=lane, approved=approved,
+                                       context=context if seq == 1 else None))
+            self.assertEqual(asyncio.run(admit(batch, entries, held=True, selected=lane, approved=approved,
+                                             context=context if seq == 1 else None)), [event])
+            cards[event] = body
+            with connect() as observer:
+                prompt, metadata = observer.execute(f"""SELECT prompt,metadata::jsonb
+                    FROM {schema}.memory_raw_events WHERE id=%s""", (event,)).fetchone()
+                self.assertEqual(prompt, body)
+                self.assertEqual(metadata.get('source_context'), context if seq == 1 else None)
+                self.assertEqual(metadata['source_message_at'], f'2035-04-02T00:00:0{seq}.000000+00:00')
+
+        reader = PGSourceOnlyReview(lambda:connect('pg72_visual_test'), schema, stage='test',
+                                   scope=scope[1], session_id=scope[0], identity=identity,
+                                   additional_scopes=(second_scope,))
+        queue, = reader.snapshot(limit=50,offset=0)['queues']
+        self.assertEqual({item['session_id'] for item in queue['items']}, {session for session, _ in approved})
+        self.assertEqual({member['id']:member['text'] for item in queue['items']
+                          for member in item['members']}, cards)
+        self.assertTrue(all(item['status']=='waiting_origin' for item in queue['items']))
+        print('PG76 context: two scoped receipts and stable replay; Visual reads both held source cards; caption stays outside transcript')
 
 
 if __name__=='__main__':

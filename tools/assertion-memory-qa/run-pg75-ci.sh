@@ -63,11 +63,12 @@ GRANT USAGE ON SCHEMA pg72_data_test TO pg74_scoped_worker_fixture_test;
 GRANT EXECUTE ON FUNCTION pg72_data_test.dispatch_scoped_update(text,text,text,text,text,text,text,text,text,jsonb) TO pg74_scoped_worker_fixture_test;
 SQL
   ASSERTION_PG72_FIXTURE_RUN=update-contract python3 -B "$qa/pg72_runtime_regression.py" seed legacy_pair
+  ASSERTION_PG72_FIXTURE_RUN=update-contract python3 -B "$qa/pg72_runtime_regression.py" seed extra_scope
 } | sql -d "$database" > "$work/bootstrap.log"
 (
   cd "$payload"
   export PYTHONPATH="$payload:$qa"
-  export ASSERTION_PG74_UPDATE_FIXTURE="$work/socket" ASSERTION_PACKAGED_SCOPED_UPDATE=1
+  export ASSERTION_PG74_UPDATE_FIXTURE="$work/socket" ASSERTION_PACKAGED_SCOPED_UPDATE=1 ASSERTION_PACKAGED_PG_LEDGER=76
   python3 -B - <<'PY'
 from unittest import TextTestRunner, defaultTestLoader
 from test_pg74_scoped_scheduler_fixture import ScopedSchedulerFixture

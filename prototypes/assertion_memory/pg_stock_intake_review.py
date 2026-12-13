@@ -14,6 +14,7 @@ from .mcp_server import _register_write_tools
 from .pg_current_attributed_worker import run_attributed_group
 from .queue import _identity
 from .service import _event_descriptor,_payload_fingerprint
+from .source_context import FIELD as SOURCE_CONTEXT, validate as validate_source_context
 from .source_message_clock import FIELDS,normalize
 
 _BATCH='memory_capture_batch'
@@ -47,6 +48,10 @@ def _pack(row,batch):
     metadata=normalize(metadata,source=row['source'])|{'role':row['role'],'message_id':row['message_id']}
     values=[row[k] for k in ('session_id','message_id','actor_id','text','source','scope','role')]+[offset]
     clock={key:metadata[key] for key in (*FIELDS,'timezone','artifact_refs') if key in metadata}
+    if SOURCE_CONTEXT in row:
+        context=validate_source_context(row[SOURCE_CONTEXT])
+        metadata[SOURCE_CONTEXT]=context
+        clock[SOURCE_CONTEXT]=context
     fingerprint='source-clock-v1:'+json.dumps({'base':_payload_fingerprint(json.dumps(values,ensure_ascii=False)),
           'clock':_payload_fingerprint(json.dumps(clock,ensure_ascii=False,sort_keys=True))},sort_keys=True)
     ident=_identity('event',row['session_id'],row['message_id'],row['text'],row['actor_id'],row['message_id'])
@@ -97,7 +102,10 @@ def make_bound_review(relay,*,stage,schema,issuer,exact_scope,identity,machine_r
         if not who or not _API_AUTHORIZED.get() or (session,scope) not in scopes:
             raise PermissionError('authenticated exact source window required')
         supported_pair=[r['role'] for r in messages]==['user','assistant']
-        if (not variable_held and not supported_pair) or any(set(r)-set(_FIELDS)-_CLOCKS-{'delivery'} for r in messages):
+        allowed = set(_FIELDS) | _CLOCKS | {'delivery'}
+        if variable_held:
+            allowed.add(SOURCE_CONTEXT)
+        if (not variable_held and not supported_pair) or any(set(row) - allowed for row in messages):
             raise PermissionError('outside reviewed attributed intake shape')
         outbound=[_pack(row,batch) for row in messages]
         all_positions=[row['position'] for row in outbound if row['position'] is not None]

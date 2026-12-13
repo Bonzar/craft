@@ -54,7 +54,7 @@ def verify(config_bytes, release, generation):
     if (any(doc.get(k) != v for k,v in dict(repo='Bonzar/craft',product='base',
             release_tag=tag,source_sha=source,image_digest=image_digest,payload_sha256=generation,
             image='ghcr.io/bonzar/assertion-memory@'+image_digest,anonymous_pull='PASS').items())
-        or any(profile.get(k) != v for k,v in dict(stage='test',profile='scoped_update',ledger_version=75,
+        or any(profile.get(k) != v for k,v in dict(stage='test',profile='scoped_update',ledger_version=76,
             authorization='base-actions-v1',source_sha=source,image_digest=image_digest,
             payload_manifest_sha256=sha256(files).hexdigest(),
             config_sha256=sha256(config_bytes).hexdigest()).items())
@@ -95,7 +95,7 @@ def verify(config_bytes, release, generation):
         raise ValueError('attested Base payload coverage differs')
     ledger.sort()
     encoded = (json.dumps(ledger, separators=(',',':'))+'\n').encode()
-    if ([version for version,_ in ledger] != list(range(1,76))
+    if ([version for version,_ in ledger] != list(range(1,77))
             or sha256(encoded).hexdigest()!=profile.get('ledger_sha256')):
         raise ValueError('attested Base PostgreSQL ledger differs')
     return profile['mount_sha256'], ledger

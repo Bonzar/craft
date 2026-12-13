@@ -35,6 +35,11 @@ class IsolatedPGSettings:
     model: dict
     background: bool = False
     browser_service_host: str | None = None
+    additional_scopes: tuple[tuple[str,str], ...] = ()
+
+    @property
+    def scopes(self):
+        return ((self.session,self.scope),*self.additional_scopes)
 
     @classmethod
     def from_verified(cls, value, state, origin, ports, identity, schema, connections, *, admitted=False, attested_browser_host=None):
@@ -43,6 +48,19 @@ class IsolatedPGSettings:
                 or ('browser_service_host' in value and attested_browser_host is None)):
             raise ValueError('isolated PostgreSQL requires a private loopback TEST fixture')
         lane = value['pg_isolated_scope']
+        if type(lane) is not dict:
+            raise ValueError('explicit PostgreSQL lane required')
+        lane = dict(lane)
+        extra = lane.pop('additional_scopes', [])
+        if (type(extra) is not list or len(extra)>15
+                or any(type(pair) is not list or len(pair)!=2 or
+                       any(type(name) is not str or not name.strip() or len(name)>200 or not name.isprintable()
+                           for name in pair) for pair in extra)
+                or extra and (attested_browser_host is None or lane.get('mode')!='scoped_update')):
+            raise ValueError('explicit attested PostgreSQL scopes required')
+        additional = tuple(map(tuple,extra))
+        if len(set(additional))!=len(additional) or (lane.get('session'),lane.get('scope')) in additional:
+            raise ValueError('duplicate PostgreSQL scope')
         fields = {'session','scope','fingerprint','mode'}
         if (type(lane) is not dict or fields != set(lane)-{'background'}
                 or not all(isinstance(lane[k], str) and 0 < len(lane[k]) <= 200
@@ -62,7 +80,7 @@ class IsolatedPGSettings:
         if lane['mode']=='scoped_update' and model.get('provider')!='codex':
             raise ValueError('scoped UPDATE requires the approved native App Server binding')
         return cls(state, origin, *ports, identity, schema, connections, model=model,
-                   browser_service_host=attested_browser_host, **lane)
+                   browser_service_host=attested_browser_host, additional_scopes=additional, **lane)
 
 
 def external_cycle_factory(socket,workdir,*,stats=None,turn_timeout=120):
@@ -123,8 +141,9 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
             raise ValueError('test provider cannot enter signed scoped UPDATE startup')
         model,main,checker=scoped_update_inference(settings.model['capture_app_server_socket'],
                                                   settings.model['capture_app_server_workdir'])
-        scheduler=SourceScheduler((ScopedUpdateReviewWorker(settings.schema,pg['capture'],pg['scoped_update'],
-                    settings.session,settings.scope,settings.identity[1],model,main,checker),))
+        scheduler=SourceScheduler(tuple(ScopedUpdateReviewWorker(
+            settings.schema,pg['capture'],pg['scoped_update'],session,scope,
+            settings.identity[1],model,main,checker) for session,scope in settings.scopes))
 
     relay_path = PACKAGE / 'tools/assertion-memory-hosted-mcp'
     sys.path.insert(0, str(relay_path))
@@ -135,11 +154,11 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
     if Path(relay.__file__).resolve() != relay_path / 'vm_relay.py':
         raise ValueError('isolated runtime requires the sealed stock relay')
     machine = make_bound_review(relay, stage='test', schema=settings.schema, issuer=pg['capture_issuer'],
-                                exact_scope=(settings.session, settings.scope), identity=settings.identity,
+                                exact_scope=frozenset(settings.scopes), identity=settings.identity,
                                 machine_resolver=lambda: (settings.fingerprint,),
                                 variable_held=settings.mode in ('variable_held','scoped_update'))
     reader = PGSourceOnlyReview(pg['visual'], settings.schema, stage='test', scope=settings.scope,
-                               session_id=settings.session, identity=settings.identity)
+                               session_id=settings.session, identity=settings.identity, additional_scopes=settings.additional_scopes)
     password = os.environ.pop('ASSERTION_RUNTIME_OWNER_PASSWORD', None)
 
     def worker_exited(task):

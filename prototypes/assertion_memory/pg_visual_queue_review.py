@@ -20,7 +20,7 @@ SOURCE='source'
 
 
 class PGSourceOnlyReview:
-    def __init__(self,connect,schema,*,stage,scope,session_id,identity):
+    def __init__(self,connect,schema,*,stage,scope,session_id,identity,additional_scopes=()):
         if stage!='test' or not re.fullmatch('[a-z_][a-z0-9_]{0,57}_test',schema):
             raise ValueError('explicit isolated PostgreSQL visual stage required')
         if not all(type(x) is str and x and len(x)<=200 and x.isprintable() for x in (scope,session_id)):
@@ -28,6 +28,7 @@ class PGSourceOnlyReview:
         if not callable(connect) or type(identity) is not tuple or len(identity)!=2:
             raise ValueError('protected release identity required')
         self.connect,self.schema,self.scope,self.sid,self.identity=connect,schema,scope,session_id,identity
+        self.scopes=((session_id,scope),*additional_scopes)
 
     def sync_generation(self):
         with closing(self.connect()) as db,db.cursor() as c:
@@ -50,19 +51,21 @@ class PGSourceOnlyReview:
                 c.execute("SET LOCAL statement_timeout='1500ms'")
                 c.execute(f'SELECT * FROM {self.schema}.read_private_queue_card_control()')
                 paused,revision,stamp=c.fetchone()
-                c.execute(f'SELECT * FROM {self.schema}.read_private_queue_cards(%s,%s,%s)',
-                          (self.sid,self.scope,SOURCE))
-                rows=c.fetchall()
-                if len(rows)>256:raise ValueError('scoped queue card review limit exceeded')
+                rows=[]
+                for session,scope in self.scopes:
+                    c.execute(f'SELECT * FROM {self.schema}.read_private_queue_cards(%s,%s,%s)',
+                              (session,scope,SOURCE))
+                    rows.extend((session,scope,row) for row in c.fetchall())
+                    if len(rows)>256:raise ValueError('scoped queue card review limit exceeded')
                 c.execute('ROLLBACK')
-            ordered=sorted(rows,key=lambda r:(ORDER[r[1]],r[4] if r[4] is not None else 0,r[3],r[0]))
+            ordered=sorted(rows,key=lambda item:(ORDER[item[2][1]],item[2][4] or 0,item[2][3],item[2][0]))
             rank=0;items=[]
-            for key,state,phase,when,_,body,member,*_ in ordered:
+            for session,scope,(key,state,phase,when,_,body,member,*_) in ordered:
                 if not isinstance(body,str) or not isinstance(member,str):
                     raise ValueError('missing native source card evidence')
                 if state=='ready':rank+=1
                 items.append(dict(id=key,status=state,phase=phase,available_at=when.isoformat(timespec='microseconds'),
-                                  member_count=1,session_id=self.sid,members=[dict(id=member,text=body)],
+                                  member_count=1,session_id=session,members=[dict(id=member,text=body)],
                                   position=rank if state=='ready' else None))
         except Exception:
             raise APIError('queue_unavailable','Scoped PostgreSQL source queue unavailable',503) from None

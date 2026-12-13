@@ -49,7 +49,7 @@ case "${CRAFT_BASE_STORAGE_PROFILE:-stock}" in
     jq -e '
       . as $base | .storage_profile_test |
       type=="object" and .stage=="test" and .authorization=="base-actions-v1" and
-      .profile=="scoped_update" and .ledger_version==75 and
+      .profile=="scoped_update" and .ledger_version==76 and
       .source_sha==$base.source_sha and .image_digest==$base.image_digest and
       ([.payload_manifest_sha256, .ledger_sha256, .config_sha256, .mount_sha256] |
        all(type=="string" and test("^[0-9a-f]{64}$")))' "$receipt" >/dev/null

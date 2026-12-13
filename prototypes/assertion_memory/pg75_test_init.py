@@ -51,8 +51,8 @@ def publish(path, value, *, uid):
 def migration_rows():
     paths = sorted((PACKAGE/'prototypes/assertion_memory/db_adapters/postgres_migrations').glob('*.sql'))
     rows = [(int(path.name[:4]),sha256(path.read_bytes()).hexdigest(),path) for path in paths]
-    if [row[0] for row in rows]!=list(range(1,76)):
-        raise ValueError('expected clean TEST ledger 1 through 75')
+    if [row[0] for row in rows]!=list(range(1,77)):
+        raise ValueError('expected clean TEST ledger 1 through 76')
     return rows
 
 

@@ -15,11 +15,11 @@ from prototypes.assertion_memory.thought_store import Thought
 
 
 class ScopedSchedulerFixture(contract.ScopedUpdateContract):
-    migration = 75 if os.environ.get('ASSERTION_PACKAGED_SCOPED_UPDATE')=='1' else 74
+    migration = int(os.environ.get('ASSERTION_PACKAGED_PG_LEDGER', '75')) if os.environ.get('ASSERTION_PACKAGED_SCOPED_UPDATE')=='1' else 74
 
     def exercise_scope(self, connect, schema, scope, thought, inputs, corrections, admit):
         role='pg74_scoped_worker_fixture_test'
-        if self.migration==75:
+        if self.migration>=75:
             admissions='memory_scoped_update_admissions'
             receipt_source='scoped_update_source_receipt'
             attempts_table='memory_scoped_update_attempts'

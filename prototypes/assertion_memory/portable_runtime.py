@@ -154,18 +154,18 @@ class Settings:
                 if (config_stat.st_uid not in (0,os.geteuid()) or config_stat.st_nlink!=1
                         or config_stat.st_mode&0o077 or 'private_operations' in value):
                     raise ValueError('expected protected PostgreSQL-only storage binding')
-                sealed=storage.postgres is not None and storage.postgres.migration_version in (72,73,74,75)
+                sealed=storage.postgres is not None and storage.postgres.migration_version in (72,73,74,75,76)
                 if (isolated_postgres or admitted_pg) and not sealed:
                     raise ValueError('isolated entrypoint requires the sealed PostgreSQL fixture')
-                if admitted_pg and storage.postgres.migration_version not in (73,74,75):
+                if admitted_pg and storage.postgres.migration_version not in (73,74,75,76):
                     raise ValueError('signed PostgreSQL startup requires the resident worker ledger')
                 lane=value.get('pg_isolated_scope')
                 scoped_update=type(lane) is dict and lane.get('mode')=='scoped_update'
                 if expected_storage is not None and not scoped_update:
                     raise ValueError('delivery requires the PG75 scoped UPDATE profile')
-                if scoped_update or storage.postgres is not None and storage.postgres.migration_version==75:
+                if scoped_update or storage.postgres is not None and storage.postgres.migration_version in (75,76):
                     if (not scoped_update or not admitted_pg or storage.stage!='test'
-                            or storage.postgres is None or storage.postgres.migration_version!=75):
+                            or storage.postgres is None or storage.postgres.migration_version!=(76 if attested_pg else 75)):
                         raise ValueError('PG75 requires the signed isolated TEST scoped UPDATE profile')
                 if attested_pg and (not scoped_update or browser_host is None
                                     or {'private_token_file','hosted_sites'} & value.keys()):

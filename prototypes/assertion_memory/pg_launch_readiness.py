@@ -79,12 +79,12 @@ MISSING=('portable_capture_registration_rearm_and_general_batches',
 
 
 def _package(*, historical, migration, attested_ledger=None):
-    if historical or migration not in (47,72,73,74,75):
+    if historical or migration not in (47,72,73,74,75,76):
         raise ValueError('unsupported PostgreSQL launch migration pin')
     ledger=list(PG47)
     directory=Path(__file__).with_name('db_adapters')/'postgres_migrations'
     if attested_ledger is not None:
-        if migration!=75 or [version for version,_ in attested_ledger]!=list(range(1,76)):
+        if migration not in (75,76) or [version for version,_ in attested_ledger]!=list(range(1,migration+1)):
             raise ValueError('invalid attested PostgreSQL ledger')
         ledger=attested_ledger
     elif migration in (72,73,74,75):
@@ -100,15 +100,15 @@ def _package(*, historical, migration, attested_ledger=None):
 def check_candidate(blueprint, connections, *, historical=False, scoped_update=False, attested_ledger=None):
     """Confirm actual ordinary logins and their guarded private capabilities."""
     target=blueprint.postgres
-    sealed=target is not None and target.migration_version in (72,73,74,75)
-    expanded=not historical and target is not None and target.migration_version in (44,45,46,47,49,72,73,74,75)
+    sealed=target is not None and target.migration_version in (72,73,74,75,76)
+    expanded=not historical and target is not None and target.migration_version in (44,45,46,47,49,72,73,74,75,76)
     exclusive_roles=REVIEW_ROLES
-    if expanded and target.migration_version in (45,46,47,49,72,73,74,75):
+    if expanded and target.migration_version in (45,46,47,49,72,73,74,75,76):
         exclusive_roles=REVIEW_ROLES|{'query':REVIEW_ROLES['query']+REVISION_ROUTINES}
-    if expanded and target.migration_version in (47,49,72,73,74,75):
+    if expanded and target.migration_version in (47,49,72,73,74,75,76):
         exclusive_roles=exclusive_roles|{'query':exclusive_roles['query']+WORKER,
                                         'query_issuer':exclusive_roles.get('query_issuer',())+ISSUER}
-    wide=expanded and target.migration_version in (49,72,73,74,75)
+    wide=expanded and target.migration_version in (49,72,73,74,75,76)
     if wide:
         exclusive_roles=exclusive_roles|{'capture_issuer':WIDE_CAPTURE+(REPORT_EXISTING,)+tuple(
             fn for fn in REVIEW_ROLES['capture_issuer'] if fn not in LEGACY_CAPTURE_WIDTH)}
@@ -129,7 +129,7 @@ def check_candidate(blueprint, connections, *, historical=False, scoped_update=F
     if sealed:
         exclusive_roles=exclusive_roles|{'capture_issuer':exclusive_roles['capture_issuer']+
           ('admit_current_attributed_variable_held(text,text,text,text,bigint,text,text,jsonb)',)}
-    if sealed and target.migration_version in (73,74,75):
+    if sealed and target.migration_version in (73,74,75,76):
         exclusive_roles=exclusive_roles|{
           'query':exclusive_roles['query']+('review_question_jobs(text,text)',),
           'maintenance':exclusive_roles['maintenance']+
@@ -144,7 +144,7 @@ def check_candidate(blueprint, connections, *, historical=False, scoped_update=F
     if wide:
         required['capture_issuer']=tuple(fn for fn in required['capture_issuer'] if fn not in LEGACY_CAPTURE_WIDTH)
     if scoped_update:
-        if target is None or target.migration_version!=75 or historical:
+        if target is None or target.migration_version not in (75,76) or historical:
             raise ValueError('scoped UPDATE requires the exact TEST ledger')
         required['scoped_update']=(SCOPED_UPDATE,)
         exclusive_roles=exclusive_roles|{'scoped_update':(SCOPED_UPDATE,)}
