@@ -12,6 +12,7 @@ from .capture import RawEvent, declared_kind
 from .model import CandidateSearch, Model, ModelError, ModelRequest, format_prompt
 from .dialogue_context import ContextWindow, MAX_RECOVERY_ROUNDS, authorized_context
 from .source_message_clock import CLOCK_RULES, projection as clock_projection
+from .source_context import projection as context_projection
 
 MAX_MODEL_CHARACTERS = 60_000
 # Input contains the bounded source window plus interpretations, exact evidence
@@ -144,12 +145,13 @@ def _event_record(event: RawEvent, *, is_target: bool) -> dict:
             raise ModelError('source timezone must be a valid IANA timezone') from error
     try:
         clocks = clock_projection(event.metadata, source=event.source)
+        annotations = context_projection(event.metadata)
     except ValueError as error:
         raise ModelError(str(error)) from error
     return {'id': event.id, 'actor': event.actor, 'role': event_role(event),
             'source': event.source, 'text': event.prompt, 'is_target': is_target,
             'recorded_at': event.recorded_at, 'base_available_at': event.recorded_at,
-            'timezone': timezone, **clocks}
+            'timezone': timezone, **clocks, **annotations}
 
 
 def _context_records(event: RawEvent, context: list[RawEvent]) -> tuple[list[dict], bool]:

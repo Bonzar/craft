@@ -10,6 +10,7 @@ import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .storage import _timestamp
+from .source_context import RULES as SOURCE_CONTEXT_RULES
 
 CONTRACT = 'source-message-clock-v1'
 FIELDS = ('source_message_at', 'source_message_clock_basis')
@@ -32,7 +33,7 @@ CLOCK_RULES = (
     'clock metadata is context, not quoted prose or independent world-event evidence. A metadata token '
     'may redundantly name only approved source_message_at with a same-source actual temporal body '
     'anchor. Literal timestamps in source prose remain ordinary source quotations.'
-)
+) + SOURCE_CONTEXT_RULES
 
 
 def instant(value):

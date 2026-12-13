@@ -1,6 +1,7 @@
 """Unregistered assertion-choice wire contract; no worker or provider calls."""
 from contextlib import contextmanager,nullcontext
 from copy import deepcopy
+from .source_context import FIELD as CONTEXT_FIELD, projection as context_projection
 from .model import ModelError
 from dataclasses import dataclass
 
@@ -87,7 +88,7 @@ def _source_review_origin(actor, source, metadata):
         value['source_message_clock_kind']=normalized['source_message_clock_basis']['kind']
         if normalized.get('timezone') is not None:
             value['timezone']=normalized['timezone']
-    return value
+    return value | context_projection(normalized)
 
 
 def _checked_origin_witness(actor, source, metadata):
@@ -131,12 +132,13 @@ class ClosedCatalog:
         if not self._source_origins.keys() <= {row[1] for row in self._source}:
             raise ValueError('source attribution outside admitted catalog')
         for value in self._source_origins.values():
-            keys=set(value)-{'ground_role'}
+            keys=set(value)-{'ground_role',CONTEXT_FIELD}
+            context_projection(value)
             speaker={'actor','role'}
             clock={'source_message_at','source_message_clock_kind'}
             if (not speaker<=keys or keys-speaker not in (set(),clock,clock|{'timezone'})
                     or any(type(field) is not str or not 1<=len(field)<=2048 or not field.isprintable()
-                           for field in value.values())
+                           for key,field in value.items() if key != CONTEXT_FIELD)
                     or value['role'] not in ('user','assistant','tool')
                     or ('ground_role' in value and value['ground_role'] not in ('primary','supplemental_attribution'))
                     or clock<=keys and value['source_message_clock_kind'] not in ('producer','native-record')):

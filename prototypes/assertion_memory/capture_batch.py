@@ -8,7 +8,7 @@ from contextvars import ContextVar
 BATCH_ID = re.compile(r'[0-9a-f]{64}')
 MAX_MEMBERS = 128
 MAX_RAW_CHARACTERS = 256000
-OPTIONAL = frozenset(('position','scope','source_message_at','source_message_clock_basis','timezone','artifact_ids'))
+OPTIONAL = frozenset(('position','scope','source_message_at','source_message_clock_basis','timezone','artifact_ids','source_context'))
 REQUIRED = frozenset(('session_id','message_id','actor_id','role','text','source','delivery'))
 _API_AUTHORIZED = ContextVar('capture_batch_api_authorized', default=False)
 
@@ -74,6 +74,14 @@ def capture(service, batch_id, messages):
             raise ValueError('invalid batch member')
     if sum(len(row['text']) for row in messages)>MAX_RAW_CHARACTERS:
         raise ValueError('batch content exceeds the cumulative character limit')
+    from .source_context import FIELD as context_field, validate as validate_context
+    context_size = 0
+    for row in messages:
+        if context_field in row:
+            context = validate_context(row[context_field])
+            context_size += len(context.get('image_caption', ''))
+    if context_size > MAX_RAW_CHARACTERS:
+        raise ValueError('batch captions exceed the cumulative character limit')
     first=messages[0]
     session=first['session_id']
     scope=first.get('scope','default')

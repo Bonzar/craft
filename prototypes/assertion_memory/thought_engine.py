@@ -8,6 +8,7 @@ from dataclasses import asdict, is_dataclass
 from . import query_timing as timing
 from .dialogue import source_role
 from .source_message_clock import normalize as normalize_clock, projection as clock_projection
+from .source_context import projection as context_projection
 from .storage import _timestamp
 from .model import CandidateSearch, ModelContextExceeded, ModelError, ModelRequest, SemanticUnavailable, format_prompt
 from .thought_source_policy import event_eligibility, thought_eligibility
@@ -547,10 +548,11 @@ class ThoughtEngine:
             normalized = normalize_clock(metadata, source=raw.get('source'))
             role = source_role(raw.get('actor', 'user'), normalized)
             clocks = clock_projection(normalized, source=raw.get('source'))
+            annotations = context_projection(normalized)
         except ValueError as error:
             raise ModelError(str(error)) from error
         origin = {key: raw[key] for key in ('actor', 'source', 'session_id', 'recorded_at') if key in raw}
-        origin.update(role=role, timezone=normalized.get('timezone'), **clocks)
+        origin.update(role=role, timezone=normalized.get('timezone'), **clocks, **annotations)
         return origin
 
     def _prepare_source(self, records, bases, text, origin):
