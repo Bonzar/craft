@@ -6,11 +6,12 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 import re
+from uuid import uuid4
 
 from .capture import RawEvent
 from .capture_batch import _API_AUTHORIZED,validated_batch_material
 from .operation_registry import OperationRegistry
-from .mcp_server import _register_write_tools
+from .mcp_server import _register_read_tools, _register_write_tools
 from .pg_current_attributed_worker import run_attributed_group
 from .queue import _identity
 from .service import _event_descriptor,_payload_fingerprint
@@ -18,6 +19,7 @@ from .source_context import FIELD as SOURCE_CONTEXT, validate as validate_source
 from .source_message_clock import FIELDS,normalize
 
 _BATCH='memory_capture_batch'
+_QUERY='memory_query'
 _FIELDS=('session_id','message_id','actor_id','role','text','source','scope')
 _CLOCKS={'source_message_at','source_message_clock_basis','timezone','position'}
 _PRINCIPAL=ContextVar('review_pg_verified_principal',default=None)
@@ -79,18 +81,68 @@ class ProtectedPGAttributedReview:
                                     diagnostics=self.diagnostics)=='committed'
 
 
-class _OnlyBatch:
-    def __init__(self,protected):
-        self.registry=OperationRegistry()
-        _register_write_tools(self.registry,None,None,False,_private_pg_capture=protected)
+class _ScopedOperations:
+    def __init__(self, capture, query=None):
+        self.registry = OperationRegistry()
+        _register_write_tools(self.registry, None, None, False, _private_pg_capture=capture)
+        self.names = {_BATCH}
+        if query is not None:
+            _register_read_tools(self.registry, None, None, query_jobs=query)
+            self.names.add(_QUERY)
+
     def descriptors(self):
-        return {_BATCH:self.registry.descriptors()[_BATCH]}
-    async def invoke(self,name,args):
-        if name!=_BATCH:raise PermissionError('operation outside isolated review')
-        return await self.registry.invoke(name,args)
+        return {name: descriptor for name, descriptor in self.registry.descriptors().items()
+                if name in self.names}
+
+    async def invoke(self, name, args):
+        if name not in self.names:
+            raise PermissionError('operation outside isolated review')
+        return await self.registry.invoke(name, args)
 
 
-def make_bound_review(relay,*,stage,schema,issuer,exact_scope,identity,machine_resolver,variable_held=False):
+class ScopedPGQueryJobs:
+    def __init__(self, issuer, schema, scopes):
+        self.issuer = issuer
+        self.schema = schema
+        self.scopes = scopes
+
+    async def __call__(self, *, query, scope, request_session_id, query_job_id,
+                       query_request_id, valid_as_of, recorded_as_of):
+        principal = _PRINCIPAL.get()
+        if not principal:
+            raise PermissionError('authenticated query principal required')
+        if valid_as_of is not None or recorded_as_of is not None:
+            raise ValueError('current scoped queries only')
+        if query_job_id is None:
+            if (request_session_id, scope) not in self.scopes:
+                raise PermissionError('explicit admitted query scope required')
+            wire = json.dumps(dict(query=query, scope=scope, request_session_id=request_session_id),
+                              sort_keys=True, separators=(',', ':'))
+            admitted = await asyncio.to_thread(
+                _sql, self.issuer, f'SELECT {self.schema}.admit_scoped_query(%s,%s,%s)',
+                (principal, wire, uuid4().hex if query_request_id is None else query_request_id))
+            if not admitted or admitted[0] is None:
+                raise PermissionError('scoped query admission refused')
+            query_job_id, = admitted
+        elif any(value is not None for value in (query, scope, request_session_id, query_request_id)):
+            raise ValueError('poll with only query_job_id')
+        if not re.fullmatch('[a-f0-9]{32}', query_job_id):
+            raise ValueError('invalid query job ID')
+        row = await asyncio.to_thread(_sql, self.issuer,
+            f'SELECT * FROM {self.schema}.read_scoped_query(%s,%s)', (principal, query_job_id))
+        if row is None:
+            return dict(query_job_id=query_job_id, query_state='not_found', answer_accepted=False)
+        state, payload = row
+        result = dict(query_job_id=query_job_id, query_state=state, answer_accepted=False)
+        if state in ('queued', 'running'):
+            return dict(result, query_poll_after_ms=1000)
+        body = json.loads(payload) if payload is not None else {}
+        return {'answer_accepted': False, **body, 'query_job_id': query_job_id, 'query_state': state}
+
+
+
+def make_bound_review(relay, *, stage, schema, issuer, exact_scope, identity, machine_resolver,
+                      variable_held=False, query_issuer=None):
     if stage!='test' or not re.fullmatch('[a-z_][a-z_0-9]{0,57}_test',schema) or not callable(machine_resolver):
         raise ValueError('protected TEST-only machine review required')
     scopes=exact_scope if type(exact_scope) is frozenset else frozenset((exact_scope,))
@@ -124,13 +176,17 @@ def make_bound_review(relay,*,stage,schema,issuer,exact_scope,identity,machine_r
             'delivery':{'stream_id':stream,'epoch':epoch,
              'acked_through':admitted['acked_through'] if admitted['replayed'] else seq+i}}
             for i,body in enumerate(admitted['events'])]}
-    operations=_OnlyBatch(submit)
-    descriptor=operations.descriptors()[_BATCH]
-    catalog_object={'tools':{_BATCH:{'canonicalInputSchema':descriptor['inputSchema'],'description':descriptor['description'],
-                                     'readOnlyHint':False,'capability_projections':{}}}}
-    base=relay.make_app({'lane':stage,'enabled_capabilities':['baseline_read'],'base_release':identity[0],
-                         'require_catalog_identity':True},dict(catalog=catalog_object,catalog_sha256=relay.digest(catalog_object)),
-                         None,lambda:identity,operations=operations,machine_resolver=machine_resolver)
+    query = ScopedPGQueryJobs(query_issuer, schema, scopes) if query_issuer is not None else None
+    operations = _ScopedOperations(submit, query)
+    catalog_object = {'tools': {
+        name: dict(canonicalInputSchema=descriptor['inputSchema'], description=descriptor['description'],
+                   readOnlyHint=False, capability_projections={})
+        for name, descriptor in operations.descriptors().items()
+    }}
+    base = relay.make_app({'lane':stage, 'enabled_capabilities':['baseline_read'], 'base_release':identity[0],
+                           'require_catalog_identity':True, 'durable_query_jobs':query is not None},
+                          dict(catalog=catalog_object, catalog_sha256=relay.digest(catalog_object)),
+                          None, lambda:identity, operations=operations, machine_resolver=machine_resolver)
     async def protected(scope,receive,send):
         # Reuse the stock authenticator and revalidate again in the original relay.
         # SQL still owns independently provisioned actor/session/grant decisions.

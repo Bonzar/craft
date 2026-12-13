@@ -108,6 +108,9 @@ class ScopedUpdateContract(unittest.TestCase):
         with connect() as observer:
             thought,=observer.execute(f"""SELECT thought_id FROM {schema}.memory_private_capture_thoughts
                      WHERE event_id=%s AND version=1""",(origin,)).fetchone()
+        if os.environ.get('ASSERTION_PACKAGED_SCOPED_QUERY') == '1':
+            asyncio.run(self.verify_scoped_query(connect, schema, scope, identity, relay, lane, fingerprint))
+            return
         corrections = self.corrections
         inputs=[]
         for i,text in enumerate(corrections,3):
@@ -168,6 +171,50 @@ class ScopedUpdateContract(unittest.TestCase):
             self.assertEqual((card['text'],quote['event_id'],quote['meaning']), (text,event,text))
             self.assertEqual(quote['span'],{'start':0,'end':len(text)})
             self.assertEqual((prior['thought_id'],prior['version']), (thought,version-1))
+
+    async def verify_scoped_query(self, connect, schema, scope, identity, relay, lane, fingerprint):
+        from prototypes.assertion_memory.pg_background_runtime import BackgroundScheduler
+        from prototypes.assertion_memory.pg_current_exact_query import run_exact_query
+
+        sql = psycopg.sql.SQL('INSERT INTO {}.memory_scoped_query_grants VALUES (%s,%s,%s,%s,true)')
+        selector = sha256(f'base-machine-grant-v1:test:{fingerprint}'.encode()).hexdigest()
+        with connect() as fixture_owner:
+            fixture_owner.execute(sql.format(psycopg.sql.Identifier(schema)), (selector, 'test', *scope))
+        app = make_bound_review(relay, stage='test', schema=schema,
+            issuer=lambda:connect('pg72_capture_issuer_test'), exact_scope=scope, identity=identity,
+            machine_resolver=lambda:(fingerprint,), variable_held=True,
+            query_issuer=lambda:connect('pg72_query_issuer_test'))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://fixture.invalid',
+                               headers={'Authorization':'Bearer '+lane['bearer']}) as client:
+            async def send(operation, arguments, **extra):
+                return await client.post('/memory-api-test', json=dict(
+                    request_id=str(uuid4()), operation=operation, arguments=arguments, **extra))
+            catalog = (await send('catalog', {})).json()
+            expected = {key:catalog[key] for key in ('release','generation','catalog_sha256')}
+            request = dict(query='What color is the kettle?', request_session_id=scope[0],
+                           scope=scope[1], query_request_id='exact-scoped-query')
+            denied = await send('memory_query', request | {'scope':'other'}, expected=expected)
+            self.assertGreaterEqual(denied.status_code, 400)
+            queued = await send('memory_query', request, expected=expected)
+            queued.raise_for_status()
+            result = queued.json()['result']
+            self.assertEqual(result['query_state'], 'queued')
+            job = result['query_job_id']
+            repeated = await send('memory_query', request, expected=expected)
+            self.assertEqual(repeated.json()['result']['query_job_id'], job)
+
+            def model(request):
+                candidate, = [record['text'] for record in request.records if record.get('role') == 'candidate']
+                return json.dumps(dict(verdict='ready' if candidate=='The kettle is green.' else 'build',
+                                       text='Scoped candidate evaluated.', question=None))
+
+            scheduler = BackgroundScheduler({'query':lambda:connect('pg72_query_test')}, schema,
+                                             *scope, model, None)
+            await asyncio.to_thread(scheduler.step, 'query', 'review_question_jobs', run_exact_query)
+            final = await send('memory_query', dict(query_job_id=job), expected=expected)
+            self.assertEqual(final.json()['result']['query_state'], 'completed')
+            self.assertEqual(final.json()['result']['answer'], 'The kettle is green.')
+            print('Hosted PG query: scope enforced, replay stable, worker completed, exact answer read back.')
 
     def verify_context_readback(self, connect, schema, scope, identity, admit):
         from prototypes.assertion_memory.pg_visual_queue_review import PGSourceOnlyReview
