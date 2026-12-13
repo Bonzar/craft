@@ -146,6 +146,8 @@ class ThoughtSelection:
                 self._attributes[key] = (set(), None, set())
                 continue
             children = [(basis['thought_id'], basis['version']) for basis in node.bases if 'thought_id' in basis]
+            children.extend((address['thought_id'],address['version']) for basis in node.bases
+                            if (address:=basis.get('owner_correction')) is not None)
             if not expanded:
                 if key in visiting:
                     raise ValueError('cyclic canonical derivation')
@@ -242,6 +244,8 @@ class ThoughtSelection:
         pinned = []
         for raw in bases:
             basis = dict(raw)
+            if 'owner_correction' in basis:
+                raise PermissionError('Owner correction writes require the checked refresh context')
             if self.agent_bound:
                 if 'event_id' in basis and not self.permits_capture_event(basis['event_id']):
                     raise PermissionError('Raw evidence is outside the capture snapshot')

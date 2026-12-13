@@ -59,6 +59,16 @@ class ReviewSupport:
             set(), dict(basis, span=span)))
         linked.update(options)
 
+    def _owner(self,basis,options):
+        from .correction_refresh_evidence import catalog_reader
+        address=basis['owner_correction']
+        with self.engine.store.transaction() as db:
+            record,pin=catalog_reader(self.engine.thoughts,db,lane=address['lane'],scope=address['scope'])(basis)
+        span=pin['span']
+        key=('owner_correction',address['digest'],span['start'],span['end'])
+        _,linked,_=self.originals.setdefault(key,(record,set(),pin))
+        linked.update(options)
+
     def _open(self, identity, options):
         pending = deque([(identity, options)])
         while pending:
@@ -75,6 +85,9 @@ class ReviewSupport:
             for basis in thought.bases:
                 if 'event_id' in basis:
                     self._raw(basis, unseen)
+                    continue
+                if 'owner_correction' in basis:
+                    self._owner(basis,unseen)
                     continue
                 target = _identity(basis)
                 if target in self.opened:

@@ -379,6 +379,12 @@ class ThoughtStore:
             thought=projected.proposed
             if not projected.changed:
                 return thought
+            # A legacy semantic pin cannot certify a same-version owner correction.
+            # Check under the same SQLite writer transaction as canonical publication.
+            from .thought_corrections import legacy_pins_cross_owner_correction, verify_derived_owner_pins
+            if legacy_pins_cross_owner_correction(c,pinned):
+                raise ThoughtConflict('Owner correction requires a correction-aware checked basis')
+            verify_derived_owner_pins(self,c,pinned)
             self._insert(c, thought)
             if on_publish is not None:
                 on_publish(current, thought)
@@ -398,6 +404,9 @@ class ThoughtStore:
 
     def _pin_basis(self, c, raw, *, _audit=False):
         basis = _object(raw, 'basis')
+        if 'owner_correction' in basis:
+            from .correction_refresh_commit import pin_owner_correction
+            return pin_owner_correction(self,c,basis)
         is_thought = 'thought_id' in basis
         if is_thought == ('event_id' in basis):
             raise ValueError('basis must identify exactly one thought or raw event')
@@ -487,7 +496,8 @@ class ThoughtStore:
     def _index_bases(c, thought):
         c.execute('DELETE FROM memory_thought_dependencies WHERE dependent_id=?', (thought.id,))
         c.executemany('INSERT OR IGNORE INTO memory_thought_dependencies VALUES(?,?,?)',
-            [(thought.id, basis['thought_id'], basis['version']) for basis in thought.bases if 'thought_id' in basis])
+            [(thought.id, address['thought_id'], address['version']) for basis in thought.bases
+             if 'thought_id' in (address:=basis.get('owner_correction',basis))])
 
     def index_dependencies(self, *, after_id='', limit=100):
         """Explicit bounded upgrade of existing canonical heads; no history rewrite."""

@@ -674,6 +674,8 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
         def factory(lane, observer):
             with MemoryStore(config.db) as local, processing_cancellation(is_cancelling):
                 current = config.service(local)
+                from .queue_pause_binding import runtime_correction_authority
+                correction_grant=(lambda:runtime_correction_authority(config)) if lane=='maintenance' else None
                 yield TracedThoughtWorker(current.queue, current.engine, lane=lane,
                                           lock_owned=True, claim_observer=observer,
                                           processing_session_ids=selector,
@@ -681,6 +683,8 @@ def _run_pool(config, lock, idle_handoff, limit, is_pausing, is_cancelling):
                                           capture_cycle=capture_cycle if lane == 'source' else None,
                                           followup_cycle=capture_cycle if lane == 'maintenance' else None,
                                           followup_config=config,
+                                          owner_correction_entitlement=correction_grant() if correction_grant else None,
+                                          owner_correction_authority=correction_grant,
                                           context_limit=config.conversation_context_limit)
 
         def heartbeat():

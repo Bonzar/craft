@@ -121,7 +121,8 @@ class ThoughtWorker:
     def __init__(self, queue, engine, *, lane='all', lock_owned=False,
                  claim_observer=None, context_limit=8, context_characters=12000, processing_session_ids=None,
                  is_pausing=None, source_extractor_factory: SourceExtractorFactory = CanonicalSourceExtractor,
-                 claim_bound_source_extractor_factory: ClaimBoundSourceExtractorFactory | None = None):
+                 claim_bound_source_extractor_factory: ClaimBoundSourceExtractorFactory | None = None,
+                 owner_correction_entitlement=None,owner_correction_authority=None):
         if engine.store is not queue.store:
             raise ValueError('thought worker and raw queue must share a MemoryStore')
         if lane not in ('all', 'source', 'maintenance') or type(lock_owned) is not bool:
@@ -133,6 +134,13 @@ class ThoughtWorker:
         self.context_limit, self.context_characters = context_limit, context_characters
         self.processing_session_ids = normalize_session_ids(processing_session_ids)
         self.work = ThoughtWorkQueue(queue,self.processing_session_ids)
+        from .correction_entitlement import CorrectionEntitlement
+        if owner_correction_entitlement is not None and type(owner_correction_entitlement) is not CorrectionEntitlement:
+            raise ValueError('Expected admitted correction refresh entitlement')
+        if owner_correction_authority is not None and not callable(owner_correction_authority):
+            raise ValueError('Expected protected correction authority reader')
+        self.owner_correction_entitlement=owner_correction_entitlement
+        self.owner_correction_authority=owner_correction_authority
         self.is_paused = False
         self.is_pausing = is_pausing
         if (claim_bound_source_extractor_factory is not None and
@@ -566,6 +574,52 @@ class ThoughtWorker:
         previous = self.engine.thoughts.get(child.id, basis['version'])
         return not same_meaning_version(previous, child)
 
+    def _refresh_owner_correction(self, task, current, cause):
+        from .correction_refresh_commit import (completed_direct_refresh,independent_material,
+                                                  persist_checked_direct_refresh)
+        from .correction_refresh_evidence import catalog_material, catalog_reader, materialize_text_correction
+        from .thought_corrections import select
+        entitlement=self.owner_correction_entitlement
+        if entitlement is None or (entitlement.lane,entitlement.canonical_scope)!=tuple(cause[-2:]):
+            raise ThoughtConflict('Owner correction refresh is not admitted in this worker')
+        thoughts=self.engine.thoughts
+        admission=dict(lane=entitlement.lane,scope=entitlement.canonical_scope)
+        with self.queue.store.transaction() as db:
+            self.work.owned(db,task)
+            from .correction_entitlement import source_card_provenance
+            provenance=source_card_provenance(db,thought_id=cause[1],expected_version=cause[2])
+            cohort=task.get('processing_session_ids')
+            if (provenance.scope!=entitlement.canonical_scope or len(provenance.sessions)!=1
+                    or len(provenance.session_bases)!=1
+                    or cohort is not None and not provenance.sessions.issubset(cohort)):
+                raise ThoughtConflict('Owner correction provenance is outside the admitted worker session')
+            replay=completed_direct_refresh(thoughts,db,cause,current.id)
+            corr=select(db,cause[1],cause[2])
+            text=corr['material'].get('text') if corr is not None else None
+            if type(text) is not str or corr['verified_owner']!=entitlement.owner_sha256:
+                raise ThoughtConflict('Current owner correction text is unavailable for this worker')
+            packet=materialize_text_correction(thoughts,db,cause,{'start':0,'end':len(text)},**admission)
+            if replay is not None:
+                return replay
+            independent=independent_material(self.engine,db,current,cause)
+        def read(pin):
+            with self.queue.store.transaction() as db:
+                self.work.owned(db,task)
+                return catalog_reader(thoughts,db,**admission)(pin)
+        record,pin=catalog_material(packet)
+        checked=self.engine._prepare([record,*[r for r,_ in independent]],
+                                     [pin,*[p for _,p in independent]],question=current.question,
+                                     origin=current.origin,read_owner_correction=read)
+        if len(checked)!=1:
+            raise ThoughtConflict('Owner correction review must yield one checked answer')
+        draft,bases=checked[0]
+        def guard(db):
+            self.work.owned(db,task)
+            if self.owner_correction_authority is not None and self.owner_correction_authority()!=entitlement:
+                raise ThoughtConflict('Protected correction worker authority changed')
+        return persist_checked_direct_refresh(self.engine,current,cause,draft,bases,question=current.question,
+                                               guard=guard)
+
     def _refresh_inputs(self, task, current):
         selected = {}
         needs_refresh = False
@@ -610,6 +664,15 @@ class ThoughtWorker:
         with processing_cohort(task.get('processing_session_ids')):
             return self._consolidate_owned(task)
 
+    def _restage_after_terminal(self,db,identity,completed):
+        entitlement=self.owner_correction_entitlement
+        if (entitlement is not None and completed['status'] in ('completed','failed')
+                and (self.owner_correction_authority is None or self.owner_correction_authority()==entitlement)):
+            from .correction_refresh_commit import restage_correction_for_idle_head
+            restage_correction_for_idle_head(self.engine.thoughts,db,identity,entitlement=entitlement,
+                                             queue_selector=self.processing_session_ids)
+        return self.work.get(identity) if entitlement is not None else completed
+
     def _consolidate_owned(self, task):
         identity, token = task['thought_id'], task['lease_token']
         self._notify('claimed', 'thought', identity, token)
@@ -632,8 +695,15 @@ class ThoughtWorker:
                 lambda key, body: self.work.save(task, key, body), on_publish=queue_followup) as replay:
                 processed_version = current.version
                 if is_refresh:
-                    needed, additional = self._refresh_inputs(task, current)
-                    result = self._refresh_derived(current, additional) if needed else current
+                    causes=self.work.causes(task)
+                    correction=[c for c in causes if c and c[0]=='owner_correction_text_v1']
+                    if correction:
+                        if len(causes)!=1:
+                            raise ThoughtConflict('Owner correction pilot requires one unmixed cause')
+                        result=self._refresh_owner_correction(task,current,correction[0])
+                    else:
+                        needed, additional = self._refresh_inputs(task, current)
+                        result = self._refresh_derived(current, additional) if needed else current
                     if result.id == current.id:
                         processed_version = result.version
                 else:
@@ -642,12 +712,15 @@ class ThoughtWorker:
                 with self.queue.store.transaction(write=True) as c:
                     self.work.owned(c, task)
                     replay.clear(c,'memory_thought_generations')
-                    return self.work.finish(task, processed_version)
+                    completed=self.work.finish(task,processed_version)
+                    return self._restage_after_terminal(c,identity,completed)
         except LeaseLost:
             return self.work.get(identity)
         except Exception as error:
             try:
-                return self.work.fail(task, error)
+                with self.queue.store.transaction(write=True) as c:
+                    failed=self.work.fail(task,error)
+                    return self._restage_after_terminal(c,identity,failed)
             except LeaseLost:
                 return self.work.get(identity)
         finally:

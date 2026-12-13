@@ -201,9 +201,11 @@ def _configure(config_path, port, legacy_token):
         from .queue_pause_proof import reserve_once
         from .correction_entitlement import parse_correction_entitlement
         entitlement=parse_correction_entitlement(policy,bound_lane=p.lane,bound_owner=owner)
+        from .mcp_server import _processing_selector
         perform=owner_operations(database=p.db,release_lease=lambda:release_lease(p,uid=uid),
                                  identity=identity,stage=p.lane,fresh_only=config.auto_process_fresh_mac,
-                                 baseline=config.processing_session_ids,correction_entitlement=entitlement)
+                                 baseline=config.processing_session_ids,correction_entitlement=entitlement,
+                                 correction_queue_selector=lambda db:_processing_selector(config,db))
 
         def handle(action,path,*,stage,proof,**args):
             return perform(action,args,authorize=lambda db:reserve_once(
@@ -254,7 +256,14 @@ def _configure(config_path, port, legacy_token):
                 def authorize(db):
                     reserve_once(db,stage=stage,expected_revision=args['expected_revision'],proof=proof,path=CORRECT)
                     return proof
-                return perform('graph_node_signed_correct',args,authorize=authorize)
+                result=perform('graph_node_signed_correct',args,authorize=authorize)
+                try:
+                    from .mcp_server import WorkerLauncher
+                    WorkerLauncher(config).start()
+                except (OSError,ValueError):
+                    # The committed exact queue cause remains claimable by the normal supervisor.
+                    logging.getLogger(__name__).warning('correction_worker_wake_unavailable')
+                return result
             handler.queue_item_routes[CORRECT_PREPARE]=make_queue_pause_rest(stage=p.lane,enabled=True,
                 read_sha256=read_fp,write_sha256=write_fp,actor_sha256=owner,
                 verify_owner=make_owner_verifier(bytes.fromhex(key),owner,lane=p.lane,path=CORRECT_PREPARE),
@@ -267,6 +276,39 @@ def _configure(config_path, port, legacy_token):
                 prepare=lambda:None,change=correct,port=port,path=CORRECT)
         return handler
     return bind
+
+
+def runtime_correction_authority(config):
+    """Read the current protected owner grant in the canonical worker process."""
+    try:
+        uid=os.getuid()
+        if uid==0 or uid!=os.geteuid():
+            return None
+        lane=config._deployment_stage
+        name=pwd.getpwuid(uid).pw_name
+        profile=next((p for p in PROFILES if p.lane==lane and p.account==name
+                      and Path(config.db)==p.db),None)
+        if profile is None:
+            return None
+        with release_lease(profile,uid=uid):
+            current=(profile.root/'current').resolve(strict=True)
+            _identity(profile.root,lane)
+            parent=Path(__file__).resolve().parent
+            if parent!=current/'prototypes/assertion_memory':
+                return None
+            manifest=_checked_file(current/'SHA256SUMS',5*1024*1024).decode('ascii').splitlines()
+            for name in ('queue_pause_binding.py','correction_refresh_commit.py','thought_worker.py'):
+                checksum=hashlib.sha256(_checked_file(parent/name,512*1024)).hexdigest()
+                if manifest.count(checksum+'  ./prototypes/assertion_memory/'+name)!=1:
+                    return None
+            policy=_policy(profile)
+            if policy is None:
+                return None
+            from .correction_entitlement import parse_correction_entitlement
+            return parse_correction_entitlement(policy,bound_lane=lane,bound_owner=policy['owner_sha256'])
+    except (OSError,ValueError,KeyError):
+        logging.getLogger(__name__).warning('correction_worker_authority_unavailable')
+        return None
 
 
 def configured_queue_pause(config_path, port, legacy_token):

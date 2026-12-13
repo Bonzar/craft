@@ -63,35 +63,40 @@ class ThoughtWorkQueue:
         if action not in ('refresh', 'consolidate'):
             raise ValueError('thought action must be refresh or consolidate')
         with self.store.transaction(write=True) as c:
-            existing = c.execute('SELECT * FROM memory_thought_work WHERE thought_id=?', (thought.id,)).fetchone()
-            generation = existing['desired_generation'] + 1 if existing else 1
-            now = self.queue._time()
-            inserted = c.execute('INSERT OR IGNORE INTO memory_thought_work_causes(thought_id,cause,generation,added_at) VALUES(?,?,?,?)',
-                (thought.id, json.dumps(cause, sort_keys=True), generation, now)).rowcount
-            sessions = current_cohort() or ()
-            if not inserted:
-                prior = c.execute('SELECT generation FROM memory_thought_work_causes WHERE thought_id=? AND cause=?',
-                    (thought.id,json.dumps(cause,sort_keys=True))).fetchone()
-                if existing is None or prior[0] <= existing['completed_generation']:
-                    return False
-            tagged = 0
-            for session_id in sessions:
-                tagged += c.execute('INSERT OR IGNORE INTO memory_thought_cause_sessions VALUES(?,?,?)',
-                    (thought.id,json.dumps(cause,sort_keys=True),session_id)).rowcount
-            if not inserted:
-                return bool(tagged)
-            if existing is None:
-                c.execute('INSERT INTO memory_thought_work(thought_id,desired_version,status,available_at,action,desired_generation) '
-                    "VALUES(?,?,'pending',?,?,1)", (thought.id, thought.version, now, action))
-                return True
-            pending_refresh = (existing['status'] in ('pending', 'running')
-                and existing['desired_generation'] > existing['claimed_generation'] and existing['action'] == 'refresh')
-            action = 'refresh' if pending_refresh else action
-            c.execute('UPDATE memory_thought_work SET desired_version=max(desired_version,?),'
-                "desired_generation=?,status=CASE WHEN status='running' THEN status ELSE 'pending' END,"
-                'action=?,attempts=0,error=NULL,available_at=min(available_at,?) WHERE thought_id=?',
-                (thought.version, generation, action, now, thought.id))
+            return self.request_in_transaction(c,thought,action,cause,now=self.queue._time(),
+                                               sessions=current_cohort() or ())
+
+    @staticmethod
+    def request_in_transaction(c,thought,action,cause,*,now,sessions):
+        if not c.in_transaction or action not in ('refresh','consolidate'):
+            raise ValueError('canonical thought work requires an admitted writer transaction')
+        existing = c.execute('SELECT * FROM memory_thought_work WHERE thought_id=?', (thought.id,)).fetchone()
+        generation = existing['desired_generation'] + 1 if existing else 1
+        inserted = c.execute('INSERT OR IGNORE INTO memory_thought_work_causes(thought_id,cause,generation,added_at) VALUES(?,?,?,?)',
+            (thought.id, json.dumps(cause, sort_keys=True), generation, now)).rowcount
+        if not inserted:
+            prior = c.execute('SELECT generation FROM memory_thought_work_causes WHERE thought_id=? AND cause=?',
+                (thought.id,json.dumps(cause,sort_keys=True))).fetchone()
+            if existing is None or prior[0] <= existing['completed_generation']:
+                return False
+        tagged = 0
+        for session_id in sessions:
+            tagged += c.execute('INSERT OR IGNORE INTO memory_thought_cause_sessions VALUES(?,?,?)',
+                (thought.id,json.dumps(cause,sort_keys=True),session_id)).rowcount
+        if not inserted:
+            return bool(tagged)
+        if existing is None:
+            c.execute('INSERT INTO memory_thought_work(thought_id,desired_version,status,available_at,action,desired_generation) '
+                "VALUES(?,?,'pending',?,?,1)", (thought.id, thought.version, now, action))
             return True
+        pending_refresh = (existing['status'] in ('pending', 'running')
+            and existing['desired_generation'] > existing['claimed_generation'] and existing['action'] == 'refresh')
+        action = 'refresh' if pending_refresh else action
+        c.execute('UPDATE memory_thought_work SET desired_version=max(desired_version,?),'
+            "desired_generation=?,status=CASE WHEN status='running' THEN status ELSE 'pending' END,"
+            'action=?,attempts=0,error=NULL,available_at=min(available_at,?) WHERE thought_id=?',
+            (thought.version, generation, action, now, thought.id))
+        return True
 
     def _claim_scope(self, c, thought_id):
         eligible, args = maintenance_predicate(c, self.processing_session_ids, 'w')

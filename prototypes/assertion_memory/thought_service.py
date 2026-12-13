@@ -112,11 +112,18 @@ class ThoughtService(MemoryService):
             thought = reuse_without_generation(engine, query)
             if thought is None:
                 return None
-            return query_diagnostics(self, self._answer_payload(thought, scope, valid_as_of, recorded_as_of), scope)
+            payload=self._answer_payload(thought,scope,valid_as_of,recorded_as_of)
+            return query_diagnostics(self,payload,scope) if payload['answer_accepted'] else None
 
     @timing.timed('answer_payload')
     def _answer_payload(self, thought, scope, valid_as_of, recorded_as_of):
-        page = self.source(thought.id, section='text', snapshot_id=thought.version)
+        from .thought_corrections import _exists
+        with self.thoughts.store.transaction() as db:
+            if _exists(db) and not self.engine._fresh(thought):
+                return {'answer':None,'answer_accepted':False,'answer_payload_complete':True,
+                        'answer_continuations':[],
+                        'knowledge_limit':'Основание изменилось. Ответ требует повторной проверки.'}
+            page = self.source(thought.id, section='text', snapshot_id=thought.version)
         return {'answer': page['content'], 'thought': thought_descriptor(thought, self.engine.question_texts(thought)),
                 'answer_accepted': True, 'answer_payload_complete': page['response_complete'],
                 'answer_continuations': [page['continuation']] if page['continuation'] else [],
@@ -206,10 +213,11 @@ class ThoughtService(MemoryService):
                     if published and not thought.metadata.get('selection_context'):
                         if not capture_bound:
                             self.work.enqueue([thought])
-                    trace.record('query_outcome',details={'answer_accepted':True,'thought':{'thought_id':thought.id,'version':thought.version},'published':published})
-                    trace.finish()
-                    result = {**self._answer_payload(thought, scope, valid_as_of, recorded_as_of), 'run_id': trace.id}
-                    if engine._is_parallel_alternative(thought):
+                    result={**self._answer_payload(thought,scope,valid_as_of,recorded_as_of),'run_id':trace.id}
+                    trace.record('query_outcome',details={'answer_accepted':result['answer_accepted'],
+                        'thought':{'thought_id':thought.id,'version':thought.version},'published':published})
+                    trace.finish('completed' if result['answer_accepted'] else 'knowledge_limit')
+                    if result['answer_accepted'] and engine._is_parallel_alternative(thought):
                         result['knowledge_limit'] = ('Сохранён параллельно подготовленный проверенный вариант. '
                             'Его совместимость с другим ответом на тот же вопрос ещё не установлена; '
                             'порядок завершения не определяет, какой вариант верен.')
