@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.3.4](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.3.3...assertion-memory-visual-v7.3.4) (2026-12-13)
+
+
+### Bug Fixes
+
+* **visual:** highlight pinned canonical edge spans ([#703](https://github.com/Bonzar/craft/issues/703)) ([5e6eab8](https://github.com/Bonzar/craft/commit/5e6eab8c5b124c42914014291fde9e2a55a4d575))
+
 ## [7.3.3](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.3.2...assertion-memory-visual-v7.3.3) (2026-12-11)
 
 
