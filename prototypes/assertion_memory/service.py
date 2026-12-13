@@ -48,6 +48,7 @@ class MemoryService:
         source: str, scope: str = 'default',
         *, source_message_at: str | None = None, source_message_clock_basis: dict | None = None,
         timezone: str | None = None, delivery: dict | None = None, artifact_ids: list[str] | None = None,
+        source_context: dict | None = None,
         _capture_batch_id: str | None = None, _defer_to_query: bool = False,
     ) -> dict:
         fields = (session_id, message_id, actor_id, text, source, scope)
@@ -80,8 +81,11 @@ class MemoryService:
         if timezone is not None:
             metadata['timezone'] = timezone
         metadata = normalize(metadata, source=source)
+        from .source_context import FIELD as context_field, validate as validate_context
+        if source_context is not None:
+            metadata[context_field] = validate_context(source_context)
         def clock_fingerprint(value):
-            return _payload_fingerprint(json.dumps({key:value[key] for key in (*FIELDS,'timezone','artifact_refs') if key in value},
+            return _payload_fingerprint(json.dumps({key:value[key] for key in (*FIELDS,'timezone','artifact_refs',context_field) if key in value},
                 ensure_ascii=False, sort_keys=True))
         with self.store.transaction(write=True) as connection:
             from .database_clear import deny_replay
@@ -114,6 +118,8 @@ class MemoryService:
                     raise ValueError('individual and batch capture provenance differ')
                 if event.metadata.get('artifact_refs',[]) != metadata.get('artifact_refs',[]):
                     raise ValueError('message identity already has different immutable artifact references')
+                if event.metadata.get(context_field) != metadata.get(context_field):
+                    raise ValueError('message identity already has different immutable source context')
                 replay(event.metadata, metadata, allow_omitted=True, source=source)
                 if ('timezone' in metadata and 'timezone' in event.metadata
                         and metadata['timezone'] != event.metadata['timezone']):

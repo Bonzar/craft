@@ -301,6 +301,7 @@ class NativeSession:
         if self.role!='reviewer' or not self.external:
             raise ModelError('assertion validation requires a scoped reviewer')
         from .native_assertion_check import SealedAssertionRequest
+        from .source_context import RULES as SOURCE_CONTEXT_RULES
         return self.turn(SealedAssertionRequest({'operation':'assertion_choice_verdict','proposal':packet,
                           'instruction':'Check the exact submitted action against the admitted evidence. A new assertion must not duplicate a supplied prior. '
                           + ('The requested earlier comparison reference was unavailable. It is not evidence or '
@@ -316,6 +317,8 @@ class NativeSession:
                              'A source clock is not an event date; missing metadata remains unknown. '
                              'Origins alone cannot supply a missing claim or quotation. '
                              if packet.get('source_origins') else '')
+                          + (SOURCE_CONTEXT_RULES if any('source_context' in row
+                                    for row in packet.get('source_origins',{}).values()) else '')
                           + ('The primary exact quote must establish what its speaker reports. Use supplemental '
                              'attribution quotes only to establish which speaker or referent the primary words '
                              'identify, never as evidence of another fact absent from the primary quote. '

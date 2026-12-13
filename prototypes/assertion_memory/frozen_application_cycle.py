@@ -10,8 +10,11 @@ from unicodedata import category, normalize
 from . import query_timing as timing
 from .frozen_source_envelope import FrozenObjection
 from .model import ModelError
-from .event_time import RULES as EVENT_TIME_RULES
+from .event_time import RULES as _EVENT_TIME_RULES
+from .source_context import RULES as SOURCE_CONTEXT_RULES
 from .thought_engine_contract import ATTRIBUTION_AND_SCOPE, OBSERVATION_CONTEXT
+
+EVENT_TIME_RULES = _EVENT_TIME_RULES + SOURCE_CONTEXT_RULES
 
 
 _DURABLE_UTTERANCE = (
