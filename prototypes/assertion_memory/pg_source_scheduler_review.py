@@ -1,5 +1,6 @@
 """Persistent native source worker lifecycle in a disconnected protected fixture."""
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager,nullcontext
 from hashlib import sha256
 import importlib
@@ -21,12 +22,25 @@ from .pg_scoped_update_review_worker import ScopedUpdateReviewWorker
 from .portable_runtime import Settings
 
 
+def ready_round_robin(pending, active, budget):
+    """Scan at most one full lap and resume after the last considered entry."""
+    for _ in range(len(pending)):
+        if budget <= 0:
+            return
+        item = pending[0]
+        pending.rotate(-1)
+        if item not in active:
+            yield item
+            budget -= 1
+
+
 class SourceScheduler:
     """All request handlers remain enqueue-only. One independent resident loop."""
     def __init__(self,workers):
         if not workers or any(type(w) not in (ProtectedPGAttributedReview,ScopedUpdateReviewWorker) for w in workers):
             raise ValueError('exact private scheduler worker set required')
         self.workers=tuple(workers)
+        self.pending=deque(self.workers)
         self.active={}
         self.completed=0
         self.activity=asyncio.Event()
@@ -49,10 +63,7 @@ class SourceScheduler:
                     # Count foreign leases too; reserve room for local steps not yet
                     # reflected in SQL. The SQL slot claim is still authoritative.
                     budget=max(0,cap-held-len(self.active))
-                    for w in self.workers:
-                        if budget<=0:break
-                        if w in self.active:continue
-                        budget-=1
+                    for w in ready_round_robin(self.pending,self.active,budget):
                         self.active[w]=asyncio.create_task(asyncio.to_thread(
                             run_next,None,None,self.stop.is_set,_private_pg_review=w))
                 try:

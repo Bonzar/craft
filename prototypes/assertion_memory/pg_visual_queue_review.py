@@ -51,32 +51,49 @@ class PGSourceOnlyReview:
                 c.execute("SET LOCAL statement_timeout='1500ms'")
                 c.execute(f'SELECT * FROM {self.schema}.read_private_queue_card_control()')
                 paused,revision,stamp=c.fetchone()
-                rows=[]
-                for session,scope in self.scopes:
-                    if scope_filter is not None and scope_filter != scope:
-                        continue
-                    c.execute(f'SELECT * FROM {self.schema}.read_private_queue_cards(%s,%s,%s)',
-                              (session,scope,SOURCE))
-                    rows.extend((session,scope,row) for row in c.fetchall())
-                    if len(rows)>256:raise ValueError('scoped queue card review limit exceeded')
+                scopes = [pair for pair in self.scopes if scope_filter is None or pair[1] == scope_filter]
+                sessions, scope_keys = zip(*scopes) if scopes else ((), ())
+                state_order = "CASE status " + " ".join(
+                    f"WHEN '{status}' THEN {order}" for status,order in ORDER.items()) + " END"
+                order = f'{state_order},coalesce(ordinal,0),available_at,id COLLATE "C"'
+                c.execute(f"""
+                    WITH cards AS MATERIALIZED (
+                        SELECT lane.session_id,lane.scope,card.*,
+                               count(*) OVER (PARTITION BY lane.session_id,lane.scope) AS scope_count
+                        FROM unnest(%s::text[],%s::text[]) AS lane(session_id,scope)
+                        CROSS JOIN LATERAL {self.schema}.read_private_queue_cards(lane.session_id,lane.scope,%s) card
+                    ), page AS (
+                        SELECT session_id,id,status,phase,available_at,body_text,member_id,
+                               count(*) FILTER (WHERE status='ready') OVER (ORDER BY {order}) AS ready_rank,
+                               row_number() OVER (ORDER BY {order}) AS row_number
+                        FROM cards ORDER BY {order} LIMIT %s OFFSET %s
+                    ), stats AS (
+                        SELECT count(*) AS total,coalesce(bool_and(scope_count<=256 AND
+                               body_text IS NOT NULL AND member_id IS NOT NULL AND
+                               ({state_order}) IS NOT NULL),true) AS valid FROM cards
+                    )
+                    SELECT stats.total,stats.valid,page.* FROM stats LEFT JOIN page ON true
+                    ORDER BY page.row_number
+                """, (list(sessions),list(scope_keys),SOURCE,limit,offset))
+                rows = c.fetchall()
                 c.execute('ROLLBACK')
-            ordered=sorted(rows,key=lambda item:(ORDER[item[2][1]],item[2][4] or 0,item[2][3],item[2][0]))
-            rank=0;items=[]
-            for session,scope,(key,state,phase,when,_,body,member,*_) in ordered:
-                if not isinstance(body,str) or not isinstance(member,str):
-                    raise ValueError('missing native source card evidence')
-                if state=='ready':rank+=1
-                items.append(dict(id=key,status=state,phase=phase,available_at=when.isoformat(timespec='microseconds'),
-                                  member_count=1,session_id=session,members=[dict(id=member,text=body)],
-                                  position=rank if state=='ready' else None))
+            total,valid,*_ = rows[0]
+            if not valid:
+                raise ValueError('scoped queue card review limit or evidence invalid')
+            items = [
+                dict(id=key,status=state,phase=phase,available_at=when.isoformat(timespec='microseconds'),
+                     member_count=1,session_id=session,members=[dict(id=member,text=body)],
+                     position=int(rank) if state=='ready' else None)
+                for _,_,session,key,state,phase,when,body,member,rank,_ in rows if key is not None
+            ]
         except Exception:
             raise APIError('queue_unavailable','Scoped PostgreSQL source queue unavailable',503) from None
         return dict(stage='test',global_order=False,snapshot_at=stamp.isoformat(timespec='microseconds'),
                     release_version=self.identity[0],release_generation=self.identity[1],
                     processing_control=dict(paused=paused,revision=revision,can_change=False),
                     queues=[dict(id=SOURCE,status='paused' if paused else 'active',ordering='batch_fifo_then_available_at_then_id',
-                                 total=len(items),source_count=len(items),items=items[offset:offset+limit],
-                                 next_offset=offset+limit if offset+limit<len(items) else None)])
+                                 total=total,source_count=total,items=items,
+                                 next_offset=offset+limit if offset+limit<total else None)])
 
 
 class _ReadOnlyOwner(BrowserOwnerAPI):

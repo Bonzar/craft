@@ -57,7 +57,7 @@ class IsolatedPGSettings:
             raise ValueError('explicit PostgreSQL lane required')
         lane = dict(lane)
         extra = lane.pop('additional_scopes', [])
-        if (type(extra) is not list or len(extra)>15
+        if (type(extra) is not list or len(extra)>511
                 or any(type(pair) is not list or len(pair)!=2 or
                        any(type(name) is not str or not name.strip() or len(name)>200 or not name.isprintable()
                            for name in pair) for pair in extra)
@@ -116,7 +116,7 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
     pg = settings.connections
     scheduler = None
     background = None
-    scoped_queries = ()
+    scoped_queries = None
     failed = False
 
     def fail():
@@ -158,9 +158,8 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
             def new_main(catalog, draft):
                 with new_cycle() as active:
                     return active._generator._sealed_assertion_propose(catalog,draft)
-            from .pg_background_runtime import BackgroundScheduler
-            scoped_queries = tuple(BackgroundScheduler(pg,settings.schema,session,scope,model,fail)
-                                   for session,scope in settings.scopes)
+            from .pg_background_runtime import ScopedQueryScheduler
+            scoped_queries = ScopedQueryScheduler(pg,settings.schema,settings.scopes,model,fail)
         scheduler=SourceScheduler(tuple(ScopedUpdateReviewWorker(
             settings.schema,pg['capture'],pg['scoped_update'],session,scope,
             settings.identity[1],model,main,checker,new_cycle,new_main) for session,scope in settings.scopes))
@@ -177,7 +176,8 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
                                 exact_scope=frozenset(settings.scopes), identity=settings.identity,
                                 machine_resolver=lambda: (settings.fingerprint,),
                                 variable_held=settings.mode in ('variable_held','scoped_update'),
-                                query_issuer=pg['query_issuer'] if scoped_queries else None)
+                                query_issuer=pg['query_issuer'] if scoped_queries else None,
+                                primary_query_scope=settings.scopes[0])
     reader = PGSourceOnlyReview(pg['visual'], settings.schema, stage='test', scope=settings.scope,
                                session_id=settings.session, identity=settings.identity, additional_scopes=settings.additional_scopes)
     sites = None
@@ -215,8 +215,8 @@ def serve(settings, *, fixture_cycle=None, fixture_model=None):
                     worker.add_done_callback(worker_exited)
                 if background is not None:
                     await stack.enter_async_context(background.lifespan())
-                for query in scoped_queries:
-                    await stack.enter_async_context(query.lifespan(query_only=True))
+                if scoped_queries is not None:
+                    await stack.enter_async_context(scoped_queries.lifespan())
                 await stack.enter_async_context(browser_listener(browser, settings.browser_port, on_failure=fail,
                                                                service_host=settings.browser_service_host))
                 yield

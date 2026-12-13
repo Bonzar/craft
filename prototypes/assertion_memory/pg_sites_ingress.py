@@ -55,7 +55,7 @@ def make_pg_sites(relay, reader, query_issuer, tokens, machine_fingerprint):
     # The scoped SQL issuer must independently recognize this dedicated Sites
     # principal. Never borrow the machine producer's grant or caller scope.
     selector = sha256(('base-machine-grant-v1:test:' + fingerprints[1]).encode()).hexdigest()
-    query = ScopedPGQueryJobs(query_issuer, reader.schema, frozenset(reader.scopes))
+    query = ScopedPGQueryJobs(query_issuer, reader.schema, frozenset(reader.scopes), reader.scopes[0])
     operations = _SitesOperations(reader, query)
     catalog = {'tools': {
         name: dict(canonicalInputSchema=descriptor['inputSchema'], description=descriptor['description'],
