@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 from urllib.parse import urlsplit
 
 from .http_server import create_http_app, load_token
@@ -77,7 +78,7 @@ class Settings:
     sites_tokens: tuple[str, str] | None = field(default=None, repr=False)
 
     @classmethod
-    def load(cls, environ):
+    def load(cls, environ, *, storage_preflight=False, isolated_postgres=False):
         from prototypes.assertion_memory.browser_api.auth import validate_public_origin
 
         path = Path(environ['ASSERTION_RUNTIME_CONFIG'])
@@ -90,7 +91,14 @@ class Settings:
             raise ValueError('oversized Base runtime config')
         value = json.loads(raw, object_pairs_hook=_distinct)
         required = {'stage', 'state_directory', 'public_origin', 'browser_port', 'private_port', 'service'}
-        optional = {'private_operations', 'private_token_file', 'browser_service_host', 'hosted_sites'}
+        optional = {'private_operations', 'private_token_file', 'browser_service_host', 'hosted_sites', 'storage'}
+        admitted_pg = type(value) is dict and 'pg_launch_admission' in value
+        if admitted_pg:
+            if value['pg_launch_admission'] is not True or isolated_postgres:
+                raise ValueError('expected one explicit PostgreSQL launch path')
+            required |= {'pg_launch_admission'}
+        if isolated_postgres or admitted_pg:
+            required |= {'pg_isolated_scope', 'storage'}
         if type(value) is not dict or not required <= set(value) <= required | optional:
             raise ValueError('invalid Base runtime config')
         if value['stage'] not in ('test', 'prod'):
@@ -128,6 +136,56 @@ class Settings:
         digest = environ['ASSERTION_RUNTIME_GENERATION']
         if not re.fullmatch(r'assertion-memory-v[0-9]+\.[0-9]+\.[0-9]+', release) or not re.fullmatch(r'[0-9a-f]{64}', digest):
             raise ValueError('expected admitted Base release identity')
+        if 'storage' in value or storage_preflight:
+            from .runtime_storage import storage_blueprint
+            storage=storage_blueprint(state,value.get('storage',{'version':1,'backend':'sqlite'}),stage=value['stage'])
+            if storage.backend=='postgresql':
+                if (config_stat.st_uid not in (0,os.geteuid()) or config_stat.st_nlink!=1
+                        or config_stat.st_mode&0o077 or 'private_operations' in value):
+                    raise ValueError('expected protected PostgreSQL-only storage binding')
+                sealed=storage.postgres is not None and storage.postgres.migration_version in (72,73,74,75)
+                if (isolated_postgres or admitted_pg) and not sealed:
+                    raise ValueError('isolated entrypoint requires the sealed PostgreSQL fixture')
+                if admitted_pg and storage.postgres.migration_version not in (73,74,75):
+                    raise ValueError('signed PostgreSQL startup requires the resident worker ledger')
+                lane=value.get('pg_isolated_scope')
+                scoped_update=type(lane) is dict and lane.get('mode')=='scoped_update'
+                if scoped_update or storage.postgres is not None and storage.postgres.migration_version==75:
+                    if (not scoped_update or not admitted_pg or storage.stage!='test'
+                            or storage.postgres is None or storage.postgres.migration_version!=75):
+                        raise ValueError('PG75 requires the signed isolated TEST scoped UPDATE profile')
+                if sealed:
+                    from .pg_sealed_profile import verify_seal
+                    verify_seal(release,digest)
+                if not storage_preflight and not sealed:
+                    # The checks below provide evidence, never release authorization.
+                    # Do not fall back to SQLite or initialize either listener.
+                    raise ValueError('normal PostgreSQL startup requires an admitted signed stock composition')
+                from .pg_launch_readiness import check_candidate, mounted_connections
+                from .pg_portable_bundle import PortablePGReadiness
+                if storage.version!=2:
+                    raise ValueError('explicit versioned PostgreSQL target required')
+                binding={}
+                if admitted_pg:
+                    from .pg_launch_admission import verify_launch_admission
+                    binding['expected_digest']=verify_launch_admission(path,raw,(release,digest))
+                options={'scoped_update':True} if scoped_update else {}
+                connections=mounted_connections(storage.stage, unix_only=isolated_postgres or admitted_pg,
+                                                **binding, **options)
+                db=check_candidate(storage,connections,**options)
+                if sealed:
+                    if 'hosted_sites' in value:raise ValueError('sealed private review cannot expose hosted routes')
+                    if (isolated_postgres or admitted_pg) and not storage_preflight:
+                        from .pg_isolated_runtime import IsolatedPGSettings
+                        return IsolatedPGSettings.from_verified(value, state, origin, ports,
+                                                              (release,digest), storage.postgres.schema,
+                                                              connections, admitted=admitted_pg)
+                    if not storage_preflight:
+                        raise ValueError('sealed PostgreSQL private lifecycle verified; normal product admission incomplete')
+                    return db|{'review_only':True,'normal_product_admission':False}
+                return PortablePGReadiness.assess(storage,db,hosted_enabled='hosted_sites' in value).public_receipt(db)
+            if storage_preflight or isolated_postgres or admitted_pg:
+                raise ValueError('explicit versioned PostgreSQL target required')
         database, owner_state = state/'memory.sqlite3', state/'graph-state'
         private_binding = None
         if 'private_operations' in value:
@@ -189,7 +247,7 @@ def exclusive_instance(state):
         os.close(fd)
 
 
-def main():
+def main(*, isolated_postgres=False, _fixture_cycle=None, _fixture_model=None):
     import uvicorn
     from prototypes.assertion_memory.browser_api.app import create_app
     from prototypes.assertion_memory.browser_api.existing_owner_store import ExistingOwnerStore
@@ -199,7 +257,10 @@ def main():
     from .queue_rest import exact_database
     from .processing_control import Conflict
 
-    settings = Settings.load(os.environ)
+    settings = Settings.load(os.environ, isolated_postgres=isolated_postgres)
+    if not isinstance(settings,Settings):
+        from .pg_isolated_runtime import serve
+        return serve(settings,fixture_cycle=_fixture_cycle,fixture_model=_fixture_model)
     token = None
     if settings.private_token_file is None:
         token = load_token(env_var='ASSERTION_RUNTIME_PRIVATE_TOKEN')
@@ -283,4 +344,11 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:]==['--storage-preflight']:
+        print(json.dumps(Settings.load(os.environ,storage_preflight=True),sort_keys=True))
+    elif sys.argv[1:]==['--isolated-postgres']:
+        main(isolated_postgres=True)
+    elif len(sys.argv)==1:
+        main()
+    else:
+        raise SystemExit('unknown Base startup arguments')

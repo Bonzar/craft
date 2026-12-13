@@ -117,6 +117,24 @@ jobs:
           git -C "$src" tag "$RELEASE_TAG" "$SOURCE_SHA"
           cd "$src"
           bash "$recipes/pack-image.sh" "$recipe" "$RUNNER_TEMP/craft-image" "$PRODUCT"
+      - name: Check opted-in PostgreSQL storage proof before Base attestation
+        if: inputs.product == 'base'
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+          PAYLOAD_SHA256: ${{ steps.pack.outputs.payload_sha256 }}
+        run: |
+          set -euo pipefail
+          marker=.github/release-services/base/pg75-test.profile
+          if ! git cat-file -e "$SOURCE_SHA:$marker"; then
+            exit 0
+          fi
+          [[ "$(git show "$SOURCE_SHA:$marker")" == 'pg75/scoped_update/test' ]]
+          work="$RUNNER_TEMP/craft-image"
+          python3 -B tools/assertion-memory-release/pg75_release_preflight.py \
+            --archive "$work/packaged/assertion-memory-qa-$SOURCE_SHA.tar.gz" \
+            --transfer "$work/output/image.tar.gz" --source "$SOURCE_SHA" \
+            --payload-sha256 "$PAYLOAD_SHA256" --stage test --release-gate
       - name: Audit the exact saved image before artifact handoff
         shell: bash
         run: |

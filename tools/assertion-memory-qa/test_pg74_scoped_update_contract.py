@@ -1,0 +1,169 @@
+"""Opt-in red contract for the missing scoped PG74 UPDATE dispatch."""
+import asyncio
+from contextlib import nullcontext
+from hashlib import sha256
+import importlib
+import json
+import os
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from httpx import ASGITransport, AsyncClient
+import psycopg
+
+from pg72_runtime_regression import ScriptedCapture, fixture
+from prototypes.assertion_memory.capture_batch import run_next
+from prototypes.assertion_memory.pg_sealed_profile import PACKAGE
+from prototypes.assertion_memory.pg_stock_intake_review import ProtectedPGAttributedReview, make_bound_review
+
+
+def frozen_candidates(observer, schema, batch, session, scope):
+    """Fixture-only observer of the existing private source/head fence."""
+    statement=psycopg.sql.SQL("""
+        SELECT frozen.event, frozen.prior
+        FROM {schema}.memory_capture_batches incoming
+        JOIN {schema}.memory_capture_batch_members member ON member.batch_id=incoming.batch_id
+        JOIN {schema}.memory_raw_events source ON source.id=member.event_id
+        JOIN {schema}.memory_raw_events original ON (original.session_id,original.scope)=(source.session_id,source.scope)
+        JOIN {schema}.memory_private_capture_thoughts anchor ON anchor.event_id=original.id AND anchor.version=1
+        CROSS JOIN LATERAL {schema}.freeze_current_update(incoming.batch_id,anchor.thought_id) frozen
+        WHERE incoming.batch_id=%s AND (source.session_id,source.scope)=(%s,%s)
+        ORDER BY anchor.thought_id
+    """).format(schema=psycopg.sql.Identifier(schema))
+    with observer.transaction(force_rollback=True):
+        return [(event,json.loads(prior))
+                for event,prior in observer.execute(statement,(batch,session,scope)).fetchall()]
+
+
+class ScopedUpdateContract(unittest.TestCase):
+    exercise_scope = None
+    migration = 74
+    database = 'assertion_pg73_sol_fixture'
+    corrections = ('The kettle is red.','The kettle is blue.')
+
+    @unittest.skipUnless(os.environ.get('ASSERTION_PG74_UPDATE_FIXTURE'), 'requires disposable PG74 fixture')
+    def test_authenticated_corrections_reach_scoped_dispatch_and_version_the_same_thought(self):
+        socket = Path(os.environ['ASSERTION_PG74_UPDATE_FIXTURE']).resolve(strict=True)
+        self.assertTrue((socket/'.s.PGSQL.5432').is_socket())
+        schema = 'pg72_data_test'
+        database = self.database
+
+        def connect(role='postgres'):
+            return psycopg.connect(host=str(socket), dbname=database, port=5432,
+                                   user=role, autocommit=True, connect_timeout=3,
+                                   options='-c statement_timeout=8000')
+
+        with connect() as observer:
+            self.assertEqual(observer.execute(f"""SELECT current_database(),inet_server_addr() IS NULL,
+                (SELECT max(version) FROM {schema}.memory_base_pg_migrations),
+                (SELECT count(*) FROM {schema}.memory_raw_events)""").fetchone(),(database,True,self.migration,0))
+        with patch.dict(os.environ,{'ASSERTION_PG72_FIXTURE_RUN':'update-contract'}):
+            lane = fixture('legacy_pair')
+        relay_path = PACKAGE/'tools/assertion-memory-hosted-mcp'
+        with patch.object(sys,'path',[str(relay_path),*sys.path]):
+            relay = importlib.import_module('vm_relay')
+        self.assertEqual(Path(relay.__file__).resolve(),relay_path/'vm_relay.py')
+        fingerprint = sha256(lane['bearer'].encode()).hexdigest()
+        identity = ('assertion-memory-v9.2.23',sha256(b'pg74-scoped-update-contract').hexdigest())
+        scope = (lane['session'],lane['scope'])
+
+        def worker(cycle):
+            return ProtectedPGAttributedReview(schema,lambda:connect('pg72_capture_test'),cycle,*scope)
+
+        async def admit(key, entries, *, held, expected_ack=None):
+            app = make_bound_review(relay,stage='test',schema=schema,
+                issuer=lambda:connect('pg72_capture_issuer_test'),exact_scope=scope,
+                identity=identity,machine_resolver=lambda:(fingerprint,),variable_held=held)
+            messages = [dict(session_id=scope[0],scope=scope[1],message_id=f'correction-contract-{i}',
+                    actor_id=actor,role=role,text=text,source='capture://isolated/'+role,position=i,timezone='UTC',
+                    source_message_at=f'2035-04-02T00:00:0{i}+00:00',
+                    delivery=dict(stream_id=lane['stream'],epoch=lane['epoch'],seq=i))
+                 for i,actor,role,text in entries]
+            async with AsyncClient(transport=ASGITransport(app=app),base_url='http://fixture.invalid',
+                                   headers={'Authorization':'Bearer '+lane['bearer']}) as client:
+                async def send(operation, arguments, **extra):
+                    response=await client.post('/memory-api-test',json=dict(request_id=str(uuid4()),
+                        operation=operation,arguments=arguments,**extra))
+                    response.raise_for_status()
+                    return response.json()
+                catalog=await send('catalog',{})
+                expected={field:catalog[field] for field in ('release','generation','catalog_sha256')}
+                result=await send('memory_capture_batch',dict(batch_id=key,messages=messages),expected=expected)
+                self.assertEqual([row['delivery']['acked_through'] for row in result['result']['receipts']],
+                                 [row[0] for row in entries] if expected_ack is None else expected_ack)
+                return [row['event']['id'] for row in result['result']['receipts']]
+
+        seed=sha256(b'pg74-update-contract-seed').hexdigest()
+        [origin,_]=asyncio.run(admit(seed,[
+            (1,'source fixture','user','The kettle is green.\nThe stool is blue.'),
+            (2,'assistant:fixture','assistant','The stool is blue.')],held=False))
+        self.assertTrue(run_next(None,None,lambda:False,
+                                 _private_pg_review=worker(lambda:nullcontext(ScriptedCapture()))))
+        with connect() as observer:
+            thought,=observer.execute(f"""SELECT thought_id FROM {schema}.memory_private_capture_thoughts
+                     WHERE event_id=%s AND version=1""",(origin,)).fetchone()
+        corrections = self.corrections
+        inputs=[]
+        for i,text in enumerate(corrections,3):
+            key=sha256(f'pg74-update-contract-correction-{i}'.encode()).hexdigest()
+            [event]=asyncio.run(admit(key,[(i,'source fixture','user',text)],held=True))
+            inputs.append((key,event))
+
+        with connect() as observer:
+            for (key,event),text in zip(inputs,corrections,strict=True):
+                [(source,head)]=frozen_candidates(observer,schema,key,*scope)
+                self.assertEqual((source['id'],source['prompt']), (event,text))
+                self.assertEqual((head['id'],head['version'],head['origin']['event_id']),(thought,1,origin))
+                self.assertFalse(frozen_candidates(observer,schema,key,'foreign-session',scope[1]))
+                self.assertFalse(frozen_candidates(observer,schema,key,scope[0],'foreign-scope'))
+
+        # Neither a candidate nor the established capture login authorizes
+        # promotion of a held receipt to a processing lease.
+        with connect('pg72_capture_test') as capture:
+            denied=[capture.execute(f'SELECT * FROM {schema}.claim_current_update(%s,%s)',
+                                    (key,thought)).fetchone() for key,_ in inputs]
+        self.assertEqual(denied,[None,None])
+        with connect() as observer:
+            self.assertEqual(observer.execute(f"""SELECT status,attempts,lease_token
+                FROM {schema}.memory_capture_jobs WHERE event_id=ANY(%s) ORDER BY event_id""",
+                ([event for _,event in inputs],)).fetchall(),[('waiting_origin',0,None)]*len(inputs))
+            self.assertEqual(observer.execute(f"SELECT count(*) FROM {schema}.memory_current_capture_updates"
+                                              ).fetchone(),(0,))
+            self.assertEqual(observer.execute(f"""SELECT count(*) FROM {schema}.memory_capture_slots
+                WHERE batch_id=ANY(%s)""",([key for key,_ in inputs],)).fetchone(),(0,))
+        if os.environ.get('ASSERTION_PG74_UPDATE_BOUNDARY_ONLY')=='1':
+            print('PG74 held fence: exact source and pinned head verified, foreign scope/session denied, no lease or write')
+            return
+
+        if self.exercise_scope is not None:
+            self.exercise_scope(connect,schema,scope,thought,inputs,corrections,admit)
+            return
+
+        # This stock worker can only consume an already-routable attributed pair.
+        # Future implementation must drive this fixture through its admitted scoped
+        # composition, while retaining the same authenticated intake and DB oracle.
+        def no_unapproved_provider():
+            raise AssertionError('future UPDATE route must inject its deterministic checked-Main wire')
+        dispatched=run_next(None,None,lambda:False,_private_pg_review=worker(no_unapproved_provider))
+        with connect() as observer:
+            states=observer.execute(f"""SELECT j.event_id,j.status,j.attempts FROM {schema}.memory_capture_jobs j
+                    WHERE j.event_id=ANY(%s) ORDER BY array_position(%s::text[],j.event_id)""",
+                    ([event for _,event in inputs],[event for _,event in inputs])).fetchall()
+            versions=observer.execute(f"""SELECT version,payload::jsonb FROM {schema}.memory_thought_versions
+                    WHERE thought_id=%s ORDER BY version""",(thought,)).fetchall()
+        acquired=[row[1:] for row in states]
+        self.assertTrue(dispatched, f'No scoped UPDATE dispatch: states={acquired}, head_versions={[v for v,_ in versions]}')
+        self.assertEqual(acquired,[('completed',1),('completed',1)])
+        self.assertEqual([v for v,_ in versions],[1,2,3])
+        for (version,card),(_,event),text in zip(versions[1:],inputs,corrections,strict=True):
+            quote,prior=card['bases']
+            self.assertEqual((card['text'],quote['event_id'],quote['meaning']), (text,event,text))
+            self.assertEqual(quote['span'],{'start':0,'end':len(text)})
+            self.assertEqual((prior['thought_id'],prior['version']), (thought,version-1))
+
+
+if __name__=='__main__':
+    unittest.main()

@@ -56,13 +56,7 @@ def active_member(db,event_id):
         (event_id,)).fetchone() is not None)
 
 
-def capture(service, batch_id, messages):
-    """Authorize once; commit the exact envelope and individual source receipts once."""
-    if not _API_AUTHORIZED.get():
-        raise ValueError('raw batches require the authenticated machine API')
-    from .thought_service import ThoughtService
-    if not isinstance(service,ThoughtService):
-        raise ValueError('raw batches require the canonical thought runtime')
+def validated_batch_material(batch_id,messages):
     if not isinstance(batch_id,str) or not BATCH_ID.fullmatch(batch_id):
         raise ValueError('invalid stable batch identity')
     if type(messages) is not list or not 1<=len(messages)<=MAX_MEMBERS:
@@ -94,6 +88,18 @@ def capture(service, batch_id, messages):
     # An ownership-validated epoch may rotate without changing the same envelope.
     member_digest=digest(members)
     request_digest=digest([row | {'delivery':{k:v for k,v in row['delivery'].items() if k!='epoch'}} for row in messages])
+    return session,scope,stream,epoch,seq,member_digest,request_digest
+
+
+def capture(service, batch_id, messages):
+    """Authorize once; commit the exact envelope and individual source receipts once."""
+    if not _API_AUTHORIZED.get():
+        raise ValueError('raw batches require the authenticated machine API')
+    from .thought_service import ThoughtService
+    if not isinstance(service,ThoughtService):
+        raise ValueError('raw batches require the canonical thought runtime')
+    session,scope,stream,epoch,seq,member_digest,request_digest=validated_batch_material(batch_id,messages)
+    members=[row['message_id'] for row in messages]
     with service.store.transaction(write=True) as db:
         schema(db)
         from .ingest_streams import _owned, schema as stream_schema
@@ -211,8 +217,17 @@ def _batch_transaction(store, boundary):
         raise
 
 
-def run_next(config, store, is_pausing, *, capture_cycle=None, _native_checked_window=False):
-    """Use the existing exclusive worker. Unknown interrupted provider outcome is never retried."""
+def run_next(config, store, is_pausing, *, capture_cycle=None, _native_checked_window=False,
+             _private_pg_review=None):
+    """Use the existing exclusive worker. Only a local protected no-effect review can use PG."""
+    if _private_pg_review is not None:
+        from .pg_composed_source_review import ProtectedPGSingleReview
+        from .pg_stock_intake_review import ProtectedPGAttributedReview
+        from .pg_scoped_update_review_worker import ScopedUpdateReviewWorker
+        if (type(_private_pg_review) not in (ProtectedPGSingleReview,ProtectedPGAttributedReview,ScopedUpdateReviewWorker) or config is not None or store is not None
+            or capture_cycle is not None or _native_checked_window):
+            raise ValueError('protected PG review cannot share a normal runtime binding')
+        return _private_pg_review.step(is_pausing)
     if is_pausing():
         return False
     standard_portable = (config._deployment_stage is not None

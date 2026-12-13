@@ -105,3 +105,25 @@ class ExternalSemanticModel:
         if not isinstance(value, dict) or set(value) != {'response'} or not isinstance(value['response'], str):
             raise ModelError('Invalid external semantic response')
         return value['response']
+
+
+def scoped_update_inference(socket_path, workdir, *, turn_timeout=120):
+    """Native generator/reviewer bindings for an already admitted one-head catalog."""
+    model=ExternalSemanticModel(socket_path,workdir,turn_timeout)
+
+    def cycle():
+        return external_capture_cycle(socket_path,workdir,
+               {'turn_ids':{},'operations':[],'tool_results':[]},turn_timeout=turn_timeout)
+
+    def main(catalog,draft):
+        if len(catalog._prior)!=1:
+            raise ModelError('scoped UPDATE requires one admitted prior')
+        with cycle() as active:
+            return active._generator._sealed_assertion_propose(catalog,draft,
+                _prospective_update_ids=(catalog._prior[0][0],))
+
+    def checker(packet):
+        with cycle()._open_reviewer() as reviewer:
+            return reviewer._sealed_assertion_check(packet)
+
+    return model,main,checker

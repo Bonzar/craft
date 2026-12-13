@@ -47,6 +47,9 @@ application_runtime=(
 while IFS= read -r -d '' path; do
   case "$path" in
     */tests/*|*/test_*|*_test.py|*/experiments/*|*/offline_test_process.py) ;;
+    prototypes/assertion_memory/db_adapters/postgres_migrations/[0-9][0-9][0-9][0-9]_*.sql)
+      [[ "${path#prototypes/assertion_memory/db_adapters/postgres_migrations/}" =~ ^[0-9]{4}_[a-z0-9_]+[.]sql$ ]] || exit 1
+      application_runtime+=("$path") ;;
     *.py) application_runtime+=("$path") ;;
   esac
 done < <(git ls-tree -rz --name-only "$sha" -- prototypes/assertion_memory)
