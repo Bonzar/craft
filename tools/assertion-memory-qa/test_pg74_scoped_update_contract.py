@@ -154,10 +154,12 @@ class ScopedUpdateContract(unittest.TestCase):
 
         if self.exercise_scope is not None:
             self.exercise_scope(connect,schema,scope,thought,inputs,corrections,admit)
-            if self.migration >= 76:
-                self.verify_context_readback(connect, schema, scope, identity, admit)
             if self.migration >= 77:
-                self.verify_native_group(connect, schema, scope, admit, first=6)
+                # This fixture expects its batch to be the earliest runnable one.
+                self.verify_native_group(connect, schema, scope, admit, first=5)
+            if self.migration >= 76:
+                first = 7 if self.migration >= 77 else 5
+                self.verify_context_readback(connect, schema, scope, identity, admit, first=first)
             return
 
         # This stock worker can only consume an already-routable attributed pair.
@@ -343,7 +345,7 @@ class ScopedUpdateContract(unittest.TestCase):
             self.assertEqual(final.json()['result']['answer'], 'The kettle is green.')
             print('Hosted PG query: scope enforced, replay stable, worker completed, exact answer read back.')
 
-    def verify_context_readback(self, connect, schema, scope, identity, admit):
+    def verify_context_readback(self, connect, schema, scope, identity, admit, *, first):
         from prototypes.assertion_memory.pg_visual_queue_review import PGSourceOnlyReview
 
         with patch.dict(os.environ, {'ASSERTION_PG72_FIXTURE_RUN':'update-contract'}):
@@ -353,7 +355,7 @@ class ScopedUpdateContract(unittest.TestCase):
         context = {'session_start': {'local_date':'2035-04-01', 'local_time':'09:04',
                                      'timezone':None},
                    'image_caption':'A drawing of an oak tree'}
-        payloads = [(primary, 5, 'The garden gate is open.'),
+        payloads = [(primary, first, 'The garden gate is open.'),
                     (additional, 1, 'The watering can is empty.')]
         cards = {}
         for lane, seq, body in payloads:
