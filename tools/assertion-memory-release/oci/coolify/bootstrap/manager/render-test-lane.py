@@ -319,12 +319,20 @@ def render(config, stage='test'):
                 raise ValueError('PROD cannot share TEST TLS key')
     if not key.stat().st_mode & stat.S_IRUSR or key.stat().st_uid != 101:
         raise ValueError('TLS key must be privately readable by nginx UID 101')
-    mounts = []
-    for source, target in (
+    runtime_mounts = [
         (base_config, f'/run/craft-runtime/{stage}/base/settings.json'),
         (codex, f'/run/craft-runtime/{stage}/base/codex'),
         (tls_root, f'/run/craft-runtime/{stage}/ingress-tls'),
-    ):
+    ]
+    if stage == 'test':
+        staged_config = inputs / 'settings.pg77.json'
+        if staged_config.exists() or staged_config.is_symlink():
+            staged_config = exact_path(staged_config, directory=False, protected=True)
+            if staged_config.stat().st_uid != 10000:
+                raise ValueError('staged Base TEST settings must be readable by its service UID')
+            runtime_mounts.append((staged_config, '/run/craft-runtime/test/base/settings.pg77.json'))
+    mounts = []
+    for source, target in runtime_mounts:
         mounts.append(dict(type='bind', source=str(source), target=target,
                            read_only=not (managed and source == codex), bind={'create_host_path': False}))
     if managed:
