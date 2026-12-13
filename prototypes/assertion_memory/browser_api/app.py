@@ -231,6 +231,13 @@ def card_response(request):
             result=cards.overview_page(c,graph,params['id'],request.query_params)
         else:
             result=cards.source_page(c,graph,params['id'],request.query_params)
+    if params['kind']=='nodes' and action is None:
+        from .correction_owner_api import can_correct_card
+        api=getattr(request.app.state,'browser_owner_api',None)
+        bridge=getattr(api,'correction_bridge',None)
+        if getattr(bridge,'canonical_db',None) is not None:
+            result['owner_can_correct']=can_correct_card(request,graph.manifest,result,bridge)
+            return JSONResponse(result,headers={'cache-control':'private, no-store'})
     return JSONResponse(result)
 
 
