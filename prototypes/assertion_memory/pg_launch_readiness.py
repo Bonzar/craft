@@ -144,7 +144,7 @@ def check_candidate(blueprint, connections, *, historical=False, scoped_update=F
     if wide:
         required['capture_issuer']=tuple(fn for fn in required['capture_issuer'] if fn not in LEGACY_CAPTURE_WIDTH)
     if target is not None and target.migration_version == 77:
-        native = ('claim_native_user_group(text,text,int)','finish_native_user_group(text,text,jsonb)')
+        native = ('claim_native_attributed_group(text,text,int)','finish_native_attributed_group(text,text,jsonb)')
         required['capture'] += native
         exclusive_roles['capture'] += native
     if scoped_update:

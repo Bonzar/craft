@@ -99,6 +99,10 @@ class ScopedUpdateContract(unittest.TestCase):
                                  [row[0] for row in entries] if expected_ack is None else expected_ack)
                 return [row['event']['id'] for row in result['result']['receipts']]
 
+        if os.environ.get('ASSERTION_PACKAGED_NATIVE_MIXED') == '1':
+            self.verify_native_mixed(connect, schema, scope, admit)
+            return
+
         if os.environ.get('ASSERTION_PACKAGED_NATIVE_GROUP') == '1':
             self.verify_native_group(connect, schema, scope, admit)
             return
@@ -178,6 +182,58 @@ class ScopedUpdateContract(unittest.TestCase):
             self.assertEqual(quote['span'],{'start':0,'end':len(text)})
             self.assertEqual((prior['thought_id'],prior['version']), (thought,version-1))
 
+    def verify_native_mixed(self, connect, schema, scope, admit):
+        from prototypes.assertion_memory.pg_scoped_update_review_worker import ScopedUpdateReviewWorker
+        mixed_text = 'The kettle is green.'
+        single_text = 'The stool is blue.'
+
+        class MixedCycle:
+            def construct(self, envelope):
+                records, = json.loads(envelope.payload)['slots'].values()
+                roles = [record['origin']['role'] for record in records]
+                if roles == ['user', 'assistant']:
+                    thoughts = [dict(text=mixed_text, question=None, support_fragments=[0]),
+                                dict(text=mixed_text, question=None, support_fragments=[1,0])]
+                else:
+                    if roles != ['user']:
+                        raise AssertionError(roles)
+                    thoughts = [dict(text=single_text, question=None, support_fragments=[0])]
+                return dict(thoughts=thoughts, needs_detail=None)
+
+            def verify(self, *_args, **_kwargs):
+                return ()
+
+            def source_coverage(self, *_args):
+                return []
+
+        def main(catalog, _draft):
+            return dict(action='new', candidate=None, causes=[row[0] for row in catalog._source])
+        first = sha256(b'pg77-native-mixed').hexdigest()
+        second = sha256(b'pg77-native-single').hexdigest()
+        events = asyncio.run(admit(first, [(1,'source fixture','user',mixed_text),
+                                           (2,'assistant:fixture','assistant',mixed_text)], held=True))
+        events += asyncio.run(admit(second, [(3,'source fixture','user',single_text)], held=True))
+        worker = ScopedUpdateReviewWorker(schema, lambda:connect('pg72_capture_test'),
+            lambda:connect('pg74_scoped_worker_fixture_test'), *scope,'1'*64,None,None,
+            lambda _:dict(verdict={'decision':'yes'}),lambda:nullcontext(MixedCycle()),main)
+        results = [worker.step(lambda:False) for _ in range(2)]
+        with connect() as db:
+            states = db.execute(f'SELECT batch_id,state,error_code FROM {schema}.memory_capture_batches').fetchall()
+            self.assertEqual(results,[True,True], states)
+            self.assertEqual({(batch,state) for batch,state,_ in states},{(first,'completed'),(second,'completed')})
+            rows = db.execute(f"""SELECT e.id,e.actor,e.metadata::jsonb->>'role',v.payload::jsonb
+                FROM {schema}.memory_raw_events e JOIN {schema}.memory_private_capture_thoughts p ON p.event_id=e.id
+                JOIN {schema}.memory_thought_versions v ON (v.thought_id,v.version)=(p.thought_id,p.version)
+                JOIN {schema}.memory_source_order o ON o.event_id=e.id ORDER BY o.intake_ordinal""").fetchall()
+            self.assertEqual([row[:3] for row in rows],list(zip(events,
+                ['source fixture','assistant:fixture','source fixture'],['user','assistant','user'],strict=True)))
+            for row,quotes in zip(rows,[[events[0]],[events[1],events[0]],[events[2]]],strict=True):
+                self.assertEqual([q['event_id'] for q in row[3]['bases']], quotes)
+                self.assertEqual([q['meaning'] for q in row[3]['bases']], [row[3]['text']]*len(quotes))
+            self.assertEqual(db.execute(f'SELECT count(*) FROM {schema}.memory_capture_slots WHERE batch_id IS NOT NULL').fetchone(),(0,))
+        self.assertFalse(worker.step(lambda:False))
+        print('PG77 mixed + singleton: ordered actor roles, exact corroboration, one version per admitted event, no occupied slots.')
+
     def verify_native_group(self, connect, schema, scope, admit, *, first=1):
         from pg72_background_regression import ScriptedSources
         from prototypes.assertion_memory.pg_scoped_update_review_worker import ScopedUpdateReviewWorker
@@ -202,17 +258,17 @@ class ScopedUpdateContract(unittest.TestCase):
             return observer.execute(statement, values).fetchall()
         with connect() as db:
             roles = sql(db, "SELECT has_function_privilege('pg72_query_test',%s,'EXECUTE')",
-                        (f'{schema}.claim_native_user_group(text,text,int)',))
+                        (f'{schema}.claim_native_attributed_group(text,text,int)',))
             self.assertEqual(roles, [(False,)])
             with connect_capture() as capture:
-                self.assertEqual(sql(capture, f'SELECT * FROM {schema}.claim_native_user_group(%s,%s,120)',
+                self.assertEqual(sql(capture, f'SELECT * FROM {schema}.claim_native_attributed_group(%s,%s,120)',
                                      (scope[0], 'foreign-scope')), [])
             with db.transaction():
                 db.execute(f'SELECT event_id FROM {schema}.memory_capture_jobs WHERE event_id=%s FOR UPDATE', (ids[0],))
                 # A blocked member must not let a concurrent claim partially transition the others.
                 with connect_capture() as capture:
                     capture.execute("SET lock_timeout='200ms'")
-                    self.assertEqual(sql(capture, f'SELECT * FROM {schema}.claim_native_user_group(%s,%s,120)', scope), [])
+                    self.assertEqual(sql(capture, f'SELECT * FROM {schema}.claim_native_attributed_group(%s,%s,120)', scope), [])
             self.assertEqual(sql(db, f'SELECT status,attempts FROM {schema}.memory_capture_jobs WHERE event_id=ANY(%s) ORDER BY event_id', (ids,)),
                              [('waiting_origin',0),('waiting_origin',0)])
         cycle = NativeSources()

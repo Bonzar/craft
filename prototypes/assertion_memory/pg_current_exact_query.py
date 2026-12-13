@@ -34,12 +34,12 @@ def run_exact_query(connect,schema,job,model):
     args=json.loads(arguments)
     rows=get(f'SELECT * FROM {name}.freeze_resolved_capture_query(%s,%s)',(job,token),True)
     if not 1<=len(rows)<=16:raise ValueError('exact full query frontier required')
-    options={}; labels={}; correction_sources=set(); supported_corrections=set()
+    options={}; labels={}; completed_without_head=set(); supported_corrections=set()
     for event,ordinal,payload,proofs in rows:
         if not event_eligibility(event)['allowed']:
             raise ValueError('scope includes unsupported candidate or proof')
         if payload is None:
-            correction_sources.add(event['id']);continue
+            completed_without_head.add(event['id']);continue
         thought=Thought(**decode_payload(payload))
         if not thought.bases or thought.origin.get('kind')!='source_interpretation' or thought.origin.get('event_id')!=event['id']:
             raise ValueError('no exact direct current thought candidate')
@@ -47,7 +47,7 @@ def run_exact_query(connect,schema,job,model):
             supported_corrections.add(thought.bases[0]['event_id'])
         options[(thought.id,thought.version)]=(thought,payload)
         labels[(thought.id,thought.version)]=proofs
-    if correction_sources!=supported_corrections:raise ValueError('unpaired scope provenance')
+    if not supported_corrections <= completed_without_head:raise ValueError('correction evidence is outside the scoped frontier')
     engine=_PlanningOnlyEngine(model)
     engine.thoughts=_Questions(labels)
     ready=[]
