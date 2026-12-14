@@ -1,0 +1,56 @@
+{
+  "candidate_turns": [
+    {
+      "key": "atomic-only",
+      "scope": "shop",
+      "text": "Две упаковки синей гелевой ручки модели Г-7 вернули после протечки; партия Б-17 снята с продажи."
+    },
+    {
+      "key": "overlap-only",
+      "scope": "shop",
+      "text": "Полку с пишущими принадлежностями у кассы открыли для новой выкладки; принимаются только партии с проверенной герметичностью."
+    },
+    {
+      "key": "whole-only",
+      "scope": "shop",
+      "text": "В «Компусе» выкладку Г-7 нельзя переносить к кассе, пока качество новой партии не подтвердит товаровед."
+    },
+    {
+      "key": "repeated",
+      "scope": "shop",
+      "text": "Товаровед «Компуса» проверяет Г-7 перед переносом выкладки у кассы, независимо от лабораторной проверки производителя."
+    },
+    {
+      "key": "near-not-evidence",
+      "scope": "shop",
+      "text": "Кассовую ленту Г-7 покупают в синей упаковке; касса работает до восьми."
+    },
+    {
+      "key": "homonym",
+      "scope": "other",
+      "text": "«Компус» компании Бета — склад. Г-7 — маркировка двери рядом с кассой склада."
+    }
+  ],
+  "changed_turn": "Магазин «Компус» собирался перенести синие гелевые ручки Г-7 к кассе. После возврата протёкших упаковок ждём проверки новой партии товароведом, и только потом меняем выкладку.",
+  "review": {
+    "expected_unique_candidate_keys": [
+      "atomic-only",
+      "overlap-only",
+      "whole-only",
+      "repeated"
+    ],
+    "not_evidence_keys": [
+      "near-not-evidence",
+      "homonym"
+    ],
+    "per_meaning_limit": 10,
+    "duplicate_paraphrase_is_not_new_level": true,
+    "one_review_receives_all_ranked_occurrences": true,
+    "expected_repeated_at_least_on": [
+      "atomic",
+      "overlap"
+    ],
+    "payload_compression_preserves_occurrence_order_and_provenance": true,
+    "semantic_dedup_stage": "final_reviewer_only"
+  }
+}
