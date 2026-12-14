@@ -1,0 +1,15 @@
+{
+  "log": {"loglevel": "none"},
+  "inbounds": [{"tag":"codex","listen":"172.31.249.2","port":18483,"protocol":"http","settings":{}}],
+  "outbounds": [
+    {"tag":"deny","protocol":"blackhole"},
+    {"tag":"germany","protocol":"vless","settings":{"vnext":[
+      {"address":"replace.example.invalid","port":443,"users":[{"id":"REPLACE_LOCALLY","encryption":"none","flow":"xtls-rprx-vision"}]}
+    ]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{
+      "fingerprint":"chrome","serverName":"replace.example.invalid","publicKey":"REPLACE_LOCALLY","shortId":"REPLACE_LOCALLY","spiderX":"/"
+    }}}
+  ],
+  "routing":{"domainStrategy":"AsIs","rules":[
+    {"type":"field","inboundTag":["codex"],"domain":["full:chatgpt.com","full:auth.openai.com"],"port":"443","outboundTag":"germany"}
+  ]}
+}
