@@ -10,7 +10,7 @@ from .processing_control import Conflict
 from .queue_rest import exact_database
 
 
-def owner_operations(*, database, release_lease, identity, stage='test', fresh_only=False, baseline=None, correction_entitlement=None):
+def owner_operations(*, database, release_lease, identity, stage='test', fresh_only=False, baseline=None, correction_entitlement=None, correction_queue_selector=None):
     if stage not in ('test','prod') or fresh_only and stage!='prod':
         raise ValueError('Invalid queue owner scope')
     path=Path(database)
@@ -131,6 +131,10 @@ def owner_operations(*, database, release_lease, identity, stage='test', fresh_o
                                          expected_correction_revision=args['expected_correction_revision'],
                                          request_id=args['request_id'],authorized_actor=owner_identity.owner,
                                          signed_basis=basis,changes=args['changes'])
+                            from .correction_refresh_commit import stage_supported_owner_correction
+                            stage_supported_owner_correction(thoughts,db,card.id,card.version,
+                                value['correction_revision'],entitlement=correction_entitlement,
+                                queue_selector=correction_queue_selector(db) if correction_queue_selector else None)
                             result=dict(stage=stage,thought_id=args['thought_id'],thought_version=args['thought_version'],
                                         correction_revision=value['correction_revision'])
                     elif action in ('batch_retry_prepare','batch_retry_commit'):

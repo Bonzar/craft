@@ -55,6 +55,59 @@ def _exists(c):
     return c.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (TABLE,)).fetchone() is not None
 
 
+
+def legacy_pins_cross_owner_correction(db, pins):
+    """Keep unchanged raw/semantic pins from certifying current corrected material."""
+    initial=[(b['thought_id'],b['version']) for b in pins if 'thought_id' in b]
+    if not initial or not _exists(db):
+        return False
+    return db.execute(f"""
+        WITH RECURSIVE support(id,ver) AS (
+            SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)
+            UNION
+            SELECT json_extract(ref.value,'$.thought_id'),json_extract(ref.value,'$.version')
+              FROM support AS s
+              JOIN memory_thought_versions AS v ON v.thought_id=s.id AND v.version=s.ver
+              JOIN json_each(v.payload,'$.bases') AS ref
+             WHERE json_type(ref.value,'$.thought_id')='text'
+               AND json_type(ref.value,'$.version')='integer'
+        )
+        SELECT 1 FROM support AS s JOIN {TABLE} AS x
+          ON x.thought_id=s.id AND x.thought_version=s.ver LIMIT 1
+        """,(_wire(initial),)).fetchone() is not None
+
+
+def verify_derived_owner_pins(thoughts,db,pins):
+    """Commit-time check for exact nested owner evidence on a normal graph update."""
+    initial=[(b['thought_id'],b['version']) for b in pins if 'thought_id' in b]
+    if not initial or not _exists(db):
+        return
+    from .correction_refresh_evidence import catalog_reader
+    rows=db.execute("""
+        WITH RECURSIVE support(id,ver) AS (
+          SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)
+          UNION
+          SELECT json_extract(ref.value,'$.thought_id'),json_extract(ref.value,'$.version')
+            FROM support AS s
+            JOIN memory_thought_versions AS v ON v.thought_id=s.id AND v.version=s.ver
+            JOIN json_each(v.payload,'$.bases') AS ref
+           WHERE json_type(ref.value,'$.thought_id')='text'
+             AND json_type(ref.value,'$.version')='integer'
+        )
+        SELECT v.payload FROM support AS s JOIN memory_thought_versions AS v
+          ON v.thought_id=s.id AND v.version=s.ver
+         WHERE EXISTS (SELECT 1 FROM json_each(v.payload,'$.bases') AS ref
+                        WHERE json_type(ref.value,'$.owner_correction')='object')
+        """,(_wire(initial),)).fetchall()
+    for row in rows:
+        for basis in decode_payload(row[0])['bases']:
+            if (address:=basis.get('owner_correction')) is not None:
+                try:
+                    catalog_reader(thoughts,db,lane=address['lane'],scope=address['scope'])(basis)
+                except (ValueError,ThoughtConflict) as exc:
+                    raise ThoughtConflict('Derived owner correction evidence changed before checked publication') from exc
+
+
 def select(c, thought_id, semantic_version, revision=None):
     if revision is not None and (type(revision) is not int or revision < 0):
         raise ValueError('invalid correction pin')

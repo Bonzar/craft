@@ -62,8 +62,9 @@ def thought_eligibility(thoughts, thought, *, memo=None):
             continue
         children = []
         for basis in current.bases:
-            if 'thought_id' in basis:
-                child = thoughts.get(basis['thought_id'], basis['version'])
+            address=basis.get('owner_correction',basis)
+            if 'thought_id' in address:
+                child = thoughts.get(address['thought_id'], address['version'])
                 if child is not None:
                     children.append(child)
         if not expanded:

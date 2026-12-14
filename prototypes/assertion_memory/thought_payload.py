@@ -15,7 +15,7 @@ def encode_payload(value):
     # Preserve the indexed SQL selection predicate without decompressing rows.
     context = value.get('metadata',{}).get('selection_context')
     metadata = {'selection_context':context} if context is not None else {}
-    refs = [{key:basis[key] for key in ('thought_id','version','event_id') if key in basis}
+    refs = [{key:basis[key] for key in ('thought_id','version','event_id','owner_correction') if key in basis}
             for basis in value.get('bases',[])]
     packed = json.dumps({'_format':PACKING_FORMAT,'_zlib':encoded,'metadata':metadata,'bases':refs},separators=(',',':'))
     return packed if len(packed) < len(original) else original

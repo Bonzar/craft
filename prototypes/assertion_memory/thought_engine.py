@@ -183,6 +183,10 @@ class ThoughtEngine:
 
     def _fresh(self, thought):
         from .thought_store import same_meaning_version
+        from .thought_corrections import legacy_pins_cross_owner_correction
+        with self.store.transaction() as db:
+            if legacy_pins_cross_owner_correction(db,[{'thought_id':thought.id,'version':thought.version}]):
+                return False
         head = self.thoughts.get(thought.id)
         if head is None or head.version != thought.version:
             return False
@@ -195,6 +199,14 @@ class ThoughtEngine:
                 continue
             visited.add(marker)
             for basis in current.bases:
+                if (address:=basis.get('owner_correction')) is not None:
+                    from .correction_refresh_evidence import catalog_reader
+                    try:
+                        with self.store.transaction() as db:
+                            catalog_reader(self.thoughts,db,lane=address['lane'],scope=address['scope'])(basis)
+                    except (ValueError, RuntimeError, KeyError):
+                        return False
+                    continue
                 if 'thought_id' not in basis:
                     continue
                 historical_self = basis['thought_id'] == current.id
@@ -233,6 +245,9 @@ class ThoughtEngine:
         task = 'Verify source thought batch' if source_batch else 'Verify thought'
         comparison = 'overview' if any(row.get('role') == 'overview_comparison' for row in records) else whole
         instructions = VERIFY + (RAW_PASSAGE if raw else '') + (SOURCE_BATCH if source_batch else '') + (WHOLE_REFRESH if whole else '')
+        if any(record.get('role')=='owner_correction' for record in records):
+            instructions += ('\nRead owner_attestation as a separately attributed correction, not raw dialogue '
+                             'or a model verification verdict. Ground only the current corrected claim.')
         if capture_local:
             instructions = CAPTURE_LOCAL_VERIFY
         elif any(record.get('role')=='cross_passage_hypotheses' for record in records):
@@ -285,12 +300,12 @@ class ThoughtEngine:
     def _resolve_support(self, draft, catalog):
         return catalog.resolve(draft['support_fragments'])
 
-    def _prepare(self, records, bases, *, question=None, origin=None, review_ambiguity=True):
+    def _prepare(self, records, bases, *, question=None, origin=None, review_ambiguity=True, read_owner_correction=None):
         correction = ''
         for attempt in range(2):
             try:
                 return self._prepare_once(records, bases, question=question, origin=origin,
-                                          review_ambiguity=review_ambiguity, correction=correction)
+                                          review_ambiguity=review_ambiguity, correction=correction, read_owner_correction=read_owner_correction)
             except (SupportQuoteMissing,SemanticReviewRejected) as failure:
                 if getattr(failure, 'recoverable', False):
                     raise
@@ -318,9 +333,9 @@ class ThoughtEngine:
                 if question is not None:
                     correction += QUERY_REPAIR
 
-    def _construction_material(self, records, bases, question=None):
+    def _construction_material(self, records, bases, question=None, *, read_owner_correction=None):
         from .thought_support import prepare_support
-        catalog=prepare_support(records,bases)
+        catalog=prepare_support(records,bases,read_owner_correction=read_owner_correction)
         if not catalog.fragments:
             raise empty_material('The retrieved material contains no admitted full supporting content')
         whole = any(record.get('role') == 'whole_refresh_scope' for record in records)
@@ -351,8 +366,9 @@ class ThoughtEngine:
                             response_schema=response_schema(task, support_count=len(catalog.fragments))), bases
 
     def _prepare_once(self, records, bases, *, question=None, origin=None,
-                      review_ambiguity=True, correction=''):
-        catalog, request_records, instructions, whole, is_overview = self._construction_material(records, bases, question)
+                      review_ambiguity=True, correction='', read_owner_correction=None):
+        catalog, request_records, instructions, whole, is_overview = self._construction_material(
+            records,bases,question,read_owner_correction=read_owner_correction)
         verified, selections = self._construct_drafts(catalog, request_records, instructions,
                                                        question=question, whole=whole, correction=correction)
         if len(verified) > 1 and (origin or {}).get('kind') == 'source_interpretation' and not whole:
@@ -519,7 +535,8 @@ class ThoughtEngine:
 
     @staticmethod
     def _source_key(basis):
-        return (basis.get('event_id'), basis.get('thought_id'), basis.get('version'))
+        return (basis.get('event_id'), basis.get('thought_id'), basis.get('version'),
+                json.dumps(basis.get('owner_correction'),sort_keys=True) if 'owner_correction' in basis else None)
 
     @timing.timed('answer_persist')
     def _publish(self, verified, *, origin=None, target=None, emit=True, whole_refresh=None, title=None, rebuild=True):
@@ -907,7 +924,7 @@ class ThoughtEngine:
     def _merge_material(records, bases, extra_records, extra_bases):
         packet, pinned, positions = [], [], {}
         for record, binding in zip([*records, *extra_records], [*bases, *extra_bases]):
-            identity = {key: binding[key] for key in ('event_id', 'thought_id', 'version', 'span') if key in binding}
+            identity = {key: binding[key] for key in ('event_id', 'thought_id', 'version', 'span', 'owner_correction') if key in binding}
             key = json.dumps(identity, sort_keys=True)
             if key in positions:
                 previous = packet[positions[key]]
