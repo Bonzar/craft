@@ -21,6 +21,7 @@ SCOPES = {
     **{f'visual-{lane}': (f'assertion-visual-{lane}-deploy',
                         f'/var/lib/assertion-memory-visual/{lane}') for lane in ('test','prod')},
 }
+PORTABLE = frozenset({'portable-test','portable-prod'})
 DIGEST = re.compile('[a-f0-9]{64}')
 BASE_ID = re.compile('[a-f0-9]{40}-[a-f0-9]{64}')
 FIELDS = {'version','scope','store','active','inactive','dev','ino'}
@@ -56,10 +57,11 @@ def request(raw, scope):
     require(0 < len(raw) <= SIZE and raw.count(b'\n') == 1 and raw.endswith(b'\n'))
     q = json.loads(raw, object_pairs_hook=unique)
     require(type(q) is dict and q.keys() == FIELDS and type(q['version']) is int
-            and q['version'] == 1 and q['scope'] == scope and scope in SCOPES)
-    allowed = ('base',) if scope.startswith('base-') else ('visual-static','visual-runtime')
+            and q['version'] == 1 and q['scope'] == scope and scope in SCOPES.keys() | PORTABLE)
+    allowed = ('portable-pair',) if scope in PORTABLE else (
+        ('base',) if scope.startswith('base-') else ('visual-static','visual-runtime'))
     require(q['store'] in allowed)
-    rx = BASE_ID if q['store'] == 'base' else DIGEST
+    rx = BASE_ID if q['store'] in ('base','portable-pair') else DIGEST
     require(all(type(q[k]) is str and rx.fullmatch(q[k]) for k in ('active','inactive')))
     require(q['active'] != q['inactive'])
     require(all(type(q[k]) is int and 0 < q[k] < (1 << 64) for k in ('dev','ino')))
@@ -110,10 +112,22 @@ def trusted_profile(scope, uid):
         raw = src.read(PROFILE_SIZE + 1)
     require(len(raw)==st.st_size)
     value = json.loads(raw, object_pairs_hook=unique)
-    require(type(value) is dict and value.keys() == {'scope','uid','host_complete','current_only','pins'}
+    fields = {'scope','uid','host_complete','current_only','pins'}
+    if scope in PORTABLE:
+        fields |= {'pair_root'}
+    require(type(value) is dict and value.keys() == fields
             and value['scope'] == scope and type(value['uid']) is int and value['uid'] == uid
             and value['host_complete'] is True and value['current_only'] is True)
-    return seal(st), raw, pinned_launchers(value['pins'])
+    path = SCOPES[scope][1] if scope in SCOPES else value['pair_root']
+    if scope in PORTABLE:
+        require(type(path) is str and Path(path).is_relative_to('/srv')
+                and path == str(Path(path)) and len(Path(path).parts) >= 4)
+        from release_retention import safe_root
+        root = Path(path)
+        for ancestor in reversed(root.parents):
+            safe_root(ancestor, 0)
+        safe_root(root, uid)
+    return seal(st), raw, pinned_launchers(value['pins']), path
 
 def verify_lock(root, fd, uid):
     st = os.fstat(fd)
@@ -141,7 +155,7 @@ def inode_field(field):
     major, minor, ino = field.split(':')
     return os.makedev(int(major,16), int(minor,16)), int(ino)
 
-def pointer_seal(root, is_visual, uid):
+def pointer_seal(root, is_visual, uid, *, portable=False):
     roots = [(root,'releases','.activation-pending-v1')]
     if root == Path(SCOPES['base-prod'][1]):
         # Separate older PROD cutover/rollback control must not retain a
@@ -163,7 +177,7 @@ def pointer_seal(root, is_visual, uid):
         name = Path(raw).name
         require(rx.fullmatch(name))
         absolute = folder/store/name
-        require(raw in ({str(absolute), f'{store}/{name}'} if is_visual else {str(absolute)}))
+        require(raw in ({str(absolute), f'{store}/{name}'} if is_visual or portable else {str(absolute)}))
         active = real_dir(absolute,{0,uid})
         out[store] = (name, seal(st), seal(link), seal(active))
     return out
@@ -181,7 +195,7 @@ def generated_venv_link(relative, target):
     return (target != relative.name and target in VENV_PYTHON
             or target in {f'/usr/bin/{name}' for name in VENV_PYTHON})
 
-def tree(path, uid, device, *, base=False):
+def tree(path, uid, device, *, base=False, portable=False):
     found = {}
     todo = [path]
     while todo:
@@ -192,9 +206,15 @@ def tree(path, uid, device, *, base=False):
         if stat.S_ISLNK(st.st_mode):
             # Linux symlink mode is nominally 0777; require a single link
             # and exact known lexical shape; never follow it.
-            require(base and st.st_nlink == 1)
+            require(st.st_nlink == 1)
             lexical = os.readlink(p)
-            require(generated_venv_link(p.relative_to(path),lexical))
+            relative = p.relative_to(path)
+            if portable and relative == Path('visual/current'):
+                require(re.fullmatch(r'releases/[a-f0-9]{64}',lexical))
+            elif portable and relative.parts[:1] == ('base',):
+                require(generated_venv_link(Path(*relative.parts[1:]),lexical))
+            else:
+                require(base and generated_venv_link(relative,lexical))
         else:
             require(not st.st_mode & 0o022)
             if stat.S_ISDIR(st.st_mode):
@@ -352,14 +372,39 @@ def proof(q, root, uid, fd, inspect=scan):
     require(tree(item,uid,st.st_dev,base=not visual) == original and pointer_seal(root,visual,uid) == pointers
             and verify_lock(root,fd,uid) == lock_sig)
 
+def portable_proof(q, root, uid, fd, inspect=scan):
+    from portable_retention import _admitted, layout
+    from release_retention import safe_root
+    ledger = PROFILE_ROOT / (q['scope'] + '.admissions')
+    safe_root(ledger,0)
+    active = root/'releases'/q['active']
+    candidate = root/'releases'/q['inactive']
+    def stable():
+        lock = verify_lock(root,fd,uid)
+        state = pointer_seal(root,False,uid,portable=True)
+        require(state['releases'][0] == active.name)
+        item = safe_root(candidate,uid)
+        require(pair(item) == (q['dev'],q['ino']) and not os.path.ismount(candidate))
+        for entry in (active,candidate):
+            _admitted(entry,ledger,uid)
+            layout(entry,uid)
+        return lock, state, seal(item)
+    before = stable()
+    original = tree(candidate,uid,q['dev'],portable=True)
+    tracked = {value[:2] for value in original.values()}
+    require(inspect(candidate,tracked) == inspect(candidate,tracked))
+    require(tree(candidate,uid,q['dev'],portable=True) == original and stable() == before)
+
+
 def witness(conn, scope):
     fds = array('i')
     conn.settimeout(0.8)
     try:
         _, uid, _ = struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
-        account, path = SCOPES[scope]
-        require(uid == pwd.getpwnam(account).pw_uid)
+        if scope in SCOPES:
+            require(uid == pwd.getpwnam(SCOPES[scope][0]).pw_uid)
         approved = trusted_profile(scope,uid)
+        path = approved[3]
         packet, ancillary, flags, _ = conn.recvmsg(
             SIZE+1, socket.CMSG_SPACE(4*fds.itemsize), socket.MSG_CMSG_CLOEXEC)
         for level, kind, data in ancillary:
@@ -372,7 +417,10 @@ def witness(conn, scope):
             require(bool(more))
             packet += more
         q = request(packet,scope)
-        proof(q,Path(path),uid,fds[0])
+        if scope in PORTABLE:
+            portable_proof(q,Path(path),uid,fds[0])
+        else:
+            proof(q,Path(path),uid,fds[0])
         require(trusted_profile(scope,uid) == approved)
         conn.sendall(OK)
     except (OSError,ValueError,TypeError,OverflowError,IndexError,KeyError):
@@ -381,10 +429,35 @@ def witness(conn, scope):
         for fd in fds:
             os.close(fd)
 
+def load_portable_support():
+    """Load only the two installed siblings under the root witness's -I."""
+    from importlib.util import module_from_spec, spec_from_file_location
+    directory = Path(__file__).absolute().parent
+    for parent in (*reversed(directory.parents), directory):
+        real_dir(parent, {0})
+    for name in ('release_retention', 'portable_retention'):
+        path = directory / (name + '.py')
+        metadata = path.lstat()
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0
+                and metadata.st_nlink == 1 and not metadata.st_mode & 0o022
+                and Path(path.resolve(strict=True)) == path and name not in sys.modules)
+        spec = spec_from_file_location(name, path)
+        require(spec is not None and spec.loader is not None)
+        module = module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules[name]
+            raise
+
+
 def main():
     # systemd Accept=yes, socket unit delivers the exact connection on stdin.
-    require(len(sys.argv) == 2 and sys.argv[1] in SCOPES and os.geteuid() == 0)
+    require(len(sys.argv) == 2 and sys.argv[1] in SCOPES.keys() | PORTABLE and os.geteuid() == 0)
     scope = sys.argv[1]
+    if scope in PORTABLE:
+        load_portable_support()
     real_dir(SOCKET_ROOT,{0})
     path = SOCKET_ROOT/(scope+'.sock')
     st = path.lstat()

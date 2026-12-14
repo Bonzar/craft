@@ -209,7 +209,7 @@ def generated_ca(site, parent, name, relative, owner, device, meta, approved_ca)
         raise ValueError('retention_generated_ca_not_certificates') from exc
 
 
-def eligible_tree(parent_fd, name, root_stat, *, owner, allow_venv, approved_ca):
+def eligible_tree(parent_fd, name, root_stat, *, owner, allow_venv, approved_ca, portable=False):
     # Reject writable/shared files, hard links, irregular devices, secret/DB
     # paths and submounts before deletion. The privileged proof additionally
     # checks same-device bind mounts and references across namespaces.
@@ -217,16 +217,19 @@ def eligible_tree(parent_fd, name, root_stat, *, owner, allow_venv, approved_ca)
     entries={}
     def inspect(fd, rel, site=None):
         nonlocal limit
-        if (allow_venv and len(rel)==4 and rel[:2]==('venv','lib')
-                and VENV_PY.fullmatch(rel[2]) and rel[3]=='site-packages'):
+        subrel=rel[1:] if portable and rel[:1]==('base',) else rel
+        allow_nested=allow_venv and (not portable or rel[:1]==('base',))
+        if (allow_nested and len(subrel)==4 and subrel[:2]==('venv','lib')
+                and VENV_PY.fullmatch(subrel[2]) and subrel[3]=='site-packages'):
             site=fd
         for name in os.listdir(fd):
             limit-=1
             if limit<0:
                 raise ValueError('retention_tree_limit')
             item=(*rel,name)
+            scoped=(*subrel,name)
             low=name.lower()
-            if ((not rel and low in {'secrets','credentials','wheelhouse','logs','data','state','config','backups'})
+            if (((not rel or portable and rel in (('base',),('visual',))) and low in {'secrets','credentials','wheelhouse','logs','data','state','config','backups'})
                     or low.endswith(('.db','.db-wal','.db-shm','.sqlite','.sqlite-wal','.sqlite-shm',
                         '.sqlite3','.sqlite3-wal','.sqlite3-shm','.key','.env','.log'))):
                 raise ValueError('retention_sensitive_member')
@@ -234,15 +237,19 @@ def eligible_tree(parent_fd, name, root_stat, *, owner, allow_venv, approved_ca)
             if info.st_dev!=root_stat.st_dev or info.st_uid!=owner:
                 raise ValueError('retention_member_owner_or_device')
             if low.endswith('.pem'):
-                prefix=item[:4]
-                if (not allow_venv or len(prefix)!=4 or prefix[:2]!=('venv','lib')
+                prefix=scoped[:4]
+                if (not allow_nested or len(prefix)!=4 or prefix[:2]!=('venv','lib')
                         or not VENV_PY.fullmatch(prefix[2]) or prefix[3]!='site-packages'):
                     raise ValueError('retention_sensitive_member')
-                generated_ca(site,fd,name,item[4:],owner,root_stat.st_dev,info,approved_ca)
+                generated_ca(site,fd,name,scoped[4:],owner,root_stat.st_dev,info,approved_ca)
             entries[item]=info
             mode=info.st_mode
             if stat.S_ISLNK(mode):
-                if not allow_venv or item not in {('venv','lib64'),('venv','bin','python'),
+                if portable and item==('visual','current'):
+                    if not re.fullmatch(r'releases/[a-f0-9]{64}',os.readlink(name,dir_fd=fd)):
+                        raise ValueError('retention_nested_link')
+                    continue
+                if not allow_nested or scoped not in {('venv','lib64'),('venv','bin','python'),
                         ('venv','bin','python3'),('venv','bin','python3.11'),('venv','bin','python3.12'),
                         ('venv','bin','python3.13'),('venv','bin','python3.14')}:
                     raise ValueError('retention_nested_link')
