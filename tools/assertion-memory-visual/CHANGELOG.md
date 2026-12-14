@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.3.5](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.3.4...assertion-memory-visual-v7.3.5) (2026-12-14)
+
+
+### Bug Fixes
+
+* **visual:** show scoped card correction on eligible cards ([#717](https://github.com/Bonzar/craft/issues/717)) ([ed24ac3](https://github.com/Bonzar/craft/commit/ed24ac372ebf4e756e9ebfe44b0c2f37e3f9d014))
+
 ## [7.3.4](https://github.com/Bonzar/craft/compare/assertion-memory-visual-v7.3.3...assertion-memory-visual-v7.3.4) (2026-12-13)
 
 
