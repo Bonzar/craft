@@ -1,5 +1,18 @@
 # Changelog
 
+## [9.3.3](https://github.com/Bonzar/craft/compare/assertion-memory-v9.3.2...assertion-memory-v9.3.3) (2026-12-14)
+
+
+### Bug Fixes
+
+* **base:** accept exact PostgreSQL 77 attested ledger ([64eb8e3](https://github.com/Bonzar/craft/commit/64eb8e35810dc027c67b5b00f05cffb3d36f5e8a))
+* **base:** allow scoped owner corrections without a new semantic version ([#715](https://github.com/Bonzar/craft/issues/715)) ([9512948](https://github.com/Bonzar/craft/commit/9512948c38a9917725494a4872d5a5f618a7b583))
+* **base:** expose scoped card correction eligibility ([#718](https://github.com/Bonzar/craft/issues/718)) ([f166141](https://github.com/Bonzar/craft/commit/f166141733290aff0abb6e51265efb787c2f1640))
+* **base:** provision signed PostgreSQL TEST handoff ([b206d87](https://github.com/Bonzar/craft/commit/b206d8753aadce7db50045363b07e1051b642907))
+* **base:** refresh dependent answers after scoped owner corrections ([#720](https://github.com/Bonzar/craft/issues/720)) ([530dadf](https://github.com/Bonzar/craft/commit/530dadf80e6c616355f34d13c42fbac71d9b3def))
+* **base:** run hosted Base TEST on PostgreSQL ([74ed6d7](https://github.com/Bonzar/craft/commit/74ed6d75d8e96a45a6efc84455fba84a5b495fa5))
+* **base:** support scoped Sites capture and source on PostgreSQL ([57b3198](https://github.com/Bonzar/craft/commit/57b3198c5c6b695b3ae9bebdfaf2cdac287e7d58))
+
 ## [9.3.2](https://github.com/Bonzar/craft/compare/assertion-memory-v9.3.1...assertion-memory-v9.3.2) (2026-12-13)
 
 
