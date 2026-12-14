@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 import unittest
 
+from advance import advance
+from pg75_delivery_contract import PG_TEST_BINDS
+
 spec = importlib.util.spec_from_file_location('qualify', Path(__file__).with_name('qualify_base_test.py'))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
@@ -42,6 +45,45 @@ class QualifyBaseProdTest(unittest.TestCase):
         }
         self.assertEqual(m.qualify(run,fixture.__getitem__),dict(
             qualified='true',release_tag=tag,release_id=9,source_sha=source,image=image,upstream_run=7,upstream_attempt=1))
+        prepared = copy.deepcopy(pin)
+        base = prepared['services']['base']
+        base['labels']['io.bonzar.craft.release'] = 'assertion-memory-v7.3.0'
+        base['environment'] = ['ASSERTION_RUNTIME_CONFIG=/run/craft-base-settings.json',
+                               'ASSERTION_RUNTIME_EXPECT_STORAGE=postgresql']
+        base['volumes'] = [
+            dict(type='bind', target=target, source='/run/craft-runtime/test/base/'+relative,
+                 read_only=True, bind={'create_host_path':False})
+            for target, relative in PG_TEST_BINDS.items()]
+        raw = advance(json.dumps(prepared).encode(), 'base', tag, source, image, pg75_test=True)
+        pg_pin = json.loads(raw)
+
+        def qualify_pin(raw_pin):
+            return m.qualify(run, dict(fixture, **{pin_path: {
+                'content':base64.b64encode(raw_pin).decode()}}).__getitem__)
+
+        self.assertEqual(qualify_pin(raw), m.qualify(run, fixture.__getitem__))
+        for name, mutate in (
+            ('foreign service', lambda services: services.update(foreign=services['base-pg'])),
+            ('init digest', lambda services: services['base-pg-init'].update(image=image[:-1]+'e')),
+            ('foreign stage mount', lambda services: services['base']['volumes'][1].update(
+                source='/run/craft-runtime/prod/base/release-proof')),
+            ('extra PROD mount', lambda services: services['base']['volumes'].append(
+                '/run/craft-runtime/test/../prod/base:/tmp/foreign:ro')),
+            ('duplicate socket', lambda services: services['base']['volumes'].append(
+                'foreign:/run/craft-base-postgres:ro')),
+            ('duplicate config', lambda services: services['base']['environment'].append(
+                'ASSERTION_RUNTIME_CONFIG=/tmp/other.json')),
+        ):
+            with self.subTest(pg_test=name):
+                altered = copy.deepcopy(pg_pin)
+                mutate(altered['services'])
+                with self.assertRaises(ValueError):
+                    qualify_pin(json.dumps(altered).encode())
+        with self.assertRaisesRegex(ValueError, 'duplicate configuration key'):
+            qualify_pin(raw.replace(b'"services":', b'"services": {}, "services":', 1))
+        pg_pin['services']['base']['labels']['io.bonzar.craft.source'] = 'd'*40
+        self.assertIsNone(qualify_pin(json.dumps(pg_pin).encode()))
+
         for path, field, changed in [
             (run_path, 'run_attempt', 2),
             (run_path, 'head_repository', {'full_name':'foreign/craft'}),

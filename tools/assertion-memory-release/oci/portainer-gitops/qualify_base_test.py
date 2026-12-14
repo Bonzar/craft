@@ -2,8 +2,12 @@
 import base64
 import json
 import os
+import posixpath
 import re
 import subprocess
+
+from advance import advance, no_duplicates
+from pg75_delivery_contract import PG_TEST_BINDS
 
 REPO = 'Bonzar/craft'
 PREFIX = f'repos/{REPO}/'
@@ -17,7 +21,7 @@ def api(path):
     return json.loads(subprocess.check_output(['gh', 'api', PREFIX + path]))
 
 def document(get, path):
-    return json.loads(base64.b64decode(get(path)['content']))
+    return json.loads(base64.b64decode(get(path)['content']), object_pairs_hook=no_duplicates)
 
 def run_identity(run):
     return (run.get('path') == '.github/workflows/release-please.yml'
@@ -67,14 +71,35 @@ def qualify(event, get=api):
         return None
     pr = matches[0]
     compose = document(get, 'contents/compose.json?ref=delivery%2Fportainer%2Fbase-test')
-    if set(compose['services']) != {'base'}:
-        raise ValueError('expected one Base TEST service')
+    services = set(compose['services'])
+    pg_test = services == {'base', 'base-pg', 'base-pg-init'}
+    if services != {'base'} and not pg_test:
+        raise ValueError('unexpected Base TEST service set')
     svc = compose['services']['base']
     tag, source, image = (svc['labels']['io.bonzar.craft.release'],
                           svc['labels']['io.bonzar.craft.source'], svc['image'])
     if (not TAG.fullmatch(tag) or not IMAGE.fullmatch(image) or source != pr['merge_commit_sha']
             or pr['title'] != 'chore(main): release assertion-memory ' + tag.split('-v')[-1]):
         return None
+    if pg_test:
+        config = [item for item in svc.get('environment', [])
+                  if isinstance(item, str) and item.split('=', 1)[0] == 'ASSERTION_RUNTIME_CONFIG']
+        if config != ['ASSERTION_RUNTIME_CONFIG=/run/craft-base-settings.json']:
+            raise ValueError('expected one protected Base TEST runtime config')
+        mounts = svc.get('volumes', [])
+        for mount in mounts:
+            mount_source = mount.get('source', '') if isinstance(mount, dict) else mount.split(':', 1)[0]
+            normalized = posixpath.normpath(mount_source)
+            if normalized.startswith('/run/craft-runtime/') and not normalized.startswith('/run/craft-runtime/test/'):
+                raise ValueError('foreign stage Base TEST mount')
+        for target in (*PG_TEST_BINDS, '/run/craft-base-postgres', '/run/craft-pg75-test'):
+            matches = [mount for mount in mounts
+                       if (isinstance(mount, dict) and mount.get('target') == target)
+                       or (isinstance(mount, str) and target in mount.split(':')[1:2])]
+            if len(matches) != 1:
+                raise ValueError('expected one protected Base TEST mount: ' + target)
+        advance(json.dumps(compose, sort_keys=True, separators=(',', ':')).encode(),
+                'base', tag, source, image, pg75_test=True)
     release = get(f'releases/tags/{tag}')
     if (release.get('tag_name') != tag or release.get('target_commitish') != source
             or release.get('immutable') is not True or release.get('draft') is not False
