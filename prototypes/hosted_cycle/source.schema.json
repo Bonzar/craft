@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["source", "slug", "state", "revision"],
+  "additionalProperties": false,
+  "properties": {
+    "source": {"const": "system-test"},
+    "slug": {"const": "manifest"},
+    "state": {"const": "queued"},
+    "revision": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

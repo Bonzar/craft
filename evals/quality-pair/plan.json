@@ -1,0 +1,15 @@
+{
+  "id": "quality-pair-v1",
+  "unit": "one completed synthetic probe batch, four attempts",
+  "A": "count every delivered receipt",
+  "B": "retain first delivered receipt per probe within batch",
+  "gate": "both exact sets on every batch",
+  "primary": "sum of surplus receipts, lower wins after gate",
+  "cases": [
+    ["1211", [1,2]],
+    ["1021", [1,2]],
+    ["0022", [2]],
+    ["0100", [1]],
+    ["0000", []]
+  ]
+}
