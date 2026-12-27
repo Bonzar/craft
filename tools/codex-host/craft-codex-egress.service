@@ -1,0 +1,28 @@
+[Unit]
+Description=Codex CLI loopback access to the existing VLESS service
+After=craft-vless.service
+Requires=craft-vless.service
+
+[Service]
+DynamicUser=yes
+LoadCredential=upstream:/etc/craft-codex/proxy-url
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/craft-codex/proxy.py
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+LimitCORE=0
+TasksMax=80
+MemoryMax=96M
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
