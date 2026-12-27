@@ -1,0 +1,10 @@
+services:
+  codex:
+    volumes:
+      - type: bind
+        source: ${CRAFT_CHECKOUT:?verified public main checkout required}
+        target: /work
+        read_only: true
+        bind:
+          create_host_path: false
+    working_dir: /work
