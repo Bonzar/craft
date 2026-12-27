@@ -20,6 +20,7 @@ class Recovery(unittest.TestCase):
         self.current = self.root/'current'
         self.current.symlink_to(A+'/bin')
         self.flag(A).touch()
+        self.starts = []
         self.down_error = self.crash = self.reject_b = False
         for name in ('stack', 'verify'):
             mock = patch.object(stage, name, getattr(self, name))
@@ -31,6 +32,7 @@ class Recovery(unittest.TestCase):
 
     def stack(self, root, version, op, *args):
         if op == 'up':
+            self.starts.append(version)
             self.flag(version).touch()
         else:
             self.assertEqual(op, 'down')
@@ -80,6 +82,8 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             stage.activate(self.root, B)
         self.assertTrue(self.flag(A).exists())
+        stage.activate(self.root, A)
+        self.assertEqual(self.starts, [A])
         self.check_retries(A)
 
     def test_bad_journal(self):

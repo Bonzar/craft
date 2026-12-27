@@ -5,6 +5,7 @@ import os
 import ssl
 import stat
 import subprocess
+import tempfile
 import urllib.parse
 
 def check():
@@ -32,9 +33,9 @@ def check():
         {"id":1,"method":"initialize","params":{"clientInfo":{"name":"craft_stage","version":"1"}}},
         {"method":"initialized","params":{}},
     ]
-    with subprocess.Popen(
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
             ["/usr/local/bin/codex","app-server","--listen","stdio://"],
-            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=errors,
             text=True) as proc:
         proc.stdin.write(json.dumps(messages[0]) + "\n")
         proc.stdin.flush()
@@ -46,7 +47,10 @@ def check():
                       and result.get("codexHome") == "/home/codex/operator")
                 proc.stdin.write(json.dumps(messages[1]) + "\n")
                 proc.stdin.close()
-                return ok and proc.wait(5) == 0
+                status = proc.wait(5)
+                errors.seek(0)
+                return (ok and status == 0 and
+                        not any(b"failed to install system skills" in line for line in errors))
     return False
 
 if __name__ == "__main__":

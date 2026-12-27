@@ -141,6 +141,7 @@ def reconcile(root, current, link, *, recovering=False, requested=None):
         stop(root, inactive)
     pending.unlink()
     sync_dir(root)
+    return active
 
 
 def switch(root, target):
@@ -156,7 +157,10 @@ def activate(root, version, link=None):
     old = os.readlink(current) if current.is_symlink() else None
     require(old is None or re.fullmatch('[0-9a-f]{24}/bin',old))
     require(re.fullmatch('[0-9a-f]{24}', version))
-    reconcile(root, old, link, recovering=True, requested=version)
+    restored = reconcile(root, old, link, recovering=True, requested=version)
+    if restored == version and (link is None or link.is_symlink()):
+        print('recovered', version, flush=True)
+        return
     old = os.readlink(current) if current.is_symlink() else None
     if old != version + "/bin":
         record(root, old.split("/")[0] if old else None, version)
