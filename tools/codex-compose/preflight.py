@@ -3,11 +3,18 @@ import http.client
 import json
 import os
 import ssl
+import stat
 import subprocess
 import urllib.parse
 
 def check():
     if os.getresuid() != (1002,)*3 or os.getgroups():
+        return False
+    if os.environ.get("CODEX_HOME") != "/home/codex/operator":
+        return False
+    info = os.lstat(os.environ["CODEX_HOME"])
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 1002
+            or stat.S_IMODE(info.st_mode) != 0o700):
         return False
     url = urllib.parse.urlsplit(os.environ["HTTPS_PROXY"])
     if url.hostname != "127.0.0.1" or url.username or url.password:
@@ -34,7 +41,9 @@ def check():
         for line in proc.stdout:
             event = json.loads(line)
             if event.get("id") == 1:
-                ok = "0.180.0" in event.get("result",{}).get("userAgent","")
+                result = event.get("result", {})
+                ok = ("0.180.0" in result.get("userAgent", "")
+                      and result.get("codexHome") == "/home/codex/operator")
                 proc.stdin.write(json.dumps(messages[1]) + "\n")
                 proc.stdin.close()
                 return ok and proc.wait(5) == 0

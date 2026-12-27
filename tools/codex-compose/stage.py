@@ -96,20 +96,75 @@ def publish_client(root, link):
     link.symlink_to(target)
     return True
 
+def sync_dir(root):
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def record(root, old, version):
+    # Only called while holding the release-store lock.
+    with tempfile.NamedTemporaryFile(dir=root, mode="w", delete=False) as tmp:
+        tmp.write((old or "-") + " " + version)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, root / ".pending")
+    sync_dir(root)
+
+
+def reconcile(root, current, link, *, recovering=False, requested=None):
+    pending = root / ".pending"
+    if not os.path.lexists(pending):
+        return
+    require(not pending.is_symlink() and pending.is_file())
+    match = re.fullmatch(r"(-|[0-9a-f]{24}) ([0-9a-f]{24})", pending.read_text())
+    require(match is not None)
+    old, new = match.groups()
+    active = current.split("/")[0] if current else "-"
+    require(active in (old, new))
+    if recovering and active == new and old == requested and old != new:
+        # Explicit rollback must remain possible even when new is unhealthy.
+        stack(root, old, 'up', '--wait', '--wait-timeout', '50')
+        verify(root / old / 'bin')
+        switch(root, old + '/bin')
+        active = old
+    if recovering and active != "-":
+        # A crash may have happened before testing the current pointer.
+        verify(root / "current")
+        if link is not None and os.path.lexists(link):
+            require(link.is_symlink() and link.readlink() == root / "current" / "codex")
+            verify(link.parent)
+    inactive = new if active == old else old
+    if inactive not in ("-", active):
+        stop(root, inactive)
+    pending.unlink()
+    sync_dir(root)
+
+
+def switch(root, target):
+    tmp = root/('.link-'+os.urandom(8).hex())
+    tmp.symlink_to(target)
+    os.replace(tmp, root/'current')
+    sync_dir(root)
+
+
 def activate(root, version, link=None):
     current = root/'current'
     require(not current.exists() or current.is_symlink())
     old = os.readlink(current) if current.is_symlink() else None
     require(old is None or re.fullmatch('[0-9a-f]{24}/bin',old))
-    def switch(target):
-        tmp = root/('.link-'+os.urandom(8).hex())
-        tmp.symlink_to(target)
-        os.replace(tmp,current)
+    require(re.fullmatch('[0-9a-f]{24}', version))
+    reconcile(root, old, link, recovering=True, requested=version)
+    old = os.readlink(current) if current.is_symlink() else None
+    if old != version + "/bin":
+        record(root, old.split("/")[0] if old else None, version)
     installed = False
     try:
         stack(root,version,'up','--wait','--wait-timeout','50')
         verify(root/version/'bin')
-        switch(version+'/bin')
+        switch(root, version+'/bin')
         verify(current)
         if link is not None:
             installed = publish_client(root, link)
@@ -118,14 +173,14 @@ def activate(root, version, link=None):
         if installed and link.is_symlink() and link.readlink() == current/'codex':
             link.unlink()
         if old is not None:
-            switch(old)
+            switch(root, old)
         elif current.is_symlink():
             current.unlink()
+        sync_dir(root)
         if old != version+'/bin':
-            stop(root,version)
+            reconcile(root, old, link)
         raise
-    if old and old != version+'/bin':
-        stop(root,old.split('/')[0])
+    reconcile(root, version+'/bin', link)
     print('active',version,'previous',old.split('/')[0] if old else 'none',flush=True)
 
 if __name__ == '__main__':

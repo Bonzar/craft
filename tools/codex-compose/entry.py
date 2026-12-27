@@ -80,6 +80,7 @@ def main():
  if Path('/opt/console_server.py').is_file():
   if len(sys.argv)!=1 or os.environ.get('CRAFT_TRUSTED') or os.path.ismount('/home/codex/.codex') or Path('/work').exists():
    sys.exit(126)
+  env['CODEX_HOME']='/home/codex/operator'
   check=sp.run(['/usr/local/bin/python3','-IB','/opt/preflight.py'],
                user=1002,group=1003,extra_groups=(),env=env,cwd='/tmp',
                stdin=sp.DEVNULL,capture_output=True,timeout=28)
