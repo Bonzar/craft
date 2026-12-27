@@ -1,12 +1,12 @@
 ---
 name: craft-sync
-description: "Проверь запуск Craft Sync (Craftsync, craft-sync) или покажи справку и доступные флаги утилиты из Bonzar/craft без подключения к Craft."
+description: "Проверь запуск Craft Sync (Craftsync, craft-sync) или покажи справку и доступные флаги утилиты без подключения к Craft."
 ---
 
 # Craft Sync
 
 Для проверки запуска или запроса «Craftsync» без указания операции выведи
-справку. Работай из корня доверенной рабочей копии `Bonzar/craft`.
+справку. Работай из корня текущей доверенной рабочей копии.
 Проверь через `env -i PATH="$PATH" GOTOOLCHAIN=local go version`, что доступен Go версии из
 `modules/craft-sync/src/go.mod` или новее. При необходимости выбери уже
 установленный Go через `PATH` только для этого запуска. Если исходники
