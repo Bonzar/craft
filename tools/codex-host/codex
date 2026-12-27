@@ -32,6 +32,13 @@ def network(port):
         os.close(fd)
 
 
+def trusted_listener(entries, port):
+    expected = f'0100007F:{port:04X}'
+    matches = [row for row in map(str.split, entries)
+               if len(row) >= 8 and row[1] == expected and row[3] == '0A']
+    return len(matches) == 1 and matches[0][7] == '0'
+
+
 def environment(original):
     env = {k:v for k,v in original.items() if k.lower() not in
            ('http_proxy','https_proxy','all_proxy','no_proxy')}
@@ -50,6 +57,9 @@ def main():
     with open(BINARY, 'rb') as f:
         if hashlib.file_digest(f, 'sha256').hexdigest() != EXPECTED:
             raise SystemExit('Codex executable does not match the release')
+    with open('/proc/net/tcp') as entries:
+        if not trusted_listener(entries, PORT):
+            raise SystemExit('Codex VLESS listener unavailable or untrusted')
     network(PORT)
     os.execve(BINARY, [BINARY, *sys.argv[1:]], environment(os.environ))
 

@@ -1,0 +1,10 @@
+[Unit]
+Description=Reserve the Codex loopback endpoint for the VLESS service
+
+[Socket]
+ListenStream=127.0.0.1:18485
+Accept=no
+Backlog=64
+
+[Install]
+WantedBy=sockets.target

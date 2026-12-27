@@ -113,11 +113,20 @@ class Local(socketserver.ThreadingTCPServer):
 if __name__ == '__main__':
     if not os.getuid():
         raise SystemExit(126)
+    if (os.environ.get('LISTEN_PID') != str(os.getpid()) or
+            os.environ.get('LISTEN_FDS') != '1'):
+        raise SystemExit('Expected one systemd socket')
     path = Path(os.environ['CREDENTIALS_DIRECTORY']) / 'upstream'
     try:
         auth = authorization(path.read_text())
     except Exception:
         raise SystemExit('Upstream credential unavailable')
-    with Local(('127.0.0.1', 18485), Handler) as service:
+    address = ('127.0.0.1', 18485)
+    with Local(address, Handler, bind_and_activate=False) as service:
+        service.socket.close()
+        service.socket = socket.socket(fileno=3)
+        if (service.socket.getsockname() != address or
+                not service.socket.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+            raise SystemExit('Unexpected listener')
         service.auth = auth
         service.serve_forever()
