@@ -18,7 +18,7 @@ if [[ ${1:-} == rollback ]]; then
         if [[ -f $path && ! -L $path ]] && cmp -s "$path" "$dir/$unit.$suffix"; then
             if [[ $suffix == socket ]]; then systemctl disable "$unit.socket"; fi
             systemctl stop "$unit.$suffix"
-            if [[ -f $path && ! -L $path ]] && cmp -s "$path" "$dir/$unit.$suffix"; then unlink "$path"; fi
+            unlink "$path"
         elif [[ -e $path || -L $path ]]; then
             echo 'Unit changed externally, inspect before continuing' >&2
             exit 1
