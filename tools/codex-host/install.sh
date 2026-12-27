@@ -40,6 +40,7 @@ mkdir "$dir"
 touch "$dir/.owned"
 install -m 700 install.sh "$dir/"
 trap 'bash "$dir/install.sh" rollback' ERR
+bash ./configure-home.sh "$dir"
 install -m 644 proxy.py "$unit.socket" "$unit.service" "$dir/"
 install -m 755 codex "$dir/"
 install -D -m 755 "$src/codex" "$dir/bin/codex"

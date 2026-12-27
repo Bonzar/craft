@@ -1,4 +1,5 @@
 import os
+from types import SimpleNamespace
 import runpy
 import socket
 import subprocess
@@ -20,6 +21,16 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, 'Managed Codex executable unavailable'):
                 cli['main']()
             execute.assert_not_called()
+
+    def test_home_scope(self):
+        account = SimpleNamespace(pw_uid=1002, pw_gid=1003, pw_dir='/home/operator')
+        for uid, original in [(0, {}), (1001, {}), (1002, {'CODEX_HOME': '/custom'})]:
+            env = original.copy()
+            with patch.object(os, 'getuid', return_value=uid):
+                cli['select_home'](env, '/missing-selector', account)
+            self.assertEqual(env, original)
+        with patch.object(os, 'getuid', return_value=1002):
+            self.assertRaises(SystemExit, cli['select_home'], {}, '/missing-selector', account)
 
     def test_environment(self):
         env = cli['environment']({'HOME':'/user','CODEX_HOME':'/custom',

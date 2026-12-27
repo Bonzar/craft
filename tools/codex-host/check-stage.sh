@@ -22,6 +22,7 @@ mkdir "$dir"
 touch "$dir/.owned"
 install -m 700 check-stage.sh "$dir/"
 trap 'bash "$dir/check-stage.sh" rollback' ERR
+bash ./configure-home.sh "$dir"
 install -m 644 proxy.py "$dir/"
 install -m 644 "$unit.socket" "$units/"
 sed "s|/usr/local/lib/craft-codex|$dir|g" "$unit.service" > "$units/$unit.service"

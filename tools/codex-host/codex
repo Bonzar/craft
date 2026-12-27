@@ -1,9 +1,10 @@
 #!/usr/bin/python3 -IB
-"""One unprivileged CLI entry point. Always retain the caller's own Codex home."""
+"""One unprivileged CLI entry point. Use only a private home owned by the caller."""
 import ctypes
 import hashlib
 import os
 import stat
+import pwd
 import sys
 
 BINARY = '/usr/local/lib/craft-codex/bin/codex'
@@ -48,6 +49,30 @@ def environment(original):
     return env
 
 
+def select_home(env, selector, account):
+    # There is no cross-account delegation. Keep explicit CLI overrides.
+    if 'CODEX_HOME' in env or os.getuid() != account.pw_uid or not account.pw_uid:
+        return
+    try:
+        with open(selector, encoding='utf-8', opener=lambda p, f: os.open(
+                p, f | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
+            info = os.fstat(src.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_gid != account.pw_gid or stat.S_IMODE(info.st_mode) != 0o640):
+                raise ValueError
+            path = src.read(4097).removesuffix('\n')
+        if (len(path) > 4096 or '\n' in path or not path.startswith(account.pw_dir + '/')
+                or os.path.realpath(path) != path):
+            raise ValueError
+        target = os.lstat(path)
+        if (not stat.S_ISDIR(target.st_mode) or target.st_uid != account.pw_uid
+                or stat.S_IMODE(target.st_mode) != 0o700):
+            raise ValueError
+    except (OSError, ValueError):
+        raise SystemExit('Managed Codex home unavailable or unsafe') from None
+    env['CODEX_HOME'] = path
+
+
 def main():
     if os.getuid() != os.geteuid() or os.getgid() != os.getegid():
         raise SystemExit('Codex requires an ordinary user process')
@@ -63,8 +88,11 @@ def main():
     with open('/proc/net/tcp') as entries:
         if not trusted_listener(entries, PORT):
             raise SystemExit('Codex VLESS listener unavailable or untrusted')
+    env = environment(os.environ)
+    select_home(env, os.path.join(os.path.dirname(os.path.realpath(__file__)), 'operator-home'),
+                pwd.getpwnam('craft-operator'))
     network(PORT)
-    os.execve(BINARY, [BINARY, *sys.argv[1:]], environment(os.environ))
+    os.execve(BINARY, [BINARY, *sys.argv[1:]], env)
 
 
 if __name__ == '__main__':
