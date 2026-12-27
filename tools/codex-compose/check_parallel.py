@@ -35,7 +35,7 @@ def check(count):
             assert p.returncode == 0
             assert 'failed to install system skills' not in err, 'skills conflict'
             assert 'WARNING: proceeding' not in err, 'PATH warning'
-            print('initialize ok, bubblewrap fallback:', 'bubblewrap' in err)
+            print('initialize ok, bubblewrap diagnostic:', 'bubblewrap' in err)
     finally:
         for p in procs:
             if p.poll() is None:
@@ -63,6 +63,13 @@ def main():
         check(1)
         for _ in range(3):
             check(2)
+        probe = sp.run(client + ['sandbox', 'linux', '--', '/bin/echo', 'sandbox-check'],
+                       **operator, input=b'', capture_output=True, timeout=10)
+        if b'No permissions to create a new namespace' in probe.stderr:
+            raise SystemExit('sandbox failed: user namespace unavailable')
+        if probe.returncode or probe.stdout != b'sandbox-check\n':
+            raise SystemExit('sandbox failed: command did not produce the expected receipt')
+        print('sandbox command ok')
     finally:
         os.setuid(1002)
         server.terminate()
