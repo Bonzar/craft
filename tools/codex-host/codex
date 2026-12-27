@@ -51,7 +51,10 @@ def environment(original):
 def main():
     if os.getuid() != os.geteuid() or os.getgid() != os.getegid():
         raise SystemExit('Codex requires an ordinary user process')
-    info = os.lstat(BINARY)
+    try:
+        info = os.lstat(BINARY)
+    except OSError:
+        raise SystemExit('Managed Codex executable unavailable') from None
     if not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_mode & 0o6022:
         raise SystemExit('Invalid Codex executable')
     with open(BINARY, 'rb') as f:

@@ -14,6 +14,13 @@ cli = runpy.run_path(str(Path(__file__).with_name('codex')))
 
 
 class Tests(unittest.TestCase):
+    def test_missing_release(self):
+        with patch.object(os, 'lstat', side_effect=FileNotFoundError), \
+             patch.object(os, 'execve') as execute:
+            with self.assertRaisesRegex(SystemExit, 'Managed Codex executable unavailable'):
+                cli['main']()
+            execute.assert_not_called()
+
     def test_environment(self):
         env = cli['environment']({'HOME':'/user','CODEX_HOME':'/custom',
                                   'No_Proxy':'*','HTTP_PROXY':'bad','PATH':'/bin'})
