@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess as sp
 import sys
 import tempfile
@@ -49,6 +50,14 @@ def prepare(root, src, image):
                 shutil.rmtree(temp)
     return version
 
+def operator_profile(root):
+    protected(root)
+    path = root/'operator-profile'
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == 1002
+            and stat.S_IMODE(info.st_mode) == 0o700)
+    return str(path)
+
 def stack(root, version, *args):
     require(re.fullmatch('[0-9a-f]{24}',version))
     d = root/version
@@ -58,6 +67,7 @@ def stack(root, version, *args):
     require(digest(d,image) == version)
     name = 'craft-console-'+hashlib.sha256(str(d).encode()).hexdigest()[:20]
     env = dict(PATH='/usr/bin:/bin:/usr/local/bin',HOME='/root',
+               CRAFT_OPERATOR_PROFILE=operator_profile(root),
                CRAFT_CODEX_IMAGE=image,CRAFT_CONSOLE_DIR=str(d/'bin'),
                CRAFT_SELECTOR_FILE=os.environ['CRAFT_SELECTOR_FILE'],
                XRAY_LOCAL_PORT=os.environ['XRAY_LOCAL_PORT'])
@@ -69,12 +79,24 @@ def stop(root, version):
     stack(root,version,'down','--volumes','--timeout','3')
 
 def verify(bin_dir):
-    result = sp.run([str(bin_dir/'codex'),'--version'], user=1002,group=1003,
-                    extra_groups=(),env={'PATH':'/usr/bin:/bin'},cwd='/',
-                    capture_output=True,timeout=8,check=True)
-    require(result.stdout.strip()==b'codex-cli 0.180.0')
+    def invoke(*args):
+        return sp.run([str(bin_dir/'codex'), *args], user=1002, group=1003,
+                      extra_groups=(), env={'PATH':'/usr/bin:/bin'}, cwd='/',
+                      stdin=sp.DEVNULL, capture_output=True, timeout=8, check=True)
+    require(invoke('--version').stdout.strip() == b'codex-cli 0.180.0')
+    login = invoke('login', 'status')
+    require((login.stdout + login.stderr).strip() == b'Logged in using ChatGPT')
 
-def activate(root, version):
+def publish_client(root, link):
+    protected(link.parent)
+    target = root/'current'/'codex'
+    if link.is_symlink() and link.readlink() == target:
+        return False
+    require(not os.path.lexists(link))
+    link.symlink_to(target)
+    return True
+
+def activate(root, version, link=None):
     current = root/'current'
     require(not current.exists() or current.is_symlink())
     old = os.readlink(current) if current.is_symlink() else None
@@ -83,12 +105,18 @@ def activate(root, version):
         tmp = root/('.link-'+os.urandom(8).hex())
         tmp.symlink_to(target)
         os.replace(tmp,current)
+    installed = False
     try:
         stack(root,version,'up','--wait','--wait-timeout','50')
         verify(root/version/'bin')
         switch(version+'/bin')
         verify(current)
+        if link is not None:
+            installed = publish_client(root, link)
+            verify(link.parent)
     except BaseException:
+        if installed and link.is_symlink() and link.readlink() == current/'codex':
+            link.unlink()
         if old is not None:
             switch(old)
         elif current.is_symlink():
@@ -109,4 +137,4 @@ if __name__ == '__main__':
     fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
     version = sys.argv[2] if len(sys.argv)==3 else prepare(
         root,Path(__file__).resolve().parent,os.environ['CRAFT_CODEX_IMAGE'])
-    activate(root,version)
+    activate(root,version,Path("/usr/local/bin/codex"))

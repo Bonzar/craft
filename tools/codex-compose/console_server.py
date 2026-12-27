@@ -7,11 +7,13 @@ import signal
 import socket
 import struct
 import subprocess
+import stat
 import tempfile
 import termios
 import threading
 
 BIN = "/usr/local/bin/codex"
+PROFILE = "/home/codex/operator"
 slots = threading.BoundedSemaphore(4)
 
 
@@ -44,8 +46,7 @@ def serve(conn):
             if type(args) is not list or any(type(a) is not str or "\0" in a for a in args):
                 return
             conn.settimeout(None)
-            env = dict(os.environ, HOME=home, CODEX_HOME=home + "/.codex")
-            os.mkdir(env["CODEX_HOME"], 0o700)
+            env = dict(os.environ, HOME="/home/codex", CODEX_HOME=PROFILE)
             if rows:
                 master, slave = pty.openpty()
                 termios.tcsetwinsize(slave, (rows, cols))
@@ -103,6 +104,10 @@ if __name__ == "__main__":
     if os.getresuid() != (1002,)*3 or os.getresgid() != (1003,)*3 or os.getgroups():
         raise SystemExit(126)
     if os.path.lexists("/home/codex/.codex/auth.json") or os.path.exists("/work"):
+        raise SystemExit(126)
+    profile = os.lstat(PROFILE)
+    if (not stat.S_ISDIR(profile.st_mode) or profile.st_uid != 1002
+            or stat.S_IMODE(profile.st_mode) != 0o700):
         raise SystemExit(126)
     listener = socket.socket(fileno=int(os.environ.pop("LISTENER_FD")))
     while True:

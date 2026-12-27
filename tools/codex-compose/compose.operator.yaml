@@ -2,6 +2,11 @@ services:
   codex:
     volumes:
       - type: bind
+        source: ${CRAFT_OPERATOR_PROFILE:?dedicated operator profile required}
+        target: /home/codex/operator
+        bind:
+          create_host_path: false
+      - type: bind
         source: ${CRAFT_CONSOLE_DIR:?dedicated empty root-owned directory required}
         target: /console
         bind:
