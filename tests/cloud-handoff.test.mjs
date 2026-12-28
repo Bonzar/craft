@@ -44,6 +44,12 @@ const blocked = { ...report, partial: false, blocked: true };
 check(followUp(original, blocked).action === "return", "available step");
 check(followUp(original, { ...blocked, availableStep: null }).action === "escalate-in-line",
   "no available step");
+for (const availableStep of ["   ", "\t\n", "", undefined, true, 1, {}]) {
+  const result = followUp(original, { ...blocked, availableStep });
+  check(result.action === "escalate-in-line" && result.keepOpen, "no substantive step");
+}
+check(followUp(original, { ...blocked, availableStep: "  compare outputs  " }).action
+  === "return", "nonempty step with surrounding spaces");
 for (const key of ["reason", "availableStep", "criteria"]) {
   let rejected = false;
   try { followUp(original, { ...report, [key]: "" }); } catch { rejected = true; }
