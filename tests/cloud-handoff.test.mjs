@@ -30,7 +30,7 @@ for (const patch of [
 }
 
 const original = Object.freeze({ task: opaque(), thread: threadId, owner: opaque(), goal: opaque() });
-const report = { partial: true, goalClosed: true, reason: "missing evidence",
+const report = { partial: true, goalClosed: true, goalStatus: "complete", reason: "missing evidence",
   availableStep: "compare the outputs", criteria: "all outputs match" };
 for (const canResume of [true, false]) {
   const result = followUp(original, { ...report, canResume });
@@ -45,9 +45,25 @@ const manager = opaque();
 const topManager = opaque();
 const externalEntry = opaque();
 const assigned = { ...original, manager, topManager, externalEntry };
-const blocked = { ...report, partial: false, blocked: true, responsive: true,
+const blocked = { ...report, goalClosed: false, goalStatus: "active", partial: false, blocked: true, responsive: true,
   delivery: "unsent", step: "read", done: "opened", remaining: "compare",
   source: "history", options: "request access" };
+
+// A failed operation must preserve both the escalation and the original goal.
+for (const [canResume, expected] of [
+  [true, "resume-same-and-verify"],
+  [false, "record-limit-and-continue"],
+]) {
+  const failed = { ...blocked, ...report, blocked: false, operationFailed: true,
+    observedGoal: original.goal, canResume };
+  const out = followUp(assigned, failed);
+  check(out.goal === original.goal && out.goalAction === expected, "closed goal: " + expected);
+  check(out.keepOpen && out.criterion === failed.criteria && out.criterionOwner === original.owner &&
+    out.nextStep === failed.availableStep, "retain unresolved work: " + expected);
+  check(out.action === "escalate-in-line" && out.recipient === manager &&
+    out.notice.reason === failed.reason && out.notice.availableWork.includes(failed.availableStep),
+    "preserve failure notice: " + expected);
+}
 check(followUp(original, blocked).action === "return", "available step");
 check(followUp(assigned, { ...blocked, availableStep: null }).action === "escalate-in-line",
   "no available step");
