@@ -244,3 +244,32 @@ check(ordered("мотивацию роли", "задачи и сроки ост�
   "действующей карточки роли", "единый источник", "фактический эффект",
   "независимое решение", "прежний учёт", "не начисляй", "Контрольные примеры не оплачиваются",
   "Повторно результат не учитывай", "без подсказки"), "role discovery and credit safeguards");
+
+// Static contracts only. Actual routing needs independent role trials after import.
+const coordination = readFileSync(new URL("../modules/agent-coordination/skill/SKILL.md", import.meta.url), "utf8");
+const description = coordination.match(/^description: (.+)$/m)?.[1] ?? "";
+for (const trigger of ["назначения", "приёма поручения", "смене приоритета",
+  "молчании", "блоке", "эскалации"]) {
+  check(description.includes(trigger), "coordination trigger: " + trigger);
+}
+function contract(label, ...parts) {
+  check(parts.every(part => coordination.includes(part)), label);
+}
+contract("top-down assignment", "очереди ответственной команды", "ожидаемый результат, приоритет и срок",
+  "Только руководителю направления", "Инженеров напрямую не назначает",
+  "Руководитель направления выбирает исполнителя", "контролирует получение");
+check(!skill.includes("Верхний руководитель назначает исполнителя") &&
+  skill.includes("Исполнителя выбирает руководитель направления"), "consistent authority");
+contract("first receipt", "первое действие получателя", "приём в исходной карточке", "время UTC");
+contract("direct reply only for assigned work", "По уже назначенной зависимости",
+  "непосредственно запросившему", "Обязательных посредников и повторного согласования у руководителей нет",
+  "Новое назначение по этому пути не выдавай");
+contract("preserve interrupted work", "До переключения", "остаток, владельца и шаг возобновления",
+  "Оставь её открытой", "вернись к очереди");
+contract("silence by level", "от подтверждённого времени отправки", "не повторяй вслепую",
+  "через 10 минут квитанции нет", "подмену или эскалацию", "Молчание инженера разбирает руководитель направления",
+  "подмену на том же уровне", "до подтверждённой передачи");
+contract("partial work", "Продолжай независимую работу", "не доказывает блокировку",
+  "follow-up из craft-task", "используй vm-changes");
+contract("independent decision", "устойчивую прямую ссылку", "конкретной версии",
+  "Независимый проверяющий открывает ссылку", "недоказанную часть открытой");
