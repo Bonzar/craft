@@ -269,9 +269,10 @@ const lifecycle = readFileSync(new URL("../modules/agent-system/skill/references
 const acceptance = readFileSync(new URL("../modules/agent-system/skill/references/acceptance-points.md", import.meta.url), "utf8");
 check(system.startsWith("---\nname: agent-system\n") && system.includes("Открой только его"), "single selective entry");
 check(system.includes("Обычная работа с карточкой или заметкой Craft"), "ordinary Craft excluded");
+const planning = readFileSync(new URL("../modules/agent-system/skill/references/planning.md", import.meta.url), "utf8");
 const refs = [...system.matchAll(/\]\(references\/([a-z-]+)\.md\)/g)].map(m => m[1]);
-check(refs.length === 4, "four routes");
-for (const [name, body] of Object.entries({ coordination, "roles-escalation": roles,
+check(refs.length === 5 && new Set(refs).size === 5, "five distinct routes");
+for (const [name, body] of Object.entries({ planning, coordination, "roles-escalation": roles,
   "lifecycle-autonomy": lifecycle, "acceptance-points": acceptance })) {
   check(refs.includes(name) && body.startsWith("# "), "linked reference: " + name);
 }
@@ -310,7 +311,7 @@ check(silenceRoutes.length === 1 && silenceRoutes[0].includes("молчание"
   silenceRoutes[0].includes("нет квитанции") &&
   silenceRoutes[0].endsWith("(references/coordination.md)."), "one route for silence");
 check(!/\.md\b|открой.*справк/i.test(coordination), "silence needs no second reference");
-check(([system, coordination, roles, lifecycle, acceptance].join("\n").match(/10\s+минут/g) || []).length === 1,
+check(([system, planning, coordination, roles, lifecycle, acceptance].join("\n").match(/10\s+минут/g) || []).length === 1,
   "one receipt deadline across the entry and references");
 check(coordination.includes("Сверь историю получателя и карточку") &&
   coordination.includes("При позднем ответе") && !roles.includes("coordination.md"),
@@ -357,3 +358,20 @@ for (const event of [{ denied: true, code: -32000 }, { cancelled: true }, { obso
   const stopped = trace([event, { result: input }]);
   check(stopped.calls.length <= 1 && !stopped.assigned.length, "stop without assignment");
 }
+
+check(description.includes("планирования системных работ") &&
+  system.includes("[Планирование](references/planning.md)"), "planning trigger and route");
+for (const target of ["coordination", "roles-escalation", "acceptance-points"])
+  check(planning.includes("](" + target + ".md)"), "planning delegates to " + target);
+function planContract(label, ...terms) {
+  check(terms.every(term => planning.includes(term)), label);
+}
+planContract("simple correction keeps original history", "Начни с пользы", "доказательство",
+  "приоритет, исполнителя, артефакт и его версию", "способ проверки", "Если зависимостей нет",
+  "в одной карточке без подзадач", "при следующем рабочем шаге", "сохрани историю");
+planContract("critical path first without serializing ready work", "своего исполнителя, артефакт и проверку",
+  "критический путь", "Первой распредели", "независимые ветки запускай одновременно",
+  "продолжай независимую работу", "согласуй подмену", "Исключи повторное исполнение");
+planContract("shared field has one writer", "до записи", "одного автора", "передаёт предложение",
+  "доказанном разделении областей", "одну итоговую версию", "каждое изменение сохранилось");
+planContract("bound expansion", "ограниченный пилот", "условие остановки", "позволит расширить");
