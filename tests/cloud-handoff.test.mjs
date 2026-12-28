@@ -270,19 +270,23 @@ const acceptance = readFileSync(new URL("../modules/agent-system/skill/reference
 check(system.startsWith("---\nname: agent-system\n") && system.includes("Открой только его"), "single selective entry");
 check(system.includes("Обычная работа с карточкой или заметкой Craft"), "ordinary Craft excluded");
 const planning = readFileSync(new URL("../modules/agent-system/skill/references/planning.md", import.meta.url), "utf8");
+const changes = readFileSync(new URL("../modules/agent-system/skill/references/process-changes.md", import.meta.url), "utf8");
 const refs = [...system.matchAll(/\]\(references\/([a-z-]+)\.md\)/g)].map(m => m[1]);
-check(refs.length === 5 && new Set(refs).size === 5, "five distinct routes");
-for (const [name, body] of Object.entries({ planning, coordination, "roles-escalation": roles,
+check(refs.length === 6 && new Set(refs).size === 6, "six distinct routes");
+for (const [name, body] of Object.entries({ planning, "process-changes": changes, coordination, "roles-escalation": roles,
   "lifecycle-autonomy": lifecycle, "acceptance-points": acceptance })) {
   check(refs.includes(name) && body.startsWith("# "), "linked reference: " + name);
 }
 check(roles.includes("непосредственного руководителя") && lifecycle.includes("ручная передача") &&
   acceptance.includes("прежний учёт"), "role, autonomy and credit sources");
 const description = system.match(/^description: (.+)$/m)?.[1] ?? "";
-for (const trigger of ["назначения", "приёма поручения", "смене приоритета",
+for (const trigger of ["изменения процессов системы", "назначения", "приёма поручения", "смене приоритета",
   "молчании", "блоке", "эскалации"]) {
   check(description.includes(trigger), "coordination trigger: " + trigger);
 }
+check(changes.startsWith("# Изменение процессов системы") && planning.includes("(process-changes.md)"), "process guide entry");
+check(["прямым ссылкам", "идентификатор", "вложенными задачами", "публикация", "отката"].every(term => changes.includes(term)), "source and revision lifecycle");
+check(!/[a-f0-9]{8}-[a-f0-9]{4}-|block:\/\/|craftdocs:/i.test(changes), "portable process guide");
 function contract(label, ...parts) {
   check(parts.every(part => coordination.includes(part)), label);
 }
