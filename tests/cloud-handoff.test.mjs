@@ -315,3 +315,45 @@ check(([system, coordination, roles, lifecycle, acceptance].join("\n").match(/10
 check(coordination.includes("Сверь историю получателя и карточку") &&
   coordination.includes("При позднем ответе") && !roles.includes("coordination.md"),
   "verify receipt and resolve late replies locally");
+
+// Finite synthetic trace only. No transport, clocks or live sessions.
+const vmGuide = readFileSync(new URL("../modules/vm-changes/skill/SKILL.md", import.meta.url), "utf8");
+const rpc = vmGuide.split("### Временный сбой RPC −32000")[1].split("## До изменения")[0];
+for (const term of ["Лимита попыток нет", "тем же ключом идемпотентности", "Retry-After",
+  "без поиска результата", "только чат из успешного ответа", "не ставь на расписание"])
+  check(rpc.includes(term), term);
+check(system.includes("создания и замены Cloud-сессий") &&
+  system.includes("Создание и замена Cloud-сессий") && lifecycle.includes("vm-changes") &&
+  !lifecycle.includes("32000"), "one lifecycle route, transport stays in vm-changes");
+function trace(events, existing = false) {
+  const request = Object.freeze({ method: "thread/start", config: selection.id, key: opaque() });
+  const calls = [], pauses = [], assigned = [];
+  if (!existing) for (const event of events) {
+    if (event.cancelled || event.obsolete) break;
+    calls.push(request);
+    if (event.denied) break;
+    if (event.code === -32000) {
+      pauses.push(Math.max(event.retryAfter ?? 0, pauses.length));
+      continue;
+    }
+    if (event.result && admission(event.result) === "eligible")
+      assigned.push(event.result.threadId);
+    break;
+  }
+  return { calls, pauses, assigned };
+}
+const failures = Array.from({ length: 11 }, (_, i) =>
+  ({ code: -32000, retryAfter: i + 2, lateThread: opaque() }));
+const deliveredOnce = trace([...failures, { result: input }, { result: input }]);
+check(deliveredOnce.calls.length === 12 && deliveredOnce.calls.every(x => x === deliveredOnce.calls[0]),
+  "eleven failures then success, unchanged parameters and key, no thirteenth call");
+check(deliveredOnce.pauses.length === 11 && deliveredOnce.pauses.every((p,i) => p >= failures[i].retryAfter),
+  "honor retry-after");
+check(deliveredOnce.assigned.length === 1 && deliveredOnce.assigned[0] === threadId,
+  "one eligible role, no late assignment");
+check(trace([{ result: input }], true).calls.length === 0, "reuse existing chat");
+for (const event of [{ denied: true, code: -32000 }, { cancelled: true }, { obsolete: true },
+  { result: { ...input, observation: undefined } }]) {
+  const stopped = trace([event, { result: input }]);
+  check(stopped.calls.length <= 1 && !stopped.assigned.length, "stop without assignment");
+}
