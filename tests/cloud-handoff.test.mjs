@@ -1,4 +1,5 @@
 // Run with node tests/cloud-handoff.test.mjs. No sessions or network.
+import { readFileSync } from "node:fs";
 import { admission } from "../modules/vm-changes/skill/admission.mjs";
 import { followUp } from "../modules/craft-task/skill/follow-up.mjs";
 
@@ -214,3 +215,32 @@ check(handoff.goalAction === "continue" && handoff.notice.availableWork.join("|"
   "check input|compare evidence|normal-alternatives", "notice lists remaining available work");
 check(handoff.responseDue === null && handoff.technical.userProof === userSource,
   "technical notice retains proof without inventing a deadline");
+
+// Check the published instructions, not a second implementation of the workflow.
+const skill = readFileSync(new URL("../modules/craft-task/skill/SKILL.md", import.meta.url), "utf8");
+const sections = skill.split(/^## Сверка делегированной работы на каждом синке\s*$/m);
+check(sections.length === 2, "one delegation section");
+const rules = sections[1].split(/^## /m)[0].replace(/\s+/g, " ");
+function ordered(...steps) {
+  let offset = 0;
+  for (const step of steps) {
+    const pos = rules.indexOf(step, offset);
+    if (pos < 0) return false;
+    offset = pos + step.length;
+  }
+  return true;
+}
+check(ordered("До начала зависимой работы", "очередь ответственной команды",
+  "ожидаемый результат", "оба совпали", "в исходной карточке без дубля",
+  "Подтверди начало работы в проверенной карточке"), "valid link reuses one task");
+check(ordered("ссылки нет", "очередь или результат не совпали", "ссылку у постановщика",
+  "только независимое", "проверяет дубли", "после полной проверки подходящей карточки нет",
+  "создаёт одну", "снова сверь очередь и результат", "Подтверди начало работы"),
+  "missing or wrong link must be resolved before dependent work");
+check(ordered("Самостоятельную находку", "в своей очереди", "через её владельца",
+  "доказательства и независимое решение", "в той же карточке", "сохраняет незавершённое",
+  "следующее действие по очереди"), "one history and a next step");
+check(ordered("мотивацию роли", "задачи и сроки остаются в очереди",
+  "действующей карточки роли", "единый источник", "фактический эффект",
+  "независимое решение", "прежний учёт", "не начисляй", "Контрольные примеры не оплачиваются",
+  "Повторно результат не учитывай", "без подсказки"), "role discovery and credit safeguards");
