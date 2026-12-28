@@ -303,3 +303,15 @@ contract("partial work", "Продолжай независимую работу
   "follow-up из craft-task", "используй vm-changes");
 contract("independent decision", "устойчивую прямую ссылку", "конкретной версии",
   "Независимый проверяющий открывает ссылку", "недоказанную часть открытой");
+
+const silenceRoutes = system.split("\n").filter(line =>
+  line.startsWith("- ") && /молчани|квитанци|не отвечает|нет ответа/i.test(line));
+check(silenceRoutes.length === 1 && silenceRoutes[0].includes("молчание") &&
+  silenceRoutes[0].includes("нет квитанции") &&
+  silenceRoutes[0].endsWith("(references/coordination.md)."), "one route for silence");
+check(!/\.md\b|открой.*справк/i.test(coordination), "silence needs no second reference");
+check(([system, coordination, roles, lifecycle, acceptance].join("\n").match(/10\s+минут/g) || []).length === 1,
+  "one receipt deadline across the entry and references");
+check(coordination.includes("Сверь историю получателя и карточку") &&
+  coordination.includes("При позднем ответе") && !roles.includes("coordination.md"),
+  "verify receipt and resolve late replies locally");
