@@ -66,6 +66,14 @@ function blockedStep(original, assignment, review, impossible, availableWork) {
   return { ...waiting, nextOwner: original.owner, goalAction: "stop-blocked-and-verify" };
 }
 
+function returnGoalAction(goal, review) {
+  if (!review.goalClosed || ["active", "paused", "cancelled", "canceled"].includes(review.goalStatus)) return "continue";
+  const sameGoal = hasText(goal) &&
+    (review.observedGoal === undefined || review.observedGoal === goal);
+  return sameGoal && review.canResume === true
+    ? "resume-same-and-verify" : "record-limit-and-continue";
+}
+
 // Produce an instruction for the original assignment. No writes or dispatch.
 export function followUp(assignment, review) {
   const { task, thread, owner, goal } = assignment;
@@ -89,7 +97,9 @@ export function followUp(assignment, review) {
       !technical.mechanismProof)) || (review.blocked && !hasText(review.availableStep))) {
     const plan = blockedStep(original, assignment, review, impossible, availableWork);
     // A delivery receipt establishes neither a first response nor a repair.
-    return { ...plan, responseDue: assignment.responseDue ?? null,
+    const goalAction = review.partial && availableWork.length > 0
+      ? returnGoalAction(goal, review) : plan.goalAction;
+    return { ...plan, goalAction, responseDue: assignment.responseDue ?? null,
       resolutionDue: assignment.resolutionDue ?? null,
       technical, facts: review.facts, unknown: review.unknown,
       criterion: review.unverifiedCriterion || review.criteria || review.remaining,
@@ -104,11 +114,7 @@ export function followUp(assignment, review) {
   if (![reason, availableStep, criteria].every(hasText)) {
     throw new Error("Return requires reason, verifiable step and acceptance criteria");
   }
-  let goalAction = "continue";
-  if (review.goalClosed) {
-    goalAction = goal && review.canResume === true
-      ? "resume-same-and-verify" : "record-limit-and-continue";
-  }
+  const goalAction = returnGoalAction(goal, review);
   return { ...original, action: "return", keepOpen: true, goalAction,
     ...(technical && { technical }),
     reason, next: availableStep, criteria };
