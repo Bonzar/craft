@@ -262,8 +262,22 @@ check(ordered("мотивацию роли", "задачи и сроки ост�
   "Повторно результат не учитывай", "без подсказки"), "role discovery and credit safeguards");
 
 // Static contracts only. Actual routing needs independent role trials after import.
-const coordination = readFileSync(new URL("../modules/agent-coordination/skill/SKILL.md", import.meta.url), "utf8");
-const description = coordination.match(/^description: (.+)$/m)?.[1] ?? "";
+const system = readFileSync(new URL("../modules/agent-system/skill/SKILL.md", import.meta.url), "utf8");
+const coordination = readFileSync(new URL("../modules/agent-system/skill/references/coordination.md", import.meta.url), "utf8");
+const roles = readFileSync(new URL("../modules/agent-system/skill/references/roles-escalation.md", import.meta.url), "utf8");
+const lifecycle = readFileSync(new URL("../modules/agent-system/skill/references/lifecycle-autonomy.md", import.meta.url), "utf8");
+const acceptance = readFileSync(new URL("../modules/agent-system/skill/references/acceptance-points.md", import.meta.url), "utf8");
+check(system.startsWith("---\nname: agent-system\n") && system.includes("Открой только его"), "single selective entry");
+check(system.includes("Обычная работа с карточкой или заметкой Craft"), "ordinary Craft excluded");
+const refs = [...system.matchAll(/\]\(references\/([a-z-]+)\.md\)/g)].map(m => m[1]);
+check(refs.length === 4, "four routes");
+for (const [name, body] of Object.entries({ coordination, "roles-escalation": roles,
+  "lifecycle-autonomy": lifecycle, "acceptance-points": acceptance })) {
+  check(refs.includes(name) && body.startsWith("# "), "linked reference: " + name);
+}
+check(roles.includes("непосредственного руководителя") && lifecycle.includes("ручная передача") &&
+  acceptance.includes("прежний учёт"), "role, autonomy and credit sources");
+const description = system.match(/^description: (.+)$/m)?.[1] ?? "";
 for (const trigger of ["назначения", "приёма поручения", "смене приоритета",
   "молчании", "блоке", "эскалации"]) {
   check(description.includes(trigger), "coordination trigger: " + trigger);
