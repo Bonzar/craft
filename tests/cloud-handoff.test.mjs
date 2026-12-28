@@ -64,7 +64,9 @@ check(followUp(original, { ...report, accepted: true }).keepOpen, "partial wins"
 check(followUp(original, { accepted: true }).action === "check-closure-rules",
   "acceptance does not close automatically");
 
-const obstacle = { ...blocked, availableStep: null };
+const obstacle = { ...blocked, availableStep: null, sessionStop: {
+  scope: "session", thread: original.thread, continuation: "impossible", source: opaque(),
+} };
 const notice = followUp(assigned, obstacle);
 check(notice.recipient === manager && notice.goalAction === "hold" &&
   Object.keys(notice.notice).length === 6, "report first, no early release");
@@ -106,9 +108,71 @@ independent({ ...finished, observedGoal: opaque() }, "verify-original-context");
 independent({ ...finished, contextPreserved: false }, "verify-original-context");
 const partial = followUp(assigned, { ...obstacle, partial: true, accepted: true,
   independentStep: "read other evidence" });
-check(partial.keepOpen && partial.action === "escalate-in-line" &&
+check(partial.keepOpen && partial.goalAction === "continue" && partial.action === "escalate-in-line" &&
   partial.independentStep === "read other evidence", "parallel work remains available");
 check(followUp({ ...assigned, goal: null }, delivered).goalAction === "no-goal",
   "no substitute when there is no goal");
 check(followUp({ ...assigned, goal: undefined }, delivered).goalAction === "hold",
   "unknown goal cannot be stopped");
+
+const active = { ...delivered, sessionStop: undefined, accepted: true,
+  facts: "checked history", unknown: "delivery time", unverifiedCriterion: "receipt" };
+for (const patch of [
+  { missedSignals: 3 }, { missedSignals: 100 }, { operationFailed: true },
+  { timerUnobserved: true }, { waiting: true }, { negativeResult: true },
+  { sessionStop: { ...obstacle.sessionStop, scope: "operation" } },
+  { sessionStop: { ...obstacle.sessionStop, thread: opaque() } },
+  { sessionStop: { ...obstacle.sessionStop, source: "" } },
+  { sessionStop: obstacle.sessionStop, independentStep: "check other output" },
+]) {
+  const out = followUp(assigned, { ...active, ...patch });
+  check(out.keepOpen && out.goalAction === "continue" && out.criterionOwner === original.owner &&
+    out.criterion === "receipt" && out.facts === active.facts && out.unknown === active.unknown &&
+    out.managerActions.includes("refer-to-specialist"), "only the unsupported criterion is open");
+}
+for (const patch of [{ missedSignals: 3 }, { waiting: true }, { timerUnobserved: true },
+  { negativeResult: true }, { operationFailed: true, availableStep: "use second route" }]) {
+  const out = followUp(assigned, { ...delivered, sessionStop: undefined, blocked: false,
+    accepted: true, ...patch });
+  check(out.keepOpen && out.goalAction === "continue", "never close or stop for a local gap");
+}
+const missed = followUp(assigned, { ...active, missedSignals: 3, delivery: "unknown" });
+check(missed.action === "independent-check" && missed.goalAction === "continue",
+  "three missed signals require a check, not a goal change");
+const manual = { status: "untried", authorized: true, viaEntryPoint: true };
+const exhausted = { primary: "exhausted", alternatives: "exhausted", manual };
+function failure(patch) {
+  return followUp(assigned, { ...active, technical: { ...exhausted, ...patch } });
+}
+check(failure({ primary: "untried" }).technical.next === "normal-route", "normal route first");
+check(failure({ alternatives: "available" }).technical.next === "normal-alternatives",
+  "standard alternatives before manual");
+check(failure({}).technical.next === "one-manual-end-to-end-check", "authorized fallback");
+for (const patch of [{ authorized: false }, { viaEntryPoint: false },
+  { status: "unknown" }, { status: "failed" }])
+  check(failure({ manual: { ...manual, ...patch } }).technical.next !==
+    "one-manual-end-to-end-check", "no unsafe or repeated manual attempt");
+const success = { ...manual, status: "success", source: opaque() };
+const result = failure({ manual: success });
+check(result.keepOpen && result.goalAction === "continue" &&
+  result.technical.userProof === success.source && result.technical.repairWithOwner &&
+  !result.technical.mechanismProof, "user success while automation is broken");
+const recovery = { route: "normal", status: "success", source: success.source };
+check(!failure({ manual: success, recovery }).technical.mechanismProof, "no reused proof");
+const separate = { ...recovery, source: opaque() };
+check(failure({ manual: success, recovery: separate }).technical.mechanismProof === separate.source,
+  "independent normal-route evidence");
+
+check(!failure({ manual: { ...success, authorized: false } }).technical.userProof,
+  "unverified manual route does not establish an authorized result");
+const alternate = followUp(assigned, { ...delivered,
+  technical: { ...exhausted, alternatives: "available" } });
+check(alternate.goalAction === "continue" && alternate.technical.next === "normal-alternatives",
+  "available alternative contradicts session stop");
+check(followUp(assigned, { ...delivered, sessionStop: {
+  ...obstacle.sessionStop, source: delivered.receipt } }).goalAction === "continue",
+  "notification receipt is not evidence that the whole session cannot continue");
+const proofs = followUp(assigned, { accepted: true,
+  technical: { ...exhausted, manual: success, recovery: separate } });
+check(proofs.action === "check-closure-rules" && proofs.technical.userProof === success.source &&
+  proofs.technical.mechanismProof === separate.source, "retain both sources at review");
