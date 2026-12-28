@@ -26,7 +26,8 @@ function technicalReview(t) {
 
 // The caller supplies observations for this assignment, never inferred receipts.
 // A recommendation is not a delivery receipt or a change to the goal.
-function blockedStep(original, manager, review, impossible) {
+function blockedStep(original, assignment, review, impossible) {
+  const { manager, topManager, externalEntry } = assignment;
   const { step, reason, done, remaining, source, options, independentStep } = review;
   const open = { ...original, keepOpen: true, goalAction: impossible ? "hold" : "continue",
     independentStep: hasText(independentStep) ? independentStep : null };
@@ -35,6 +36,10 @@ function blockedStep(original, manager, review, impossible) {
 
   if (!hasText(manager) || manager.trim() !== manager || manager === original.owner)
     return missing("verify-direct-manager");
+  if (![topManager, externalEntry].every(id => hasText(id) && id === id.trim()) ||
+      topManager === externalEntry || original.owner === externalEntry ||
+      (manager === externalEntry) !== (original.owner === topManager))
+    return missing("verify-escalation-line");
   if (![step, reason, done, remaining, source, options].every(hasText))
     return missing("incomplete-handoff");
 
@@ -82,8 +87,11 @@ export function followUp(assignment, review) {
     review.missedSignals > 0;
   if (impossible || unresolved || (technical && (!technical.userProof ||
       !technical.mechanismProof)) || (review.blocked && !hasText(review.availableStep))) {
-    const plan = blockedStep(original, assignment.manager, review, impossible);
-    return { ...plan, technical, facts: review.facts, unknown: review.unknown,
+    const plan = blockedStep(original, assignment, review, impossible);
+    // A delivery receipt establishes neither a first response nor a repair.
+    return { ...plan, responseDue: assignment.responseDue ?? null,
+      resolutionDue: assignment.resolutionDue ?? null,
+      technical, facts: review.facts, unknown: review.unknown,
       criterion: review.unverifiedCriterion || review.criteria || review.remaining,
       criterionOwner: owner, nextStep: review.availableStep || review.independentStep,
       managerActions: ["return-available-steps", "refer-to-specialist"] };

@@ -41,7 +41,9 @@ for (const canResume of [true, false]) {
     result.criteria === report.criteria, "actionable return");
 }
 const manager = opaque();
-const assigned = { ...original, manager };
+const topManager = opaque();
+const externalEntry = opaque();
+const assigned = { ...original, manager, topManager, externalEntry };
 const blocked = { ...report, partial: false, blocked: true, responsive: true,
   delivery: "unsent", step: "read", done: "opened", remaining: "compare",
   source: "history", options: "request access" };
@@ -70,7 +72,7 @@ const obstacle = { ...blocked, availableStep: null, sessionStop: {
 const notice = followUp(assigned, obstacle);
 check(notice.recipient === manager && notice.goalAction === "hold" &&
   Object.keys(notice.notice).length === 6, "report first, no early release");
-const superior = opaque();
+const superior = topManager;
 check(followUp({ ...assigned, owner: manager, manager: superior }, obstacle)
   .recipient === superior, "manager reports one level up");
 const delivered = { ...obstacle, delivery: "confirmed", recipient: manager,
@@ -176,3 +178,20 @@ const proofs = followUp(assigned, { accepted: true,
   technical: { ...exhausted, manual: success, recovery: separate } });
 check(proofs.action === "check-closure-rules" && proofs.technical.userProof === success.source &&
   proofs.technical.mechanismProof === separate.source, "retain both sources at review");
+
+const upper = { ...assigned, owner: topManager, manager: externalEntry };
+check(followUp(upper, obstacle).recipient === externalEntry, "only top reports outside");
+independent(obstacle, "verify-escalation-line", { ...assigned, manager: externalEntry });
+independent(obstacle, "verify-escalation-line", { ...assigned, topManager: undefined });
+check(followUp({ ...upper, manager }, obstacle).limit === "verify-escalation-line",
+  "top cannot report below itself");
+independent(delivered, "verify-escalation-line", { ...assigned, manager: externalEntry });
+const responseDue = opaque();
+const resolutionDue = opaque();
+const timed = followUp({ ...assigned, responseDue, resolutionDue }, active);
+check(timed.responseDue === responseDue && timed.resolutionDue === resolutionDue &&
+  timed.keepOpen && timed.goalAction === "continue", "separate response and repair deadlines");
+check(followUp({ ...assigned, responseDue }, active).resolutionDue === null,
+  "response deadline does not set repair deadline");
+check(followUp({ ...assigned, resolutionDue }, active).responseDue === null,
+  "repair deadline does not set response deadline");
