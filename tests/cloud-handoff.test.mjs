@@ -285,25 +285,23 @@ for (const trigger of ["изменения процессов системы", "
   check(description.includes(trigger), "coordination trigger: " + trigger);
 }
 check(changes.startsWith("# Изменение процессов системы") && planning.includes("(process-changes.md)"), "process guide entry");
-check(["прямым ссылкам", "идентификатор", "вложенными задачами", "публикация", "отката"].every(term => changes.includes(term)), "source and revision lifecycle");
+check(["прямым ссылкам", "идентификатор", "правила ведения проекта", "публикация", "отката"].every(term => changes.includes(term)), "source and revision lifecycle");
 check(!/[a-f0-9]{8}-[a-f0-9]{4}-|block:\/\/|craftdocs:/i.test(changes), "portable process guide");
 function contract(label, ...parts) {
   check(parts.every(part => coordination.includes(part)), label);
 }
-contract("top-down assignment", "очереди ответственной команды", "ожидаемый результат, приоритет и срок",
-  "Только руководителю направления", "Инженеров напрямую не назначает",
-  "Руководитель направления выбирает исполнителя", "контролирует получение");
+contract("assignment from source", "каталога Craft", "полномочия назначающего", "маршрут не подтверждён");
+check(roles.includes("следующий переход") && roles.includes("не пересылай вопрос"), "verify escalation route");
+check(!/Только руководителю направления|Молчание инженера|только с верхним руководителем|через 10 минут/.test(coordination + roles), "no embedded route");
+check(!changes.includes("Во всех проектах") && planning.includes("personal-skills-refresh") && !planning.includes("../personal-skills-refresh/"), "portable sources");
 check(!skill.includes("Верхний руководитель назначает исполнителя") &&
   skill.includes("Исполнителя выбирает руководитель направления"), "consistent authority");
 contract("first receipt", "первое действие получателя", "приём в исходной карточке", "время UTC");
-contract("direct reply only for assigned work", "По уже назначенной зависимости",
-  "непосредственно запросившему", "Обязательных посредников и повторного согласования у руководителей нет",
-  "Новое назначение по этому пути не выдавай");
+contract("direct reply only for assigned work", "по уже назначенной зависимости", "Если подтверждён прямой ответ", "Новое назначение по этому пути не выдавай");
 contract("preserve interrupted work", "До переключения", "остаток, владельца и шаг возобновления",
   "Оставь её открытой", "вернись к очереди");
 contract("silence by level", "от подтверждённого времени отправки", "не повторяй вслепую",
-  "через 10 минут квитанции нет", "подмену или эскалацию", "Молчание инженера разбирает руководитель направления",
-  "подмену на том же уровне", "до подтверждённой передачи");
+  "срок, адресата эскалации и условия подмены", "до подтверждённой передачи");
 contract("partial work", "Продолжай независимую работу", "не доказывает блокировку",
   "follow-up из craft-task", "используй vm-changes");
 contract("independent decision", "устойчивую прямую ссылку", "конкретной версии",
@@ -315,8 +313,8 @@ check(silenceRoutes.length === 1 && silenceRoutes[0].includes("молчание"
   silenceRoutes[0].includes("нет квитанции") &&
   silenceRoutes[0].endsWith("(references/coordination.md)."), "one route for silence");
 check(!/\.md\b|открой.*справк/i.test(coordination), "silence needs no second reference");
-check(([system, planning, coordination, roles, lifecycle, acceptance].join("\n").match(/10\s+минут/g) || []).length === 1,
-  "one receipt deadline across the entry and references");
+check(([system, planning, coordination, roles, lifecycle, acceptance, changes].join("\n").match(/10\s+минут/g) || []).length === 0 && coordination.includes("действующем порядке Craft срок"),
+  "receipt deadline comes from Craft");
 check(coordination.includes("Сверь историю получателя и карточку") &&
   coordination.includes("При позднем ответе") && !roles.includes("coordination.md"),
   "verify receipt and resolve late replies locally");
