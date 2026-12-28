@@ -71,7 +71,7 @@ const obstacle = { ...blocked, availableStep: null, sessionStop: {
 } };
 const notice = followUp(assigned, obstacle);
 check(notice.recipient === manager && notice.goalAction === "hold" &&
-  Object.keys(notice.notice).length === 6, "report first, no early release");
+  notice.notice.availableWork.length === 0, "report first, no early release");
 const superior = topManager;
 check(followUp({ ...assigned, owner: manager, manager: superior }, obstacle)
   .recipient === superior, "manager reports one level up");
@@ -95,7 +95,7 @@ function independent(input, reason, assignment = assigned) {
 }
 for (const manager of [undefined, original.owner, [opaque(), opaque()]])
   independent(obstacle, "verify-direct-manager", { ...assigned, manager });
-for (const key of Object.keys(notice.notice))
+for (const key of ["step", "reason", "done", "remaining", "source", "options"])
   independent({ ...obstacle, [key]: " " }, "incomplete-handoff");
 independent({ ...obstacle, responsive: false }, "verify-delivery-without-resending");
 for (const patch of [{ delivery: undefined }, { delivery: "unknown" },
@@ -195,3 +195,22 @@ check(followUp({ ...assigned, responseDue }, active).resolutionDue === null,
   "response deadline does not set repair deadline");
 check(followUp({ ...assigned, resolutionDue }, active).responseDue === null,
   "repair deadline does not set response deadline");
+
+const userSource = opaque();
+const withProof = followUp(assigned, { ...delivered,
+  technical: { ...exhausted, alternatives: "available", userSource } });
+check(withProof.keepOpen && withProof.goalAction === "continue" &&
+  withProof.technical.next === "normal-alternatives" &&
+  withProof.technical.userProof === userSource && withProof.technical.repairWithOwner,
+  "user proof must not mask a normal alternative or allow goal release");
+const normalWithProof = followUp(assigned, { ...delivered,
+  technical: { primary: "untried", userSource } });
+check(normalWithProof.goalAction === "continue" && normalWithProof.keepOpen &&
+  normalWithProof.technical.userProof === userSource &&
+  normalWithProof.nextStep === "normal-route", "user proof preserves the primary route");
+const handoff = followUp(assigned, { ...obstacle, independentStep: "compare evidence",
+  availableStep: "check input", technical: { ...exhausted, alternatives: "available", userSource } });
+check(handoff.goalAction === "continue" && handoff.notice.availableWork.join("|") ===
+  "check input|compare evidence|normal-alternatives", "notice lists remaining available work");
+check(handoff.responseDue === null && handoff.technical.userProof === userSource,
+  "technical notice retains proof without inventing a deadline");

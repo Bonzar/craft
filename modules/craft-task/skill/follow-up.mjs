@@ -14,10 +14,9 @@ function technicalReview(t) {
     hasText(recovery.source) && recovery.source !== userProof &&
     recovery.source !== manual?.source ? recovery.source : null;
   let next = "verify-existing-attempt";
-  if (hasText(userProof)) next = "retain-user-result";
-  else if (t.primary === "untried") next = "normal-route";
-  else if (t.primary === "exhausted" && t.alternatives === "available")
-    next = "normal-alternatives";
+  if (t.primary === "untried") next = "normal-route";
+  else if (t.alternatives === "available") next = "normal-alternatives";
+  else if (hasText(userProof)) next = "retain-user-result";
   else if (fallbackAllowed && manual.status === "untried" && !manual.source)
     next = "one-manual-end-to-end-check";
   return { next, userProof: hasText(userProof) ? userProof : null,
@@ -26,7 +25,7 @@ function technicalReview(t) {
 
 // The caller supplies observations for this assignment, never inferred receipts.
 // A recommendation is not a delivery receipt or a change to the goal.
-function blockedStep(original, assignment, review, impossible) {
+function blockedStep(original, assignment, review, impossible, availableWork) {
   const { manager, topManager, externalEntry } = assignment;
   const { step, reason, done, remaining, source, options, independentStep } = review;
   const open = { ...original, keepOpen: true, goalAction: impossible ? "hold" : "continue",
@@ -43,7 +42,7 @@ function blockedStep(original, assignment, review, impossible) {
   if (![step, reason, done, remaining, source, options].every(hasText))
     return missing("incomplete-handoff");
 
-  const notice = { step, reason, done, remaining, source, options };
+  const notice = { step, reason, done, remaining, source, options, availableWork };
   if (review.delivery === "unsent" && review.responsive === true)
     return { ...open, action: "escalate-in-line", nextOwner: original.owner,
       recipient: manager, notice };
@@ -78,22 +77,23 @@ export function followUp(assignment, review) {
   // No timeout, failed operation or missing observation is a session-level finding.
   const routeAvailable = technical && ["normal-route", "normal-alternatives",
     "one-manual-end-to-end-check"].includes(technical.next);
-  const impossible = !routeAvailable && stop?.scope === "session" && stop.thread === thread &&
+  const availableWork = [...new Set([review.availableStep, review.independentStep,
+    routeAvailable ? technical.next : null].filter(hasText))];
+  const impossible = availableWork.length === 0 && stop?.scope === "session" && stop.thread === thread &&
     stop.source !== review.receipt &&
-    stop.continuation === "impossible" && hasText(stop.source) &&
-    !hasText(review.availableStep) && !hasText(review.independentStep);
+    stop.continuation === "impossible" && hasText(stop.source);
   const unresolved = review.unverifiedCriterion || review.waiting ||
     review.negativeResult || review.operationFailed || review.timerUnobserved ||
     review.missedSignals > 0;
   if (impossible || unresolved || (technical && (!technical.userProof ||
       !technical.mechanismProof)) || (review.blocked && !hasText(review.availableStep))) {
-    const plan = blockedStep(original, assignment, review, impossible);
+    const plan = blockedStep(original, assignment, review, impossible, availableWork);
     // A delivery receipt establishes neither a first response nor a repair.
     return { ...plan, responseDue: assignment.responseDue ?? null,
       resolutionDue: assignment.resolutionDue ?? null,
       technical, facts: review.facts, unknown: review.unknown,
       criterion: review.unverifiedCriterion || review.criteria || review.remaining,
-      criterionOwner: owner, nextStep: review.availableStep || review.independentStep,
+      criterionOwner: owner, nextStep: availableWork[0],
       managerActions: ["return-available-steps", "refer-to-specialist"] };
   }
   if (!review.partial && !review.blocked && review.accepted === true) {
