@@ -143,7 +143,8 @@ print("private output", flush=True)
         self.assertEqual(action(CFG, self.path, "write", KEY, 1000, interactive=True,
                                 execute=delivery.submit, read_note=lambda: note), "deliver")
         args, body = json.loads(output.read_text())
-        self.assertEqual(args, ["exec", "resume", "--cloud", "--json", KEY[0], "-"])
+        self.assertEqual(args, ["exec", "--skip-git-repo-check", "resume", "--cloud",
+                                "--json", KEY[0], "-"])
         self.assertTrue(body.startswith(note + " "))
         self.assertIn("craftdocs://", body)
         for private in (note, CFG["space"], KEY[1], KEY[2], CFG["contacts"]):
@@ -166,6 +167,18 @@ print("private output", flush=True)
         with self.assertRaises(OSError) as caught:
             run(self.path, "send", execute=delivery.submit)
         self.assertNotIn("private", str(caught.exception))
+        self.assertEqual(run(self.path, "status"), "recorded")
+
+    def test_local_directory_refusal_cannot_suppress_a_later_valid_delivery(self):
+        error = ("Error: Not inside a trusted directory and "
+                 "--skip-git-repo-check was not specified.")
+        rejected = f"print({error!r}, file=sys.stderr)\nsys.exit(1)\n"
+        self.fake_cli(rejected)
+        self.assertEqual(run(self.path, "send", execute=delivery.submit), "unavailable")
+        self.assertEqual(run(self.path, "status"), "ready")
+        self.fake_cli("print('started', flush=True)\n" + rejected)
+        with self.assertRaises(OSError):
+            run(self.path, "send", execute=delivery.submit)
         self.assertEqual(run(self.path, "status"), "recorded")
 
     def test_installed_prompt_hides_route_and_note_and_does_not_forward_output(self):

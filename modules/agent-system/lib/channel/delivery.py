@@ -19,29 +19,36 @@ CODEX = "/usr/local/bin/codex"
 NOTICE_DELAY = 600
 
 
-class ThreadBusy(Exception):
-    """The Cloud client refused this existing thread before submitting a turn."""
+class NotSubmitted(Exception):
+    """A recognized local or Cloud preflight refusal, before any turn."""
 
 
 def submit(target, body):
     """Resume one admitted thread. No transcript, prompt file or shell."""
-    args = [CODEX, "exec", "resume", "--cloud", "--json", identifier(target), "-"]
+    # The operator's home on the relay is not a checkout. The only workspace
+    # is the existing Cloud thread. Never start a local task or grant trust.
+    args = [CODEX, "exec", "--skip-git-repo-check", "resume", "--cloud",
+            "--json", identifier(target), "-"]
     data = body.encode("utf-8")
     if not 0 < len(data) <= 4096:
         raise ValueError("invalid message size")
-    # In CLI 0.180.0 this exact error precedes thread.started and turn/start.
+    # In CLI 0.180.0 these exact errors precede thread.started and turn/start.
     # Any other output, including a prior event or warning, is ambiguous.
-    busy = b"Error: remote thread already has an active turn\n"
+    refusals = {
+        b"Error: remote thread already has an active turn\n": "busy",
+        b"Error: Not inside a trusted directory and --skip-git-repo-check was not specified.\n":
+            "unavailable",
+    }
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as proc:
         with proc.stdin:
             proc.stdin.write(data)
-        prefix = proc.stdout.read(len(busy) + 1)
+        prefix = proc.stdout.read(max(map(len, refusals)) + 1)
         while proc.stdout.read(65536):
             pass
         code = proc.wait()
-    if code == 1 and prefix == busy:
-        raise ThreadBusy()
+    if code == 1 and prefix in refusals:
+        raise NotSubmitted(refusals[prefix])
     if code:
         raise OSError("check delivery before continuing")
 
@@ -248,7 +255,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
         # The reservation is durable before invoking the interactive client.
         try:
             execute(target, body or message(config, target, card, source))
-        except (FileNotFoundError, ThreadBusy) as exc:
+        except (FileNotFoundError, NotSubmitted) as exc:
             # Only a known pre-submission failure releases this reservation.
             # Denials, disconnects and unknown outcomes stay recorded.
             db = sqlite3.connect(state / "handover.sqlite", timeout=8)
@@ -262,8 +269,8 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                                    (card, target))
             finally:
                 db.close()
-            if isinstance(exc, ThreadBusy):
-                return "busy"
+            if isinstance(exc, NotSubmitted):
+                return str(exc)
             raise
     return outcome
 
