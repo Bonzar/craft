@@ -30,7 +30,22 @@ class SubmissionUncertain(OSError):
     """The client exited after a possible submission. Do not resend."""
 
 
-def submit(target, body):
+def current_release(resources, package):
+    """Serialize the actual launch with the switch of the installed client."""
+    home = Path.home() / ".local"
+    root = home / "share/company-handover"
+    active = home / "bin/company-handover"
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        resources.callback(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        return (package.parent == root and active.is_symlink()
+                and active.resolve(strict=True) == package)
+    except (OSError, RuntimeError):
+        return False
+
+
+def submit(target, body, *, started=None):
     """Resume one admitted thread. No transcript, prompt file or shell."""
     # The operator's home on the relay is not a checkout. The only workspace
     # is the existing Cloud thread. Never start a local task or grant trust.
@@ -50,6 +65,8 @@ def submit(target, body):
                           stderr=subprocess.STDOUT) as proc:
         with proc.stdin:
             proc.stdin.write(data)
+        if started is not None:
+            started()
         prefix = proc.stdout.read(max(map(len, refusals)) + 1)
         while proc.stdout.read(65536):
             pass
@@ -228,7 +245,8 @@ def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
 
 
 def action(config, state, op, key, now, *, interactive, execute, read_note=None,
-           elapsed=False, pending_for=None, owner=None, revision=None, question=False):
+           elapsed=False, pending_for=None, owner=None, revision=None, question=False,
+           can_launch=None):
     target, card, source = key
     identifier(target)
     craft_id(card)
@@ -289,6 +307,10 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                 if (state / "paused").exists():
                     return "paused"
                 op = "send"
+            # Check after composing but before a stale draft can overwrite
+            # the new assignee's pending reminder or reserve an attempt.
+            if op == "send" and can_launch is not None and not can_launch():
+                return "unavailable"
             # Capture the time after composing the note, just before launch.
             now = now() if callable(now) else now
             outcome = apply(db, op, key, now, elapsed=elapsed, owner=owner,
@@ -339,6 +361,9 @@ def main():
     if len(sys.argv) != 2:
         parser.error("provide only the action on the command line")
     op = sys.argv[1]
+    # Pin the package before reading either prompt. A retired process must
+    # not follow the new symlink and mistake the rollout for its own release.
+    package = Path(sys.argv[0]).resolve(strict=True)
     interactive = os.isatty(0) and os.isatty(1) and os.access(CODEX, os.X_OK)
     route = ""
     if op in {"status", "send", "write"}:
@@ -351,8 +376,8 @@ def main():
     if len(route) >= 512:
         raise ValueError("route too long")
     args = parser.parse_args([op, *route.split()])
-    with zipfile.ZipFile(sys.argv[0]) as package:
-        config = validate(json.loads(package.read("directory.json")))
+    with zipfile.ZipFile(package) as bundle:
+        config = validate(json.loads(bundle.read("directory.json")))
     if args.action == "check":
         if (args.key or args.elapsed or args.question or any(x is not None for x in
                                           (args.pending_for, args.owner, args.revision))
@@ -363,11 +388,15 @@ def main():
     state = Path.home() / ".local/state/company-handover"
     if len(args.key) != 3:
         raise ValueError("expected three references")
-    print(action(config, state, args.action, tuple(args.key), lambda: int(time.time()),
-                 elapsed=args.elapsed, question=args.question, pending_for=args.pending_for,
-                 owner=args.owner, revision=args.revision,
-                 interactive=interactive, execute=submit,
-                 read_note=lambda: private_line("Сообщение коллеге без ссылок: ")))
+    # Hold the shared lock only from the final check through passing the
+    # message to the client. Neither composing nor waiting for a reply blocks a release.
+    with ExitStack() as launching:
+        print(action(config, state, args.action, tuple(args.key), lambda: int(time.time()),
+                     elapsed=args.elapsed, question=args.question, pending_for=args.pending_for,
+                     owner=args.owner, revision=args.revision, interactive=interactive,
+                     can_launch=lambda: current_release(launching, package),
+                     execute=lambda target, body: submit(target, body, started=launching.close),
+                     read_note=lambda: private_line("Сообщение коллеге без ссылок: ")))
 
 
 if __name__ == "__main__":

@@ -272,6 +272,17 @@ class DeliveryTests(unittest.TestCase):
         replacement.start()
         self.addCleanup(replacement.stop)
 
+    def activate_fixture(self, directory):
+        location = self.path / ".local"
+        bundle = location / "share/company-handover/test.pyz"
+        bundle.parent.mkdir(parents=True)
+        with patch("release.__file__", str(self.path / "release.py")):
+            bundle.write_bytes(pack(directory))
+        client = location / "bin/company-handover"
+        client.parent.mkdir()
+        client.symlink_to(bundle)
+        return client
+
     def test_process_receives_note_and_craft_links_only_on_stdin(self):
         output = self.path / "received"
         self.fake_cli(f"""
@@ -330,9 +341,7 @@ print("private output", flush=True)
         self.fake_cli("body = sys.stdin.read()\nprint(body)\nprint('private', file=sys.stderr)\n")
         (self.path / "delivery.py").write_text(source.replace(
             'CODEX = "/usr/local/bin/codex"', f"CODEX = {delivery.CODEX!r}"))
-        client = self.path / "client.pyz"
-        with patch("release.__file__", str(self.path / "release.py")):
-            client.write_bytes(pack(directory))
+        client = self.activate_fixture(directory)
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
@@ -390,9 +399,7 @@ print("private output", flush=True)
         code = Path(delivery.__file__).read_text().replace(
             'CODEX = "/usr/local/bin/codex"', f"CODEX = {delivery.CODEX!r}")
         (self.path / "delivery.py").write_text(code)
-        client = self.path / "failed.pyz"
-        with patch("release.__file__", str(self.path / "release.py")):
-            client.write_bytes(pack(directory))
+        client = self.activate_fixture(directory)
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
