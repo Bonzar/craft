@@ -147,9 +147,8 @@ def message(config, target, card, source, note=None, *, question=False):
     # Keep the colleague's question and its links separate from the guide.
     guidance = (
         'Если ты исполнитель и дело ещё не начато, отметь начало. '
-        'Только при передаче на решение сверь владельца. '
-        'Если точно знаешь, что этот вывод ему ещё не отправляли и он его не получил, '
-        'сразу пришли вывод со ссылкой и поясни, что это меняет.')
+        'Если нужно решение владельца, сразу передай ему новый вывод '
+        'со ссылкой и поясни, что это меняет.')
     if note is not None:
         # A colleague writes their own question in the terminal. The shell never
         # parses it. Links come only from the checked workspace coordinates.

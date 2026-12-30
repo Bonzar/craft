@@ -152,6 +152,42 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(run(self.path, "send", second), "deliver")
         self.assertEqual(run(self.path, "send", second), "recorded")
 
+    def test_review_returns_once_after_the_owner_finishes_the_original_request(self):
+        owner, card, result = KEY
+        reviewer, review, revision = uid(6), uid(80), uid(81)
+        calls = []
+
+        def notify(key, *, body=None, onward=None):
+            def accept(target, text):
+                self.assertEqual(target, key[0])
+                self.assertIn(card, text)
+                self.assertIn(key[2], text)
+                self.assertNotRegex(text.casefold(), "квитанц|подтверд[иь]|получил|busy|recorded")
+                calls.append((target, key[2]))
+                if onward:
+                    onward()
+            return action(CFG, self.path, "write" if body else "send", key, 1000,
+                          interactive=True, execute=accept, read_note=lambda: body)
+
+        back = (owner, card, review)
+
+        def return_review():
+            # The originator is still in the same conversation.
+            self.assertEqual(notify(back, body="В расчёте пропущен срок."), "busy")
+            self.assertEqual(run(self.path, "status", back), "ready")
+
+        def ask():
+            self.assertEqual(notify((reviewer, card, result), body="Проверь срок.",
+                                    onward=return_review), "deliver")
+
+        self.assertEqual(notify(KEY, onward=ask), "deliver")
+        self.assertEqual(notify(back), "deliver")
+        self.assertEqual(notify(back, body="В расчёте пропущен срок."), "recorded")
+        self.assertEqual(notify((reviewer, card, revision)), "deliver")
+        self.assertEqual(notify((reviewer, card, revision)), "recorded")
+        self.assertEqual(calls, [(owner, result), (reviewer, result),
+                                 (owner, review), (reviewer, revision)])
+
     def test_contention_is_not_an_attempt_and_cannot_start_an_owner_notice(self):
         worker, card, owner = KEY[0], uid(78), uid(6)
         assignment, warning = (worker, card, card), (owner, card, card)
@@ -839,10 +875,9 @@ print("private output", flush=True)
             # Saving a result alone left a decision waiting in the reviewer's
             # chat. Direct and backup requests must describe the same next step.
             self.assertIn("Если ты исполнитель и дело ещё не начато, отметь начало", notice)
-            self.assertIn("Только при передаче на решение сверь владельца", notice)
-            self.assertIn("Если точно знаешь, что этот вывод ему ещё не отправляли", notice)
-            self.assertIn("и он его не получил, сразу пришли вывод со ссылкой", notice)
-            self.assertIn("поясни, что это меняет", notice)
+            self.assertIn("Если нужно решение владельца, сразу передай ему новый вывод", notice)
+            self.assertIn("со ссылкой и поясни, что это меняет", notice)
+            self.assertNotRegex(notice.casefold(), r"квитанц|подтверди|отправляли|получил|дошло ли")
             self.assertIn("причину задержки", notice)
             self.assertEqual(notice.count(desk["workguide"]), 1)
             self.assertNotIn("отчитайся", notice.casefold())
@@ -865,10 +900,10 @@ print("private output", flush=True)
                         self.assertNotIn("Отметь начало работы", msg)
                         self.assertEqual(guidance.count("Если ты исполнитель"), 1)
                         self.assertIn("ещё не начато, отметь начало", guidance)
-                        self.assertIn("Только при передаче на решение", guidance)
-                        self.assertIn("Если точно знаешь", guidance)
-                        self.assertIn("не отправляли и он его не получил", guidance)
-                        self.assertEqual(guidance.count("сразу пришли"), 1)
+                        self.assertEqual(guidance.count("Если нужно решение владельца"), 1)
+                        self.assertEqual(guidance.count("сразу передай ему новый вывод"), 1)
+                        self.assertNotRegex(guidance.casefold(), "получил|подтверди|доставк")
+                    self.assertEqual(human.split("\n\n")[1], fallback.split("\n\n")[1])
 
     def test_inbox_question_needs_two_links_and_no_task_instructions(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62))

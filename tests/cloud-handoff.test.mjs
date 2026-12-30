@@ -297,34 +297,36 @@ function contract(label, ...parts) {
 }
 contract("top-down assignment", "очереди ответственной команды", "ожидаемый результат, приоритет и срок",
   "Только руководителю направления", "Инженеров напрямую не назначает",
-  "Руководитель направления выбирает исполнителя", "контролирует получение");
+  "Руководитель направления выбирает исполнителя", "сверяет результат");
 check(!skill.includes("Верхний руководитель назначает исполнителя") &&
   skill.includes("Исполнителя выбирает руководитель направления"), "consistent authority");
-contract("first receipt", "первое действие получателя", "приём в исходной карточке", "время UTC");
+contract("work is visible in the original card", "в исходной карточке", "первое действие по делу",
+  "Дополнительного сообщения о приёме не требуется");
 contract("direct reply only for assigned work", "По уже назначенной зависимости",
   "непосредственно запросившему", "Обязательных посредников и повторного согласования у руководителей нет",
   "Новое назначение по этому пути не выдавай");
 contract("preserve interrupted work", "До переключения", "остаток, владельца и шаг возобновления",
   "Оставь её открытой", "вернись к очереди");
-contract("silence by level", "от подтверждённого времени отправки", "не повторяй вслепую",
-  "через 10 минут квитанции нет", "подмену или эскалацию", "Молчание инженера разбирает руководитель направления",
-  "подмену на том же уровне", "до подтверждённой передачи");
+contract("silence by level", "При угрозе сроку", "Молчание инженера разбирает руководитель направления",
+  "подмену на том же уровне", "до подтверждённой передачи", "При позднем ответе");
 contract("partial work", "Продолжай независимую работу", "не доказывает блокировку",
-  "follow-up из craft-task", "используй vm-changes");
+  "используй vm-changes", "В рабочей карточке", "что мешает работе");
 contract("independent decision", "устойчивую прямую ссылку", "конкретной версии",
   "Независимый проверяющий открывает ссылку", "недоказанную часть открытой");
 
 const silenceRoutes = system.split("\n").filter(line =>
   line.startsWith("- ") && /молчани|квитанци|не отвечает|нет ответа/i.test(line));
 check(silenceRoutes.length === 1 && silenceRoutes[0].includes("молчание") &&
-  silenceRoutes[0].includes("нет квитанции") &&
   silenceRoutes[0].endsWith("(references/coordination.md)."), "one route for silence");
 check(!/\.md\b|открой.*справк/i.test(coordination), "silence needs no second reference");
-check(([system, planning, coordination, roles, lifecycle, acceptance].join("\n").match(/10\s+минут/g) || []).length === 1,
-  "one receipt deadline across the entry and references");
-check(coordination.includes("Сверь историю получателя и карточку") &&
-  coordination.includes("При позднем ответе") && !roles.includes("coordination.md"),
-  "verify receipt and resolve late replies locally");
+for (const doc of [company, system, planning, coordination, roles, lifecycle, acceptance]) {
+  check(!/квитанц|подтверди приём|повторяй только уведомление|10\s+минут|submitUserMessage/i.test(doc),
+    "no second retry policy or acknowledgement duty");
+}
+check(company.includes("Дот") && company.includes("только передаёт") &&
+  company.includes("автор") && company.includes("решение"), "the messenger cannot choose the answer");
+check(coordination.includes("сверь карточку") && !roles.includes("coordination.md"),
+  "resolve late replies at the source");
 
 // Finite synthetic trace only. No transport, clocks or live sessions.
 const vmGuide = readFileSync(new URL("../modules/vm-changes/skill/SKILL.md", import.meta.url), "utf8");
