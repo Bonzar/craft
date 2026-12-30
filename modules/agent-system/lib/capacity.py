@@ -22,7 +22,7 @@ def unavailable(reason=None):
     return result
 
 
-def _window(raw, now):
+def _window(raw, now, received):
     if not isinstance(raw, dict):
         return None
     minutes = raw.get("windowDurationMins")
@@ -30,7 +30,7 @@ def _window(raw, now):
     used = raw.get("usedPercent")
     if (type(minutes) is not int or minutes <= 0 or type(reset) is not int
             or type(used) not in (int, float) or not 0 <= used <= 100
-            or not 0 < reset - now < minutes * 60):
+            or not now <= received < reset < now + minutes * 60):
         return None
     elapsed = minutes * 60 - (reset - now)
     projected = used * (minutes * 60) / elapsed
@@ -38,10 +38,12 @@ def _window(raw, now):
             "resetAt": reset, "projectedRemainingPercent": max(0, int(100 - projected))}
 
 
-def assess(response, now):
+def assess(response, now, received=None):
     """All supplied limits must permit an estimate. Never expose account or bucket IDs."""
     if not isinstance(response, dict):
         return unavailable()
+    if received is None:
+        received = now
     allowed = response.get("ordinaryUsageAllowed")
     limits = response.get("rateLimitsByLimitId")
     hold = allowed is False
@@ -70,7 +72,7 @@ def assess(response, now):
             raw = limit.get(key)
             if raw is None and key == "secondary":
                 continue
-            window = _window(raw, now)
+            window = _window(raw, now, received)
             if window is None:
                 incomplete = True
                 continue
@@ -113,7 +115,11 @@ def _read(proc):
 
     call("initialize", 1, {"clientInfo": {"name": "staffing-read-only", "version": "1.0"}})
     call("initialized")
-    return call("account/rateLimits/read", 2)
+    # Bound the sample by the actual request, excluding CLI initialization.
+    # Using the receipt time as the start can make slow replies look cheaper.
+    start = int(time.time())
+    data = call("account/rateLimits/read", 2)
+    return data, start, int(time.time())
 
 
 def capacity(executable):
@@ -127,7 +133,7 @@ def capacity(executable):
                               stderr=subprocess.DEVNULL) as proc:
             try:
                 signal.alarm(22)
-                summary = assess(_read(proc), int(time.time()))
+                summary = assess(*_read(proc))
                 return unavailable("incomplete") if summary["status"] == "unknown" else summary
             finally:
                 signal.alarm(0)

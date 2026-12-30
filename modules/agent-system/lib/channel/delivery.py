@@ -1,19 +1,49 @@
 """One synchronous action in the existing company workspace. No timer or server."""
 import argparse
 from datetime import datetime
+import getpass
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import sys
 import time
+import warnings
 import zipfile
 
 IDENT = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 CRAFT_ID = re.compile(IDENT.pattern, re.ASCII | re.IGNORECASE)
 CODEX = "/usr/local/bin/codex"
 NOTICE_DELAY = 600
+
+
+class ThreadBusy(Exception):
+    """The Cloud client refused this existing thread before submitting a turn."""
+
+
+def submit(target, body):
+    """Resume one admitted thread. No transcript, prompt file or shell."""
+    args = [CODEX, "exec", "resume", "--cloud", "--json", identifier(target), "-"]
+    data = body.encode("utf-8")
+    if not 0 < len(data) <= 4096:
+        raise ValueError("invalid message size")
+    # In CLI 0.180.0 this exact error precedes thread.started and turn/start.
+    # Any other output, including a prior event or warning, is ambiguous.
+    busy = b"Error: remote thread already has an active turn\n"
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as proc:
+        with proc.stdin:
+            proc.stdin.write(data)
+        prefix = proc.stdout.read(len(busy) + 1)
+        while proc.stdout.read(65536):
+            pass
+        code = proc.wait()
+    if code == 1 and prefix == busy:
+        raise ThreadBusy()
+    if code:
+        raise OSError("check delivery before continuing")
 
 
 def revision_id(value):
@@ -216,14 +246,11 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
         db.close()
     if outcome == "deliver":
         # The reservation is durable before invoking the interactive client.
-        # No shell, new thread, or automatic copy from a card.
-        argv = [CODEX, "resume", "--cloud", "--no-alt-screen", target,
-                body or message(config, target, card, source)]
         try:
-            execute(CODEX, argv)
-        except FileNotFoundError:
-            # execv could not start the client. Only this reservation can be
-            # released. Denials, disconnects and unknown outcomes stay recorded.
+            execute(target, body or message(config, target, card, source))
+        except (FileNotFoundError, ThreadBusy) as exc:
+            # Only a known pre-submission failure releases this reservation.
+            # Denials, disconnects and unknown outcomes stay recorded.
             db = sqlite3.connect(state / "handover.sqlite", timeout=8)
             try:
                 with db:
@@ -235,20 +262,48 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                                    (card, target))
             finally:
                 db.close()
+            if isinstance(exc, ThreadBusy):
+                return "busy"
             raise
     return outcome
 
 
+def private_line(prompt):
+    # Do not silently fall back to an echoing terminal on setup failure.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        return getpass.getpass(prompt)
+
+
+class RouteParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "invalid choice or route\n")
+
+
 def main():
     os.umask(0o077)
-    parser = argparse.ArgumentParser()
+    parser = RouteParser(allow_abbrev=False)
     parser.add_argument("action", choices=("status", "send", "write", "check"))
     parser.add_argument("key", nargs="*")
     parser.add_argument("--elapsed", action="store_true")
     parser.add_argument("--pending-for", metavar="THREAD")
     parser.add_argument("--owner", metavar="THREAD")
     parser.add_argument("--revision", metavar="STAMP")
-    args = parser.parse_args()
+    if len(sys.argv) != 2:
+        parser.error("provide only the action on the command line")
+    op = sys.argv[1]
+    interactive = os.isatty(0) and os.isatty(1) and os.access(CODEX, os.X_OK)
+    route = ""
+    if op in {"status", "send", "write"}:
+        if interactive:
+            route = private_line("Адреса и параметры: ")
+        elif op == "status" and not os.isatty(0):
+            route = sys.stdin.readline(512)
+        else:
+            raise ValueError("interactive delivery required")
+    if len(route) >= 512:
+        raise ValueError("route too long")
+    args = parser.parse_args([op, *route.split()])
     with zipfile.ZipFile(sys.argv[0]) as package:
         config = validate(json.loads(package.read("directory.json")))
     if args.action == "check":
@@ -264,13 +319,13 @@ def main():
     print(action(config, state, args.action, tuple(args.key), lambda: int(time.time()),
                  elapsed=args.elapsed, pending_for=args.pending_for,
                  owner=args.owner, revision=args.revision,
-                 interactive=os.isatty(0) and os.isatty(1) and os.access(CODEX, os.X_OK),
-                 execute=os.execv, read_note=lambda: input("Сообщение коллеге без ссылок: ")))
+                 interactive=interactive, execute=submit,
+                 read_note=lambda: private_line("Сообщение коллеге без ссылок: ")))
 
 
 if __name__ == "__main__":
     try:
         main()
     except (EOFError, PermissionError, ValueError, TypeError, KeyError, sqlite3.Error, OSError,
-            zipfile.BadZipFile):
+            zipfile.BadZipFile, getpass.GetPassWarning):
         sys.exit("blocked: check binding, permissions and receipt before continuing")

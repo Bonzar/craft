@@ -6,10 +6,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 MODULE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MODULE / "lib"))
-from capacity import assess, _read
+from capacity import assess, capacity, _read
 
 
 class QuotaTests(unittest.TestCase):
@@ -22,6 +23,34 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(assess(self.data, 2000)["status"], "hold")
         self.window["usedPercent"] = 40
         self.assertEqual(assess(self.data, 3600)["status"], "hold")
+
+    def measured(self, start, finish):
+        transport = MagicMock()
+        transport.stdout = io.StringIO('{"id":1,"result":{}}\n' +
+                                      json.dumps({"id": 2, "result": self.data}) + "\n")
+        with patch("capacity.subprocess.Popen") as proc, patch("capacity.time.time") as now:
+            proc.return_value.__enter__.return_value = transport
+            # The second measurement follows the reply, never precedes it.
+            now.side_effect = lambda: finish if transport.stdout.tell() == len(
+                transport.stdout.getvalue()) else start
+            return capacity("fake")
+
+    def test_slow_reply_does_not_buy_more_reserve(self):
+        self.window.update(windowDurationMins=300, usedPercent=1, resetsAt=18780)
+        self.assertEqual(assess(self.data, 1010)["status"], "estimate")
+        result = self.measured(1000, 1010)
+        self.assertEqual(result["status"], "hold")
+        self.assertEqual(result["windows"][0]["projectedRemainingPercent"], 18)
+        self.assertEqual(self.measured(1010, 1010)["status"], "estimate")
+
+    def test_clock_reversal_or_reset_during_read_precludes_estimate(self):
+        for start, end in ((3500, 3499), (5399, 5400), (5399, 5401), (1799, 1810)):
+            with self.subTest(start=start, end=end):
+                self.assertEqual(self.measured(start, end)["status"], "unknown")
+        self.data["rateLimits"]["secondary"] = {**self.window, "resetsAt": 3502}
+        self.assertEqual(self.measured(3500, 3504)["status"], "unknown")
+        self.data["ordinaryUsageAllowed"] = False
+        self.assertEqual(self.measured(3500, 3504)["status"], "hold")
 
     def test_all_windows_and_native_blocks_apply(self):
         self.data["rateLimits"]["secondary"] = {**self.window, "usedPercent": 93}
@@ -91,7 +120,8 @@ class QuotaTests(unittest.TestCase):
         output = io.StringIO('{"id":1,"result":{}}\n{"method":"note"}\n' +
                              json.dumps({"id": 2, "result": raw}) + "\n")
         transport = SimpleNamespace(stdin=io.StringIO(), stdout=output)
-        result = assess(_read(transport), 3600)
+        with patch("capacity.time.time", return_value=3600):
+            result = assess(*_read(transport))
         self.assertEqual([json.loads(s)["method"] for s in transport.stdin.getvalue().splitlines()],
                          ["initialize", "initialized", "account/rateLimits/read"])
         self.assertNotIn("secret", json.dumps(result))

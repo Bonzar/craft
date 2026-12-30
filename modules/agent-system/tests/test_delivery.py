@@ -2,6 +2,7 @@ import json
 import hashlib
 import multiprocessing as mp
 import os
+import select
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -14,6 +15,7 @@ import zipfile
 import io
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "channel"))
+import delivery
 from delivery import action, validate
 from release import pack
 from roster import directory
@@ -120,21 +122,111 @@ class DeliveryTests(unittest.TestCase):
             run(self.path, "take")
         self.assertEqual(run(self.path, "status"), "ready")
 
+    def fake_cli(self, script):
+        cli = self.path / "codex"
+        cli.write_text(f"#!{sys.executable} -I\nimport sys\n" + script)
+        cli.chmod(0o700)
+        replacement = patch.object(delivery, "CODEX", str(cli))
+        replacement.start()
+        self.addCleanup(replacement.stop)
+
+    def test_process_receives_note_and_craft_links_only_on_stdin(self):
+        output = self.path / "received"
+        self.fake_cli(f"""
+import json
+from pathlib import Path
+body = sys.stdin.read()
+Path({str(output)!r}).write_text(json.dumps([sys.argv[1:], body]))
+print("private output", flush=True)
+""")
+        note = "Проверь расчёт после изменения ставки."
+        self.assertEqual(action(CFG, self.path, "write", KEY, 1000, interactive=True,
+                                execute=delivery.submit, read_note=lambda: note), "deliver")
+        args, body = json.loads(output.read_text())
+        self.assertEqual(args, ["exec", "resume", "--cloud", "--json", KEY[0], "-"])
+        self.assertTrue(body.startswith(note + " "))
+        self.assertIn("craftdocs://", body)
+        for private in (note, CFG["space"], KEY[1], KEY[2], CFG["contacts"]):
+            self.assertIn(private, body)
+            self.assertNotIn(private, " ".join(args))
+        self.assertEqual(run(self.path, "status"), "recorded")
+
+    def test_only_unambiguous_preflight_busy_releases_the_attempt(self):
+        busy = 'print("Error: remote thread already has an active turn", file=sys.stderr)\n'
+        self.fake_cli("sys.stdin.read()\n" + busy + "sys.exit(1)\n")
+        self.assertEqual(run(self.path, "send", execute=delivery.submit), "busy")
+        self.assertEqual(run(self.path, "status"), "ready")
+        self.fake_cli("sys.stdin.read()\nprint('started', flush=True)\n" + busy + "sys.exit(1)\n")
+        with self.assertRaises(OSError):
+            run(self.path, "send", execute=delivery.submit)
+        self.assertEqual(run(self.path, "status"), "recorded")
+
+    def test_private_output_and_unknown_error_never_authorize_a_repeat(self):
+        self.fake_cli("sys.stdin.read()\nprint('private ' * 20000)\nsys.exit(1)\n")
+        with self.assertRaises(OSError) as caught:
+            run(self.path, "send", execute=delivery.submit)
+        self.assertNotIn("private", str(caught.exception))
+        self.assertEqual(run(self.path, "status"), "recorded")
+
+    def test_installed_prompt_hides_route_and_note_and_does_not_forward_output(self):
+        directory = self.path / "directory.json"
+        directory.write_text(json.dumps(CFG))
+        source = Path(delivery.__file__).read_text()
+        self.fake_cli("body = sys.stdin.read()\nprint(body)\nprint('private', file=sys.stderr)\n")
+        (self.path / "delivery.py").write_text(source.replace(
+            'CODEX = "/usr/local/bin/codex"', f"CODEX = {delivery.CODEX!r}"))
+        client = self.path / "client.pyz"
+        with patch("release.__file__", str(self.path / "release.py")):
+            client.write_bytes(pack(directory))
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        screen = bytearray()
+
+        def expect(prompt):
+            while prompt.encode() not in screen:
+                self.assertTrue(select.select([master], [], [], 4)[0], screen)
+                screen.extend(os.read(master, 4096))
+
+        args = [sys.executable, "-IB", str(client)]
+        note = "Сверь два варианта."
+        env = {**os.environ, "HOME": str(self.path)}
+        with subprocess.Popen([*args, "write"], stdin=slave, stdout=slave, stderr=slave,
+                              start_new_session=True, env=env) as proc:
+            try:
+                expect("Адреса и параметры: ")
+                os.write(master, (" ".join(KEY) + "\n").encode())
+                expect("Сообщение коллеге без ссылок: ")
+                os.write(master, (note + "\n").encode())
+                expect("deliver")
+                self.assertEqual(proc.wait(5), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        for private in [*KEY, note, "private", "craftdocs://"]:
+            self.assertNotIn(private.encode(), screen)
+        old = subprocess.run([*args, "status", *KEY], capture_output=True, env=env, timeout=5)
+        self.assertNotEqual(old.returncode, 0)
+        self.assertNotIn(KEY[1].encode(), old.stdout + old.stderr)
+        result = subprocess.run([*args, "status"], input=" ".join(KEY), text=True,
+                                capture_output=True, env=env, check=True, timeout=5)
+        self.assertEqual(result.stdout.strip(), "recorded")
+
     def test_native_craft_row_and_clarification_keep_exact_case(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5))
         row, detail = uid(0xABCF).upper(), uid(0xBFAC)[:-2] + "Ac"
         sent = []
         def send(target, card, source):
             return action(desk, self.path, "send", (target, card, source), 1000,
-                          interactive=True, execute=lambda _, argv: sent.append(argv))
+                          interactive=True, execute=lambda target, body: sent.append((target, body)))
         self.assertEqual(send(uid(5), desk["inbox"], row), "deliver")
         self.assertEqual(send(uid(5), desk["inbox"], row), "recorded")
         self.assertEqual(send(uid(6), row, detail), "deliver")
         self.assertEqual(send(uid(6), row, detail), "recorded")
         self.assertEqual(len(sent), 2)
-        for argv in sent:
-            self.assertIn("&blockId=" + row + ")", argv[-1])
-            self.assertNotIn(row.lower(), argv[-1])
+        for _, body in sent:
+            self.assertIn("&blockId=" + row + ")", body)
+            self.assertNotIn(row.lower(), body)
         self.assertIn("&blockId=" + detail + ")", sent[1][-1])
 
     def test_case_changes_cannot_address_a_reserved_page_or_unregistered_chat(self):
@@ -157,7 +249,7 @@ class DeliveryTests(unittest.TestCase):
         for tick in range(144):
             for question in (uid(90), uid(91)):
                 result = action(config, self.path, "send", (author, work, question), tick,
-                                interactive=True, execute=lambda _, args: sent.append(args))
+                                interactive=True, execute=lambda target, body: sent.append((target, body)))
                 self.assertEqual(result, "recorded" if tick else "deliver")
         self.assertEqual(len(sent), 2)
         for question, args in zip((uid(90), uid(91)), sent):
@@ -173,7 +265,7 @@ class DeliveryTests(unittest.TestCase):
         sent = []
         def call(recipient, card=uid(87), row=uid(86), op="send"):
             return action(config, self.path, op, (uid(recipient), card, row), 1000,
-                          interactive=True, execute=lambda _, argv: sent.append(argv))
+                          interactive=True, execute=lambda target, body: sent.append((target, body)))
         for target in (5, 7, 12):
             with self.assertRaises(ValueError):
                 call(target)
@@ -183,7 +275,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(call(6), "deliver")
         self.assertEqual(call(6), "recorded")
         self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0][1:5], ["resume", "--cloud", "--no-alt-screen", uid(6)])
+        self.assertEqual(sent[0][0], uid(6))
         for ref in (87, 86, 91):
             self.assertEqual(sent[0][-1].count(uid(ref)), 1)
         for term in ("--env", "resume", "создай", uid(6), config["guide"]):
@@ -214,12 +306,13 @@ class DeliveryTests(unittest.TestCase):
 
     def test_real_launch_failure_differs_from_exit_after_start(self):
         absent = self.path / "never-created"
-        def not_found(_, argv):
-            os.execv(str(absent), argv)
+        def not_found(target, body):
+            with patch.object(delivery, "CODEX", str(absent)):
+                delivery.submit(target, body)
         with self.assertRaises(FileNotFoundError):
             run(self.path, "send", execute=not_found)
         self.assertEqual(run(self.path, "status"), "ready")
-        def quit_after_start(_, argv):
+        def quit_after_start(target, body):
             subprocess.run([sys.executable, "-I", "-c", "raise SystemExit(7)"],
                            check=True, timeout=4)
         with self.assertRaises(subprocess.CalledProcessError):
@@ -256,7 +349,7 @@ class DeliveryTests(unittest.TestCase):
         out = []
         def direct(op, now):
             return action(CFG, self.path, op, (owner,card,card), now,
-                          interactive=True, execute=lambda _, a: out.append(a),
+                          interactive=True, execute=lambda target, body: out.append((target, body)),
                           pending_for=worker, revision=REV)
         self.assertEqual(direct("send", 900), "unavailable")
         self.assertEqual(action(CFG, self.path, "send", first, 1000, interactive=True,
@@ -285,7 +378,7 @@ class DeliveryTests(unittest.TestCase):
         delivered = []
         def call(op, target, now, **kw):
             return action(CFG, self.path, op, (target, card, card), now,
-                          interactive=True, execute=lambda _, argv: delivered.append(argv[-2]),
+                          interactive=True, execute=lambda target, _: delivered.append(target),
                           read_note=lambda: "Посмотри решение.", **kw)
         self.assertEqual(call("write", worker, 1000, owner=owner, revision=REV), "deliver")
         self.assertEqual(call("status", owner, 1600, pending_for=worker, revision=REV), "ready")
@@ -373,7 +466,7 @@ class DeliveryTests(unittest.TestCase):
             return action(CFG, self.path, "write" if note else "send",
                           (target, case, source), 1000, interactive=True,
                           read_note=lambda: note,
-                          execute=lambda _, args: sent.append((args[-2], args[-1])))
+                          execute=lambda target, body: sent.append((target, body)))
 
         first, revised, initial_review, final_review = map(uid, range(110, 114))
         self.assertEqual(offer(reviewer, first, "Проверь первый вариант."), "deliver")
@@ -406,7 +499,7 @@ class DeliveryTests(unittest.TestCase):
         def offer(source, op="send"):
             key = (desk["intake"], desk["inbox"], source)
             return action(desk, self.path, op, key, 1000, interactive=True,
-                          execute=lambda _, args: notes.append(args[-1]))
+                          execute=lambda _, body: notes.append(body))
 
         self.assertEqual(offer(uid(62), "status"), "ready")
         self.assertEqual(offer(uid(62)), "deliver")
@@ -429,7 +522,7 @@ class DeliveryTests(unittest.TestCase):
         case, detail = uid(62), uid(63)
         def offered(key):
             return action(desk, self.path, "send", key, 1000, interactive=True,
-                          execute=lambda _, args: notice.append(args[-2:]))
+                          execute=lambda target, body: notice.append((target, body)))
         original = desk["intake"], desk["inbox"], case
         clarification = uid(6), case, detail
         self.assertEqual(offered(original), "deliver")
@@ -466,7 +559,7 @@ class DeliveryTests(unittest.TestCase):
         calls = []
         def write():
             return action(CFG, self.path, "write", KEY, 1000, interactive=True,
-                          read_note=lambda: note, execute=lambda exe, args: calls.append(args))
+                          read_note=lambda: note, execute=lambda target, body: calls.append((target, body)))
         self.assertEqual(write(), "deliver")
         args, = calls
         self.assertEqual(args[-2], KEY[0])
@@ -529,21 +622,21 @@ class DeliveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             action(CFG, self.path, "send", KEY, 1000, interactive=False, execute=None)
 
-    def test_only_interactive_resume_and_no_arbitrary_prompt(self):
+    def test_only_existing_contact_and_no_arbitrary_prompt(self):
         calls = []
         run(self.path, "send", execute=lambda *args: calls.append(args))
-        path, argv = calls.pop()
-        self.assertEqual(argv[:-1], [path, "resume", "--cloud", "--no-alt-screen", KEY[0]])
+        target, body = calls.pop()
+        self.assertEqual(target, KEY[0])
         for item in KEY[1:]:
-            self.assertIn(item, argv[-1])
+            self.assertIn(item, body)
         first = KEY[:2] + (KEY[1],)
         run(self.path, "send", first, execute=lambda *args: calls.append(args))
         _, initial = calls.pop()
-        self.assertEqual(initial[-1].count(KEY[1]), 1)
-        self.assertNotIn(KEY[2], initial[-1])
-        self.assertNotIn("новый результат", initial[-1])
-        self.assertIn("[материал]", argv[-1])
-        for notice in (initial[-1], argv[-1]):
+        self.assertEqual(initial.count(KEY[1]), 1)
+        self.assertNotIn(KEY[2], initial)
+        self.assertNotIn("новый результат", initial)
+        self.assertIn("[материал]", body)
+        for notice in (initial, body):
             self.assertEqual(notice.count(CFG["contacts"]), 1)
             self.assertIn("[Контакты]", notice)
             self.assertNotIn("сразу напиши", notice)
@@ -565,7 +658,7 @@ class DeliveryTests(unittest.TestCase):
             def offer():
                 return action(desk, self.path, op, key, 1000, interactive=True,
                               read_note=lambda: "Сверь две оценки на вымышленных данных.",
-                              execute=lambda _, argv: notices.append(argv[-1]))
+                              execute=lambda _, body: notices.append(body))
             self.assertEqual(offer(), "deliver")
             self.assertEqual(offer(), "recorded")
             notice = notices[-1]
@@ -580,7 +673,7 @@ class DeliveryTests(unittest.TestCase):
 
     def test_task_can_live_in_a_different_document_from_the_board(self):
         sent = []
-        run(self.path, "send", execute=lambda _, argv: sent.append(argv[-1]))
+        run(self.path, "send", execute=lambda _, body: sent.append(body))
         for ref in [KEY[1], KEY[2], CFG["contacts"]]:
             self.assertIn(f'craftdocs://open?spaceId={CFG["space"]}&blockId={ref}', sent[0])
         self.assertNotIn("documentId", sent[0])
@@ -591,7 +684,7 @@ class DeliveryTests(unittest.TestCase):
         sent = []
         def send(card, source):
             return action(desk, self.path, "send", (uid(5), card, source), 1000,
-                          interactive=True, execute=lambda _, argv: sent.append(argv[-1]))
+                          interactive=True, execute=lambda _, body: sent.append(body))
         self.assertEqual(send(desk["inbox"], uid(63)), "deliver")
         self.assertIn("ссылку на задачу", sent[0])
         self.assertIn(desk["workguide"], sent[0])
@@ -599,7 +692,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(send(*KEY[1:]), "deliver")
         self.assertEqual(action(desk, self.path, "write", (uid(5), uid(72), uid(73)), 1000,
                                 interactive=True, read_note=lambda: "Проверь версию.",
-                                execute=lambda _, argv: sent.append(argv[-1])), "deliver")
+                                execute=lambda _, body: sent.append(body)), "deliver")
         for note in sent:
             self.assertEqual(note.count(desk["workguide"]), 1)
             self.assertNotIn(desk["contacts"], note)
@@ -616,7 +709,7 @@ class DeliveryTests(unittest.TestCase):
         sent = []
         changed = {**CFG, "contacts": uid(88)}
         action(changed, self.path, "send", KEY, 1050, interactive=True,
-               execute=lambda _, args: sent.append(args[-1]))
+               execute=lambda _, body: sent.append(body))
         self.assertIn(changed["contacts"], sent[0])
         self.assertNotIn(CFG["contacts"], sent[0])
         self.assertEqual(run(self.path, "status"), "recorded")
@@ -684,7 +777,7 @@ class DeliveryTests(unittest.TestCase):
                 self.assertEqual(client.resolve().stem, digest)
 
         def status(key=KEY):
-            return subprocess.run([sys.executable, "-IB", str(client), "status", *key],
+            return subprocess.run([sys.executable, "-IB", str(client), "status"], input=" ".join(key),
                                   text=True, capture_output=True, env=env, timeout=5)
 
         active = {**CFG, "channels": CFG["channels"][:-1]}
@@ -693,9 +786,8 @@ class DeliveryTests(unittest.TestCase):
         install(initial)
         self.assertEqual(status().stdout.strip(), "ready")
         self.assertEqual(run(state, "send"), "deliver")
-        args = [sys.executable, "-IB", str(client), "status", *KEY, "--elapsed"]
-        measured = subprocess.run(args, text=True, capture_output=True, check=True,
-                                  env=env, timeout=5)
+        measured = status((*KEY, "--elapsed"))
+        self.assertEqual(measured.returncode, 0)
         self.assertRegex(measured.stdout.strip(), r"^recorded [0-9]+$")
         worker, card, _ = KEY
         owner = uid(10)
