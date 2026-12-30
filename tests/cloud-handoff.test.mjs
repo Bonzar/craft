@@ -279,6 +279,11 @@ check(company.includes("описания, требований и решений
   company.includes("Заметки") && company.includes("не задают правил"), "project sections govern decisions");
 check(company.includes("рабочую ссылку") && company.includes("усилиям человека") &&
   !/RRULE|company-handover|submitUserMessage|thread_id/.test(company), "colleagues see business language");
+check(company.includes("в сообщении или в поле карточки") &&
+  company.includes("из действующего проекта") && company.includes("из корзины") &&
+  company.includes("не ссылайся"), "new citations need a live source even when an old link opens");
+check(coordination.includes("из действующего проекта") &&
+  acceptance.includes("из действующего проекта"), "authors and reviewers check the same live source");
 check(lifecycle.includes("python3 -IB modules/agent-system/lib/capacity.py") &&
   !lifecycle.includes("company-handover capacity"), "capacity stays in Cloud");
 for (const [name, body] of Object.entries({ company, planning, coordination, "roles-escalation": roles,
@@ -307,8 +312,13 @@ contract("direct reply only for assigned work", "По уже назначенн�
   "Новое назначение по этому пути не выдавай");
 contract("preserve interrupted work", "До переключения", "остаток, владельца и шаг возобновления",
   "Оставь её открытой", "вернись к очереди");
-contract("silence by level", "При угрозе сроку", "Молчание инженера разбирает руководитель направления",
-  "подмену на том же уровне", "до подтверждённой передачи", "При позднем ответе");
+contract("actual interruption", "При угрозе сроку", "руководитель направления",
+  "до подтверждённой передачи", "При позднем ответе");
+check(roles.includes("работа остановилась") && roles.includes("сотрудник уходит") &&
+  roles.includes("срок под угрозой") && roles.includes("берёт дело на себя"),
+  "the manager acts on a real need and can take responsibility directly");
+check(!/найти заместителя|условия подмены|организует подмену|подмену на том же уровне/i
+  .test([system, company, roles, coordination].join("\n")), "no standing deputy requirement");
 contract("partial work", "Продолжай независимую работу", "не доказывает блокировку",
   "используй vm-changes", "В рабочей карточке", "что мешает работе");
 contract("independent decision", "устойчивую прямую ссылку", "конкретной версии",
