@@ -1,4 +1,4 @@
-"""Select a current reply from one complete, trusted, de-identified snapshot.
+"""Select a current reply from trusted, de-identified snapshots.
 
 This is a read-only decision. The caller owns source identities, routing,
 confirmation and the final re-read. No text, addresses or storage here.
@@ -94,8 +94,8 @@ def select(chain, rows, history, *, lookup_only):
     return review
 
 
-def plan(snapshot):
-    """One result per chain. A repeated read has no side effects."""
+def validate(snapshot, owners):
+    """Across reads an answer version belongs to exactly one question."""
     complete, requests, rows, history = fields(snapshot, "complete", "requests", "rows", "history")
     require(complete is True and isinstance(requests, list) and isinstance(rows, list))
     require(history is None or isinstance(history, list))
@@ -104,15 +104,19 @@ def plan(snapshot):
     # An unbound Craft row can be a correction whose write was interrupted.
     # Resolve its identity before using an older answer.
     require(by_block.keys() <= bindings.keys())
-    seen, owners = {}, {}
+    for answer, block in links.items():
+        require(owners.setdefault(answer, bindings[block]) == bindings[block])
+    seen = {}
     for item in history or ():
         key, answer, state = fields(item, "key", "answer", "state")
         require(number(key) in by_key and state in ("shown", "withdrawn", "unknown"))
         require(owners.setdefault(number(answer), key) == key)
         require(seen.setdefault(key, item) == item)
-        if answer in links:
-            require(links[answer] == by_key[key]["block"])
+    return by_key, children, by_block, seen
 
+
+def resolve(by_key, children, by_block, seen, *, lookup_only, held=None):
+    """One result per chain. Recovery can confirm facts but never suggest a send."""
     results = []
     count = 0
     for item in by_key.values():
@@ -123,9 +127,37 @@ def plan(snapshot):
         while chain[-1]["key"] in children:
             chain.append(by_key[children[chain[-1]["key"]]])
         count += len(chain)
-        results.append(select(chain, by_block, seen, lookup_only=history is None))
+        result = select(chain, by_block, seen, lookup_only=lookup_only)
+        if held is not None and (any(q["key"] in held for q in chain)
+                                 or result["action"] not in ("matched", "done", "wait", "review")):
+            result = {"key": chain[-1]["key"], "action": "review"}
+        results.append(result)
     require(count == len(by_key))
     return sorted(results, key=lambda item: item["key"])
+
+
+def plan(snapshot):
+    return resolve(*validate(snapshot, {}), lookup_only=snapshot["history"] is None)
+
+
+def recover(pair):
+    """Retain interrupted intents, never stale answers or assumed display facts."""
+    before, current = fields(pair, "before", "current")
+    owners = {}
+    prior, _, _, old = validate(before, owners)
+    latest, _, rows, seen = validate(current, owners)
+    by_key, children, _ = index_requests(before["requests"] + current["requests"])
+    held = {key for key, item in prior.items()
+            if item["block"] is not None and latest.get(key, {}).get("block") is None}
+    for key, previous in old.items():
+        now = seen.get(key)
+        if previous == now:
+            continue
+        if (previous["state"] == "unknown" and now and now["state"] == "shown"
+                and previous["answer"] == now["answer"]):
+            continue
+        held.add(key)
+    return resolve(by_key, children, rows, seen, lookup_only=True, held=held)
 
 
 def unique(pairs):
@@ -136,7 +168,9 @@ def unique(pairs):
 
 if __name__ == "__main__":
     try:
-        result = plan(json.load(sys.stdin, object_pairs_hook=unique))
+        require(sys.argv[1:] in ([], ["--recover"]))
+        reader = recover if sys.argv[1:] else plan
+        result = reader(json.load(sys.stdin, object_pairs_hook=unique))
     except (ValueError, RecursionError, OSError):
         print('{"action":"review"}')
         sys.exit(2)
