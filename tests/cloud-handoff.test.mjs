@@ -271,8 +271,17 @@ check(system.startsWith("---\nname: agent-system\n") && system.includes("Отк�
 check(system.includes("Обычная работа с карточкой или заметкой Craft"), "ordinary Craft excluded");
 const planning = readFileSync(new URL("../modules/agent-system/skill/references/planning.md", import.meta.url), "utf8");
 const refs = [...system.matchAll(/\]\(references\/([a-z-]+)\.md\)/g)].map(m => m[1]);
-check(refs.length === 5 && new Set(refs).size === 5, "five distinct routes");
-for (const [name, body] of Object.entries({ planning, coordination, "roles-escalation": roles,
+const company = readFileSync(new URL("../modules/agent-system/skill/references/company.md", import.meta.url), "utf8");
+check(refs.length === 6 && new Set(refs).size === 6, "one company and five technical routes");
+check(refs[0] === "company" && system.indexOf("references/company.md") < system.indexOf("# Техническая поддержка"),
+  "company work is separate from technical support");
+check(company.includes("описания, требований и решений раздела") &&
+  company.includes("Заметки") && company.includes("не задают правил"), "project sections govern decisions");
+check(company.includes("рабочую ссылку") && company.includes("усилиям человека") &&
+  !/RRULE|company-handover|submitUserMessage|thread_id/.test(company), "colleagues see business language");
+check(lifecycle.includes("python3 -IB modules/agent-system/lib/capacity.py") &&
+  !lifecycle.includes("company-handover capacity"), "capacity stays in Cloud");
+for (const [name, body] of Object.entries({ company, planning, coordination, "roles-escalation": roles,
   "lifecycle-autonomy": lifecycle, "acceptance-points": acceptance })) {
   check(refs.includes(name) && body.startsWith("# "), "linked reference: " + name);
 }

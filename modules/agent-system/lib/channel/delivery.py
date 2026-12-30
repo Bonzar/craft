@@ -1,0 +1,338 @@
+"""One synchronous action in the existing company workspace. No timer or server."""
+import argparse
+from datetime import datetime
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import warnings
+import zipfile
+
+IDENT = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+CRAFT_ID = re.compile(IDENT.pattern, re.ASCII | re.IGNORECASE)
+CODEX = "/usr/local/bin/codex"
+NOTICE_DELAY = 600
+
+
+class NotSubmitted(Exception):
+    """A recognized local or Cloud preflight refusal, before any turn."""
+
+
+def submit(target, body):
+    """Resume one admitted thread. No transcript, prompt file or shell."""
+    # The operator's home on the relay is not a checkout. The only workspace
+    # is the existing Cloud thread. Never start a local task or grant trust.
+    args = [CODEX, "exec", "--skip-git-repo-check", "resume", "--cloud",
+            "--json", identifier(target), "-"]
+    data = body.encode("utf-8")
+    if not 0 < len(data) <= 4096:
+        raise ValueError("invalid message size")
+    # In CLI 0.180.0 these exact errors precede thread.started and turn/start.
+    # Any other output, including a prior event or warning, is ambiguous.
+    refusals = {
+        b"Error: remote thread already has an active turn\n": "busy",
+        b"Error: Not inside a trusted directory and --skip-git-repo-check was not specified.\n":
+            "unavailable",
+    }
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as proc:
+        with proc.stdin:
+            proc.stdin.write(data)
+        prefix = proc.stdout.read(max(map(len, refusals)) + 1)
+        while proc.stdout.read(65536):
+            pass
+        code = proc.wait()
+    if code == 1 and prefix in refusals:
+        raise NotSubmitted(refusals[prefix])
+    if code:
+        raise OSError("check delivery before continuing")
+
+
+def revision_id(value):
+    """Opaque Craft modification stamp. Never compare clocks on different machines."""
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})", value):
+        raise ValueError("expected a Craft modification timestamp")
+    datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return value
+
+
+def identifier(value):
+    if not isinstance(value, str) or not IDENT.fullmatch(value):
+        raise ValueError("invalid reference")
+    return value
+
+
+def craft_id(value):
+    # The Craft editor and the connector can issue different case forms.
+    # Craft lookups are exact. Never rewrite a block address for a link or key.
+    if not isinstance(value, str) or not CRAFT_ID.fullmatch(value):
+        raise ValueError("invalid Craft reference")
+    return value
+
+
+def validate(config):
+    craft_id(config["space"])
+    if set(config) - {"space", "guide", "board", "contacts", "workguide",
+                      "inbox", "intake", "channels", "staff", "hr"}:
+        raise ValueError("unexpected directory field")
+    pages = [craft_id(config[k]).lower() for k in ("guide", "board", "contacts")]
+    pages.extend(craft_id(config[k]).lower() for k in ("workguide", "inbox", "staff") if k in config)
+    if len(set(pages)) != len(pages):
+        raise ValueError("ambiguous service page")
+    # This is a transport permission, never a role lookup. Several people
+    # can hold the same job. Their assignment lives on the Craft work item.
+    channels = config.get("channels")
+    if not isinstance(channels, list) or not channels:
+        raise ValueError("empty or invalid directory")
+    for thread in channels:
+        identifier(thread)
+    if len(set(channels)) != len(channels):
+        raise ValueError("ambiguous directory")
+    if "inbox" in config or "intake" in config:
+        if "inbox" not in config or identifier(config.get("intake")) not in channels:
+            raise ValueError("unregistered intake desk")
+    if "hr" in config or "staff" in config:
+        if "staff" not in config or identifier(config.get("hr")) not in channels or not config.get("workguide"):
+            raise ValueError("HR or employee guide unavailable")
+    return config
+
+
+def message(config, target, card, source, note=None):
+    # Board and task can live in different Craft documents. Address the block
+    # in its space, without assuming it belongs to the board's document.
+    base = "craftdocs://open?spaceId=" + config["space"] + "&blockId="
+    link = lambda label, ref: "[" + label + "](" + base + craft_id(ref) + ")"
+    # A hand-off should be possible without the recipient's earlier chat.
+    # One link gives both the workflow and the employee directory.
+    contact = (link("Как передать дело", config["workguide"]) if "workguide" in config
+               else link("Контакты", config["contacts"]))
+    if card == config.get("staff"):
+        if note is not None or target != config["hr"]:
+            raise ValueError("only personnel intake may use this channel")
+        return (f'В {link("«Сотрудниках»", card)} новая {link("карточка", source)}. '
+                'Проверь основание для найма и запас по лимитам. '
+                f'{link("Приём на работу", config["workguide"])}')
+    if card == config.get("inbox"):
+        if note is not None:
+            raise ValueError("the original request stays in the inbox")
+        return (f'Во {link("«Входящих»", card)} открой {link("обращение", source)}. '
+                'Укажи в его карточке, кто отвечает за результат. Если нужна работа, '
+                'дай ссылку на задачу или проект. Итог оставь в этой же карточке. '
+                + contact)
+    # The sender cannot see a reply typed only in the recipient's session.
+    # Link the place for the outcome, including on later revisions, without
+    # forwarding a private response or asking for a separate receipt.
+    destination = f'Результат оставь в {link("рабочей карточке", card)}. Если нужна помощь, укажи там, что мешает.'
+    if note is not None:
+        # A colleague writes their own question in the terminal. The shell never
+        # parses it. Links come only from the checked workspace coordinates.
+        if (not isinstance(note, str) or not note.strip() or len(note) > 500 or
+                not note.isprintable() or note.lstrip().startswith(("-", "/")) or
+                re.search(r"://|www\.|[<>\[\]]", note, re.I)):
+            raise ValueError("expected a short plain-text message without links")
+        refs = []
+        if card != source:
+            refs.append(link("Материал", source))
+        return note.strip() + " " + destination + " " + " · ".join([*refs, contact])
+    if card == source:
+        return f'Возьми задачу в работу. {destination} {contact}'
+    return f'Посмотри {link("материал", source)}. {destination} {contact}'
+
+
+def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None, revision=None):
+    """One transport envelope per handover. No lock on the person's work."""
+    if op not in {"send", "status"}:
+        raise ValueError("unknown action")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS handover(
+            recipient TEXT, card TEXT, source TEXT, sent INTEGER, taken INTEGER,
+            held INTEGER NOT NULL, PRIMARY KEY(recipient,card,source)) WITHOUT ROWID""")
+        # Keep at most one optional return address for a card. No extra Craft
+        # fields or changes to the old journal format are needed for rollback.
+        db.execute("""CREATE TABLE IF NOT EXISTS notice_target(
+            card TEXT PRIMARY KEY, worker TEXT, owner TEXT, revision TEXT) WITHOUT ROWID""")
+        target, card, source = key
+        if pending_for is not None:
+            # The caller re-reads the card. Compare its current stamp, recipient
+            # and owner again at send time, in the same transaction as delivery.
+            attempt = db.execute("""SELECT h.sent FROM notice_target n JOIN handover h
+                ON h.recipient=n.worker AND h.card=n.card AND h.source=n.card
+                WHERE n.card=? AND n.worker=? AND n.owner=? AND n.revision=?""",
+                (card, pending_for, target, revision)).fetchone()
+            if (not attempt or type(attempt[0]) is not int or attempt[0] <= 0
+                    or now - attempt[0] < NOTICE_DELAY):
+                return "unavailable"
+        row = db.execute("""SELECT sent FROM handover
+            WHERE recipient=? AND card=? AND source=?""", key).fetchone()
+        if row:
+            if elapsed and type(row[0]) is int and 0 < row[0] <= now:
+                return f"recorded {now - row[0]}"
+            return "recorded"
+        if op == "status":
+            return "ready"
+        db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (*key, now))
+        if card == source:
+            db.execute("DELETE FROM notice_target WHERE card=?", (card,))
+            if owner is not None:
+                db.execute("INSERT INTO notice_target VALUES(?,?,?,?)",
+                           (card, target, owner, revision))
+        return "deliver"
+
+
+def action(config, state, op, key, now, *, interactive, execute, read_note=None,
+           elapsed=False, pending_for=None, owner=None, revision=None):
+    target, card, source = key
+    identifier(target)
+    craft_id(card)
+    craft_id(source)
+    if target not in validate(config)["channels"]:
+        raise ValueError("unregistered destination")
+    if elapsed and op != "status":
+        raise ValueError("elapsed time is available only for status")
+    if revision is not None:
+        revision_id(revision)
+    if pending_for is not None:
+        if (op not in {"status", "send"} or card != source or owner is not None or
+                pending_for == target or identifier(pending_for) not in config["channels"]):
+            raise ValueError("expected a distinct registered owner and an initial assignment")
+    elif owner is not None or revision is not None:
+        if (card != source or revision is None or owner == target
+                or identifier(owner) not in config["channels"]):
+            raise ValueError("expected both a verified owner and an assignment revision")
+    # Compare reserved destinations defensively, but only allow their exact
+    # configured spellings for the two exceptional routing cases.
+    if {card.lower(), source.lower()} & {config[k].lower() for k in
+                                        ("board", "guide", "contacts", "workguide") if k in config}:
+        raise ValueError("expected a work item or a result")
+    for queue, desk in (("inbox", "intake"), ("staff", "hr")):
+        if queue not in config:
+            continue
+        address = config[queue]
+        if source.lower() == address.lower() or (card.lower() == address.lower() and
+                                                 (card != address or target != config[desk])):
+            raise ValueError("expected a distinct request for the responsible desk")
+    if op in {"write", "send"} and not interactive:
+        raise ValueError("interactive delivery required")
+    if op == "write" and (card in {config.get("inbox"), config.get("staff")} or read_note is None):
+        raise ValueError("only colleagues can write about a board item")
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if state.is_symlink() or state.stat().st_uid != os.getuid() or state.stat().st_mode & 0o077:
+        raise PermissionError("unsafe state directory")
+    if (state / "paused").exists() and op != "status":
+        return "paused"
+    db = sqlite3.connect(state / "handover.sqlite", timeout=8)
+    try:
+        body = None
+        # An owner seeing a delay has not taken the work. Keep the notice
+        # distinct from the task and never send the worker another message.
+        if pending_for is not None:
+            key = (target, card, "pending:" + pending_for)
+            body = (f'У [задачи](craftdocs://open?spaceId={config["space"]}&blockId={card}) '
+                    'есть исполнитель, но пока не видно начала работы. Посмотри, что мешает.')
+        if op == "write":
+            if apply(db, "status", key, 0) == "recorded":
+                return "recorded"
+            # No transaction is open while the sender is writing.
+            body = message(config, target, card, source, read_note())
+            if (state / "paused").exists():
+                return "paused"
+            op = "send"
+        # Capture the time after composing the note, just before launch.
+        now = now() if callable(now) else now
+        outcome = apply(db, op, key, now, elapsed=elapsed, owner=owner,
+                        pending_for=pending_for, revision=revision)
+    finally:
+        db.close()
+    if outcome == "deliver":
+        # The reservation is durable before invoking the interactive client.
+        try:
+            execute(target, body or message(config, target, card, source))
+        except (FileNotFoundError, NotSubmitted) as exc:
+            # Only a known pre-submission failure releases this reservation.
+            # Denials, disconnects and unknown outcomes stay recorded.
+            db = sqlite3.connect(state / "handover.sqlite", timeout=8)
+            try:
+                with db:
+                    removed = db.execute("""DELETE FROM handover WHERE recipient=? AND card=?
+                               AND source=? AND sent=? AND taken IS NULL AND held=0""",
+                               (*key, now))
+                    if removed.rowcount and owner is not None:
+                        db.execute("DELETE FROM notice_target WHERE card=? AND worker=?",
+                                   (card, target))
+            finally:
+                db.close()
+            if isinstance(exc, NotSubmitted):
+                return str(exc)
+            raise
+    return outcome
+
+
+def private_line(prompt):
+    # Do not silently fall back to an echoing terminal on setup failure.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        return getpass.getpass(prompt)
+
+
+class RouteParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "invalid choice or route\n")
+
+
+def main():
+    os.umask(0o077)
+    parser = RouteParser(allow_abbrev=False)
+    parser.add_argument("action", choices=("status", "send", "write", "check"))
+    parser.add_argument("key", nargs="*")
+    parser.add_argument("--elapsed", action="store_true")
+    parser.add_argument("--pending-for", metavar="THREAD")
+    parser.add_argument("--owner", metavar="THREAD")
+    parser.add_argument("--revision", metavar="STAMP")
+    if len(sys.argv) != 2:
+        parser.error("provide only the action on the command line")
+    op = sys.argv[1]
+    interactive = os.isatty(0) and os.isatty(1) and os.access(CODEX, os.X_OK)
+    route = ""
+    if op in {"status", "send", "write"}:
+        if interactive:
+            route = private_line("Адреса и параметры: ")
+        elif op == "status" and not os.isatty(0):
+            route = sys.stdin.readline(512)
+        else:
+            raise ValueError("interactive delivery required")
+    if len(route) >= 512:
+        raise ValueError("route too long")
+    args = parser.parse_args([op, *route.split()])
+    with zipfile.ZipFile(sys.argv[0]) as package:
+        config = validate(json.loads(package.read("directory.json")))
+    if args.action == "check":
+        if (args.key or args.elapsed or any(x is not None for x in
+                                          (args.pending_for, args.owner, args.revision))
+                or not os.access(CODEX, os.X_OK)):
+            raise ValueError("client missing")
+        print("ready", len(config["channels"]))
+        return
+    state = Path.home() / ".local/state/company-handover"
+    if len(args.key) != 3:
+        raise ValueError("expected three references")
+    print(action(config, state, args.action, tuple(args.key), lambda: int(time.time()),
+                 elapsed=args.elapsed, pending_for=args.pending_for,
+                 owner=args.owner, revision=args.revision,
+                 interactive=interactive, execute=submit,
+                 read_note=lambda: private_line("Сообщение коллеге без ссылок: ")))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (EOFError, PermissionError, ValueError, TypeError, KeyError, sqlite3.Error, OSError,
+            zipfile.BadZipFile, getpass.GetPassWarning):
+        sys.exit("blocked: check binding, permissions and receipt before continuing")
