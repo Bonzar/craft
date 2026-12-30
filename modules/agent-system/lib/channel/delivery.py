@@ -133,10 +133,12 @@ def message(config, target, card, source, note=None, *, question=False):
     # in its space, without assuming it belongs to the board's document.
     base = "craftdocs://open?spaceId=" + config["space"] + "&blockId="
     link = lambda label, ref: "[" + label + "](" + base + craft_id(ref) + ")"
+    # Answering a question does not, by itself, put work in anyone's queue.
+    commitment = "Если поручаешь работу коллеге, сначала поставь её в его очередь и напиши ему. "
     if question:
         # A follow-up in an owned conversation is not a new assignment.
         return (f'В {link("обращении", card)} остался {link("вопрос", source)}. '
-                'Ответь в той же карточке и свяжи ответ с вопросом.')
+                f'{commitment}В той же карточке свяжи ответ с вопросом.')
     # A hand-off should be possible without the recipient's earlier chat.
     # One link gives both the workflow and the employee directory.
     contact = (link("Как передать дело", config["workguide"]) if "workguide" in config
@@ -151,8 +153,8 @@ def message(config, target, card, source, note=None, *, question=False):
         if note is not None:
             raise ValueError("the original request stays in the inbox")
         return (f'Во {link("«Входящих»", card)} открой {link("обращение", source)}. '
-                'Укажи в его карточке, кто отвечает за результат. Если нужна работа, '
-                'дай ссылку на задачу или проект. Итог оставь в этой же карточке. '
+                'Укажи в его карточке ответственного. '
+                f'{commitment}Итог оставь в обращении. Если нужна работа, дай ссылку на задачу или проект. '
                 + contact)
     # The sender cannot see a reply typed only in the recipient's session.
     # Link the place for the outcome, including on later revisions, without
