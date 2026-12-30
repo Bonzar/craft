@@ -93,6 +93,26 @@ class Recovery(unittest.TestCase):
             self.assertEqual(self.read(before, self.first),
                              [{"key": 1, "action": "matched", "answer": 101}, self.other])
 
+    def test_a_relabelled_reply_cannot_confirm_a_new_question_version(self):
+        # Question 3 corrects 1. The same signed reply was based on version 1.
+        before = copy.deepcopy(self.latest)
+        before["rows"][2]["answers"][0]["version"] = 1
+        for history in (None, [], [display(3, 103)]):
+            with self.subTest(history=history):
+                current = dict(self.latest, history=history)
+                self.assertEqual(self.read(before, current),
+                                 [self.other, {"key": 3, "action": "review"}])
+        # A newly signed answer can resolve it. Question 2 stayed independent.
+        new = dict(self.latest, rows=[row(13, 104, version=2), *self.first["rows"]])
+        self.assertEqual(self.read(before, new),
+                         [self.other, {"key": 3, "action": "matched", "answer": 104}])
+
+    def test_dispute_about_a_superseded_answer_leaves_the_new_reply_usable(self):
+        before = copy.deepcopy(self.first)
+        before["rows"][0]["answers"][0]["version"] = 9
+        self.assertEqual(self.read(before, self.latest),
+                         [self.other, {"key": 3, "action": "matched", "answer": 103}])
+
     def test_a_second_unwritten_correction_can_arrive_before_the_first_is_saved(self):
         before = snapshot(B, A, request(4, None, 3, 3), request(3, None, 2, 1))
         current = dict(self.latest, requests=[EDIT, B, A])
