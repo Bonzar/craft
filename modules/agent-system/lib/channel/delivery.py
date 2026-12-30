@@ -111,11 +111,15 @@ def validate(config):
     return config
 
 
-def message(config, target, card, source, note=None):
+def message(config, target, card, source, note=None, *, question=False):
     # Board and task can live in different Craft documents. Address the block
     # in its space, without assuming it belongs to the board's document.
     base = "craftdocs://open?spaceId=" + config["space"] + "&blockId="
     link = lambda label, ref: "[" + label + "](" + base + craft_id(ref) + ")"
+    if question:
+        # A follow-up in an owned conversation is not a new assignment.
+        return (f'В {link("обращении", card)} остался {link("вопрос", source)}. '
+                'Ответь в той же карточке и свяжи ответ с вопросом.')
     # A hand-off should be possible without the recipient's earlier chat.
     # One link gives both the workflow and the employee directory.
     contact = (link("Как передать дело", config["workguide"]) if "workguide" in config
@@ -225,7 +229,7 @@ def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
 
 
 def action(config, state, op, key, now, *, interactive, execute, read_note=None,
-           elapsed=False, pending_for=None, owner=None, revision=None):
+           elapsed=False, pending_for=None, owner=None, revision=None, question=False):
     target, card, source = key
     identifier(target)
     craft_id(card)
@@ -260,6 +264,10 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
         raise ValueError("interactive delivery required")
     if op == "write" and (card in {config.get("inbox"), config.get("staff")} or read_note is None):
         raise ValueError("only colleagues can write about a board item")
+    if question and (op not in {"status", "send"} or card.lower() == source.lower() or
+                     card in {config.get("inbox"), config.get("staff")} or
+                     pending_for is not None or owner is not None or revision is not None):
+        raise ValueError("expected a follow-up in an existing conversation")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     if state.is_symlink() or state.stat().st_uid != os.getuid() or state.stat().st_mode & 0o077:
         raise PermissionError("unsafe state directory")
@@ -290,7 +298,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
         if outcome == "deliver":
             # The reservation is durable before invoking the interactive client.
             try:
-                execute(target, body or message(config, target, card, source))
+                execute(target, body or message(config, target, card, source, question=question))
             except (FileNotFoundError, NotSubmitted) as exc:
                 # Only a known pre-submission failure releases this reservation.
                 # Denials, disconnects and unknown outcomes stay recorded.
@@ -325,6 +333,7 @@ def main():
     parser.add_argument("action", choices=("status", "send", "write", "check"))
     parser.add_argument("key", nargs="*")
     parser.add_argument("--elapsed", action="store_true")
+    parser.add_argument("--question", action="store_true")
     parser.add_argument("--pending-for", metavar="THREAD")
     parser.add_argument("--owner", metavar="THREAD")
     parser.add_argument("--revision", metavar="STAMP")
@@ -346,7 +355,7 @@ def main():
     with zipfile.ZipFile(sys.argv[0]) as package:
         config = validate(json.loads(package.read("directory.json")))
     if args.action == "check":
-        if (args.key or args.elapsed or any(x is not None for x in
+        if (args.key or args.elapsed or args.question or any(x is not None for x in
                                           (args.pending_for, args.owner, args.revision))
                 or not os.access(CODEX, os.X_OK)):
             raise ValueError("client missing")
@@ -356,7 +365,7 @@ def main():
     if len(args.key) != 3:
         raise ValueError("expected three references")
     print(action(config, state, args.action, tuple(args.key), lambda: int(time.time()),
-                 elapsed=args.elapsed, pending_for=args.pending_for,
+                 elapsed=args.elapsed, question=args.question, pending_for=args.pending_for,
                  owner=args.owner, revision=args.revision,
                  interactive=interactive, execute=submit,
                  read_note=lambda: private_line("Сообщение коллеге без ссылок: ")))

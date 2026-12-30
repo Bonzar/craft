@@ -340,6 +340,12 @@ print("private output", flush=True)
         result = subprocess.run([*args, "status"], input=" ".join(KEY), text=True,
                                 capture_output=True, env=env, check=True, timeout=5)
         self.assertEqual(result.stdout.strip(), "recorded")
+        for ref, state in [(KEY[2], "recorded"), (uid(99), "ready")]:
+            route = " ".join([*KEY[:2], ref, "--question"])
+            follow_up = subprocess.run([*args, "status"], input=route, text=True,
+                                       capture_output=True, env=env, check=True, timeout=5)
+            self.assertEqual(follow_up.stdout.strip(), state)
+            self.assertEqual(follow_up.stderr, "")
 
     def test_failed_submission_gives_a_human_next_step_and_does_not_ask_for_a_receipt(self):
         directory = self.path / "directory.json"
@@ -863,6 +869,52 @@ print("private output", flush=True)
                         self.assertIn("Если точно знаешь", guidance)
                         self.assertIn("не отправляли и он его не получил", guidance)
                         self.assertEqual(guidance.count("сразу пришли"), 1)
+
+    def test_inbox_question_needs_two_links_and_no_task_instructions(self):
+        desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62))
+        calls = []
+
+        def offer(op, key=KEY, **kwargs):
+            return action(desk, self.path, op, key, 1000, interactive=True,
+                          execute=lambda *args: calls.append(args), **kwargs)
+
+        self.assertEqual(offer("status", question=True), "ready")
+        self.assertEqual(offer("send", question=True), "deliver")
+        self.assertEqual(offer("status"), "recorded")
+        self.assertEqual(offer("send"), "recorded")
+        self.assertEqual(offer("send", question=True), "recorded")
+        self.assertEqual(len(calls), 1)
+        target, text = calls[0]
+        self.assertEqual(target, KEY[0])
+        base = f'craftdocs://open?spaceId={CFG["space"]}&blockId='
+        self.assertIn(f'[обращении]({base}{KEY[1]})', text)
+        self.assertIn(f'[вопрос]({base}{KEY[2]})', text)
+        self.assertEqual(text.count("craftdocs://"), 2)
+        self.assertIn("свяжи ответ с вопросом", text)
+        for token in ("исполнитель", "владельц", "отметь", "отправляли",
+                      "подтверди", "задач", KEY[0], "команд", "получен"):
+            self.assertNotIn(token, text.casefold())
+        # Switching the template on a previously submitted message cannot resend it.
+        another = KEY[:2] + (uid(74),)
+        self.assertEqual(offer("send", another), "deliver")
+        self.assertEqual(offer("send", another, question=True), "recorded")
+
+    def test_inbox_question_cannot_replace_an_assignment_or_a_desk_message(self):
+        desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62),
+                    staff=uid(63), hr=uid(7))
+        for op, key, extra in [
+            ("send", KEY[:2] + (KEY[1],), {}),
+            ("send", (uid(5), desk["inbox"], uid(64)), {}),
+            ("send", (uid(7), desk["staff"], uid(64)), {}),
+            ("write", KEY, {}),
+            ("send", KEY, {"pending_for": uid(6), "revision": REV}),
+            ("send", (uid(88), KEY[1], KEY[2]), {}),
+        ]:
+            with self.subTest(op=op, key=key), self.assertRaises(ValueError):
+                action(desk, self.path, op, key, 1000, interactive=True,
+                       execute=lambda *_: self.fail("unexpected call"),
+                       question=True, read_note=lambda: "Проверь.", **extra)
+        self.assertEqual(run(self.path, "status"), "ready")
 
     def test_new_request_or_staff_record_does_not_ask_for_an_extra_message(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62),
