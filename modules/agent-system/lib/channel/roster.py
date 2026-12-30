@@ -5,8 +5,13 @@ Craft collection and the admitted chat bindings from trusted, separate sources.
 This module never contacts a chat, starts a worker, or grants access.
 """
 import json
+from pathlib import Path
 import re
 import sys
+
+if __name__ == "__main__" and sys.flags.isolated:
+    # -I omits the script directory. Load the checked-out sibling, never cwd.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from delivery import IDENT, craft_id, identifier, validate
 

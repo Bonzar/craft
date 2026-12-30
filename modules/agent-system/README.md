@@ -146,15 +146,15 @@ ssh -tt -F "$SSH_CONFIG" craft-vm '~/.local/bin/company-handover status'
 ```sh
 umask 077
 cd modules/agent-system/lib/channel
-python3 -B roster.py < "$SNAPSHOT" > "$DIRECTORY"
-python3 -B release.py pack "$DIRECTORY" "$PACKAGE"
+python3 -IB roster.py < "$SNAPSHOT" > "$DIRECTORY"
+python3 -IB release.py pack "$DIRECTORY" "$PACKAGE"
 python3 -IB -m zipfile -t "$PACKAGE"
 ```
 
 Сверь число и состав разрешённых адресов, версию исходника и контрольную сумму. Проверь восстановление на изолированной копии. Проверку `check` выполняет установщик на ВМ, где уже есть интерактивный клиент. Для выпуска из Codex Cloud выполни
 
 ```sh
-python3 -B release.py deploy "$PACKAGE" "$SSH_CONFIG" "$EXPECTED_SHA256"
+python3 -IB release.py deploy "$PACKAGE" "$SSH_CONFIG" "$EXPECTED_SHA256"
 ```
 
 На ВМ установщик проверяет пакет и атомарно переключает ссылку текущей версии. Журнал попыток остаётся общим. Для остановки новых передач служит файл `paused` в `~/.local/state/company-handover`. Остановка не прерывает уже открытый разговор. Для возврата собери принятую версию с актуальными допусками и выпусти тем же способом. Сверь действие получателя по настоящему делу. Удали временные файлы и выведенные из работы пакеты по завершении проверки. Ни пакет, ни его адреса в Git не добавляй.
