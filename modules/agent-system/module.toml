@@ -1,3 +1,5 @@
 slug = "agent-system"
 harness = "codex"
-requires = ["craft-task", "vm-changes"]
+# Эти два модуля обращаются к правилам передачи работы между ролями.
+for = ["craft-task", "vm-changes"]
+requires = ["craft-task", "vm-changes", "craft-call"]

@@ -64,6 +64,24 @@ class SkillInstallCase(unittest.TestCase):
 class SkillPartTest(SkillInstallCase):
     """Раскладка части skill и список соседних файлов модуля."""
 
+    def test_company_guide_survives_install_and_refresh(self) -> None:
+        for slug in ('agent-system', 'craft-task', 'vm-changes', 'craft-call'):
+            shutil.copytree(MODULES_DIR / slug, self.source / slug)
+        guide = Path('references/company.md')
+        source = self.source / 'agent-system' / 'skill'
+        installed = self.skill_dir('agent-system')
+        for revision in ('first', 'second'):
+            with self.subTest(revision=revision):
+                if revision == 'second':
+                    with (source / guide).open('a', encoding='utf-8') as stream:
+                        stream.write('\nОбновлённая редакция.\n')
+                self.run_codex()
+                entry = (installed / 'SKILL.md').read_text(encoding='utf-8')
+                self.assertIn(f']({guide.as_posix()})', entry)
+                for ref in (source / 'references').glob('*.md'):
+                    self.assertEqual((installed / 'references' / ref.name).read_bytes(),
+                                     ref.read_bytes())
+
     def test_claude_reads_skills_from_its_settings_dir(self) -> None:
         self.add_module('probe', 'slug = "probe"\n', {'skill': {'SKILL.md': '# скилл\n'}})
         self.run_installer()
