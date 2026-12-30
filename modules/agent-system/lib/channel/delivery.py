@@ -129,7 +129,13 @@ def message(config, target, card, source, note=None):
     # The sender cannot see a reply typed only in the recipient's session.
     # Link the place for the outcome, including on later revisions, without
     # forwarding a private response or asking for a separate receipt.
-    destination = f'Результат оставь в {link("рабочей карточке", card)}. Если нужна помощь, укажи там, что мешает.'
+    # Only a first assignment asks the recipient to mark the start. A
+    # decision can already have reached its owner, so check before writing.
+    first = card == source
+    lead = ('Отметь начало работы и оставь итог или причину задержки' if first
+            else 'Итог или причину задержки оставь')
+    destination = (f'{lead} в {link("рабочей карточке", card)}. '
+                   'Если решение за коллегой, проверь, отправил ли ты ему вывод со ссылкой.')
     if note is not None:
         # A colleague writes their own question in the terminal. The shell never
         # parses it. Links come only from the checked workspace coordinates.
@@ -141,8 +147,8 @@ def message(config, target, card, source, note=None):
         if card != source:
             refs.append(link("Материал", source))
         return note.strip() + " " + destination + " " + " · ".join([*refs, contact])
-    if card == source:
-        return f'Возьми задачу в работу. {destination} {contact}'
+    if first:
+        return f'{destination} {contact}'
     return f'Посмотри {link("материал", source)}. {destination} {contact}'
 
 

@@ -204,6 +204,16 @@ print("private output", flush=True)
         args = [sys.executable, "-IB", str(client)]
         note = "Сверь два варианта."
         env = {**os.environ, "HOME": str(self.path)}
+        # A closed input or outdated invocation must not consume the first
+        # attempt. In both cases the next interactive call below can proceed.
+        for extra in ((), KEY):
+            refusal = subprocess.run([*args, "send", *extra], input=" ".join(KEY) + "\n",
+                                     text=True, capture_output=True, start_new_session=True,
+                                     env=env, timeout=5)
+            self.assertNotEqual(refusal.returncode, 0)
+            for private in KEY:
+                self.assertNotIn(private, refusal.stdout + refusal.stderr)
+        self.assertFalse((self.path / ".local/state/company-handover/handover.sqlite").exists())
         with subprocess.Popen([*args, "write"], stdin=slave, stdout=slave, stderr=slave,
                               start_new_session=True, env=env) as proc:
             try:
@@ -680,9 +690,26 @@ print("private output", flush=True)
             self.assertEqual(notice.count(card), 1)
             self.assertEqual(notice.count(source), 1)
             self.assertIn("оставь", notice.casefold())
+            # Saving a result alone left a decision waiting in the reviewer's
+            # chat. Direct and backup requests must describe the same next step.
+            self.assertIn("Если решение за коллегой", notice)
+            self.assertIn("проверь, отправил ли ты", notice)
+            self.assertIn("ему вывод со ссылкой", notice)
+            self.assertEqual("Отметь начало работы" in notice, same)
+            self.assertIn("причину задержки", notice)
+            self.assertEqual(notice.count(desk["workguide"]), 1)
+            self.assertNotIn("отчитайся", notice.casefold())
             self.assertNotIn("получение", notice.casefold())
             self.assertNotIn("личном чате", notice.casefold())
         self.assertEqual(len(notices), 4)
+
+    def test_new_request_or_staff_record_does_not_ask_for_an_extra_message(self):
+        desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62),
+                    staff=uid(63), hr=uid(7))
+        for key in (("intake", "inbox"), ("hr", "staff")):
+            body = delivery.message(desk, desk[key[0]], desk[key[1]], uid(70))
+            self.assertNotIn("Если решение за коллегой", body)
+            self.assertEqual(body.count(uid(70)), 1)
 
     def test_task_can_live_in_a_different_document_from_the_board(self):
         sent = []
