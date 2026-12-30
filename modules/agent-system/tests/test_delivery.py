@@ -912,7 +912,7 @@ print("private output", flush=True)
                         self.assertNotRegex(guidance.casefold(), "получил|подтверди|доставк")
                     self.assertEqual(human.split("\n\n")[1], fallback.split("\n\n")[1])
 
-    def test_inbox_question_needs_two_links_and_no_task_instructions(self):
+    def test_inbox_question_needs_two_links_and_no_new_assignment(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62))
         calls = []
 
@@ -957,6 +957,22 @@ print("private output", flush=True)
                        execute=lambda *_: self.fail("unexpected call"),
                        question=True, read_note=lambda: "Проверь.", **extra)
         self.assertEqual(run(self.path, "status"), "ready")
+
+    def test_commitment_to_a_colleagues_work_belongs_before_the_reply(self):
+        desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62),
+                    staff=uid(63), hr=uid(7))
+        new = delivery.message(desk, desk["intake"], desk["inbox"], uid(70))
+        follow_up = delivery.message(desk, *KEY, question=True)
+        for body, reply, limit in ((new, "Итог", 40), (follow_up, "свяжи ответ", 29)):
+            with self.subTest(notice=body):
+                # A question alone should never start a new assignment or a receipt.
+                self.assertIn("Если поручаешь работу коллеге", body)
+                self.assertLess(body.index("в его очередь"), body.index(reply))
+                self.assertLess(body.index("напиши ему"), body.index(reply))
+                self.assertLessEqual(len(body.split()), limit)
+        for other in (delivery.message(desk, *KEY),
+                      delivery.message(desk, desk["hr"], desk["staff"], uid(70))):
+            self.assertNotIn("поручаешь", other)
 
     def test_new_request_or_staff_record_does_not_ask_for_an_extra_message(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62),
