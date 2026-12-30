@@ -1,4 +1,5 @@
 """Package the private directory locally and atomically publish a user CLI."""
+import fcntl
 import hashlib
 import io
 import json
@@ -52,11 +53,16 @@ def publish(payload, expected):
             candidate.chmod(0o700)
             subprocess.run([str(candidate), "check"], check=True)
             os.replace(candidate, dest)
-    previous = current.resolve().stem if current.is_symlink() else "none"
     with tempfile.TemporaryDirectory(dir=bindir) as tmp:
         link = Path(tmp) / "client"
         link.symlink_to(dest)
-        os.replace(link, current)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            previous = current.resolve().stem if current.is_symlink() else "none"
+            os.replace(link, current)
+        finally:
+            os.close(fd)
     print("installed", expected, "previous", previous)
 
 
