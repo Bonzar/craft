@@ -201,7 +201,7 @@ def claim_chat(resources, state, target):
 
 
 def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
-          revision=None, claim=None):
+          revision=None, review_source=None, claim=None):
     """Check one handover and record only an actual submission attempt."""
     if op not in {"send", "status"}:
         raise ValueError("unknown action")
@@ -214,14 +214,26 @@ def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
         # fields or changes to the old journal format are needed for rollback.
         db.execute("""CREATE TABLE IF NOT EXISTS notice_target(
             card TEXT PRIMARY KEY, worker TEXT, owner TEXT, revision TEXT) WITHOUT ROWID""")
+        # A new review supersedes the previous return address, even when
+        # the earlier client is still running. Never backfill old attempts.
+        db.execute("""CREATE TABLE IF NOT EXISTS review_target(
+            card TEXT PRIMARY KEY, source TEXT, worker TEXT, owner TEXT,
+            revision TEXT, uncertain INTEGER NOT NULL) WITHOUT ROWID""")
         target, card, source = key
         if pending_for is not None:
             # The caller re-reads the card. Compare its current stamp, recipient
             # and owner again at send time, in the same transaction as delivery.
-            attempt = db.execute("""SELECT h.sent FROM notice_target n JOIN handover h
-                ON h.recipient=n.worker AND h.card=n.card AND h.source=n.card
-                WHERE n.card=? AND n.worker=? AND n.owner=? AND n.revision=?""",
-                (card, pending_for, target, revision)).fetchone()
+            if review_source is None:
+                attempt = db.execute("""SELECT h.sent FROM notice_target n JOIN handover h
+                    ON h.recipient=n.worker AND h.card=n.card AND h.source=n.card
+                    WHERE n.card=? AND n.worker=? AND n.owner=? AND n.revision=?""",
+                    (card, pending_for, target, revision)).fetchone()
+            else:
+                attempt = db.execute("""SELECT h.sent FROM review_target n JOIN handover h
+                    ON h.recipient=n.worker AND h.card=n.card AND h.source=n.source
+                    WHERE n.card=? AND n.worker=? AND n.owner=? AND n.revision=?
+                    AND n.source=? AND n.uncertain=1""",
+                    (card, pending_for, target, revision, review_source)).fetchone()
             if (not attempt or type(attempt[0]) is not int or attempt[0] <= 0
                     or now - attempt[0] < NOTICE_DELAY):
                 return "unavailable"
@@ -238,9 +250,13 @@ def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
         if claim is not None and not claim():
             return "busy"
         db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (*key, now))
-        if card == source:
+        if card == source or (review_source is not None and pending_for is None):
             db.execute("DELETE FROM notice_target WHERE card=?", (card,))
-            if owner is not None:
+            db.execute("DELETE FROM review_target WHERE card=?", (card,))
+            if review_source is not None:
+                db.execute("INSERT INTO review_target VALUES(?,?,?,?,?,0)",
+                           (card, source, target, owner, revision))
+            elif owner is not None:
                 db.execute("INSERT INTO notice_target VALUES(?,?,?,?)",
                            (card, target, owner, revision))
         return "deliver"
@@ -248,7 +264,7 @@ def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
 
 def action(config, state, op, key, now, *, interactive, execute, read_note=None,
            elapsed=False, pending_for=None, owner=None, revision=None, question=False,
-           can_launch=None):
+           review=False, can_launch=None):
     target, card, source = key
     identifier(target)
     craft_id(card)
@@ -259,14 +275,19 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
         raise ValueError("elapsed time is available only for status")
     if revision is not None:
         revision_id(revision)
+    if review:
+        if (question or card.lower() == source.lower() or revision is None or
+                card in {config.get("inbox"), config.get("staff")}):
+            raise ValueError("expected a specific review and a card revision")
+    elif card != source and (owner is not None or pending_for is not None or revision is not None):
+        raise ValueError("a return address requires an assignment or an explicit review")
     if pending_for is not None:
-        if (op not in {"status", "send"} or card != source or owner is not None or
+        if (op not in {"status", "send"} or owner is not None or
                 pending_for == target or identifier(pending_for) not in config["channels"]):
-            raise ValueError("expected a distinct registered owner and an initial assignment")
+            raise ValueError("expected a distinct registered owner")
     elif owner is not None or revision is not None:
-        if (card != source or revision is None or owner == target
-                or identifier(owner) not in config["channels"]):
-            raise ValueError("expected both a verified owner and an assignment revision")
+        if revision is None or owner == target or identifier(owner) not in config["channels"]:
+            raise ValueError("expected both a verified owner and a card revision")
     # Compare reserved destinations defensively, but only allow their exact
     # configured spellings for the two exceptional routing cases.
     if {card.lower(), source.lower()} & {config[k].lower() for k in
@@ -297,7 +318,13 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
             body = None
             # An owner seeing a delay has not taken the work. Keep the notice
             # distinct from the task and never send the worker another message.
-            if pending_for is not None:
+            if pending_for is not None and review:
+                key = (target, card, "pending-review:" + source)
+                base = "craftdocs://open?spaceId=" + config["space"] + "&blockId="
+                body = (f'По [этой версии]({base}{source}) ещё нет заключения. '
+                        f'Возможно, просьба не дошла. Посмотри, нужна ли помощь '
+                        f'с [проверкой]({base}{card}).')
+            elif pending_for is not None:
                 key = (target, card, "pending:" + pending_for)
                 body = (f'У [задачи](craftdocs://open?spaceId={config["space"]}&blockId={card}) '
                         'есть исполнитель, но пока не видно начала работы. Посмотри, что мешает.')
@@ -317,11 +344,21 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
             now = now() if callable(now) else now
             outcome = apply(db, op, key, now, elapsed=elapsed, owner=owner,
                             pending_for=pending_for, revision=revision,
+                            review_source=source if review else None,
                             claim=lambda: claim_chat(sending, state, target))
         if outcome == "deliver":
             # The reservation is durable before invoking the interactive client.
             try:
                 execute(target, body or message(config, target, card, source, question=question))
+            except SubmissionUncertain:
+                # A slow or successful review is not an outage. Only a known
+                # ambiguous exit can enable the owner's one-time check.
+                if review and owner is not None:
+                    with closing(sqlite3.connect(state / "handover.sqlite", timeout=8)) as db, db:
+                        db.execute("""UPDATE review_target SET uncertain=1 WHERE card=?
+                            AND source=? AND worker=? AND owner=? AND revision=?""",
+                            (card, source, target, owner, revision))
+                raise
             except (FileNotFoundError, NotSubmitted) as exc:
                 # Only a known pre-submission failure releases this reservation.
                 # Denials, disconnects and unknown outcomes stay recorded.
@@ -330,8 +367,13 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                                AND source=? AND sent=? AND taken IS NULL AND held=0""",
                                (*key, now))
                     if removed.rowcount and owner is not None:
-                        db.execute("DELETE FROM notice_target WHERE card=? AND worker=?",
-                                   (card, target))
+                        if review:
+                            db.execute("""DELETE FROM review_target WHERE card=? AND source=?
+                                AND worker=? AND owner=? AND revision=?""",
+                                (card, source, target, owner, revision))
+                        else:
+                            db.execute("DELETE FROM notice_target WHERE card=? AND worker=?",
+                                       (card, target))
                 if isinstance(exc, NotSubmitted):
                     return str(exc)
                 raise
@@ -357,6 +399,7 @@ def main():
     parser.add_argument("key", nargs="*")
     parser.add_argument("--elapsed", action="store_true")
     parser.add_argument("--question", action="store_true")
+    parser.add_argument("--review", action="store_true")
     parser.add_argument("--pending-for", metavar="THREAD")
     parser.add_argument("--owner", metavar="THREAD")
     parser.add_argument("--revision", metavar="STAMP")
@@ -381,7 +424,7 @@ def main():
     with zipfile.ZipFile(package) as bundle:
         config = validate(json.loads(bundle.read("directory.json")))
     if args.action == "check":
-        if (args.key or args.elapsed or args.question or any(x is not None for x in
+        if (args.key or args.elapsed or args.question or args.review or any(x is not None for x in
                                           (args.pending_for, args.owner, args.revision))
                 or not os.access(CODEX, os.X_OK)):
             raise ValueError("client missing")
@@ -394,7 +437,8 @@ def main():
     # message to the client. Neither composing nor waiting for a reply blocks a release.
     with ExitStack() as launching:
         print(action(config, state, args.action, tuple(args.key), lambda: int(time.time()),
-                     elapsed=args.elapsed, question=args.question, pending_for=args.pending_for,
+                     elapsed=args.elapsed, question=args.question, review=args.review,
+                     pending_for=args.pending_for,
                      owner=args.owner, revision=args.revision, interactive=interactive,
                      can_launch=lambda: current_release(launching, package),
                      execute=lambda target, body: submit(target, body, started=launching.close),

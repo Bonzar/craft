@@ -1115,6 +1115,16 @@ print("private output", flush=True)
         self.assertNotEqual(notice("not-a-time").returncode, 0)
         self.assertEqual(status([worker, card, card, "--owner", owner, "--revision", REV])
                          .stdout.strip(), "recorded")
+        review, source = uid(211), uid(212)
+        def uncertain(*_):
+            raise delivery.SubmissionUncertain()
+        with self.assertRaises(delivery.SubmissionUncertain):
+            action(CFG, state, "send", (worker, review, source), 1200,
+                   interactive=True, execute=uncertain, review=True,
+                   owner=owner, revision=REV)
+        route = [owner, review, source, "--review", "--pending-for", worker, "--revision", REV]
+        self.assertEqual(status(route).stdout.strip(), "ready")
+        self.assertEqual(status(route[:-1] + [NEW_REV]).stdout.strip(), "unavailable")
         invalid = subprocess.run([sys.executable, "-IB", str(client), "send", *KEY,
                                   "--elapsed"], env=env, capture_output=True, timeout=5)
         self.assertNotEqual(invalid.returncode, 0)
@@ -1122,6 +1132,7 @@ print("private output", flush=True)
         install(updated)
         self.assertEqual(status().stdout.strip(), "recorded")
         self.assertEqual(notice(REV).stdout.strip(), "ready")
+        self.assertEqual(status(route).stdout.strip(), "ready")
         self.assertNotEqual(status(former).returncode, 0)
         install(updated + b"damaged", expected=hashlib.sha256(updated).hexdigest(), succeeds=False)
         self.assertEqual(client.read_bytes(), updated)
