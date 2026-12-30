@@ -78,6 +78,9 @@ def deploy(file, config, expected):
 
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "pack":
+        if sys.flags.isolated:
+            # Only local packing imports the sibling. Remote install runs via -c.
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
         data = pack(sys.argv[2])
         os.umask(0o077)
         with open(sys.argv[3], "xb") as out:

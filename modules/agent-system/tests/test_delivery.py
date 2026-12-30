@@ -58,6 +58,33 @@ class DirectoryTests(unittest.TestCase):
     def build(self, head=30, complete=True):
         return directory(self.locations, self.cards, self.grants, uid(head), complete=complete)
 
+    def test_isolated_directory_and_pack_after_a_departure(self):
+        channel = Path(delivery.__file__).parent
+        # Same invocation as in the operator guide, without this test's sys.path.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "delivery.py").write_text("raise RuntimeError('wrong module')\n")
+            self.cards[1]["properties"]["state"] = "Завершил работу"
+            self.grants.append(dict(employee=uid(32), channel=uid(82), admitted=True))
+            snapshot = dict(locations=self.locations, people=self.cards, bindings=self.grants,
+                            intake_head=uid(30), complete=True)
+            roster = subprocess.run(
+                [sys.executable, "-IB", str(channel / "roster.py")],
+                cwd=root, input=json.dumps(snapshot), capture_output=True, text=True, timeout=5)
+            self.assertEqual(roster.returncode, 0, roster.stderr)
+            self.assertEqual(json.loads(roster.stdout)["channels"], [uid(80), uid(82)])
+
+            directory = root / "directory.json"
+            directory.write_text(roster.stdout)
+            package = root / "client.pyz"
+            built = subprocess.run(
+                [sys.executable, "-IB", str(channel / "release.py"), "pack",
+                 str(directory), str(package)], cwd=root, capture_output=True, text=True, timeout=5)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            self.assertEqual(built.stdout.strip(), hashlib.sha256(package.read_bytes()).hexdigest())
+            with zipfile.ZipFile(package) as client:
+                self.assertEqual(json.loads(client.read("directory.json")), self.build())
+
     def test_one_directory_multiple_people_with_the_same_name_and_job(self):
         config = self.build()
         self.assertEqual(config["channels"], [uid(80), uid(81)])
