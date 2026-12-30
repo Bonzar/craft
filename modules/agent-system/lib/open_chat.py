@@ -49,9 +49,13 @@ def bindings(root):
     return addresses
 
 
-def build(root):
+def build(root, approved):
+    # A link and its target may have been replaced together in the same
+    # document. Authority must come from a separately verified source.
+    routes = bindings(root)
+    require(approved == {"project": root["id"], **routes})
     body = TEMPLATE.read_text(encoding="utf-8")
-    for key, value in bindings(root).items():
+    for key, value in routes.items():
         marker = "{{" + key + "}}"
         require(body.count(marker) == 1)
         body = body.replace(marker, value)
@@ -71,7 +75,9 @@ def unique(pairs):
 if __name__ == "__main__":
     try:
         require(len(sys.argv) == 2)
-        package = build(json.load(sys.stdin, object_pairs_hook=unique))
+        data = json.load(sys.stdin, object_pairs_hook=unique)
+        require(isinstance(data, dict) and data.keys() == {"root", "approved"})
+        package = build(data["root"], data["approved"])
         fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as out:
             out.write(package)

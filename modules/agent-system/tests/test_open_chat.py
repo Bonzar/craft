@@ -19,6 +19,11 @@ def identifier(n):
     return f"AC000000-0000-0000-0000-{n:012d}"
 
 
+def approved():
+    return dict(project=identifier(1), rules=identifier(2),
+                requests=identifier(4), news=identifier(5))
+
+
 def block(n, kind, name, *children):
     return dict(id=identifier(n), type=kind, markdown=name, content=list(children))
 
@@ -43,7 +48,7 @@ def read_skill(data):
 class PersonalRelay(unittest.TestCase):
     def test_binds_only_rules_and_two_queues_without_copying_text(self):
         root = project()
-        result = build(root)
+        result = build(root, approved())
         body = read_skill(result)
         self.assertTrue(body.startswith("---\nname: company-relay\ndescription: "))
         self.assertNotIn("SECRET", body)
@@ -53,7 +58,7 @@ class PersonalRelay(unittest.TestCase):
         for n in [1, 3, 6]:
             self.assertNotIn(identifier(n), body)
         root["content"].reverse()
-        self.assertEqual(result, build(root))
+        self.assertEqual(result, build(root, approved()))
 
     def test_wrong_section_or_queue_cannot_redirect_the_skill(self):
         for fault in ("missing", "duplicate", "wrong_parent", "not_collection", "redirect",
@@ -84,14 +89,36 @@ class PersonalRelay(unittest.TestCase):
                     root["markdown"] = "Other #заметка"
                 else:
                     link["markdown"] += f" [Вопросы и новости](block://{identifier(9)})"
-                build(root)
+                build(root, approved())
+
+    def test_consistent_replacement_of_both_target_and_link_is_not_approval(self):
+        for i, name in enumerate(("requests", "news")):
+            with self.subTest(name=name):
+                root = project()
+                section, inbox = root["content"]
+                inbox["content"][i]["id"] = identifier(9)
+                link = section["content"][0]
+                link["markdown"] = link["markdown"].replace(approved()[name], identifier(9))
+                with self.assertRaises(ValueError):
+                    build(root, approved())
+
+    def test_authority_cannot_be_inferred_from_the_input_document(self):
+        for key in approved():
+            with self.subTest(key=key):
+                wrong = approved()
+                wrong[key] = identifier(9)
+                with self.assertRaises(ValueError):
+                    build(project(), wrong)
+                del wrong[key]
+                with self.assertRaises(ValueError):
+                    build(project(), wrong)
 
     def test_a_partial_source_can_hide_another_queue(self):
         for which in (0, 1, 2):
             root = project()
             [root, *root["content"]][which]["nextCursor"] = "more"
             with self.assertRaises(ValueError):
-                build(root)
+                build(root, approved())
 
     def test_cli_writes_once_with_private_permissions_or_leaves_no_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -106,11 +133,13 @@ class PersonalRelay(unittest.TestCase):
                 self.assertNotEqual(error.returncode, 0)
                 self.assertNotIn(b"SECRET", error.stderr + error.stdout)
                 self.assertFalse(path.exists())
-            data = json.dumps(project()).encode()
+            self.assertNotEqual(run(json.dumps(project()).encode()).returncode, 0)
+            self.assertFalse(path.exists())
+            data = json.dumps(dict(root=project(), approved=approved())).encode()
             self.assertEqual(run(data).returncode, 0)
             self.assertEqual(os.stat(path).st_mode & 0o077, 0)
             expected = path.read_bytes()
-            self.assertEqual(expected, build(project()))
+            self.assertEqual(expected, build(project(), approved()))
             self.assertNotEqual(run(data).returncode, 0)
             self.assertEqual(path.read_bytes(), expected)
 
