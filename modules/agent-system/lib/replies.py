@@ -144,11 +144,22 @@ def recover(pair):
     """Retain interrupted intents, never stale answers or assumed display facts."""
     before, current = fields(pair, "before", "current")
     owners = {}
-    prior, _, _, old = validate(before, owners)
+    prior, _, prior_rows, old = validate(before, owners)
     latest, _, rows, seen = validate(current, owners)
     by_key, children, _ = index_requests(before["requests"] + current["requests"])
     held = {key for key, item in prior.items()
             if item["block"] is not None and latest.get(key, {}).get("block") is None}
+    # A correction needs its own signed answer. Reassigning the old answer's
+    # version during recovery cannot establish a match, even after display.
+    for block, row in rows.items():
+        if block not in prior_rows or len(row["answers"]) != 1:
+            continue
+        reply = row["answers"][0]
+        key = owners[reply["answer"]]
+        if key not in children and any(
+                prev["answer"] == reply["answer"] and prev["version"] != reply["version"]
+                for prev in prior_rows[block]["answers"]):
+            held.add(key)
     for key, previous in old.items():
         now = seen.get(key)
         if previous == now:
