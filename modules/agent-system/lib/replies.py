@@ -1,0 +1,143 @@
+"""Select a current reply from one complete, trusted, de-identified snapshot.
+
+This is a read-only decision. The caller owns source identities, routing,
+confirmation and the final re-read. No text, addresses or storage here.
+"""
+
+import json
+import sys
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("inconsistent snapshot")
+
+
+def fields(obj, *names):
+    require(isinstance(obj, dict) and obj.keys() == set(names))
+    return (obj[name] for name in names)
+
+
+def number(value):
+    require(type(value) is int and value > 0)
+    return value
+
+
+def index_requests(requests):
+    """An intent may first be visible without a Craft block, then with one."""
+    by_key, children, bindings = {}, {}, {}
+    for item in requests:
+        key, block, version, parent = fields(item, "key", "block", "version", "replaces")
+        number(key)
+        number(version)
+        if block is not None:
+            require(bindings.setdefault(number(block), key) == key)
+        if parent is not None:
+            require(children.setdefault(number(parent), key) == key)
+        prior = by_key.get(key)
+        if prior:
+            require((prior["version"], prior["replaces"]) == (version, parent))
+            if block is None:
+                continue
+            require(prior["block"] in (None, block))
+        by_key[key] = item
+    require(children.keys() <= by_key.keys())
+    return by_key, children, bindings
+
+
+def index_rows(rows):
+    by_block, links = {}, {}
+    for row in rows:
+        block, version, answers = fields(row, "block", "version", "answers")
+        number(block)
+        number(version)
+        require(isinstance(answers, list))
+        require(by_block.setdefault(block, row) == row)
+        for reply in answers:
+            answer, based_on = fields(reply, "answer", "version")
+            number(based_on)
+            require(links.setdefault(number(answer), block) == block)
+    return by_block, links
+
+
+def select(chain, rows, history, *, lookup_only):
+    current = chain[-1]
+    key = current["key"]
+    seen = [history[q["key"]] for q in chain if q["key"] in history]
+    visible = [item for item in seen if item["state"] == "shown"]
+    review = {"key": key, "action": "review"}
+    if any(item["state"] == "unknown" for item in seen) or len(visible) > 1:
+        return review
+
+    row = rows.get(current["block"])
+    answer = None
+    if row and row["version"] == current["version"] and len(row["answers"]) == 1:
+        reply = row["answers"][0]
+        if reply["version"] == current["version"]:
+            answer = reply["answer"]
+
+    if key in history:
+        # A missing, overwritten or unconfirmed visible reply needs a person.
+        if visible and visible[0]["key"] == key and visible[0]["answer"] == answer:
+            return {"key": key, "action": "done"}
+        return review
+    if visible:
+        previous = visible[0]["answer"]
+        if answer is None:
+            return {"key": key, "action": "withdraw", "previous": previous}
+        return {"key": key, "action": "replace", "previous": previous, "answer": answer}
+    if answer is not None:
+        return {"key": key, "action": "matched" if lookup_only else "reply", "answer": answer}
+    if current["block"] is None or (row and not row["answers"] and
+                                    row["version"] == current["version"]):
+        return {"key": key, "action": "wait"}
+    return review
+
+
+def plan(snapshot):
+    """One result per chain. A repeated read has no side effects."""
+    complete, requests, rows, history = fields(snapshot, "complete", "requests", "rows", "history")
+    require(complete is True and isinstance(requests, list) and isinstance(rows, list))
+    require(history is None or isinstance(history, list))
+    by_key, children, bindings = index_requests(requests)
+    by_block, links = index_rows(rows)
+    # An unbound Craft row can be a correction whose write was interrupted.
+    # Resolve its identity before using an older answer.
+    require(by_block.keys() <= bindings.keys())
+    seen, owners = {}, {}
+    for item in history or ():
+        key, answer, state = fields(item, "key", "answer", "state")
+        require(number(key) in by_key and state in ("shown", "withdrawn", "unknown"))
+        require(owners.setdefault(number(answer), key) == key)
+        require(seen.setdefault(key, item) == item)
+        if answer in links:
+            require(links[answer] == by_key[key]["block"])
+
+    results = []
+    count = 0
+    for item in by_key.values():
+        if item["replaces"] is not None:
+            continue
+        chain = [item]
+        # Each child has a single parent. Cycles have no root.
+        while chain[-1]["key"] in children:
+            chain.append(by_key[children[chain[-1]["key"]]])
+        count += len(chain)
+        results.append(select(chain, by_block, seen, lookup_only=history is None))
+    require(count == len(by_key))
+    return sorted(results, key=lambda item: item["key"])
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs))
+    return obj
+
+
+if __name__ == "__main__":
+    try:
+        result = plan(json.load(sys.stdin, object_pairs_hook=unique))
+    except (ValueError, RecursionError, OSError):
+        print('{"action":"review"}')
+        sys.exit(2)
+    print(json.dumps(result, separators=(",", ":")))
