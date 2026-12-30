@@ -204,6 +204,16 @@ print("private output", flush=True)
         args = [sys.executable, "-IB", str(client)]
         note = "Сверь два варианта."
         env = {**os.environ, "HOME": str(self.path)}
+        # A closed input or outdated invocation must not consume the first
+        # attempt. In both cases the next interactive call below can proceed.
+        for extra in ((), KEY):
+            refusal = subprocess.run([*args, "send", *extra], input=" ".join(KEY) + "\n",
+                                     text=True, capture_output=True, start_new_session=True,
+                                     env=env, timeout=5)
+            self.assertNotEqual(refusal.returncode, 0)
+            for private in KEY:
+                self.assertNotIn(private, refusal.stdout + refusal.stderr)
+        self.assertFalse((self.path / ".local/state/company-handover/handover.sqlite").exists())
         with subprocess.Popen([*args, "write"], stdin=slave, stdout=slave, stderr=slave,
                               start_new_session=True, env=env) as proc:
             try:
@@ -680,9 +690,48 @@ print("private output", flush=True)
             self.assertEqual(notice.count(card), 1)
             self.assertEqual(notice.count(source), 1)
             self.assertIn("оставь", notice.casefold())
+            # Saving a result alone left a decision waiting in the reviewer's
+            # chat. Direct and backup requests must describe the same next step.
+            self.assertIn("Если ты исполнитель и дело ещё не начато, отметь начало", notice)
+            self.assertIn("Только при передаче на решение сверь владельца", notice)
+            self.assertIn("Если точно знаешь, что этот вывод ему ещё не отправляли", notice)
+            self.assertIn("и он его не получил, сразу пришли вывод со ссылкой", notice)
+            self.assertIn("поясни, что это меняет", notice)
+            self.assertIn("причину задержки", notice)
+            self.assertEqual(notice.count(desk["workguide"]), 1)
+            self.assertNotIn("отчитайся", notice.casefold())
             self.assertNotIn("получение", notice.casefold())
             self.assertNotIn("личном чате", notice.casefold())
         self.assertEqual(len(notices), 4)
+
+    def test_continuation_and_request_for_help_do_not_assume_a_new_assignment(self):
+        for note in ("Продолжи дело.", "Помоги со сметой."):
+            for source in (KEY[1], KEY[2]):
+                with self.subTest(note=note, source=source):
+                    human = delivery.message(CFG, KEY[0], KEY[1], source, note)
+                    fallback = delivery.message(CFG, KEY[0], KEY[1], source)
+                    self.assertTrue(human.startswith(note + " "))
+                    for msg in (human, fallback):
+                        question, guidance = msg.split("\n\n")
+                        self.assertNotIn("отметь начало", question)
+                        self.assertNotIn("сразу пришли", question)
+                        self.assertNotIn("Возьми задачу в работу", msg)
+                        self.assertNotIn("Отметь начало работы", msg)
+                        self.assertEqual(guidance.count("Если ты исполнитель"), 1)
+                        self.assertIn("ещё не начато, отметь начало", guidance)
+                        self.assertIn("Только при передаче на решение", guidance)
+                        self.assertIn("Если точно знаешь", guidance)
+                        self.assertIn("не отправляли и он его не получил", guidance)
+                        self.assertEqual(guidance.count("сразу пришли"), 1)
+
+    def test_new_request_or_staff_record_does_not_ask_for_an_extra_message(self):
+        desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62),
+                    staff=uid(63), hr=uid(7))
+        for key in (("intake", "inbox"), ("hr", "staff")):
+            body = delivery.message(desk, desk[key[0]], desk[key[1]], uid(70))
+            self.assertNotIn("при передаче на решение", body)
+            self.assertNotIn("отметь начало", body)
+            self.assertEqual(body.count(uid(70)), 1)
 
     def test_task_can_live_in_a_different_document_from_the_board(self):
         sent = []

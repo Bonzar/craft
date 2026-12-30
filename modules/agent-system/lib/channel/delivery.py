@@ -129,7 +129,16 @@ def message(config, target, card, source, note=None):
     # The sender cannot see a reply typed only in the recipient's session.
     # Link the place for the outcome, including on later revisions, without
     # forwarding a private response or asking for a separate receipt.
-    destination = f'Результат оставь в {link("рабочей карточке", card)}. Если нужна помощь, укажи там, что мешает.'
+    # Identical links can also mean "continue". Only the assignee can
+    # establish whether this is new work. The owner may have heard the
+    # conclusion from someone else even if this sender never sent it.
+    destination = f'Итог или причину задержки оставь в {link("рабочей карточке", card)}.'
+    # Keep the colleague's question and its links separate from the guide.
+    guidance = (
+        'Если ты исполнитель и дело ещё не начато, отметь начало. '
+        'Только при передаче на решение сверь владельца. '
+        'Если точно знаешь, что этот вывод ему ещё не отправляли и он его не получил, '
+        'сразу пришли вывод со ссылкой и поясни, что это меняет.')
     if note is not None:
         # A colleague writes their own question in the terminal. The shell never
         # parses it. Links come only from the checked workspace coordinates.
@@ -137,13 +146,14 @@ def message(config, target, card, source, note=None):
                 not note.isprintable() or note.lstrip().startswith(("-", "/")) or
                 re.search(r"://|www\.|[<>\[\]]", note, re.I)):
             raise ValueError("expected a short plain-text message without links")
-        refs = []
+        request = note.strip() + " "
         if card != source:
-            refs.append(link("Материал", source))
-        return note.strip() + " " + destination + " " + " · ".join([*refs, contact])
-    if card == source:
-        return f'Возьми задачу в работу. {destination} {contact}'
-    return f'Посмотри {link("материал", source)}. {destination} {contact}'
+            request += link("Материал", source) + " "
+    elif card != source:
+        request = f'Посмотри {link("материал", source)}. '
+    else:
+        request = ""
+    return f'{request}{destination}\n\n{contact} · {guidance}'
 
 
 def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None, revision=None):
