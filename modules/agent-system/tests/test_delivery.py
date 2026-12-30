@@ -36,6 +36,14 @@ def run(path, op, key=KEY, now=1000, execute=lambda *_: None):
     return action(CFG, Path(path), op, key, now, interactive=True, execute=execute)
 
 
+def send_while_paused(path, started, release):
+    def hold(*_):
+        started.set()
+        if not release.wait(15):
+            raise TimeoutError("test peer did not finish")
+    run(path, "send", execute=hold)
+
+
 class DirectoryTests(unittest.TestCase):
     def setUp(self):
         self.cards = [dict(id=uid(k), type="collectionItem", title="Коллега",
@@ -116,6 +124,104 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(offered.count("deliver"), 1)
         self.assertEqual(offered.count("recorded"), 39)
         self.assertEqual(run(self.path, "send"), "recorded")
+
+    def test_other_work_waits_for_one_chat_not_the_whole_company(self):
+        context = mp.get_context("spawn")
+        started, release = context.Event(), context.Event()
+        first = context.Process(target=send_while_paused, args=(self.path, started, release))
+        first.start()
+        second = KEY[0], uid(71), uid(72)
+        independent = uid(6), *second[1:]
+        try:
+            self.assertTrue(started.wait(8))
+            self.assertEqual(run(self.path, "send", execute=self.fail), "recorded")
+            self.assertEqual(run(self.path, "send", independent), "deliver")
+            for op in ("send", "write"):
+                state = action(CFG, self.path, op, second, 1001, interactive=True,
+                               execute=lambda *_: self.fail("second launch into a busy chat"),
+                               read_note=lambda: "Сверь второй материал.")
+                self.assertEqual(state, "busy")
+                self.assertEqual(run(self.path, "status", second), "ready")
+        finally:
+            release.set()
+            first.join(8)
+            if first.is_alive():
+                first.kill()
+                first.join()
+        self.assertEqual(first.exitcode, 0)
+        self.assertEqual(run(self.path, "send", second), "deliver")
+        self.assertEqual(run(self.path, "send", second), "recorded")
+
+    def test_contention_is_not_an_attempt_and_cannot_start_an_owner_notice(self):
+        worker, card, owner = KEY[0], uid(78), uid(6)
+        assignment, warning = (worker, card, card), (owner, card, card)
+        def launch(*_):
+            outcome = action(CFG, self.path, "send", assignment, 1000,
+                             interactive=True, execute=lambda *_: self.fail("occupied"),
+                             owner=owner, revision=REV)
+            self.assertEqual(outcome, "busy")
+            self.assertEqual(run(self.path, "status", assignment), "ready")
+            state = action(CFG, self.path, "status", warning, 1601, interactive=False,
+                           execute=None, pending_for=worker, revision=REV)
+            self.assertEqual(state, "unavailable")
+        self.assertEqual(run(self.path, "send", execute=launch), "deliver")
+        self.assertEqual(run(self.path, "send", assignment), "deliver")
+
+    def test_unknown_outcome_releases_chat_but_never_replays_the_same_work(self):
+        def fail(*_):
+            raise OSError("lost contact")
+        with self.assertRaises(OSError):
+            run(self.path, "send", execute=fail)
+        self.assertEqual(run(self.path, "send", execute=self.fail), "recorded")
+        self.assertEqual(run(self.path, "send", (KEY[0], KEY[1], uid(76))), "deliver")
+
+    def test_process_exit_frees_the_chat_without_erasing_the_attempt(self):
+        context = mp.get_context("spawn")
+        started, release = context.Event(), context.Event()
+        task = context.Process(target=send_while_paused, args=(self.path, started, release))
+        task.start()
+        try:
+            self.assertTrue(started.wait(8))
+        finally:
+            task.kill()
+            task.join(8)
+        self.assertFalse(task.is_alive())
+        self.assertEqual(run(self.path, "send"), "recorded")
+        self.assertEqual(run(self.path, "send", (KEY[0], uid(72), uid(73))), "deliver")
+
+    def test_busy_owner_defers_only_the_notice(self):
+        owner, worker, card = KEY[0], uid(7), uid(81)
+        first = worker, card, card
+        self.assertEqual(action(CFG, self.path, "send", first, 1000, interactive=True,
+                                execute=lambda *_: None, owner=owner, revision=REV), "deliver")
+
+        def notice():
+            return action(CFG, self.path, "send", (owner, card, card), 1600,
+                          interactive=True, execute=lambda *_: None,
+                          pending_for=worker, revision=REV)
+
+        def while_busy(*_):
+            self.assertEqual(notice(), "busy")
+            self.assertEqual(run(self.path, "status", first), "recorded")
+
+        self.assertEqual(run(self.path, "send", execute=while_busy), "deliver")
+        self.assertEqual(notice(), "deliver")
+        self.assertEqual(notice(), "recorded")
+
+    def test_chat_guard_has_no_message_content_and_refuses_symlinks(self):
+        self.assertEqual(run(self.path, "send"), "deliver")
+        files = list(self.path.glob("posting-*"))
+        self.assertEqual(len(files), 1)
+        guard = files[0]
+        self.assertEqual(guard.stat().st_size, 0)
+        self.assertFalse(guard.stat().st_mode & 0o077)
+        self.assertNotIn(KEY[0], guard.name)
+        other = (KEY[0], uid(88), uid(89))
+        guard.unlink()
+        guard.symlink_to(self.path / "handover.sqlite")
+        with self.assertRaises(OSError):
+            run(self.path, "send", other)
+        self.assertEqual(run(self.path, "status", other), "ready")
 
     def test_employee_is_not_required_to_check_in(self):
         with self.assertRaises(ValueError):

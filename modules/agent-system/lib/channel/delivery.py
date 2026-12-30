@@ -1,7 +1,10 @@
 """One synchronous action in the existing company workspace. No timer or server."""
 import argparse
+from contextlib import closing, ExitStack
 from datetime import datetime
+import fcntl
 import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -156,8 +159,24 @@ def message(config, target, card, source, note=None):
     return f'{request}{destination}\n\n{contact} · {guidance}'
 
 
-def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None, revision=None):
-    """One transport envelope per handover. No lock on the person's work."""
+def claim_chat(resources, state, target):
+    """Only one Cloud turn from this relay can use a given chat at a time."""
+    name = "posting-" + hashlib.sha256(target.encode("ascii")).hexdigest()
+    # The file has no contents. A kernel lock disappears on exit, including a
+    # crash. Never unlink a live lock file: another process could open a new inode.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(state / name, flags, 0o600)
+    resources.callback(os.close, fd)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
+          revision=None, claim=None):
+    """Check one handover and record only an actual submission attempt."""
     if op not in {"send", "status"}:
         raise ValueError("unknown action")
     with db:
@@ -188,6 +207,10 @@ def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None, revi
             return "recorded"
         if op == "status":
             return "ready"
+        # Test after existing receipts and before either table changes. A
+        # busy chat has not been called, so the next board read can try again.
+        if claim is not None and not claim():
+            return "busy"
         db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (*key, now))
         if card == source:
             db.execute("DELETE FROM notice_target WHERE card=?", (card,))
@@ -238,51 +261,46 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
         raise PermissionError("unsafe state directory")
     if (state / "paused").exists() and op != "status":
         return "paused"
-    db = sqlite3.connect(state / "handover.sqlite", timeout=8)
-    try:
-        body = None
-        # An owner seeing a delay has not taken the work. Keep the notice
-        # distinct from the task and never send the worker another message.
-        if pending_for is not None:
-            key = (target, card, "pending:" + pending_for)
-            body = (f'У [задачи](craftdocs://open?spaceId={config["space"]}&blockId={card}) '
-                    'есть исполнитель, но пока не видно начала работы. Посмотри, что мешает.')
-        if op == "write":
-            if apply(db, "status", key, 0) == "recorded":
-                return "recorded"
-            # No transaction is open while the sender is writing.
-            body = message(config, target, card, source, read_note())
-            if (state / "paused").exists():
-                return "paused"
-            op = "send"
-        # Capture the time after composing the note, just before launch.
-        now = now() if callable(now) else now
-        outcome = apply(db, op, key, now, elapsed=elapsed, owner=owner,
-                        pending_for=pending_for, revision=revision)
-    finally:
-        db.close()
-    if outcome == "deliver":
-        # The reservation is durable before invoking the interactive client.
-        try:
-            execute(target, body or message(config, target, card, source))
-        except (FileNotFoundError, NotSubmitted) as exc:
-            # Only a known pre-submission failure releases this reservation.
-            # Denials, disconnects and unknown outcomes stay recorded.
-            db = sqlite3.connect(state / "handover.sqlite", timeout=8)
+    with ExitStack() as sending:
+        with closing(sqlite3.connect(state / "handover.sqlite", timeout=8)) as db:
+            body = None
+            # An owner seeing a delay has not taken the work. Keep the notice
+            # distinct from the task and never send the worker another message.
+            if pending_for is not None:
+                key = (target, card, "pending:" + pending_for)
+                body = (f'У [задачи](craftdocs://open?spaceId={config["space"]}&blockId={card}) '
+                        'есть исполнитель, но пока не видно начала работы. Посмотри, что мешает.')
+            if op == "write":
+                if apply(db, "status", key, 0) == "recorded":
+                    return "recorded"
+                # No transaction is open while the sender is writing.
+                body = message(config, target, card, source, read_note())
+                if (state / "paused").exists():
+                    return "paused"
+                op = "send"
+            # Capture the time after composing the note, just before launch.
+            now = now() if callable(now) else now
+            outcome = apply(db, op, key, now, elapsed=elapsed, owner=owner,
+                            pending_for=pending_for, revision=revision,
+                            claim=lambda: claim_chat(sending, state, target))
+        if outcome == "deliver":
+            # The reservation is durable before invoking the interactive client.
             try:
-                with db:
+                execute(target, body or message(config, target, card, source))
+            except (FileNotFoundError, NotSubmitted) as exc:
+                # Only a known pre-submission failure releases this reservation.
+                # Denials, disconnects and unknown outcomes stay recorded.
+                with closing(sqlite3.connect(state / "handover.sqlite", timeout=8)) as db, db:
                     removed = db.execute("""DELETE FROM handover WHERE recipient=? AND card=?
                                AND source=? AND sent=? AND taken IS NULL AND held=0""",
                                (*key, now))
                     if removed.rowcount and owner is not None:
                         db.execute("DELETE FROM notice_target WHERE card=? AND worker=?",
                                    (card, target))
-            finally:
-                db.close()
-            if isinstance(exc, NotSubmitted):
-                return str(exc)
-            raise
-    return outcome
+                if isinstance(exc, NotSubmitted):
+                    return str(exc)
+                raise
+        return outcome
 
 
 def private_line(prompt):
