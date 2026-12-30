@@ -26,6 +26,10 @@ class NotSubmitted(Exception):
     """A recognized local or Cloud preflight refusal, before any turn."""
 
 
+class SubmissionUncertain(OSError):
+    """The client exited after a possible submission. Do not resend."""
+
+
 def submit(target, body):
     """Resume one admitted thread. No transcript, prompt file or shell."""
     # The operator's home on the relay is not a checkout. The only workspace
@@ -53,7 +57,7 @@ def submit(target, body):
     if code == 1 and prefix in refusals:
         raise NotSubmitted(refusals[prefix])
     if code:
-        raise OSError("check delivery before continuing")
+        raise SubmissionUncertain()
 
 
 def revision_id(value):
@@ -361,6 +365,10 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except SubmissionUncertain:
+        sys.exit("Неясно, дошло ли сообщение. Не дублируй его. Сверь ход работы в карточке. "
+                 "Если нужна помощь, сообщи руководителю, какое дело задержалось.")
     except (EOFError, PermissionError, ValueError, TypeError, KeyError, sqlite3.Error, OSError,
             zipfile.BadZipFile, getpass.GetPassWarning):
-        sys.exit("blocked: check binding, permissions and receipt before continuing")
+        sys.exit("Не удалось проверить связь. Остановись и сверь состояние дела в карточке. "
+                 "Не повторяй отправку, пока причина не ясна.")

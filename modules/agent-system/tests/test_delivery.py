@@ -341,6 +341,40 @@ print("private output", flush=True)
                                 capture_output=True, env=env, check=True, timeout=5)
         self.assertEqual(result.stdout.strip(), "recorded")
 
+    def test_failed_submission_gives_a_human_next_step_and_does_not_ask_for_a_receipt(self):
+        directory = self.path / "directory.json"
+        directory.write_text(json.dumps(CFG))
+        self.fake_cli("print(sys.stdin.read())\nprint('private failure')\nsys.exit(1)\n")
+        code = Path(delivery.__file__).read_text().replace(
+            'CODEX = "/usr/local/bin/codex"', f"CODEX = {delivery.CODEX!r}")
+        (self.path / "delivery.py").write_text(code)
+        client = self.path / "failed.pyz"
+        with patch("release.__file__", str(self.path / "release.py")):
+            client.write_bytes(pack(directory))
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        args = [sys.executable, "-IB", str(client)]
+        env = {**os.environ, "HOME": str(self.path)}
+        with subprocess.Popen([*args, "send"], stdin=slave, stdout=slave, stderr=slave,
+                              start_new_session=True, env=env) as proc:
+            try:
+                self.assertTrue(select.select([master], [], [], 4)[0])
+                self.assertIn("Адреса и параметры", os.read(master, 512).decode())
+                os.write(master, (" ".join(KEY) + "\n").encode())
+                self.assertNotEqual(proc.wait(5), 0)
+                screen = os.read(master, 4096).decode()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        for phrase in ("Не дублируй", "карточк", "помощ"):
+            self.assertIn(phrase, screen)
+        for hidden in (*KEY, "private", "blocked", "receipt", "квитанц", "подтверди"):
+            self.assertNotIn(hidden, screen)
+        check = subprocess.run([*args, "status"], input=" ".join(KEY), text=True,
+                               capture_output=True, check=True, env=env, timeout=5)
+        self.assertEqual(check.stdout.strip(), "recorded")
+
     def test_native_craft_row_and_clarification_keep_exact_case(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5))
         row, detail = uid(0xABCF).upper(), uid(0xBFAC)[:-2] + "Ac"
