@@ -56,7 +56,23 @@ def launch_evidence(proc, target, refusals):
     return out == start, refusals.get(bytes(err)) if not out else None
 
 
-def current_release(resources, package):
+def pin_activation(resources):
+    """Keep the installed link itself alive, without blocking a rollout."""
+    active = Path.home() / ".local/bin/company-handover"
+    # The installer replaces the link even when restoring identical bytes.
+    # Keeping the old link open prevents inode reuse while the user types.
+    if hasattr(os, "O_PATH"):  # Linux relay
+        flags = os.O_PATH | os.O_NOFOLLOW
+    elif hasattr(os, "O_SYMLINK"):  # macOS
+        flags = os.O_SYMLINK
+    else:
+        raise PermissionError("cannot pin the installed link")
+    fd = os.open(active, flags)
+    resources.callback(os.close, fd)
+    return os.fstat(fd)
+
+
+def current_release(resources, package, activation):
     """Serialize the actual launch with the switch of the installed client."""
     home = Path.home() / ".local"
     root = home / "share/company-handover"
@@ -66,6 +82,7 @@ def current_release(resources, package):
         resources.callback(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_SH)
         return (package.parent == root and active.is_symlink()
+                and os.path.samestat(activation, active.lstat())
                 and active.resolve(strict=True) == package)
     except (OSError, RuntimeError):
         return False
@@ -539,6 +556,12 @@ def main():
     if len(sys.argv) != 2:
         parser.error("provide only the action on the command line")
     op = sys.argv[1]
+    with ExitStack() as launching:
+        activation = pin_activation(launching) if op in {"send", "write"} else None
+        run_cli(parser, op, launching, activation)
+
+
+def run_cli(parser, op, launching, activation):
     # Pin the package before reading either prompt. A retired process must
     # not follow the new symlink and mistake the rollout for its own release.
     package = Path(sys.argv[0]).resolve(strict=True)
@@ -569,15 +592,14 @@ def main():
         raise ValueError("expected three references")
     # Hold the shared lock only from the final check through passing the
     # message to the client. Neither composing nor waiting for a reply blocks a release.
-    with ExitStack() as launching:
-        print(action(config, state, args.action, tuple(args.key), lambda: int(time.time()),
-                     elapsed=args.elapsed, question=args.question, review=args.review,
-                     pending_for=args.pending_for, no_notice=args.no_notice,
-                     recorded_only=args.recorded_only, snapshot=args.snapshot,
-                     owner=args.owner, revision=args.revision, interactive=interactive,
-                     can_launch=lambda: current_release(launching, package),
-                     execute=lambda target, body: submit(target, body, started=launching.close),
-                     read_note=lambda: private_line("Сообщение коллеге без ссылок: ")))
+    print(action(config, state, args.action, tuple(args.key), lambda: int(time.time()),
+                 elapsed=args.elapsed, question=args.question, review=args.review,
+                 pending_for=args.pending_for, no_notice=args.no_notice,
+                 recorded_only=args.recorded_only, snapshot=args.snapshot,
+                 owner=args.owner, revision=args.revision, interactive=interactive,
+                 can_launch=lambda: current_release(launching, package, activation),
+                 execute=lambda target, body: submit(target, body, started=launching.close),
+                 read_note=lambda: private_line("Сообщение коллеге без ссылок: ")))
 
 
 if __name__ == "__main__":
