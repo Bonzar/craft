@@ -47,26 +47,30 @@ class RetiringContact(unittest.TestCase):
                        capture_output=True, env=self.env, check=True, timeout=5)
 
     @contextmanager
-    def composing(self, route=KEY, *, client=None):
+    def composing(self, route=KEY, *, client=None, command="write", expected=None):
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
-        with subprocess.Popen([sys.executable, "-IB", str(client or self.client), "write"],
+        with subprocess.Popen([sys.executable, "-IB", str(client or self.client), command],
                               stdin=slave, stdout=slave, stderr=slave,
                               start_new_session=True, env=self.env) as proc:
             try:
-                for prompt, line in [("Адреса и параметры", " ".join(route)),
-                                     ("Сообщение коллеге", None)]:
+                def expect(prompt):
                     screen = b""
                     while prompt.encode() not in screen:
                         self.assertTrue(select.select([master], [], [], 4)[0])
                         screen += os.read(master, 1024)
                         self.assertLess(len(screen), 4096)
-                    if line:
-                        os.write(master, (line + "\n").encode())
+                expect("Адреса и параметры")
+                if command == "write":
+                    os.write(master, (" ".join(route) + "\n").encode())
+                    expect("Сообщение коллеге")
                 yield
-                os.write(master, "Что изменилось в расчёте?\n".encode())
-                proc.wait(5)
+                line = "Что изменилось в расчёте?" if command == "write" else " ".join(route)
+                os.write(master, (line + "\n").encode())
+                if expected:
+                    expect(expected)
+                self.assertEqual(proc.wait(5), 0)
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -91,6 +95,30 @@ class RetiringContact(unittest.TestCase):
         self.assertTrue(self.started.exists())
         self.assertEqual(self.status().stdout.strip(), "recorded")
 
+    def rollback_while_waiting(self, command):
+        with self.composing(command=command, expected="unavailable"):
+            self.install(self.updated)
+            self.install(CFG)
+            self.assertEqual(self.client.resolve(), self.former)
+        self.assertFalse(self.started.exists())
+        self.assertEqual(self.status().stdout.strip(), "ready")
+        with self.composing(command=command, expected="deliver"):
+            pass
+        self.assertTrue(self.started.exists())
+        self.assertEqual(self.status().stdout.strip(), "recorded")
+
+    def test_rollback_cannot_revive_a_direct_draft(self):
+        self.rollback_while_waiting("write")
+
+    def test_rollback_cannot_revive_a_reserve_prompt(self):
+        self.rollback_while_waiting("send")
+
+    def test_reinstalling_the_same_package_also_retires_the_draft(self):
+        with self.composing(expected="unavailable"):
+            self.install(CFG)
+        self.assertFalse(self.started.exists())
+        self.assertEqual(self.status().stdout.strip(), "ready")
+
     def test_retained_rollback_copy_cannot_launch_a_turn(self):
         self.install(self.updated)
         with self.composing(client=self.former):
@@ -105,8 +133,10 @@ class RetiringContact(unittest.TestCase):
         self.addCleanup(os.close, fd)
         with patch.object(Path, "home", return_value=self.home):
             with ExitStack() as first, ExitStack() as second:
-                self.assertTrue(delivery.current_release(first, self.former))
-                self.assertTrue(delivery.current_release(second, self.former))
+                self.assertTrue(delivery.current_release(first, self.former,
+                                                         delivery.pin_activation(first)))
+                self.assertTrue(delivery.current_release(second, self.former,
+                                                         delivery.pin_activation(second)))
                 first.close()
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
