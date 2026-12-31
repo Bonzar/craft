@@ -1,0 +1,81 @@
+name: craft-codex-isolated
+services:
+  transport:
+    image: python@sha256:d76f585fb0d5107dd47143da5e61554fd9cae656a30f3470f815cb8475769b6a
+    platform: linux/amd64
+    pull_policy: never
+    user: "65534:65534"
+    network_mode: host
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    pids_limit: 48
+    mem_limit: 64m
+    environment:
+      XRAY_LOCAL_PORT: ${XRAY_LOCAL_PORT:?existing HTTP listener required}
+    volumes:
+      - link:/link
+      - type: bind
+        source: ./transport.py
+        target: /transport.py
+        read_only: true
+        bind:
+          create_host_path: false
+    entrypoint: ["/usr/local/bin/python3", "-IB", "/transport.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/link/xray.sock"]
+      interval: 2s
+      timeout: 1s
+      retries: 4
+    logging:
+      driver: none
+  codex:
+    group_add: ["65534"]
+    depends_on:
+      transport:
+        condition: service_healthy
+    image: ${CRAFT_CODEX_IMAGE:?build.py image ID required}
+    platform: linux/amd64
+    pull_policy: never
+    init: true
+    user: "0:0"
+    cap_add: [SETUID, SETGID]
+    logging:
+      driver: none
+    network_mode: none
+    privileged: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 512m
+    environment:
+      HOME: /home/codex
+      TERM: xterm-256color
+    tmpfs:
+      - /home/codex:rw,noexec,nosuid,nodev,uid=1002,gid=1003,mode=0700
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777
+    volumes:
+      - type: bind
+        source: ./entry.py
+        target: /root/entry.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - link:/root/link:ro
+      - type: bind
+        source: ${CRAFT_SELECTOR_FILE:?closed proxy selector file required}
+        target: /root/selector
+        read_only: true
+        bind:
+          create_host_path: false
+    working_dir: /tmp
+    entrypoint: ["/usr/local/bin/python3","-IB","/root/entry.py"]
+    command: []
+volumes:
+  link:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=65534,gid=65534,mode=0710,nosuid,nodev,noexec"

@@ -1,0 +1,68 @@
+#!/usr/bin/python3 -IB
+"""Same-user terminal transport, installed next to its deployment socket."""
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import termios
+import tty
+from pathlib import Path
+
+def read_exact(conn, n):
+    data = bytearray()
+    while len(data) < n:
+        part = conn.recv(n - len(data))
+        if not part:
+            raise SystemExit(125)
+        data.extend(part)
+    return bytes(data)
+
+def main(conn):
+    conn.connect(str(Path(__file__).resolve().with_name("console.sock")))
+    if struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] != 0:
+        return 125
+    raw = json.dumps(sys.argv[1:]).encode()
+    if len(raw) > 131072:
+        return 125
+    size = termios.tcgetwinsize(0) if os.isatty(0) and os.isatty(1) else (0, 0)
+    conn.sendall(struct.pack("!IHH", len(raw), *size) + raw)
+    saved = termios.tcgetattr(0) if all(size) else None
+    try:
+        if saved:
+            tty.setraw(0)
+        pending = set()
+        for signum in (signal.SIGWINCH, signal.SIGINT):
+            signal.signal(signum, lambda sig, _: pending.add(sig))
+        readers = [conn, 0]
+        while True:
+            while pending:
+                sig = pending.pop()
+                if sig == signal.SIGWINCH and saved:
+                    conn.sendall(struct.pack("!cIHH", b"w", 4, *termios.tcgetwinsize(0)))
+                elif sig == signal.SIGINT:
+                    conn.sendall(struct.pack("!cI", b"c", 0))
+            for fd in select.select(readers, [], [], 0.1)[0]:
+                if fd == 0:
+                    chunk = os.read(0, 32768)
+                    if not chunk:
+                        readers.remove(0)
+                    conn.sendall(struct.pack("!cI", b"i" if chunk else b"f", len(chunk)) + chunk)
+                else:
+                    k, n = struct.unpack("!cI", read_exact(conn, 5))
+                    if n > 32768:
+                        return 125
+                    data = read_exact(conn, n)
+                    if k == b"x":
+                        return data[0]
+                    while data:
+                        data = data[os.write(2 if k == b"e" else 1, data):]
+    finally:
+        if saved:
+            termios.tcsetattr(0, termios.TCSADRAIN, saved)
+
+if __name__ == "__main__":
+    with socket.socket(socket.AF_UNIX) as stream:
+        sys.exit(main(stream))

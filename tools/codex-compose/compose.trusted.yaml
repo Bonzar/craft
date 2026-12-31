@@ -1,0 +1,13 @@
+services:
+  codex:
+    environment:
+      CRAFT_TRUSTED: "1"
+    tmpfs:
+      - /home/codex/.codex:rw,noexec,nosuid,nodev,uid=1002,gid=1003,mode=0700
+    volumes:
+      - type: bind
+        source: ${CRAFT_AUTH_FILE:?trusted invocation only}
+        target: /home/codex/.codex/auth.json
+        read_only: true
+        bind:
+          create_host_path: false
