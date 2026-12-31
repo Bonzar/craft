@@ -68,7 +68,8 @@ class ReviewNoticeTests(unittest.TestCase):
         self.assertEqual(target, self.owner)
         self.assertEqual(message.count(self.card), 1)
         self.assertEqual(message.count(self.link), 1)
-        for term in (self.worker, self.owner, REV, "подтверди", "квитанц", "получил"):
+        for term in (self.worker, self.owner, REV, "подтверди", "квитанц", "получил",
+                     "просьба не дошла"):
             self.assertNotIn(term, message.casefold())
         # A decision on the result still has its own independent route.
         self.assertEqual(checked_action(CFG, self.path, "status", (target, self.card, self.link),

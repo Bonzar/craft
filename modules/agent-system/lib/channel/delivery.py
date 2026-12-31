@@ -442,8 +442,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                 key = (target, card, "pending-review:" + source)
                 base = "craftdocs://open?spaceId=" + config["space"] + "&blockId="
                 body = (f'По [этой версии]({base}{source}) ещё нет заключения. '
-                        f'Возможно, просьба не дошла. Посмотри, нужна ли помощь '
-                        f'с [проверкой]({base}{card}).')
+                        f'Посмотри, нужна ли помощь с [проверкой]({base}{card}).')
             elif pending_for is not None:
                 key = (target, card, "pending:" + pending_for)
                 body = (f'У [задачи](craftdocs://open?spaceId={config["space"]}&blockId={card}) '
