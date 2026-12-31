@@ -1118,10 +1118,13 @@ print("private output", flush=True)
         review, source = uid(211), uid(212)
         def uncertain(*_):
             raise delivery.SubmissionUncertain()
+        ticket = action(CFG, state, "status", (worker, review, source), 1199,
+                        interactive=False, execute=None, review=True, owner=owner, revision=REV)
+        self.assertTrue(ticket.startswith("ready "))
         with self.assertRaises(delivery.SubmissionUncertain):
             action(CFG, state, "send", (worker, review, source), 1200,
                    interactive=True, execute=uncertain, review=True,
-                   owner=owner, revision=REV)
+                   owner=owner, revision=REV, snapshot=ticket.split()[1])
         route = [owner, review, source, "--review", "--pending-for", worker, "--revision", REV]
         self.assertEqual(status(route).stdout.strip(), "ready")
         self.assertEqual(status(route[:-1] + [NEW_REV]).stdout.strip(), "unavailable")

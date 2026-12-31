@@ -200,10 +200,48 @@ def claim_chat(resources, state, target):
     return True
 
 
+def assignment_epoch(db, card):
+    row = db.execute("SELECT epoch FROM assignment_epoch WHERE card=?", (card,)).fetchone()
+    return row[0] if row else 0
+
+
+def review_snapshot(epoch, key, revision, owner, recorded):
+    """An optimistic concurrency check, not an access credential.
+
+    A recorded route may only retire obsolete work. It cannot attach an
+    owner to a previous attempt or be used for a new submission.
+    """
+    parts = ["review-v1", epoch, key, revision, owner, recorded]
+    digest = hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+    return f"{epoch}.{digest}"
+
+
+def note_assignment(db, card, worker, review_source, revision, owner, *, observe):
+    """Separate confirmed routing from reservations, under BEGIN IMMEDIATE."""
+    current = db.execute("""SELECT source, worker, revision, owner
+        FROM review_target WHERE card=?""", (card,)).fetchone()
+    same = current is not None and current[:3] == (review_source, worker, revision)
+    if same and observe and not (owner and current[3] and current[3] != owner):
+        return  # Preserve an existing warning. Never backfill a missing one.
+    if current and not same:
+        # Stamps are opaque. A replay of a superseded stamp is not a change.
+        db.execute("INSERT OR IGNORE INTO retired_review VALUES(?,?,?,?)",
+                   (card, *current[:3]))
+    db.execute("""INSERT INTO assignment_epoch VALUES(?,1)
+        ON CONFLICT(card) DO UPDATE SET epoch=epoch+1""", (card,))
+    db.execute("DELETE FROM notice_target WHERE card=?", (card,))
+    db.execute("DELETE FROM review_target WHERE card=?", (card,))
+    if review_source is not None:
+        # Keep the current assignment even when no receipt survives. No
+        # owner or warning is attached until a real attempt is reserved.
+        db.execute("INSERT INTO review_target VALUES(?,?,?,NULL,?,0)",
+                   (card, review_source, worker, revision))
+
+
 def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
-          revision=None, review_source=None, claim=None):
-    """Check one handover and record only an actual submission attempt."""
-    if op not in {"send", "status"}:
+          revision=None, review_source=None, claim=None, draft_epoch=None, snapshot=None):
+    """A draft snapshots its epoch. Only send can reserve a new attempt."""
+    if op not in {"send", "status", "write", "observe"}:
         raise ValueError("unknown action")
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -219,6 +257,13 @@ def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
         db.execute("""CREATE TABLE IF NOT EXISTS review_target(
             card TEXT PRIMARY KEY, source TEXT, worker TEXT, owner TEXT,
             revision TEXT, uncertain INTEGER NOT NULL) WITHOUT ROWID""")
+        db.execute("""CREATE TABLE IF NOT EXISTS retired_review(
+            card TEXT, source TEXT, worker TEXT, revision TEXT,
+            PRIMARY KEY(card,source,worker,revision)) WITHOUT ROWID""")
+        # A failed launch can remove a target. Keep the epoch even then so a
+        # draft cannot become valid again merely because both targets are gone.
+        db.execute("""CREATE TABLE IF NOT EXISTS assignment_epoch(
+            card TEXT PRIMARY KEY, epoch INTEGER NOT NULL) WITHOUT ROWID""")
         target, card, source = key
         if pending_for is not None:
             # The caller re-reads the card. Compare its current stamp, recipient
@@ -239,24 +284,58 @@ def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
                 return "unavailable"
         row = db.execute("""SELECT sent FROM handover
             WHERE recipient=? AND card=? AND source=?""", key).fetchone()
+        confirming = review_source is not None and pending_for is None
+        if confirming:
+            # Compare in the same transaction as the reservation or change.
+            # A locally re-read epoch at write time misses concurrent changes
+            # between the sender's status and the first line of write.
+            epoch = assignment_epoch(db, card)
+            seen = review_snapshot(epoch, key, revision, owner, True)
+            free = review_snapshot(epoch, key, revision, owner, False)
+            if op == "status":
+                return "recorded " + seen if row else "ready " + free
+            if snapshot == seen:
+                if op == "write":
+                    return True, epoch
+                op = "observe"  # Even when the receipt has since vanished.
+            elif snapshot != free or op == "observe":
+                return "unavailable"
+            elif row:
+                return "recorded"  # Other clients may share the journal.
+        if op == "write":
+            return bool(row), assignment_epoch(db, card)
+        if confirming and db.execute("""SELECT 1 FROM retired_review
+                WHERE card=? AND source=? AND worker=? AND revision=?""",
+                (card, source, target, revision)).fetchone():
+            return "recorded" if row else "unavailable"
+        # A confirmed reassignment supersedes old work even when the
+        # original reservation vanished after status or during the guard.
+        # Never allow a stale draft to restore its own earlier assignment.
+        fresh = draft_epoch is None or assignment_epoch(db, card) == draft_epoch
+        if confirming and fresh and (row or op == "observe"):
+            note_assignment(db, card, target, review_source, revision, owner, observe=True)
         if row:
             if elapsed and type(row[0]) is int and 0 < row[0] <= now:
                 return f"recorded {now - row[0]}"
             return "recorded"
         if op == "status":
             return "ready"
-        # Test after existing receipts and before either table changes. A
-        # busy chat has not been called, so the next board read can try again.
+        if op == "observe":
+            return "unavailable"
+        assigning = card == source or (review_source is not None and pending_for is None)
+        if assigning and not fresh:
+            return "unavailable"
+        # Invalidate obsolete drafts and return addresses even if the new
+        # chat is busy. This does not reserve a send or arm a new notice.
+        if assigning:
+            note_assignment(db, card, target, review_source, revision, owner, observe=False)
         if claim is not None and not claim():
             return "busy"
         db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (*key, now))
-        if card == source or (review_source is not None and pending_for is None):
-            db.execute("DELETE FROM notice_target WHERE card=?", (card,))
-            db.execute("DELETE FROM review_target WHERE card=?", (card,))
+        if assigning and owner is not None:
             if review_source is not None:
-                db.execute("INSERT INTO review_target VALUES(?,?,?,?,?,0)",
-                           (card, source, target, owner, revision))
-            elif owner is not None:
+                db.execute("UPDATE review_target SET owner=? WHERE card=?", (owner, card))
+            else:
                 db.execute("INSERT INTO notice_target VALUES(?,?,?,?)",
                            (card, target, owner, revision))
         return "deliver"
@@ -264,17 +343,31 @@ def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
 
 def action(config, state, op, key, now, *, interactive, execute, read_note=None,
            elapsed=False, pending_for=None, owner=None, revision=None, question=False,
-           review=False, can_launch=None):
+           review=False, no_notice=False, recorded_only=False, snapshot=None,
+           can_launch=None):
     target, card, source = key
+    if op not in {"status", "send", "write"}:
+        raise ValueError("unknown action")
     identifier(target)
     craft_id(card)
     craft_id(source)
     if target not in validate(config)["channels"]:
         raise ValueError("unregistered destination")
-    if elapsed and op != "status":
-        raise ValueError("elapsed time is available only for status")
+    if elapsed and (op != "status" or review):
+        raise ValueError("elapsed time is only for ordinary status")
+    if snapshot is not None and (not review or op == "status" or pending_for is not None):
+        raise ValueError("unexpected review snapshot")
     if revision is not None:
         revision_id(revision)
+    if recorded_only:
+        if op != "write" or not review or pending_for is not None:
+            raise ValueError("expected review observation")
+        # An owner, when present, must match the status snapshot. It never
+        # grants permission to warn about an unbound historical attempt.
+        if owner is None:
+            no_notice = True
+    if no_notice and (not review or owner is not None or pending_for is not None):
+        raise ValueError("no-notice requires a review without a return address")
     if review:
         if (question or card.lower() == source.lower() or revision is None or
                 card in {config.get("inbox"), config.get("staff")}):
@@ -285,7 +378,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
         if (op not in {"status", "send"} or owner is not None or
                 pending_for == target or identifier(pending_for) not in config["channels"]):
             raise ValueError("expected a distinct registered owner")
-    elif owner is not None or revision is not None:
+    elif not no_notice and (owner is not None or revision is not None):
         if revision is None or owner == target or identifier(owner) not in config["channels"]:
             raise ValueError("expected both a verified owner and a card revision")
     # Compare reserved destinations defensively, but only allow their exact
@@ -302,7 +395,8 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
             raise ValueError("expected a distinct request for the responsible desk")
     if op in {"write", "send"} and not interactive:
         raise ValueError("interactive delivery required")
-    if op == "write" and (card in {config.get("inbox"), config.get("staff")} or read_note is None):
+    if op == "write" and (card in {config.get("inbox"), config.get("staff")}
+                          or (read_note is None and not recorded_only)):
         raise ValueError("only colleagues can write about a board item")
     if question and (op not in {"status", "send"} or card.lower() == source.lower() or
                      card in {config.get("inbox"), config.get("staff")} or
@@ -328,24 +422,35 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                 key = (target, card, "pending:" + pending_for)
                 body = (f'У [задачи](craftdocs://open?spaceId={config["space"]}&blockId={card}) '
                         'есть исполнитель, но пока не видно начала работы. Посмотри, что мешает.')
+            draft_epoch = None
             if op == "write":
-                if apply(db, "status", key, 0) == "recorded":
-                    return "recorded"
-                # No transaction is open while the sender is writing.
-                body = message(config, target, card, source, read_note())
-                if (state / "paused").exists():
-                    return "paused"
-                op = "send"
+                initial = apply(db, "write", key, 0, review_source=source if review else None,
+                                revision=revision, owner=owner, snapshot=snapshot)
+                if isinstance(initial, str):
+                    return initial
+                recorded, draft_epoch = initial
+                if recorded_only or recorded:
+                    if not review:
+                        return "recorded"
+                    # Recheck after the release guard. If the receipt vanished
+                    # during that check, this path still cannot submit.
+                    op = "observe"
+                else:
+                    # No transaction is open while the sender is writing.
+                    body = message(config, target, card, source, read_note())
+                    if (state / "paused").exists():
+                        return "paused"
+                    op = "send"
             # Check after composing but before a stale draft can overwrite
             # the new assignee's pending reminder or reserve an attempt.
-            if op == "send" and can_launch is not None and not can_launch():
+            if op in {"send", "observe"} and can_launch is not None and not can_launch():
                 return "unavailable"
             # Capture the time after composing the note, just before launch.
             now = now() if callable(now) else now
             outcome = apply(db, op, key, now, elapsed=elapsed, owner=owner,
                             pending_for=pending_for, revision=revision,
-                            review_source=source if review else None,
-                            claim=lambda: claim_chat(sending, state, target))
+                            review_source=source if review else None, draft_epoch=draft_epoch,
+                            snapshot=snapshot, claim=lambda: claim_chat(sending, state, target))
         if outcome == "deliver":
             # The reservation is durable before invoking the interactive client.
             try:
@@ -366,14 +471,14 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                     removed = db.execute("""DELETE FROM handover WHERE recipient=? AND card=?
                                AND source=? AND sent=? AND taken IS NULL AND held=0""",
                                (*key, now))
-                    if removed.rowcount and owner is not None:
-                        if review:
-                            db.execute("""DELETE FROM review_target WHERE card=? AND source=?
-                                AND worker=? AND owner=? AND revision=?""",
-                                (card, source, target, owner, revision))
-                        else:
-                            db.execute("DELETE FROM notice_target WHERE card=? AND worker=?",
-                                       (card, target))
+                    if removed.rowcount and review and pending_for is None:
+                        # Release only this attempt, never the assignment.
+                        db.execute("""UPDATE review_target SET owner=NULL, uncertain=0
+                            WHERE card=? AND source=? AND worker=? AND owner IS ? AND revision=?""",
+                            (card, source, target, owner, revision))
+                    elif removed.rowcount and owner is not None:
+                        db.execute("DELETE FROM notice_target WHERE card=? AND worker=?",
+                                   (card, target))
                 if isinstance(exc, NotSubmitted):
                     return str(exc)
                 raise
@@ -400,6 +505,9 @@ def main():
     parser.add_argument("--elapsed", action="store_true")
     parser.add_argument("--question", action="store_true")
     parser.add_argument("--review", action="store_true")
+    parser.add_argument("--no-notice", action="store_true")
+    parser.add_argument("--recorded-only", action="store_true")
+    parser.add_argument("--snapshot", metavar="SNAPSHOT")
     parser.add_argument("--pending-for", metavar="THREAD")
     parser.add_argument("--owner", metavar="THREAD")
     parser.add_argument("--revision", metavar="STAMP")
@@ -424,8 +532,9 @@ def main():
     with zipfile.ZipFile(package) as bundle:
         config = validate(json.loads(bundle.read("directory.json")))
     if args.action == "check":
-        if (args.key or args.elapsed or args.question or args.review or any(x is not None for x in
-                                          (args.pending_for, args.owner, args.revision))
+        if (args.key or args.elapsed or args.question or args.review or args.no_notice or
+                args.recorded_only or args.snapshot is not None or
+                any(x is not None for x in (args.pending_for, args.owner, args.revision))
                 or not os.access(CODEX, os.X_OK)):
             raise ValueError("client missing")
         print("ready", len(config["channels"]))
@@ -438,7 +547,8 @@ def main():
     with ExitStack() as launching:
         print(action(config, state, args.action, tuple(args.key), lambda: int(time.time()),
                      elapsed=args.elapsed, question=args.question, review=args.review,
-                     pending_for=args.pending_for,
+                     pending_for=args.pending_for, no_notice=args.no_notice,
+                     recorded_only=args.recorded_only, snapshot=args.snapshot,
                      owner=args.owner, revision=args.revision, interactive=interactive,
                      can_launch=lambda: current_release(launching, package),
                      execute=lambda target, body: submit(target, body, started=launching.close),
