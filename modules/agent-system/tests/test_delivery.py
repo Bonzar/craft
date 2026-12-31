@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from uuid import UUID
@@ -459,7 +460,7 @@ sys.exit(1)
             self.assertEqual(follow_up.stdout.strip(), state)
             self.assertEqual(follow_up.stderr, "")
 
-    def failed_client_screen(self, script):
+    def failed_client_screen(self, script, admitted=False):
         directory = self.path / "directory.json"
         directory.write_text(json.dumps(CFG))
         self.fake_cli(script)
@@ -478,22 +479,21 @@ sys.exit(1)
                 self.assertTrue(select.select([master], [], [], 4)[0])
                 self.assertIn("Адреса и параметры", os.read(master, 512).decode())
                 os.write(master, (" ".join(KEY) + "\n").encode())
-                self.assertNotEqual(proc.wait(5), 0)
+                self.assertEqual(proc.wait(5), 0 if admitted else 1)
                 screen = os.read(master, 4096).decode()
             finally:
                 if proc.poll() is None:
                     proc.kill()
-        for phrase in ("повтори сообщение до успеха", "карточк"):
+        for phrase in (("deliver",) if admitted else ("повтори сообщение до успеха", "карточк")):
             self.assertIn(phrase, screen)
         for hidden in (*KEY, "private", "blocked", "receipt", "квитанц", "подтверди"):
             self.assertNotIn(hidden, screen)
         check = subprocess.run([*args, "status"], input=" ".join(KEY), text=True,
                                capture_output=True, check=True, env=env, timeout=5)
-        self.assertEqual(check.stdout.strip(), "ready")
+        self.assertEqual(check.stdout.strip(), "recorded" if admitted else "ready")
         check = subprocess.run([*args, "status"], input=" ".join((*KEY, "--outcome")),
                                text=True, capture_output=True, check=True, env=env, timeout=5)
-        self.assertEqual(check.stdout.strip(),
-                         "started" if "начал обрабатывать" in screen else "uncertain")
+        self.assertEqual(check.stdout.strip(), "accepted" if admitted else "uncertain")
         return screen
 
     def test_failed_submission_gives_a_human_next_step_and_does_not_ask_for_a_receipt(self):
@@ -536,10 +536,91 @@ print('{{"type":"thread.started","thread_id":"{KEY[0]}"}}', flush=True)
 print('{{"type":"turn.started"}}', flush=True)
 print('private text')
 sys.exit(1)
-""")
-        self.assertIn("начал обрабатывать сообщение", screen)
-        self.assertIn("Результат неизвестен", screen)
+""", admitted=True)
+        self.assertEqual(screen.strip(), "deliver")
         self.assertNotIn("Неясно, дошло", screen)
+
+    def test_an_open_chat_without_the_matching_turn_is_not_admission(self):
+        screen = self.failed_client_screen(f"""
+sys.stdin.read()
+print('{{"type":"thread.started","thread_id":"{KEY[0]}"}}', flush=True)
+print('{{"type":"turn.started"}}', file=sys.stderr)
+sys.exit(1)
+""")
+        self.assertIn("Неясно", screen)
+
+    def test_two_chats_can_reply_before_the_first_turn_finishes(self):
+        """The second worker needs the first caller to return before it can reply."""
+        directory = self.path / "directory.json"
+        directory.write_text(json.dumps(CFG))
+        ready, reply, finished = [self.path / name for name in ("started", "reply", "done")]
+        self.fake_cli(f"""
+import time
+from pathlib import Path
+target = sys.argv[-2]
+assert sys.stdin.read().count('blockId=') >= 2
+print('{{"type":"thread.started","thread_id":"' + target + '"}}', flush=True)
+print('{{"type":"turn.started"}}', flush=True)
+if target == {KEY[0]!r}:
+    Path({str(ready)!r}).touch()
+    for i in range(1000):
+        if Path({str(reply)!r}).exists():
+            break
+        time.sleep(0.01)
+    print("private" * 30000)
+    print("private" * 30000, file=sys.stderr)
+    Path({str(finished)!r}).touch()
+    sys.exit(1)
+else:
+    Path({str(reply)!r}).touch()
+""")
+        code = Path(delivery.__file__).read_text().replace(
+            'CODEX = "/usr/local/bin/codex"', f"CODEX = {delivery.CODEX!r}")
+        (self.path / "delivery.py").write_text(code)
+        client = self.activate_fixture(directory)
+        env = {**os.environ, "HOME": str(self.path)}
+        def send(key):
+            master, slave = os.openpty()
+            self.addCleanup(os.close, master)
+            self.addCleanup(os.close, slave)
+            with subprocess.Popen([sys.executable, "-IB", str(client), "send"],
+                                  stdin=slave, stdout=slave, stderr=slave,
+                                  start_new_session=True, env=env) as proc:
+                try:
+                    self.assertTrue(select.select([master], [], [], 4)[0])
+                    self.assertIn("Адреса и параметры", os.read(master, 512).decode())
+                    os.write(master, (" ".join(key) + "\n").encode())
+                    self.assertEqual(proc.wait(3), 0)
+                    return os.read(master, 4096).decode().strip()
+                finally:
+                    if proc.poll() is None:
+                        reply.touch()
+                        proc.kill()
+        try:
+            self.assertEqual(send(KEY), "deliver")
+            self.assertFalse(finished.exists())
+            # Only the CLI output reader is still active. It must not hold
+            # the chat or the installation while the other side replies.
+            import fcntl
+            from contextlib import ExitStack
+            with ExitStack() as pinned:
+                self.assertTrue(delivery.claim_chat(
+                    pinned, self.path / ".local/state/company-handover", KEY[0]))
+                fd = os.open(client.resolve().parent, os.O_RDONLY | os.O_DIRECTORY)
+                pinned.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(send((uid(6), *KEY[1:])), "deliver")
+            for _ in range(200):
+                if finished.exists():
+                    break
+                time.sleep(.01)
+            self.assertTrue(ready.exists() and reply.exists() and finished.exists())
+            self.assertEqual(send(KEY), "recorded")
+            result = action(CFG, self.path / ".local/state/company-handover",
+                            "status", KEY, 1000, outcome=True, interactive=False, execute=None)
+            self.assertEqual(result, "accepted")
+        finally:
+            reply.touch()
 
     def test_native_craft_row_and_clarification_keep_exact_case(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5))

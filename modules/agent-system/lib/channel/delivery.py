@@ -1,4 +1,4 @@
-"""One synchronous action in the existing company workspace. No timer or server."""
+"""Submit a work message to an existing chat. No timer or server."""
 import argparse
 from contextlib import closing, ExitStack
 from datetime import datetime
@@ -35,10 +35,11 @@ class StartedWithoutResult(SubmissionUncertain):
     """Cloud started this turn, but the client exited with an error."""
 
 
-def launch_evidence(proc, target, refusals):
+def launch_evidence(proc, target, refusals, accepted=None):
     """Drain both pipes. Retain only the bounded CLI preamble and refusal prefix."""
-    # Codex 0.180.0 emits these JSONL records for the resumed thread and
-    # its admitted turn. Later events may contain arbitrary conversation text.
+    # Codex 0.180.0 exec/src/lib.rs::should_process_notification checks both
+    # the thread and admitted turn IDs before emitting turn.started. Later
+    # events may contain arbitrary conversation text.
     start = (b'{"type":"thread.started","thread_id":"' + target.encode("ascii")
              + b'"}\n{"type":"turn.started"}\n')
     out, err = bytearray(), bytearray()
@@ -53,6 +54,9 @@ def launch_evidence(proc, target, refusals):
                     continue
                 prefix, limit = key.data
                 prefix.extend(chunk[:limit - len(prefix)])
+                if accepted is not None and out == start:
+                    accepted()
+                    accepted = None
     return out == start, refusals.get(bytes(err)) if not out else None
 
 
@@ -88,7 +92,7 @@ def current_release(resources, package, activation):
         return False
 
 
-def submit(target, body, *, started=None):
+def submit(target, body, *, started=None, accepted=None):
     """Resume one admitted thread. No transcript, prompt file or shell."""
     # The operator's home on the relay is not a checkout. The only workspace
     # is the existing Cloud thread. Never start a local task or grant trust.
@@ -109,14 +113,88 @@ def submit(target, body, *, started=None):
         with proc.stdin:
             proc.stdin.write(data)
         if started is not None:
-            started()
-        turn_started, refusal = launch_evidence(proc, target, refusals)
+            started(proc)
+        turn_started, refusal = launch_evidence(proc, target, refusals, accepted)
         code = proc.wait()
     if code == 1 and refusal:
         raise NotSubmitted(refusal)
     if code and turn_started:
         raise StartedWithoutResult()
     if code:
+        raise SubmissionUncertain()
+
+
+def dispatch(target, body, started):
+    """Return at Cloud admission so the recipient can call the sender back.
+
+    The native CLI streams the entire remote turn. Its one-shot reader must
+    keep consuming both pipes until exit. It cannot queue or retry any work.
+    Only single-byte progress codes travel back to the interactive process.
+    """
+    read_fd, signal_fd = os.pipe()
+    try:
+        child = os.fork()
+    except OSError:
+        os.close(read_fd)
+        os.close(signal_fd)
+        raise
+    if child == 0:
+        try:
+            os.setsid()
+            os.close(read_fd)
+            with open(os.devnull, "r+b", buffering=0) as null:
+                for fd in (0, 1, 2):
+                    os.dup2(null.fileno(), fd)
+
+            def notify(code):
+                try:
+                    os.write(signal_fd, code)
+                except BrokenPipeError:
+                    pass  # Caller already returned. Still drain and reap CLI.
+
+            def launched(proc):
+                # Pin the approved installation until the prompt has gone
+                # to the CLI, even if the SSH caller disconnects mid-launch.
+                # Keep only the progress pipe and this invocation's CLI pipes.
+                first = 3
+                for fd in sorted((signal_fd, proc.stdout.fileno(), proc.stderr.fileno())):
+                    os.closerange(first, fd)
+                    first = fd + 1
+                os.closerange(first, os.sysconf("SC_OPEN_MAX"))
+                notify(b"S")
+
+            try:
+                submit(target, body, started=launched, accepted=lambda: notify(b"A"))
+            except NotSubmitted as exc:
+                notify(b"B" if str(exc) == "busy" else b"U")
+            except FileNotFoundError:
+                notify(b"F")
+            except PermissionError:
+                notify(b"D")
+            except OSError:
+                notify(b"?")
+            else:
+                notify(b"O")
+        finally:
+            os._exit(0)
+    os.close(signal_fd)
+    with os.fdopen(read_fd, "rb", buffering=0) as stream:
+        event = stream.read(1)
+        if event == b"S":
+            started()
+            event = stream.read(1)
+        if event == b"A":
+            return "accepted"
+    os.waitpid(child, 0)
+    if event == b"B":
+        raise NotSubmitted("busy")
+    if event == b"U":
+        raise NotSubmitted("unavailable")
+    if event == b"F":
+        raise FileNotFoundError()
+    if event == b"D":
+        raise PermissionError()
+    if event != b"O":
         raise SubmissionUncertain()
 
 
@@ -346,7 +424,8 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False,
         # still match, that slot can be reused after a failure or a crash.
         if prior and (prior[2] or prior[3] == "denied"):
             return "unavailable"
-        recorded = prior and not repeat and (prior[1] is not None or prior[3] == "success")
+        recorded = prior and not repeat and (
+            prior[1] is not None or prior[3] in ("accepted", "success"))
         confirming = review_source is not None and pending_for is None
         if confirming and prior and not recorded:
             # A different assignment still requires observation first.
@@ -551,7 +630,8 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
         with closing(sqlite3.connect(state / "handover.sqlite", timeout=8)) as db, db:
             # The reservation is durable before invoking the interactive client.
             try:
-                execute(target, body or message(config, target, card, source, question=question))
+                receipt = execute(target, body or message(config, target, card, source,
+                                                          question=question))
             except SubmissionUncertain as exc:
                 # A slow or successful review is not an outage. Only a known
                 # ambiguous exit can enable the owner's one-time check.
@@ -589,7 +669,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                 db.commit()
                 raise
             else:
-                finish(db, key, first_attempt, "success")
+                finish(db, key, first_attempt, "accepted" if receipt == "accepted" else "success")
         return outcome
 
 
@@ -668,7 +748,7 @@ def run_cli(parser, op, launching, activation):
                  recorded_only=args.recorded_only, snapshot=args.snapshot,
                  owner=args.owner, revision=args.revision, interactive=interactive,
                  can_launch=lambda: current_release(launching, package, activation),
-                 execute=lambda target, body: submit(target, body, started=launching.close),
+                 execute=lambda target, body: dispatch(target, body, started=launching.close),
                  read_note=lambda: private_line("Сообщение коллеге без ссылок: ")))
 
 
