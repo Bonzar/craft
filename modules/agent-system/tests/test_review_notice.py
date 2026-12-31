@@ -56,7 +56,7 @@ class ReviewNoticeTests(unittest.TestCase):
         self.assertEqual(self.notice("send"), "unavailable")
         with self.assertRaises(delivery.SubmissionUncertain):
             self.handoff(op="write")
-        self.assertEqual(self.handoff(execute=self.fail), "recorded")
+        self.assertEqual(self.handoff(op="status"), "ready")
         for something_else in (dict(worker=uid(8)), dict(owner=uid(7)), dict(card=uid(81)),
                                dict(link=uid(82)), dict(revision=NEW_REV), dict(at=1599)):
             self.assertEqual(self.notice("send", **something_else), "unavailable")
@@ -87,7 +87,7 @@ class ReviewNoticeTests(unittest.TestCase):
     def test_no_retroactive_binding_on_an_old_attempt(self):
         with self.assertRaises(delivery.SubmissionUncertain):
             checked_action(CFG, self.path, "send", KEY, 1000, interactive=True, execute=failed)
-        self.assertEqual(self.handoff(execute=self.fail), "recorded")
+        self.assertEqual(self.handoff(op="status"), "ready")
         self.assertEqual(self.notice("send"), "unavailable")
 
     def test_a_late_failure_cannot_obscure_the_new_reviewer(self):
@@ -101,14 +101,15 @@ class ReviewNoticeTests(unittest.TestCase):
         self.assertEqual(self.notice("send", worker=uid(6), link=uid(74), at=1601), "deliver")
         self.assertEqual(len(self.sent), 1)
 
-    def test_an_uncertain_notice_does_not_repeat_or_change_the_review(self):
+    def test_an_uncertain_notice_retries_without_changing_the_review(self):
         with self.assertRaises(delivery.SubmissionUncertain):
             self.handoff()
         self.assertEqual(self.notice("send", execute=busy), "busy")
         with self.assertRaises(delivery.SubmissionUncertain):
             self.notice("send", execute=failed)
+        self.assertEqual(self.notice("send"), "deliver")
         self.assertEqual(self.notice("send"), "recorded")
-        self.assertEqual(self.handoff(execute=self.fail), "recorded")
+        self.assertEqual(self.handoff(op="status"), "ready")
 
     def test_new_assignment_cancels_the_notice_and_keeps_its_own_warning(self):
         with self.assertRaises(delivery.SubmissionUncertain):
@@ -225,7 +226,7 @@ class ReviewNoticeTests(unittest.TestCase):
                    review=True, no_notice=True, revision=NEW_REV)
         self.assertEqual(self.notice("send", at=2201), "unavailable")
         self.assertEqual(self.handoff(worker=b, at=2202, revision=NEW_REV,
-                                     execute=self.unexpected), "recorded")
+                                     op="status"), "ready")
         self.assertEqual(self.notice("send", at=2802, worker=b, revision=NEW_REV),
                          "unavailable")
         self.assertEqual(self.sent, [])
@@ -424,7 +425,8 @@ class ReviewNoticeTests(unittest.TestCase):
                     with self.assertRaises(delivery.SubmissionUncertain):
                         self.handoff(at=1050, revision=NEW_REV)
                     self.assertEqual(self.notice(at=1650, revision=NEW_REV), "ready")
-                self.assertEqual(self.handoff(worker=b, op="status"), "recorded")
+                self.assertEqual(self.handoff(worker=b, op="status"),
+                                 "busy" if draft else "recorded")
                 def withdraw():
                     release.set()
                     self.assertEqual(attempt.result(timeout=8), "busy")

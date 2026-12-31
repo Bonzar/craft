@@ -343,9 +343,13 @@ const vmGuide = readFileSync(new URL("../modules/vm-changes/skill/SKILL.md", imp
 const rpc = vmGuide.split("### Временный сбой RPC −32000")[1].split("## До изменения")[0];
 check(!/квитанц|подтверди приём|запроси подтверждение/i.test(vmGuide),
   "transport instructions do not reintroduce acknowledgements");
-check(rpc.includes("для чтения и thread/start") && rpc.includes("не повторяй отправку") &&
-  rpc.includes("сверь адресата, версию и состояние дела"),
-  "an uncertain write is not retried like a read");
+check(rpc.includes("для чтения и thread/start") && rpc.includes("до успешной отправки") &&
+  rpc.includes("сверь адресата, версию и состояние дела") &&
+  rpc.includes("Повтор сообщения не разрешает повторное выполнение действий"),
+  "retry work messages independently of provisioning and the underlying action");
+for (const doc of [rpc, coordination, company, skill]) {
+  check(!/не повторяй отправку/i.test(doc), "no blanket veto on retrying a work message");
+}
 for (const term of ["Лимита попыток нет", "тем же ключом идемпотентности", "Retry-After",
   "без поиска результата", "только чат из успешного ответа", "не ставь на расписание"])
   check(rpc.includes(term), term);

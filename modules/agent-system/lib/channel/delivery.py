@@ -28,7 +28,7 @@ class NotSubmitted(Exception):
 
 
 class SubmissionUncertain(OSError):
-    """The client exited after a possible submission. Do not resend."""
+    """Recheck the current assignment before retrying the same message."""
 
 
 class StartedWithoutResult(SubmissionUncertain):
@@ -208,6 +208,7 @@ def message(config, target, card, source, note=None, *, question=False):
     destination = f'Итог или причину задержки оставь в {link("рабочей карточке", card)}.'
     # Keep the colleague's question and its links separate from the guide.
     guidance = (
+        'Сверь актуальную версию. При повторе продолжи начатое, готовое заново не выполняй. '
         'Если ты исполнитель и дело ещё не начато, отметь начало. '
         'Если нужно решение владельца, сразу передай ему новый вывод '
         'со ссылкой и поясни, что это меняет.')
@@ -248,13 +249,13 @@ def assignment_epoch(db, card):
     return row[0] if row else 0
 
 
-def review_snapshot(epoch, key, revision, owner, recorded):
+def review_snapshot(epoch, key, revision, owner, recorded, repeat):
     """An optimistic concurrency check, not an access credential.
 
     A recorded route may only retire obsolete work. It cannot attach an
     owner to a previous attempt or be used for a new submission.
     """
-    parts = ["review-v1", epoch, key, revision, owner, recorded]
+    parts = ["review-v2", epoch, key, revision, owner, recorded, repeat]
     digest = hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
     return f"{epoch}.{digest}"
 
@@ -281,8 +282,9 @@ def note_assignment(db, card, worker, review_source, revision, owner, *, observe
                    (card, review_source, worker, revision))
 
 
-def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
-          revision=None, review_source=None, claim=None, draft_epoch=None, snapshot=None):
+def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False,
+          owner=None, pending_for=None, revision=None, review_source=None,
+          claim=None, draft_epoch=None, snapshot=None):
     """A draft snapshots its epoch. Only send can reserve a new attempt."""
     if op not in {"send", "status", "write", "observe"}:
         raise ValueError("unknown action")
@@ -291,6 +293,11 @@ def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
         db.execute("""CREATE TABLE IF NOT EXISTS handover(
             recipient TEXT, card TEXT, source TEXT, sent INTEGER, taken INTEGER,
             held INTEGER NOT NULL, PRIMARY KEY(recipient,card,source)) WITHOUT ROWID""")
+        # A reservation is not a successful send. Keep the original ledger
+        # readable on rollback and store only the latest result, never the body.
+        db.execute("""CREATE TABLE IF NOT EXISTS delivery_outcome(
+            recipient TEXT, card TEXT, source TEXT, first_attempt INTEGER, result TEXT,
+            PRIMARY KEY(recipient,card,source)) WITHOUT ROWID""")
         # Keep at most one optional return address for a card. No extra Craft
         # fields or changes to the old journal format are needed for rollback.
         db.execute("""CREATE TABLE IF NOT EXISTS notice_target(
@@ -325,41 +332,62 @@ def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
             if (not attempt or type(attempt[0]) is not int or attempt[0] <= 0
                     or now - attempt[0] < NOTICE_DELAY):
                 return "unavailable"
-        row = db.execute("""SELECT sent FROM handover
-            WHERE recipient=? AND card=? AND source=?""", key).fetchone()
+        prior = db.execute("""SELECT h.sent, h.taken, h.held, d.result FROM handover h
+            LEFT JOIN delivery_outcome d ON d.recipient=h.recipient AND d.card=h.card
+                AND d.source=h.source AND d.first_attempt=h.sent
+            WHERE h.recipient=? AND h.card=? AND h.source=?""", key).fetchone()
+        if outcome:
+            return (prior[3] or "unknown") if prior else "ready"
+        if elapsed and prior:
+            since = prior[0]
+            return (f"recorded {now - since}" if type(since) is int and 0 < since <= now
+                    else "recorded")
+        # Old clients only reserved a slot. When the destination and work
+        # still match, that slot can be reused after a failure or a crash.
+        if prior and (prior[2] or prior[3] == "denied"):
+            return "unavailable"
+        recorded = prior and not repeat and (prior[1] is not None or prior[3] == "success")
         confirming = review_source is not None and pending_for is None
+        if confirming and prior and not recorded:
+            # A different assignment still requires observation first.
+            # Never upgrade a stale ticket into a fresh send on its own.
+            current = db.execute("""SELECT source, worker, revision, owner
+                FROM review_target WHERE card=?""", (card,)).fetchone()
+            recorded = current is not None and (
+                current[:3] != (source, target, revision)
+                or (current[3] is not None and current[3] != owner))
+        if prior and not recorded and op == "status" and claim and not claim():
+            return "busy"
         if confirming:
             # Compare in the same transaction as the reservation or change.
             # A locally re-read epoch at write time misses concurrent changes
             # between the sender's status and the first line of write.
             epoch = assignment_epoch(db, card)
-            seen = review_snapshot(epoch, key, revision, owner, True)
-            free = review_snapshot(epoch, key, revision, owner, False)
+            seen = review_snapshot(epoch, key, revision, owner, True, repeat)
+            free = review_snapshot(epoch, key, revision, owner, False, repeat)
             if op == "status":
-                return "recorded " + seen if row else "ready " + free
+                return "recorded " + seen if recorded else "ready " + free
             if snapshot == seen:
                 if op == "write":
                     return True, epoch
                 op = "observe"  # Even when the receipt has since vanished.
             elif snapshot != free or op == "observe":
                 return "unavailable"
-            elif row:
+            elif recorded:
                 return "recorded"  # Other clients may share the journal.
         if op == "write":
-            return bool(row), assignment_epoch(db, card)
+            return bool(recorded), assignment_epoch(db, card)
         if confirming and db.execute("""SELECT 1 FROM retired_review
                 WHERE card=? AND source=? AND worker=? AND revision=?""",
                 (card, source, target, revision)).fetchone():
-            return "recorded" if row else "unavailable"
+            return "recorded" if recorded else "unavailable"
         # A confirmed reassignment supersedes old work even when the
         # original reservation vanished after status or during the guard.
         # Never allow a stale draft to restore its own earlier assignment.
         fresh = draft_epoch is None or assignment_epoch(db, card) == draft_epoch
-        if confirming and fresh and (row or op == "observe"):
+        if confirming and fresh and (recorded or op == "observe"):
             note_assignment(db, card, target, review_source, revision, owner, observe=True)
-        if row:
-            if elapsed and type(row[0]) is int and 0 < row[0] <= now:
-                return f"recorded {now - row[0]}"
+        if recorded:
             return "recorded"
         if op == "status":
             return "ready"
@@ -370,22 +398,42 @@ def apply(db, op, key, now, *, elapsed=False, owner=None, pending_for=None,
             return "unavailable"
         # Invalidate obsolete drafts and return addresses even if the new
         # chat is busy. This does not reserve a send or arm a new notice.
+        if assigning and prior and not confirming:
+            assigned = db.execute("""SELECT worker, owner, revision
+                FROM notice_target WHERE card=?""", (card,)).fetchone()
+            if (assigned and assigned != (target, owner, revision)) or db.execute(
+                    "SELECT 1 FROM review_target WHERE card=?", (card,)).fetchone():
+                return "unavailable"
+        if prior and claim and not claim():
+            return "busy"
         if assigning:
             note_assignment(db, card, target, review_source, revision, owner, observe=False)
-        if claim is not None and not claim():
+        if not prior and claim is not None and not claim():
             return "busy"
-        db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (*key, now))
+        first_attempt = prior[0] if prior else now
+        if not prior:
+            db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (*key, now))
+        db.execute("INSERT OR REPLACE INTO delivery_outcome VALUES(?,?,?,?,?)",
+                   (*key, first_attempt, "unknown"))
         if assigning and owner is not None:
             if review_source is not None:
                 db.execute("UPDATE review_target SET owner=? WHERE card=?", (owner, card))
             else:
                 db.execute("INSERT INTO notice_target VALUES(?,?,?,?)",
                            (card, target, owner, revision))
-        return "deliver"
+        return "deliver", first_attempt, prior is not None
+
+
+def finish(db, key, first_attempt, result):
+    """The per-chat lock still belongs to this invocation."""
+    db.execute("""UPDATE delivery_outcome SET result=?
+        WHERE recipient=? AND card=? AND source=? AND first_attempt=?""",
+               (result, *key, first_attempt))
 
 
 def action(config, state, op, key, now, *, interactive, execute, read_note=None,
-           elapsed=False, pending_for=None, owner=None, revision=None, question=False,
+           elapsed=False, outcome=False, repeat=False, pending_for=None, owner=None,
+           revision=None, question=False,
            review=False, no_notice=False, recorded_only=False, snapshot=None,
            can_launch=None):
     target, card, source = key
@@ -398,6 +446,10 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
         raise ValueError("unregistered destination")
     if elapsed and (op != "status" or review):
         raise ValueError("elapsed time is only for ordinary status")
+    if outcome and (op != "status" or elapsed or (review and pending_for is None)):
+        raise ValueError("outcome requires a single status lookup")
+    if repeat and (elapsed or outcome or recorded_only):
+        raise ValueError("a repeat requires an actionable route")
     if snapshot is not None and (not review or op == "status" or pending_for is not None):
         raise ValueError("unexpected review snapshot")
     if revision is not None:
@@ -467,7 +519,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
             draft_epoch = None
             if op == "write":
                 initial = apply(db, "write", key, 0, review_source=source if review else None,
-                                revision=revision, owner=owner, snapshot=snapshot)
+                                revision=revision, owner=owner, snapshot=snapshot, repeat=repeat)
                 if isinstance(initial, str):
                     return initial
                 recorded, draft_epoch = initial
@@ -489,30 +541,41 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                 return "unavailable"
             # Capture the time after composing the note, just before launch.
             now = now() if callable(now) else now
-            outcome = apply(db, op, key, now, elapsed=elapsed, owner=owner,
-                            pending_for=pending_for, revision=revision,
-                            review_source=source if review else None, draft_epoch=draft_epoch,
-                            snapshot=snapshot, claim=lambda: claim_chat(sending, state, target))
-        if outcome == "deliver":
+            result = apply(db, op, key, now, elapsed=elapsed, outcome=outcome, repeat=repeat,
+                           owner=owner, pending_for=pending_for, revision=revision,
+                           review_source=source if review else None, draft_epoch=draft_epoch,
+                           snapshot=snapshot, claim=lambda: claim_chat(sending, state, target))
+        if isinstance(result, str):
+            return result
+        outcome, first_attempt, retry = result
+        with closing(sqlite3.connect(state / "handover.sqlite", timeout=8)) as db, db:
             # The reservation is durable before invoking the interactive client.
             try:
                 execute(target, body or message(config, target, card, source, question=question))
-            except SubmissionUncertain:
+            except SubmissionUncertain as exc:
                 # A slow or successful review is not an outage. Only a known
                 # ambiguous exit can enable the owner's one-time check.
+                finish(db, key, first_attempt, "started" if isinstance(exc, StartedWithoutResult)
+                       else "uncertain")
                 if review and owner is not None:
-                    with closing(sqlite3.connect(state / "handover.sqlite", timeout=8)) as db, db:
-                        db.execute("""UPDATE review_target SET uncertain=1 WHERE card=?
-                            AND source=? AND worker=? AND owner=? AND revision=?""",
-                            (card, source, target, owner, revision))
+                    db.execute("""UPDATE review_target SET uncertain=1 WHERE card=?
+                        AND source=? AND worker=? AND owner=? AND revision=?""",
+                        (card, source, target, owner, revision))
+                db.commit()
+                raise
+            except PermissionError:
+                finish(db, key, first_attempt, "denied")
+                db.commit()
                 raise
             except (FileNotFoundError, NotSubmitted) as exc:
-                # Only a known pre-submission failure releases this reservation.
-                # Denials, disconnects and unknown outcomes stay recorded.
-                with closing(sqlite3.connect(state / "handover.sqlite", timeout=8)) as db, db:
+                if retry:
+                    finish(db, key, first_attempt, "not_sent")
+                else:
                     removed = db.execute("""DELETE FROM handover WHERE recipient=? AND card=?
                                AND source=? AND sent=? AND taken IS NULL AND held=0""",
                                (*key, now))
+                    db.execute("""DELETE FROM delivery_outcome
+                        WHERE recipient=? AND card=? AND source=?""", key)
                     if removed.rowcount and review and pending_for is None:
                         # Release only this attempt, never the assignment.
                         db.execute("""UPDATE review_target SET owner=NULL, uncertain=0
@@ -523,7 +586,10 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                                    (card, target))
                 if isinstance(exc, NotSubmitted):
                     return str(exc)
+                db.commit()
                 raise
+            else:
+                finish(db, key, first_attempt, "success")
         return outcome
 
 
@@ -545,6 +611,8 @@ def main():
     parser.add_argument("action", choices=("status", "send", "write", "check"))
     parser.add_argument("key", nargs="*")
     parser.add_argument("--elapsed", action="store_true")
+    parser.add_argument("--outcome", action="store_true")
+    parser.add_argument("--repeat", action="store_true")
     parser.add_argument("--question", action="store_true")
     parser.add_argument("--review", action="store_true")
     parser.add_argument("--no-notice", action="store_true")
@@ -580,7 +648,8 @@ def run_cli(parser, op, launching, activation):
     with zipfile.ZipFile(package) as bundle:
         config = validate(json.loads(bundle.read("directory.json")))
     if args.action == "check":
-        if (args.key or args.elapsed or args.question or args.review or args.no_notice or
+        if (args.key or args.elapsed or args.outcome or args.repeat or args.question or
+                args.review or args.no_notice or
                 args.recorded_only or args.snapshot is not None or
                 any(x is not None for x in (args.pending_for, args.owner, args.revision))
                 or not os.access(CODEX, os.X_OK)):
@@ -593,7 +662,8 @@ def run_cli(parser, op, launching, activation):
     # Hold the shared lock only from the final check through passing the
     # message to the client. Neither composing nor waiting for a reply blocks a release.
     print(action(config, state, args.action, tuple(args.key), lambda: int(time.time()),
-                 elapsed=args.elapsed, question=args.question, review=args.review,
+                 elapsed=args.elapsed, outcome=args.outcome, repeat=args.repeat,
+                 question=args.question, review=args.review,
                  pending_for=args.pending_for, no_notice=args.no_notice,
                  recorded_only=args.recorded_only, snapshot=args.snapshot,
                  owner=args.owner, revision=args.revision, interactive=interactive,
@@ -607,11 +677,11 @@ if __name__ == "__main__":
         main()
     except StartedWithoutResult:
         sys.exit("Рабочий чат начал обрабатывать сообщение. Результат неизвестен. "
-                 "Не дублируй поручение. Сверь ход работы в карточке.")
+                 "Сверь карточку. Если дело не сдвинулось, повтори сообщение до успеха.")
     except SubmissionUncertain:
-        sys.exit("Неясно, дошло ли сообщение. Не дублируй его. Сверь ход работы в карточке. "
-                 "Если нужна помощь, сообщи руководителю, какое дело задержалось.")
+        sys.exit("Неясно, дошло ли сообщение. Сверь карточку и повтори сообщение до успеха "
+                 "с паузами, пока просьба актуальна. При задержке попроси помощи у руководителя.")
     except (EOFError, PermissionError, ValueError, TypeError, KeyError, sqlite3.Error, OSError,
             zipfile.BadZipFile, getpass.GetPassWarning):
-        sys.exit("Не удалось проверить связь. Остановись и сверь состояние дела в карточке. "
-                 "Не повторяй отправку, пока причина не ясна.")
+        sys.exit("Не удалось проверить связь. Сверь карточку и доступ. При временном сбое "
+                 "повтори отправку. Отказ в доступе передай ответственному.")
