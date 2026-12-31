@@ -540,6 +540,46 @@ sys.exit(1)
         self.assertEqual(screen.strip(), "deliver")
         self.assertNotIn("Неясно, дошло", screen)
 
+    def test_packed_assignment_and_return_share_the_version_fence_across_processes(self):
+        directory = self.path / "directory.json"
+        directory.write_text(json.dumps(CFG))
+        self.fake_cli("assert sys.stdin.read().count('blockId=') >= 2\n")
+        (self.path / "delivery.py").write_text(Path(delivery.__file__).read_text().replace(
+            'CODEX = "/usr/local/bin/codex"', f"CODEX = {delivery.CODEX!r}"))
+        client = self.activate_fixture(directory)
+        argv = [sys.executable, "-IB", str(client)]
+        env = {**os.environ, "HOME": str(self.path)}
+        card = KEY[1]
+        before = f"{KEY[0]} {card} {card} --assign --owner {uid(8)} --revision {REV}"
+        after = f"{uid(8)} {card} {KEY[2]} --assign"
+
+        def ready(route):
+            status = subprocess.run([*argv, "status"], input=route + "\n", text=True,
+                                    capture_output=True, check=True, env=env, timeout=5)
+            self.assertRegex(status.stdout, r"^ready [0-9]+\.[a-f0-9]{64}\n$")
+            return route + " --snapshot " + status.stdout.strip().split()[1]
+
+        def offer(route):
+            master, slave = os.openpty()
+            self.addCleanup(os.close, master)
+            self.addCleanup(os.close, slave)
+            with subprocess.Popen([*argv, "send"], stdin=slave, stdout=slave, stderr=slave,
+                                  start_new_session=True, env=env) as proc:
+                try:
+                    self.assertTrue(select.select([master], [], [], 4)[0])
+                    self.assertIn("Адреса и параметры", os.read(master, 512).decode())
+                    os.write(master, (route + "\n").encode())
+                    self.assertEqual(proc.wait(5), 0)
+                    return os.read(master, 4096).decode().strip()
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        self.assertEqual(offer(ready(before)), "deliver")
+        old = ready(before + " --repeat")
+        self.assertEqual(offer(ready(after)), "deliver")
+        self.assertEqual(offer(old), "unavailable")
+        self.assertEqual(offer(ready(after + " --repeat")), "deliver")
+
     def test_an_open_chat_without_the_matching_turn_is_not_admission(self):
         screen = self.failed_client_screen(f"""
 sys.stdin.read()

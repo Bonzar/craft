@@ -255,11 +255,11 @@ def message(config, target, card, source, note=None, *, question=False):
     base = "craftdocs://open?spaceId=" + config["space"] + "&blockId="
     link = lambda label, ref: "[" + label + "](" + base + craft_id(ref) + ")"
     # Answering a question does not, by itself, put work in anyone's queue.
-    commitment = "Если поручаешь работу коллеге, сначала поставь её в его очередь и напиши ему. "
+    commitment = "Если поручаешь работу коллеге, поставь её в его очередь и напиши ему. "
     if question:
         # A follow-up in an owned conversation is not a new assignment.
         return (f'В {link("обращении", card)} остался {link("вопрос", source)}. '
-                f'{commitment}В той же карточке свяжи ответ с вопросом.')
+                f'Сверь прежние ответы. {commitment}Здесь свяжи ответ с вопросом.')
     # A hand-off should be possible without the recipient's earlier chat.
     # One link gives both the workflow and the employee directory.
     contact = (link("Как передать дело", config["workguide"]) if "workguide" in config
@@ -268,14 +268,15 @@ def message(config, target, card, source, note=None, *, question=False):
         if note is not None or target != config["hr"]:
             raise ValueError("only personnel intake may use this channel")
         return (f'В {link("«Сотрудниках»", card)} новая {link("карточка", source)}. '
+                'Сверь действующее оформление и сам рабочий чат. Повторно его не открывай. '
                 'Проверь основание для найма и запас по лимитам. '
                 f'{link("Приём на работу", config["workguide"])}')
     if card == config.get("inbox"):
         if note is not None:
             raise ValueError("the original request stays in the inbox")
         return (f'Во {link("«Входящих»", card)} открой {link("обращение", source)}. '
-                'Укажи в его карточке ответственного. '
-                f'{commitment}Итог оставь в обращении. Если нужна работа, дай ссылку на задачу или проект. '
+                'Сверь сделанное, укажи ответственного в его карточке. '
+                f'{commitment}Итог оставь здесь, дай ссылку на задачу, если она есть. '
                 + contact)
     # The sender cannot see a reply typed only in the recipient's session.
     # Link the place for the outcome, including on later revisions, without
@@ -286,7 +287,8 @@ def message(config, target, card, source, note=None, *, question=False):
     destination = f'Итог или причину задержки оставь в {link("рабочей карточке", card)}.'
     # Keep the colleague's question and its links separate from the guide.
     guidance = (
-        'Сверь актуальную версию. При повторе продолжи начатое, готовое заново не выполняй. '
+        'Сверь назначение и версию. Перед действием проверь сам результат по этому делу и версии, '
+        'даже если запись о нём пропала. Готовое не повторяй. При сомнении сначала выясни исход. '
         'Если ты исполнитель и дело ещё не начато, отметь начало. '
         'Если нужно решение владельца, сразу передай ему новый вывод '
         'со ссылкой и поясни, что это меняет.')
@@ -327,31 +329,55 @@ def assignment_epoch(db, card):
     return row[0] if row else 0
 
 
-def review_snapshot(epoch, key, revision, owner, recorded, repeat):
+def route_snapshot(epoch, key, revision, owner, recorded, repeat, *, mode="review-v2"):
     """An optimistic concurrency check, not an access credential.
 
     A recorded route may only retire obsolete work. It cannot attach an
     owner to a previous attempt or be used for a new submission.
     """
-    parts = ["review-v2", epoch, key, revision, owner, recorded, repeat]
+    parts = [mode, epoch, key, revision, owner, recorded, repeat]
     digest = hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
     return f"{epoch}.{digest}"
 
 
-def note_assignment(db, card, worker, review_source, revision, owner, *, observe):
+def advance_epoch(db, card):
+    db.execute("""INSERT INTO assignment_epoch VALUES(?,1)
+        ON CONFLICT(card) DO UPDATE SET epoch=epoch+1""", (card,))
+
+
+def note_assignment(db, card, worker, review_source, revision, owner, *, observe,
+                    source=None):
     """Separate confirmed routing from reservations, under BEGIN IMMEDIATE."""
     current = db.execute("""SELECT source, worker, revision, owner
         FROM review_target WHERE card=?""", (card,)).fetchone()
     same = current is not None and current[:3] == (review_source, worker, revision)
-    if same and observe and not (owner and current[3] and current[3] != owner):
+    if same and not (owner and current[3] and current[3] != owner):
+        if not observe:
+            advance_epoch(db, card)
         return  # Preserve an existing warning. Never backfill a missing one.
     if current and not same:
         # Stamps are opaque. A replay of a superseded stamp is not a change.
         db.execute("INSERT OR IGNORE INTO retired_review VALUES(?,?,?,?)",
                    (card, *current[:3]))
-    db.execute("""INSERT INTO assignment_epoch VALUES(?,1)
-        ON CONFLICT(card) DO UPDATE SET epoch=epoch+1""", (card,))
-    db.execute("DELETE FROM notice_target WHERE card=?", (card,))
+    advance_epoch(db, card)
+    # A return is a new assignment with its own decision link, even when
+    # there is no optional notice owner. Unlabelled material cannot assign.
+    if review_source is None:
+        active = db.execute("""SELECT status FROM worker_route
+            WHERE card=? AND worker=? AND source=?""", (card, worker, source)).fetchone()
+        if active:
+            db.execute("""UPDATE worker_route SET status='active'
+                WHERE card=? AND worker=? AND source=?""", (card, worker, source))
+            return
+    db.execute("UPDATE worker_route SET status='retired' WHERE card=? AND status!='retired'",
+               (card,))
+    if review_source is None:
+        db.execute("INSERT INTO worker_route VALUES(?,?,?,'active')", (card, worker, source))
+    if source == card and review_source is None:
+        # The first retry after upgrade can predate worker_route.
+        db.execute("DELETE FROM notice_target WHERE card=? AND worker<>?", (card, worker))
+    else:
+        db.execute("DELETE FROM notice_target WHERE card=?", (card,))
     db.execute("DELETE FROM review_target WHERE card=?", (card,))
     if review_source is not None:
         # Keep the current assignment even when no receipt survives. No
@@ -360,7 +386,7 @@ def note_assignment(db, card, worker, review_source, revision, owner, *, observe
                    (card, review_source, worker, revision))
 
 
-def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False,
+def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assign=False,
           owner=None, pending_for=None, revision=None, review_source=None,
           claim=None, draft_epoch=None, snapshot=None):
     """A draft snapshots its epoch. Only send can reserve a new attempt."""
@@ -392,6 +418,9 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False,
         # draft cannot become valid again merely because both targets are gone.
         db.execute("""CREATE TABLE IF NOT EXISTS assignment_epoch(
             card TEXT PRIMARY KEY, epoch INTEGER NOT NULL) WITHOUT ROWID""")
+        db.execute("""CREATE TABLE IF NOT EXISTS worker_route(
+            card TEXT, worker TEXT, source TEXT, status TEXT,
+            PRIMARY KEY(card,worker,source)) WITHOUT ROWID""")
         target, card, source = key
         if pending_for is not None:
             # The caller re-reads the card. Compare its current stamp, recipient
@@ -422,11 +451,30 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False,
                     else "recorded")
         # Old clients only reserved a slot. When the destination and work
         # still match, that slot can be reused after a failure or a crash.
-        if prior and (prior[2] or prior[3] == "denied"):
+        if prior and (prior[2] or (prior[3] == "denied" and not repeat)):
             return "unavailable"
         recorded = prior and not repeat and (
             prior[1] is not None or prior[3] in ("accepted", "success"))
         confirming = review_source is not None and pending_for is None
+        # A return assignment and an initial assignment share the same
+        # status -> final Craft re-read -> send/write protocol. A stale
+        # ticket cannot be reused after a change of worker or reviewer.
+        if assign:
+            epoch = assignment_epoch(db, card)
+            ticket = route_snapshot(epoch, key, revision, owner, False, repeat, mode="assign")
+            if op != "status" and ticket != snapshot:
+                return "unavailable"
+        if not confirming and pending_for is None and not recorded:
+            route = db.execute("""SELECT status FROM worker_route
+                WHERE card=? AND worker=? AND source=?""", (card, target, source)).fetchone()
+            if route and (route[0] == "retired" or
+                          (not assign and (route[0] == "check" or source != card))):
+                return "unavailable"
+            if prior and not route and (card == source or assign):
+                # A legacy reservation cannot supersede a later assignment.
+                if db.execute("""SELECT 1 FROM worker_route
+                        WHERE card=? AND status!='retired'""", (card,)).fetchone():
+                    return "unavailable"
         if confirming and prior and not recorded:
             # A different assignment still requires observation first.
             # Never upgrade a stale ticket into a fresh send on its own.
@@ -442,8 +490,8 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False,
             # A locally re-read epoch at write time misses concurrent changes
             # between the sender's status and the first line of write.
             epoch = assignment_epoch(db, card)
-            seen = review_snapshot(epoch, key, revision, owner, True, repeat)
-            free = review_snapshot(epoch, key, revision, owner, False, repeat)
+            seen = route_snapshot(epoch, key, revision, owner, True, repeat)
+            free = route_snapshot(epoch, key, revision, owner, False, repeat)
             if op == "status":
                 return "recorded " + seen if recorded else "ready " + free
             if snapshot == seen:
@@ -469,10 +517,10 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False,
         if recorded:
             return "recorded"
         if op == "status":
-            return "ready"
+            return "ready " + ticket if assign else "ready"
         if op == "observe":
             return "unavailable"
-        assigning = card == source or (review_source is not None and pending_for is None)
+        assigning = assign or card == source or confirming
         if assigning and not fresh:
             return "unavailable"
         # Invalidate obsolete drafts and return addresses even if the new
@@ -480,13 +528,28 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False,
         if assigning and prior and not confirming:
             assigned = db.execute("""SELECT worker, owner, revision
                 FROM notice_target WHERE card=?""", (card,)).fetchone()
-            if (assigned and assigned != (target, owner, revision)) or db.execute(
-                    "SELECT 1 FROM review_target WHERE card=?", (card,)).fetchone():
+            if assigned and assigned[0] != target:
                 return "unavailable"
+            if db.execute("SELECT 1 FROM review_target WHERE card=?", (card,)).fetchone():
+                return "unavailable"
+            if assigned and owner is not None and assigned[1:] != (owner, revision):
+                if not assign and assigned[1] != owner:
+                    return "unavailable"
+                # A fresh check of the same work survives unrelated edits.
+                # The old attempt can never authorize a new warning.
+                db.execute("DELETE FROM notice_target WHERE card=?", (card,))
         if prior and claim and not claim():
             return "busy"
         if assigning:
-            note_assignment(db, card, target, review_source, revision, owner, observe=False)
+            note_assignment(db, card, target, review_source, revision, owner, observe=False,
+                            source=source)
+        elif pending_for is None and not prior:
+            # Legacy clients delivered a return as a normal material link.
+            # It can invalidate the old read, never choose the new assignee.
+            changed = db.execute("""UPDATE worker_route SET status='check'
+                WHERE card=? AND worker<>? AND status!='retired'""", (card, target))
+            if changed.rowcount:
+                advance_epoch(db, card)
         if not prior and claim is not None and not claim():
             return "busy"
         first_attempt = prior[0] if prior else now
@@ -494,11 +557,11 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False,
             db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (*key, now))
         db.execute("INSERT OR REPLACE INTO delivery_outcome VALUES(?,?,?,?,?)",
                    (*key, first_attempt, "unknown"))
-        if assigning and owner is not None:
+        if assigning and not prior and owner is not None:
             if review_source is not None:
                 db.execute("UPDATE review_target SET owner=? WHERE card=?", (owner, card))
             else:
-                db.execute("INSERT INTO notice_target VALUES(?,?,?,?)",
+                db.execute("INSERT OR REPLACE INTO notice_target VALUES(?,?,?,?)",
                            (card, target, owner, revision))
         return "deliver", first_attempt, prior is not None
 
@@ -511,7 +574,7 @@ def finish(db, key, first_attempt, result):
 
 
 def action(config, state, op, key, now, *, interactive, execute, read_note=None,
-           elapsed=False, outcome=False, repeat=False, pending_for=None, owner=None,
+           elapsed=False, outcome=False, repeat=False, assign=False, pending_for=None, owner=None,
            revision=None, question=False,
            review=False, no_notice=False, recorded_only=False, snapshot=None,
            can_launch=None):
@@ -529,8 +592,11 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
         raise ValueError("outcome requires a single status lookup")
     if repeat and (elapsed or outcome or recorded_only):
         raise ValueError("a repeat requires an actionable route")
-    if snapshot is not None and (not review or op == "status" or pending_for is not None):
-        raise ValueError("unexpected review snapshot")
+    if assign and (review or question or pending_for is not None or outcome or elapsed or
+                   card in {config.get("inbox"), config.get("staff")}):
+        raise ValueError("expected a work assignment")
+    if snapshot is not None and (not (review or assign) or op == "status" or pending_for is not None):
+        raise ValueError("unexpected assignment snapshot")
     if revision is not None:
         revision_id(revision)
     if recorded_only:
@@ -598,7 +664,8 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
             draft_epoch = None
             if op == "write":
                 initial = apply(db, "write", key, 0, review_source=source if review else None,
-                                revision=revision, owner=owner, snapshot=snapshot, repeat=repeat)
+                                revision=revision, owner=owner, snapshot=snapshot, repeat=repeat,
+                                assign=assign)
                 if isinstance(initial, str):
                     return initial
                 recorded, draft_epoch = initial
@@ -623,7 +690,8 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
             result = apply(db, op, key, now, elapsed=elapsed, outcome=outcome, repeat=repeat,
                            owner=owner, pending_for=pending_for, revision=revision,
                            review_source=source if review else None, draft_epoch=draft_epoch,
-                           snapshot=snapshot, claim=lambda: claim_chat(sending, state, target))
+                           snapshot=snapshot, assign=assign,
+                           claim=lambda: claim_chat(sending, state, target))
         if isinstance(result, str):
             return result
         outcome, first_attempt, retry = result
@@ -670,6 +738,10 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                 raise
             else:
                 finish(db, key, first_attempt, "accepted" if receipt == "accepted" else "success")
+                if review and pending_for is None:
+                    db.execute("""UPDATE review_target SET uncertain=0 WHERE card=?
+                        AND source=? AND worker=? AND revision=?""",
+                        (card, source, target, revision))
         return outcome
 
 
@@ -695,6 +767,7 @@ def main():
     parser.add_argument("--repeat", action="store_true")
     parser.add_argument("--question", action="store_true")
     parser.add_argument("--review", action="store_true")
+    parser.add_argument("--assign", action="store_true")
     parser.add_argument("--no-notice", action="store_true")
     parser.add_argument("--recorded-only", action="store_true")
     parser.add_argument("--snapshot", metavar="SNAPSHOT")
@@ -729,7 +802,7 @@ def run_cli(parser, op, launching, activation):
         config = validate(json.loads(bundle.read("directory.json")))
     if args.action == "check":
         if (args.key or args.elapsed or args.outcome or args.repeat or args.question or
-                args.review or args.no_notice or
+                args.review or args.assign or args.no_notice or
                 args.recorded_only or args.snapshot is not None or
                 any(x is not None for x in (args.pending_for, args.owner, args.revision))
                 or not os.access(CODEX, os.X_OK)):
@@ -743,7 +816,7 @@ def run_cli(parser, op, launching, activation):
     # message to the client. Neither composing nor waiting for a reply blocks a release.
     print(action(config, state, args.action, tuple(args.key), lambda: int(time.time()),
                  elapsed=args.elapsed, outcome=args.outcome, repeat=args.repeat,
-                 question=args.question, review=args.review,
+                 question=args.question, review=args.review, assign=args.assign,
                  pending_for=args.pending_for, no_notice=args.no_notice,
                  recorded_only=args.recorded_only, snapshot=args.snapshot,
                  owner=args.owner, revision=args.revision, interactive=interactive,
