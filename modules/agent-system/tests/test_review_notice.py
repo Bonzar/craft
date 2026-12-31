@@ -90,13 +90,33 @@ class ReviewNoticeTests(unittest.TestCase):
         self.assertEqual(self.handoff(op="status"), "ready")
         self.assertEqual(self.notice("send"), "unavailable")
 
+    def delay_outcome(self, refusal, after_launch):
+        """Delay processing of one error after the real launch fence is down.
+
+        A replacement cannot run *during* the old launch any more. A late
+        failure after admission still must not damage a newer assignment.
+        """
+        from unittest.mock import patch
+        original = delivery.launch
+        def one(*args):
+            return refusal(*args)
+        def delayed(guard, execute, target, body):
+            try:
+                return original(guard, execute, target, body)
+            finally:
+                if execute is one:
+                    after_launch()
+        patcher = patch.object(delivery, "launch", delayed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return one
+
     def test_a_late_failure_cannot_obscure_the_new_reviewer(self):
-        def switch(*_):
+        def switch():
             with self.assertRaises(delivery.SubmissionUncertain):
                 self.handoff(worker=uid(6), link=uid(74), at=1001)
-            raise delivery.SubmissionUncertain()
         with self.assertRaises(delivery.SubmissionUncertain):
-            self.handoff(execute=switch)
+            self.handoff(execute=self.delay_outcome(failed, switch))
         self.assertEqual(self.notice("send"), "unavailable")
         self.assertEqual(self.notice("send", worker=uid(6), link=uid(74), at=1601), "deliver")
         self.assertEqual(len(self.sent), 1)
@@ -407,10 +427,9 @@ class ReviewNoticeTests(unittest.TestCase):
         b = uid(6)
         prior = (b, self.card, self.link)
         last = "2025-09-10T08:12:00.000+03:00"
-        def held(*_):
+        def held():
             reserved.set()
             self.assertTrue(release.wait(8))
-            raise delivery.NotSubmitted("busy")
         def compose():
             opened.set()
             self.assertTrue(finish.wait(8))
@@ -420,7 +439,7 @@ class ReviewNoticeTests(unittest.TestCase):
                           review=True, revision=NEW_REV, owner=self.owner,
                           read_note=compose, execute=self.unexpected)
         with ThreadPoolExecutor(max_workers=2) as pool:
-            attempt = pool.submit(self.handoff, worker=b, execute=held)
+            attempt = pool.submit(self.handoff, worker=b, execute=self.delay_outcome(busy, held))
             try:
                 self.assertTrue(reserved.wait(8))
                 if draft:
@@ -526,12 +545,11 @@ class ReviewNoticeTests(unittest.TestCase):
         reserved, release = Event(), Event()
         b, c = uid(6), uid(7)
         prior = (b, self.card, self.link)
-        def held(*_):
+        def held():
             reserved.set()
             self.assertTrue(release.wait(8))
-            raise delivery.NotSubmitted("busy")
         with ThreadPoolExecutor(max_workers=2) as pool:
-            attempt = pool.submit(self.handoff, worker=b, execute=held)
+            attempt = pool.submit(self.handoff, worker=b, execute=self.delay_outcome(busy, held))
             try:
                 self.assertTrue(reserved.wait(8))
                 with self.assertRaises(delivery.SubmissionUncertain):

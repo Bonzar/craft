@@ -394,3 +394,123 @@ if result.read_text() == 'done':
         self.assertEqual(self.call(**notice), "unavailable")
         self.assertEqual(self.call("write", first, 1610), "unavailable")
         self.assertEqual(self.call(key=first, assign=True, repeat=True), "unavailable")
+
+    def test_work_item_stays_fenced_from_reservation_to_admission(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        for i, kind in enumerate(("assign", "return", "review")):
+            c, s = uid(910+i), uid(920+i)
+            a, b = uid(5), uid(6)
+            old = (a,c,s if kind == "review" else c)
+            new = (b,c,c if kind == "assign" else s)
+            before = (dict(review=True, revision=REV, owner=uid(8)) if kind == "review"
+                      else dict(assign=True))
+            after = (dict(review=True, revision=NEW_REV, owner=uid(8)) if kind == "review"
+                     else dict(assign=True))
+            with self.assertRaises(delivery.SubmissionUncertain):
+                self.call("send", old, snapshot=self.ticket(old, **before),
+                          error=delivery.SubmissionUncertain(), **before)
+            held, release = Event(), Event()
+            def admit(*_):
+                held.set()
+                self.assertTrue(release.wait(8))
+                return "accepted"
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                delayed = pool.submit(action, CFG, self.state, "write", old, 1005,
+                                      interactive=True, execute=admit, read_note=lambda:self.note,
+                                      snapshot=self.ticket(old, **before), **before)
+                try:
+                    self.assertTrue(held.wait(8))
+                    token = self.ticket(new, **after)
+                    for op in ("send","write"):
+                        self.assertEqual(self.call(op, new, snapshot=token, **after), "busy")
+                    self.assertEqual(self.call(key=new, outcome=True), "ready")
+                    self.assertEqual(self.call("send", (b,uid(930+i),uid(930+i))), "deliver")
+                finally:
+                    release.set()
+                self.assertEqual(delayed.result(timeout=8), "deliver")
+            self.assertEqual(self.call("write", new, snapshot=self.ticket(new, **after),
+                                       **after), "deliver")
+            self.assertEqual(self.call(key=old, outcome=True), "accepted")
+
+    def test_fresh_stamp_for_same_material_retries_without_fake_reassignment(self):
+        for i, op in enumerate(("send", "write")):
+            key = KEY[0], uid(950+i), KEY[2]
+            original = dict(review=True, revision=REV, owner=uid(8))
+            with self.assertRaises(delivery.SubmissionUncertain):
+                self.call(op, key, snapshot=self.ticket(key, **original),
+                          error=delivery.SubmissionUncertain(), **original)
+            stale = self.ticket(key, **original)
+            edited = dict(original, revision=NEW_REV, repeat=True)
+            self.assertEqual(self.call(op,key,snapshot=self.ticket(key, **edited), **edited),
+                             "deliver")
+            self.assertEqual(self.call(op,key,snapshot=stale, **original),"unavailable")
+            self.assertEqual(self.call(key=(uid(8),*key[1:]), at=1700, review=True,
+                                       pending_for=key[0], revision=REV), "unavailable")
+
+    def test_delayed_material_retry_cannot_overtake_a_new_recipient(self):
+        for i, mode in enumerate(("owner", "assignment", "review")):
+            card, source = uid(970+i), uid(980+i)
+            old, new = (uid(5), card, source), (uid(6), card, source)
+            with self.assertRaises(delivery.SubmissionUncertain):
+                self.call("write", old, error=delivery.SubmissionUncertain())
+            self.assertEqual(self.call(key=old), "ready")
+            def change():
+                args = {} if mode == "owner" else (dict(assign=True) if mode == "assignment"
+                        else dict(review=True, no_notice=True, revision=REV))
+                if args:
+                    args["snapshot"] = self.ticket(new, **args)
+                self.assertEqual(self.call("send", new, **args), "deliver")
+                return self.note
+            self.assertEqual(action(CFG, self.state, "write", old, 1005, interactive=True,
+                                    read_note=change, execute=self.fail), "unavailable")
+            self.assertEqual(self.call("send", old), "unavailable")
+            self.assertEqual(self.call("send", old, repeat=True), "unavailable")
+            self.assertEqual(self.call(key=new, outcome=True), "success")
+            # An advisory message that is still relevant needs a new
+            # status and Craft re-read. It cannot reassign the work.
+            self.assertEqual(self.call("write", old, snapshot=self.ticket(old)), "deliver")
+            self.assertEqual(self.call(key=new, outcome=True), "success")
+
+    def test_crossed_calls_have_opposite_busy_advice_and_both_can_continue(self):
+        a, b = uid(5), uid(6)
+        work = {a: (b, uid(540), uid(540)), b: (a, uid(541), uid(542))}
+        active = {a, b}
+        received = []
+        def send(sender):
+            key = work[sender]
+            target, card, source = key
+            rules = (dict(assign=True) if card == source
+                     else dict(review=True, revision=REV, no_notice=True))
+            def post(t, body):
+                if t in active:
+                    raise delivery.NotSubmitted("busy")
+                self.assertNotIn(sender, body)
+                self.assertIn(card, body)
+                self.assertIn(source, body)
+                active.add(t)
+                received.append(t)
+                return "accepted"
+            return action(CFG, self.state, "write", key, 1000, interactive=True,
+                          execute=post, read_note=lambda: self.note, sender=sender,
+                          snapshot=self.ticket(key, **rules), **rules)
+        for _ in range(2):
+            self.assertEqual(send(a), "busy")
+            self.assertEqual(send(b), "busy yield")
+        # Both requests are visible in their original board items. B
+        # finishes its own turn. A's retry starts B immediately.
+        active.remove(b)
+        self.assertEqual(send(a), "deliver")
+        active.remove(a)
+        self.assertEqual(send(b), "deliver")
+        self.assertEqual(received, [b, a])
+        for key in work.values():
+            self.assertEqual(self.call(key=key, outcome=True), "accepted")
+
+    def test_busy_hint_does_not_grant_identity_or_apply_to_backup(self):
+        for sender in (uid(99), KEY[0], "name"):
+            with self.assertRaises(ValueError):
+                self.call("write", assign=True, sender=sender)
+        with self.assertRaises(ValueError):
+            self.call("send", assign=True, sender=uid(6))
+        self.assertEqual(self.sent, [])
