@@ -317,8 +317,8 @@ contract("actual interruption", "При угрозе сроку", "руково�
 check(roles.includes("работа остановилась") && roles.includes("сотрудник уходит") &&
   roles.includes("срок под угрозой") && roles.includes("берёт дело на себя"),
   "the manager acts on a real need and can take responsibility directly");
-check(!/найти заместителя|условия подмены|организует подмену|подмену на том же уровне/i
-  .test([system, company, roles, coordination].join("\n")), "no standing deputy requirement");
+check(!/найти заместителя|условия подмены|организует подмену|подмену на том же уровне|согласуй подмену/i
+  .test([system, company, planning, roles, coordination].join("\n")), "no standing deputy requirement");
 contract("partial work", "Продолжай независимую работу", "не доказывает блокировку",
   "используй vm-changes", "В рабочей карточке", "что мешает работе");
 contract("independent decision", "устойчивую прямую ссылку", "конкретной версии",
@@ -341,6 +341,11 @@ check(coordination.includes("сверь карточку") && !roles.includes("c
 // Finite synthetic trace only. No transport, clocks or live sessions.
 const vmGuide = readFileSync(new URL("../modules/vm-changes/skill/SKILL.md", import.meta.url), "utf8");
 const rpc = vmGuide.split("### Временный сбой RPC −32000")[1].split("## До изменения")[0];
+check(!/квитанц|подтверди приём|запроси подтверждение/i.test(vmGuide),
+  "transport instructions do not reintroduce acknowledgements");
+check(rpc.includes("для чтения и thread/start") && rpc.includes("не повторяй отправку") &&
+  rpc.includes("сверь адресата, версию и состояние дела"),
+  "an uncertain write is not retried like a read");
 for (const term of ["Лимита попыток нет", "тем же ключом идемпотентности", "Retry-After",
   "без поиска результата", "только чат из успешного ответа", "не ставь на расписание"])
   check(rpc.includes(term), term);
@@ -392,7 +397,7 @@ planContract("simple correction keeps original history", "Начни с поль
   "в одной карточке без подзадач", "при следующем рабочем шаге", "сохрани историю");
 planContract("critical path first without serializing ready work", "своего исполнителя, артефакт и проверку",
   "критический путь", "Первой распредели", "независимые ветки запускай одновременно",
-  "продолжай независимую работу", "согласуй подмену", "Исключи повторное исполнение");
+  "продолжай независимую работу", "срок под угрозой", "руководителю", "До передачи");
 planContract("shared field has one writer", "до записи", "одного автора", "передаёт предложение",
   "доказанном разделении областей", "одну итоговую версию", "каждое изменение сохранилось");
 planContract("bound expansion", "ограниченный пилот", "условие остановки", "позволит расширить");
