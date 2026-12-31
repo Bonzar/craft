@@ -235,7 +235,8 @@ class DeliveryTests(unittest.TestCase):
             raise OSError("lost contact")
         with self.assertRaises(OSError):
             run(self.path, "send", execute=fail)
-        self.assertEqual(run(self.path, "send", execute=self.fail), "recorded")
+        self.assertEqual(run(self.path, "send", execute=lambda *_: self.fail("sent twice")),
+                         "recorded")
         self.assertEqual(run(self.path, "send", (KEY[0], KEY[1], uid(76))), "deliver")
 
     def test_process_exit_frees_the_chat_without_erasing_the_attempt(self):
@@ -349,6 +350,38 @@ print("private output", flush=True)
         self.assertNotIn("private", str(caught.exception))
         self.assertEqual(run(self.path, "status"), "recorded")
 
+    def test_cloud_start_survives_a_failed_wait_without_authorizing_a_retry(self):
+        header = '{"type":"thread.started","thread_id":"' + KEY[0] + '"}\n'
+        self.fake_cli(f"""
+sys.stdin.read()
+sys.stderr.write('private warning' * 10000)
+sys.stdout.write({header!r})
+print('{{"type":"turn.started"}}', flush=True)
+print('private output' * 10000)
+sys.exit(1)
+""")
+        with self.assertRaises(delivery.StartedWithoutResult):
+            run(self.path, "send", execute=delivery.submit)
+        self.assertEqual(run(self.path, "status"), "recorded")
+        self.assertEqual(run(self.path, "send", execute=self.fail), "recorded")
+
+    def test_only_the_admitted_turn_on_stdout_proves_a_start(self):
+        header = '{"type":"thread.started","thread_id":"' + KEY[0] + '"}\n'
+        turn = '{"type":"turn.started"}\n'
+        for out, err in [
+                (header, ''), (turn, ''), ('', header + turn),
+                (header, turn), (header + turn[:-1], ''),
+                (header.replace(KEY[0], uid(6)) + turn, ''),
+                (header + '{"type":"item.completed"}\n' + turn, ''),
+                (header + '{"type":"turn.started","text":"private"}\n', ''),
+                ('Error: remote thread already has an active turn\n', '')]:
+            with self.subTest(stdout=out, stderr=err):
+                self.fake_cli(f"sys.stdin.read()\nsys.stdout.write({out!r})\n"
+                              f"sys.stderr.write({err!r})\nsys.exit(1)\n")
+                with self.assertRaises(delivery.SubmissionUncertain) as failure:
+                    delivery.submit(KEY[0], "message")
+                self.assertIs(type(failure.exception), delivery.SubmissionUncertain)
+
     def test_local_directory_refusal_cannot_suppress_a_later_valid_delivery(self):
         error = ("Error: Not inside a trusted directory and "
                  "--skip-git-repo-check was not specified.")
@@ -419,10 +452,10 @@ print("private output", flush=True)
             self.assertEqual(follow_up.stdout.strip(), state)
             self.assertEqual(follow_up.stderr, "")
 
-    def test_failed_submission_gives_a_human_next_step_and_does_not_ask_for_a_receipt(self):
+    def failed_client_screen(self, script):
         directory = self.path / "directory.json"
         directory.write_text(json.dumps(CFG))
-        self.fake_cli("print(sys.stdin.read())\nprint('private failure')\nsys.exit(1)\n")
+        self.fake_cli(script)
         code = Path(delivery.__file__).read_text().replace(
             'CODEX = "/usr/local/bin/codex"', f"CODEX = {delivery.CODEX!r}")
         (self.path / "delivery.py").write_text(code)
@@ -443,13 +476,33 @@ print("private output", flush=True)
             finally:
                 if proc.poll() is None:
                     proc.kill()
-        for phrase in ("Не дублируй", "карточк", "помощ"):
+        for phrase in ("Не дублируй", "карточк"):
             self.assertIn(phrase, screen)
         for hidden in (*KEY, "private", "blocked", "receipt", "квитанц", "подтверди"):
             self.assertNotIn(hidden, screen)
         check = subprocess.run([*args, "status"], input=" ".join(KEY), text=True,
                                capture_output=True, check=True, env=env, timeout=5)
         self.assertEqual(check.stdout.strip(), "recorded")
+        return screen
+
+    def test_failed_submission_gives_a_human_next_step_and_does_not_ask_for_a_receipt(self):
+        screen = self.failed_client_screen(
+            "print(sys.stdin.read())\nprint('private failure')\nsys.exit(1)\n")
+        self.assertIn("помощ", screen)
+        self.assertIn("Неясно", screen)
+
+    def test_packed_client_distinguishes_start_from_result_without_showing_the_reply(self):
+        screen = self.failed_client_screen(f"""
+sys.stdin.read()
+print('private warning', file=sys.stderr)
+print('{{"type":"thread.started","thread_id":"{KEY[0]}"}}', flush=True)
+print('{{"type":"turn.started"}}', flush=True)
+print('private text')
+sys.exit(1)
+""")
+        self.assertIn("начал обрабатывать сообщение", screen)
+        self.assertIn("Результат неизвестен", screen)
+        self.assertNotIn("Неясно, дошло", screen)
 
     def test_native_craft_row_and_clarification_keep_exact_case(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5))

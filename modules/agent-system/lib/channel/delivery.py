@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import sqlite3
 import subprocess
 import sys
@@ -28,6 +29,31 @@ class NotSubmitted(Exception):
 
 class SubmissionUncertain(OSError):
     """The client exited after a possible submission. Do not resend."""
+
+
+class StartedWithoutResult(SubmissionUncertain):
+    """Cloud started this turn, but the client exited with an error."""
+
+
+def launch_evidence(proc, target, refusals):
+    """Drain both pipes. Retain only the bounded CLI preamble and refusal prefix."""
+    # Codex 0.180.0 emits these JSONL records for the resumed thread and
+    # its admitted turn. Later events may contain arbitrary conversation text.
+    start = (b'{"type":"thread.started","thread_id":"' + target.encode("ascii")
+             + b'"}\n{"type":"turn.started"}\n')
+    out, err = bytearray(), bytearray()
+    with selectors.DefaultSelector() as streams:
+        streams.register(proc.stdout, selectors.EVENT_READ, (out, len(start)))
+        streams.register(proc.stderr, selectors.EVENT_READ, (err, max(map(len, refusals)) + 1))
+        while streams.get_map():
+            for key, _ in streams.select():
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    streams.unregister(key.fd)
+                    continue
+                prefix, limit = key.data
+                prefix.extend(chunk[:limit - len(prefix)])
+    return out == start, refusals.get(bytes(err)) if not out else None
 
 
 def current_release(resources, package):
@@ -55,24 +81,24 @@ def submit(target, body, *, started=None):
     if not 0 < len(data) <= 4096:
         raise ValueError("invalid message size")
     # In CLI 0.180.0 these exact errors precede thread.started and turn/start.
-    # Any other output, including a prior event or warning, is ambiguous.
+    # Only an exact stderr refusal with no stdout releases the reservation.
     refusals = {
         b"Error: remote thread already has an active turn\n": "busy",
         b"Error: Not inside a trusted directory and --skip-git-repo-check was not specified.\n":
             "unavailable",
     }
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT) as proc:
+                          stderr=subprocess.PIPE) as proc:
         with proc.stdin:
             proc.stdin.write(data)
         if started is not None:
             started()
-        prefix = proc.stdout.read(max(map(len, refusals)) + 1)
-        while proc.stdout.read(65536):
-            pass
+        turn_started, refusal = launch_evidence(proc, target, refusals)
         code = proc.wait()
-    if code == 1 and prefix in refusals:
-        raise NotSubmitted(refusals[prefix])
+    if code == 1 and refusal:
+        raise NotSubmitted(refusal)
+    if code and turn_started:
+        raise StartedWithoutResult()
     if code:
         raise SubmissionUncertain()
 
@@ -416,8 +442,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                 key = (target, card, "pending-review:" + source)
                 base = "craftdocs://open?spaceId=" + config["space"] + "&blockId="
                 body = (f'По [этой версии]({base}{source}) ещё нет заключения. '
-                        f'Возможно, просьба не дошла. Посмотри, нужна ли помощь '
-                        f'с [проверкой]({base}{card}).')
+                        f'Посмотри, нужна ли помощь с [проверкой]({base}{card}).')
             elif pending_for is not None:
                 key = (target, card, "pending:" + pending_for)
                 body = (f'У [задачи](craftdocs://open?spaceId={config["space"]}&blockId={card}) '
@@ -558,6 +583,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except StartedWithoutResult:
+        sys.exit("Рабочий чат начал обрабатывать сообщение. Результат неизвестен. "
+                 "Не дублируй поручение. Сверь ход работы в карточке.")
     except SubmissionUncertain:
         sys.exit("Неясно, дошло ли сообщение. Не дублируй его. Сверь ход работы в карточке. "
                  "Если нужна помощь, сообщи руководителю, какое дело задержалось.")
