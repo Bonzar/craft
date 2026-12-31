@@ -176,6 +176,23 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.call(key=(owner, *KEY[1:]), at=1600, review=True,
                                    pending_for=KEY[0], revision=REV), "unavailable")
 
+    def test_same_reviewer_can_retry_while_the_owners_address_is_unavailable(self):
+        owner = uid(8)
+        before = dict(review=True, revision=REV, owner=owner)
+        after = dict(review=True, revision=REV, no_notice=True)
+        warning = dict(key=(owner, *KEY[1:]), pending_for=KEY[0], review=True, revision=REV)
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("send", snapshot=self.ticket(KEY, **before),
+                      error=delivery.SubmissionUncertain(), **before)
+        self.assertEqual(self.call("send", snapshot=self.ticket(KEY, **after), **after,
+                                   error=delivery.NotSubmitted("busy")), "busy")
+        self.assertEqual(self.call(at=1600, **warning), "ready")
+        self.assertEqual(self.call("write", snapshot=self.ticket(KEY, **after), **after),
+                         "deliver")
+        self.assertEqual(self.call(at=1601, **warning), "unavailable")
+        self.assertEqual(self.call("send", repeat=True, **after,
+                                   snapshot=self.ticket(KEY, repeat=True, **after)), "deliver")
+
     def test_delayed_retry_cannot_follow_a_reassignment_without_a_notice_owner(self):
         worker, card, _ = KEY
         original = worker, card, card

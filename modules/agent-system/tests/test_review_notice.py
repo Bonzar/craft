@@ -320,10 +320,15 @@ class ReviewNoticeTests(unittest.TestCase):
                           interactive=True, execute=self.unexpected, read_note=self.unexpected,
                           review=True, revision=stamp, **options)
         later = "2025-09-10T08:02:00.000+03:00"
-        for who, stamp in ((self.worker, NEW_REV), (b, REV)):
-            for op in ("write", "send"):
-                self.assertEqual(observe(who, stamp, op, no_notice=True), "recorded")
-                self.assertEqual(self.notice(at=1701, revision=NEW_REV), "ready")
+        # Missing the optional return address does not change the reviewer.
+        # The failed send can retry. Observation alone must not send or
+        # silently retire the outstanding notice.
+        self.assertEqual(observe(self.worker, NEW_REV, "status", no_notice=True), "ready")
+        self.assertEqual(observe(self.worker, NEW_REV, recorded_only=True), "unavailable")
+        self.assertEqual(self.notice(at=1701, revision=NEW_REV), "ready")
+        for op in ("write", "send"):
+            self.assertEqual(observe(b, REV, op, no_notice=True), "recorded")
+            self.assertEqual(self.notice(at=1701, revision=NEW_REV), "ready")
         self.assertEqual(observe(b, later, "status", no_notice=True), "recorded")
         self.assertEqual(observe(b, later, recorded_only=True, can_launch=lambda: False),
                          "unavailable")

@@ -482,7 +482,7 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
                 FROM review_target WHERE card=?""", (card,)).fetchone()
             recorded = current is not None and (
                 current[:3] != (source, target, revision)
-                or (current[3] is not None and current[3] != owner))
+                or (owner is not None and current[3] is not None and current[3] != owner))
         if prior and not recorded and op == "status" and claim and not claim():
             return "busy"
         if confirming:
