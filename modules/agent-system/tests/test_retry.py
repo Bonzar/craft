@@ -140,6 +140,89 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.call("write", KEY, 2601, snapshot=retry, **offer), "deliver")
         self.assertEqual(self.call(key=(owner, card, source), at=2602, **notice), "unavailable")
 
+    def test_legacy_material_does_not_mask_first_decision_or_arm_a_review_early(self):
+        for i, purpose in enumerate(("assign", "review")):
+            peer, worker, owner, card, source = uid(5), uid(6), uid(7), uid(2900+i), uid(3100+i)
+            material = peer, card, source
+            self.call()
+            with sqlite3.connect(self.state / "handover.sqlite") as db:
+                db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (worker, card, card, 50))
+                db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (*material, 100))
+                db.execute("INSERT INTO notice_target VALUES(?,?,?,?)", (card, worker, peer, REV))
+            self.assertEqual(self.call(key=material, outcome=True), "unknown")
+            opts = (dict(assign=True) if purpose == "assign" else
+                    dict(review=True, owner=owner, revision=REV))
+            token = self.ticket(material, **opts)
+            with self.assertRaises(delivery.SubmissionUncertain):
+                self.call("send", material, 1010, snapshot=token, **opts,
+                          error=delivery.SubmissionUncertain())
+            if purpose == "review":
+                warning = dict(key=(owner, card, source), review=True, pending_for=peer, revision=REV)
+                self.assertEqual(self.call(at=1609, **warning), "unavailable")
+                self.assertEqual(self.call(at=1610, **warning), "ready")
+            self.assertEqual(self.call("write", material, 1620, **opts,
+                                       snapshot=self.ticket(material, **opts)), "deliver")
+            self.assertEqual(self.call(key=material, **opts).split()[0], "recorded")
+            self.assertEqual(self.call(key=material, outcome=True), "success")
+
+    def test_busy_first_request_does_not_look_delivered_on_rollback(self):
+        from unittest.mock import patch
+        for i, opts in enumerate((dict(assign=True), dict(review=True, revision=REV, owner=uid(8)))):
+            key = uid(5), uid(3300+i), uid(3400+i)
+            self.assertEqual(self.call("write", key, 100), "deliver")
+            token = self.ticket(key, **opts)
+            with patch.object(delivery, "claim_chat", return_value=False):
+                self.assertEqual(self.call("send", key, 200, snapshot=token, **opts), "busy")
+            # The pre-upgrade client uses this exact query. A discussion
+            # is no proof of delivery of the newly confirmed request.
+            with sqlite3.connect(self.state / "handover.sqlite") as db:
+                self.assertIsNone(db.execute("SELECT sent FROM handover WHERE recipient=? AND "
+                                             "card=? AND source=?", key).fetchone())
+            self.assertEqual(self.call("write", key, 220, snapshot=self.ticket(key, **opts),
+                                       **opts), "deliver")
+
+    def test_edit_before_local_busy_preserves_warning_on_the_current_stamp(self):
+        from unittest.mock import patch
+        worker, owner, card, source = uid(5), uid(7), uid(3710), uid(3810)
+        key = worker, card, source
+        old = dict(review=True, revision=REV, owner=owner)
+        new = dict(old, revision=NEW_REV, repeat=True)
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("send", key, snapshot=self.ticket(key, **old),
+                      error=delivery.SubmissionUncertain(), **old)
+        token = self.ticket(key, **new)
+        with patch.object(delivery, "claim_chat", return_value=False):
+            self.assertEqual(self.call("write", key, 1599, **new, sender=owner, snapshot=token),
+                             "busy yield")
+        warning = dict(key=(owner, card, source), review=True, pending_for=worker, revision=NEW_REV)
+        self.assertEqual(self.call(at=1599, **warning), "unavailable")
+        self.assertEqual(self.call(at=1600, **warning), "ready")
+        self.assertEqual(self.call(at=1610, **dict(warning, revision=REV)), "unavailable")
+        self.assertEqual(self.call("send", key, 1611, **new, snapshot=token), "unavailable")
+        self.assertEqual(self.call("send", key, 1612, **new, snapshot=self.ticket(key, **new)),
+                         "deliver")
+        self.assertEqual(self.call(at=1613, **warning), "unavailable")
+
+    def test_busy_during_owner_change_disables_a_prepared_warning(self):
+        from unittest.mock import patch
+        worker, owner, other, card, source = uid(5), uid(7), uid(8), uid(3901), uid(3951)
+        key, notice = (worker, card, source), (owner, card, source)
+        old = dict(review=True, revision=REV, owner=owner)
+        new = dict(review=True, revision=NEW_REV, owner=other, repeat=True)
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("send", key, snapshot=self.ticket(key, **old),
+                      error=delivery.SubmissionUncertain(), **old)
+        warn = dict(pending_for=worker, revision=REV, review=True)
+        self.assertEqual(self.call(key=notice, at=1600, **warn), "ready")
+        ticket = self.ticket(key, **new)
+        with patch.object(delivery, "claim_chat", return_value=False):
+            self.assertEqual(self.call("send", key, 1601, **new, snapshot=ticket), "busy")
+        self.assertEqual(self.call("send", notice, 1602, **warn), "unavailable")
+        self.assertEqual(self.call(key=(other, card, source), at=1603, pending_for=worker,
+                                   revision=NEW_REV, review=True), "unavailable")
+        self.assertEqual(self.call(key=key, outcome=True), "uncertain")
+        self.assertEqual(len(self.sent), 1)
+
     def test_new_discussion_on_a_legacy_link_still_allows_a_decision(self):
         self.call()
         with sqlite3.connect(self.state / "handover.sqlite") as db:
@@ -149,8 +232,8 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.call("send", at=1020, assign=True, snapshot=token), "deliver")
         self.assertEqual(len(self.sent), 2)
         with sqlite3.connect(self.state / "handover.sqlite") as db:
-            self.assertEqual(db.execute("SELECT * FROM handover").fetchall(),
-                             [(*KEY, 1020, None, 0)])
+            self.assertCountEqual(db.execute("SELECT * FROM handover").fetchall(), [
+                (*KEY, 1020, None, 0), (*KEY[:2], "material:" + KEY[2], 700, None, 0)])
 
     def test_stale_decision_after_discussion_cannot_replace_a_new_worker(self):
         peer, card, source = KEY
@@ -170,7 +253,9 @@ class RetryTests(unittest.TestCase):
         token = self.ticket(KEY, **assignment)
         with patch.object(delivery, "claim_chat", return_value=False):
             self.assertEqual(self.call("send", KEY, snapshot=token, **assignment), "busy")
-        self.assertEqual(self.call(key=KEY, outcome=True), "success")
+        # The discussion succeeded, but the first actionable request is
+        # still unsent. Neither version may present it as delivered.
+        self.assertEqual(self.call(key=KEY, outcome=True), "ready")
         self.assertEqual(self.call("write", KEY, snapshot=self.ticket(KEY, **assignment),
                                    **assignment), "deliver")
         self.assertEqual(len(self.sent), 2)

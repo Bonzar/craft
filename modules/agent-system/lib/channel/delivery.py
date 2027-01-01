@@ -407,6 +407,37 @@ def note_assignment(db, card, worker, review_source, revision, owner, *, observe
                    (card, review_source, worker, revision))
 
 
+def prior_material(db, key, receipt):
+    """A checked new request must not borrow the outcome of a discussion.
+
+    The previous release recorded no purpose. Preserve queues, notices,
+    assignments, reviews and retired routes. A bare link by itself cannot
+    prove that the recipient was ever asked to act on it.
+    """
+    worker, card, source = key
+    if not receipt or card == source or receipt[1] is not None:
+        return False
+    if receipt[5] is not None:
+        return bool(receipt[5])
+    for table in ("worker_route", "review_target", "retired_review"):
+        if db.execute(f"SELECT 1 FROM {table} WHERE card=? AND worker=? AND source=?",
+                      (card, worker, source)).fetchone():
+            return False
+    return True
+
+
+def separate_material(db, key):
+    """Keep the previous timestamp out of the old client's exact-key lookup.
+
+    Like a pending notice this is an internal key, never a new Craft link.
+    An older client must still be able to deliver if the first request was
+    locally busy. Keep only the last superseded material per link.
+    """
+    for table in ("handover", "delivery_outcome"):
+        db.execute(f"""UPDATE OR REPLACE {table} SET source=?
+            WHERE recipient=? AND card=? AND source=?""", ("material:" + key[2], *key))
+
+
 def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assign=False,
           owner=None, pending_for=None, revision=None, review_source=None,
           claim=None, protect=None, draft_epoch=None, snapshot=None, material=False):
@@ -477,11 +508,8 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
         if prior and (prior[2] or (prior[3] == "denied" and not repeat)):
             return "unavailable"
         confirming = review_source is not None and pending_for is None
-        # Asking for a decision or review is new work even if the recipient
-        # already discussed the same link. Only an explicitly identified
-        # discussion may be promoted. Keep all the normal fencing checks.
-        # A read, stale draft or busy peer cannot consume the old receipt.
-        promote = prior and prior[5] and prior[1] is None and (assign or confirming)
+        # No mutation until the edited task, snapshot and routing lock agree.
+        promote = (assign or confirming) and prior_material(db, key, prior)
         if promote:
             prior = None
         recorded = prior and not repeat and (
@@ -527,7 +555,10 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
                 or (current[2] != revision and not repeat)
                 or (current[2] == revision and owner is not None and
                     current[3] is not None and current[3] != owner))
-        if prior and not recorded and op == "status" and claim and not claim():
+        # An edited review needs a snapshot even when the worker's chat is
+        # already busy. Only the checked send can fence the old owner.
+        if (prior and not recorded and op == "status" and claim and
+                not (confirming and repeat) and not claim()):
             return "busy"
         if confirming:
             # Compare in the same transaction as the reservation or change.
@@ -583,8 +614,6 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
                 # A fresh check of the same work survives unrelated edits.
                 # The old attempt can never authorize a new warning.
                 db.execute("DELETE FROM notice_target WHERE card=?", (card,))
-        if prior and claim and not claim():
-            return "busy"
         if assigning:
             note_assignment(db, card, target, review_source, revision, owner, observe=False,
                             source=source, continued_review=bool(confirming and prior and repeat))
@@ -594,13 +623,14 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
             db.execute("""UPDATE worker_route SET status='check'
                 WHERE card=? AND worker<>? AND status!='retired'""", (card, target))
             advance_epoch(db, card)
-        if not prior and claim is not None and not claim():
+        if promote:
+            separate_material(db, key)
+        # Persist a confirmed routing change before testing chat occupancy.
+        # A busy chat must not create an attempt or restore a stale owner.
+        if claim is not None and not claim():
             return "busy"
         first_attempt = prior[0] if prior else now
-        if promote:
-            db.execute("""UPDATE handover SET sent=?
-                WHERE recipient=? AND card=? AND source=?""", (now, *key))
-        elif not prior:
+        if not prior:
             db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (*key, now))
         # A new discussion can reuse a link from before this journal was
         # introduced. Never downgrade a known assignment into a discussion.
