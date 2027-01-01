@@ -194,7 +194,7 @@ class RetryTests(unittest.TestCase):
         token = self.ticket(key, **new)
         with patch.object(delivery, "claim_chat", return_value=False):
             self.assertEqual(self.call("write", key, 1599, **new, sender=owner, snapshot=token),
-                             "busy yield")
+                             "busy")
         warning = dict(key=(owner, card, source), review=True, pending_for=worker, revision=NEW_REV)
         self.assertEqual(self.call(at=1599, **warning), "unavailable")
         self.assertEqual(self.call(at=1600, **warning), "ready")
@@ -908,6 +908,49 @@ if result.read_text() == 'done':
             # status and Craft re-read. It cannot reassign the work.
             self.assertEqual(self.call("write", old, snapshot=self.ticket(old)), "deliver")
             self.assertEqual(self.call(key=new, outcome=True), "accepted")
+
+    def test_relay_contention_never_tells_a_single_sender_to_end_the_turn(self):
+        from contextlib import ExitStack
+
+        target, sender = uid(5), uid(8)
+        for i, mode in enumerate(("initial", "return", "review")):
+            for j, lock in enumerate(("card", "chat")):
+                with self.subTest(route=mode, lock=lock):
+                    card = uid(1200 + 2 * i + j)
+                    key = target, card, card if mode == "initial" else uid(1400 + 2 * i + j)
+                    flags = dict(assign=True) if mode != "review" else dict(
+                        review=True, owner=sender, revision=REV)
+                    count = len(self.sent)
+                    with ExitStack() as guard:
+                        if lock == "chat":
+                            self.assertTrue(delivery.claim_chat(guard, self.state, target))
+                        else:
+                            self.assertTrue(delivery.claim_route(
+                                guard, self.state, card, exclusive=True))
+                        for _ in range(2):
+                            ticket = self.ticket(key, sender=sender, **flags)
+                            self.assertEqual(self.call("write", key, snapshot=ticket,
+                                                       sender=sender, **flags), "busy")
+                        self.assertEqual(len(self.sent), count)
+                        self.assertEqual(self.call(key=key, outcome=True), "ready")
+                    ticket = self.ticket(key, sender=sender, **flags)
+                    self.assertEqual(self.call("write", key, snapshot=ticket,
+                                               sender=sender, **flags), "deliver")
+                    self.assertEqual(len(self.sent), count + 1)
+                    self.assertEqual(self.sent[-1][0], target)
+
+    def test_status_during_another_retry_has_no_remote_busy_evidence(self):
+        from contextlib import ExitStack
+
+        route = dict(assign=True, sender=uid(7))
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("write", snapshot=self.ticket(KEY, **route),
+                      error=delivery.SubmissionUncertain(), **route)
+        with ExitStack() as guard:
+            self.assertTrue(delivery.claim_chat(guard, self.state, KEY[0]))
+            self.assertEqual(self.call(**route), "busy")
+        ticket = self.ticket(KEY, **route)
+        self.assertEqual(self.call("write", snapshot=ticket, **route), "deliver")
 
     def test_crossed_calls_have_opposite_busy_advice_and_both_can_continue(self):
         a, b = uid(5), uid(6)

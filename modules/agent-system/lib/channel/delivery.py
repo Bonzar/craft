@@ -751,11 +751,6 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                                or identifier(sender) not in config["channels"] or sender == target):
         raise ValueError("expected two different existing colleagues")
 
-    def advice(result):
-        # Two active callers must not wait on each other. A stable ordering
-        # breaks cycles without a timer, storing their messages or claiming
-        # that a message arrived. A declared peer never grants authority.
-        return "busy yield" if result == "busy" and sender and sender > target else result
     if elapsed and (op != "status" or review):
         raise ValueError("elapsed time is only for ordinary status")
     if outcome and (op != "status" or elapsed or (review and pending_for is None)):
@@ -870,7 +865,9 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                                routing, state, card, exclusive=exclusive),
                            claim=lambda: claim_chat(sending, state, target))
         if isinstance(result, str):
-            return advice(result)
+            # A local lock only tells us another sender holds the route or
+            # destination. The receiving chat may even be idle.
+            return result
         outcome, first_attempt, retry, key = result
         with closing(sqlite3.connect(state / "handover.sqlite", timeout=8)) as db, db:
             # The reservation is durable before invoking the interactive client.
@@ -915,7 +912,11 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                         db.execute("DELETE FROM notice_target WHERE card=? AND worker=?",
                                    (card, target))
                 if isinstance(exc, NotSubmitted):
-                    return advice(str(exc))
+                    # Only Cloud can confirm an active turn. Stable ordering
+                    # breaks ties if both parties are waiting for each other.
+                    if str(exc) == "busy" and sender and sender > target:
+                        return "busy yield"
+                    return str(exc)
                 db.commit()
                 raise
             else:
