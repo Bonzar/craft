@@ -82,8 +82,9 @@
          (p.status==="На решении" && (mine || self===head))) more.push(row);
     }
     // Read only the candidate cards. Keep the ordering of the active view.
-    for(let i=0;i<more.length;i+=5) {
-      const batch=more.slice(i,i+5);
+    const batchSize=3; // review-tools.read accepts at most three commands per call.
+    for(let i=0;i<more.length;i+=batchSize) {
+      const batch=more.slice(i,i+batchSize);
       const details=await io.read(batch.map(b=>({id:b.id,depth:1})));
       check(details.length===batch.length);
       for(const [j,row] of batch.entries()) {

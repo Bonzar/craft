@@ -211,3 +211,41 @@ test("a late reassignment during a rejection cannot launch another attempt",asyn
   const input={task:id(11),reviewer:"Peer5",question:"Check?"};
   assert.deepEqual(await review(io,config)(input,"submit"),{kind:"changed",detail:"before-retry"});
 });
+
+test("busy notifications through the real reader keep view order beyond three detailed cards",async()=>{
+  const toolsFor=Function("return "+readFileSync(new URL("../lib/review-tools.js",import.meta.url),"utf8"))();
+  for(const count of [0,1,3,4,5,6,9,10,14]) {
+    const reviews=Array.from({length:count},(_,i)=>row(100+i,"На проверке",{
+      result:link(200+i),version:"v"+i
+    }));
+    const jobs=[row(11,"Назначена",{assignee:rel(5)}),row(12,"На проверке",material),
+      ...reviews.slice(0,2),row(13,"В работе",{assignee:rel(5)}),...reviews.slice(2)];
+    const f=fixture(jobs,5);
+    const rows=jobs.map(job=>({...job,title:"Case"}));
+    const details=reviews.map((job,i)=>({...job,content:[note(200+i)]}));
+    const books=new Map([f.person,f.office,...details].map(b=>[b.id,b]));
+    const calls=[],events=[];
+    const io=toolsFor({
+      mcp__codex_apps__craft_craft_read({command}) {
+        const group=command.split("; ");
+        calls.push(group);
+        return {content:group.map(part=>{
+          if(part.startsWith("collections items-get ")) return {type:"text",
+            text:"Collection: Board <"+scope.board+">\nItems: "+jobs.length+"\nFormat: markdown\n\n"+JSON.stringify(rows)};
+          const b=books.get(part.split(" ")[2]);
+          assert.ok(b);
+          return {type:"text",text:JSON.stringify({data:[b]})};
+        })};
+      }
+    });
+    const pending=makeQueue(io,f.q);
+    io.onBusy=task=>pending.report(task,msg=>events.push(msg));
+    await io.onBusy(id(12));
+    const check=reviews.map((r,i)=>({task:r.id,kind:"review",source:id(200+i)}));
+    assert.deepEqual(events,[{kind:"queue",items:[{task:id(11),kind:"assigned"},
+      ...check.slice(0,2),{task:id(13),kind:"current"},...check.slice(2)]}],"reviews "+count);
+    assert.equal(calls.length,1+Math.ceil(count/3));
+    assert.ok(calls.every(group=>group.length<=3));
+    assert.deepEqual(calls.slice(1).flat().map(query=>query.split(" ")[2]),reviews.map(b=>b.id));
+  }
+});
