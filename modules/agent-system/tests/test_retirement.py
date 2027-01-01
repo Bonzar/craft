@@ -7,13 +7,15 @@ import json
 import os
 from pathlib import Path
 import select
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_delivery import CFG, KEY, NEW_REV, REV, delivery, pack
+from test_delivery import CFG, KEY, NEW_REV, REV, delivery, pack, uid
+from release import deploy
 
 
 class RetiringContact(unittest.TestCase):
@@ -37,14 +39,23 @@ class RetiringContact(unittest.TestCase):
         self.former = self.client.resolve()
         self.updated = {**CFG, "channels": CFG["channels"][1:]}
 
-    def install(self, cfg):
+    def package(self, cfg):
         directory = self.home / "directory.json"
         directory.write_text(json.dumps(cfg))
         with patch("release.__file__", str(self.home / "release.py")):
-            payload = pack(directory)
-        subprocess.run([sys.executable, "-IB", str(self.release), "install",
-                        hashlib.sha256(payload).hexdigest()], input=payload,
-                       capture_output=True, env=self.env, check=True, timeout=5)
+            return pack(directory)
+
+    def active(self):
+        return self.client.resolve().stem if self.client.is_symlink() else "none"
+
+    def install(self, cfg, *, previous=None, succeeds=True):
+        payload = self.package(cfg)
+        base = self.active() if previous is None else previous
+        cmd = [sys.executable, "-IB", str(self.release), "install",
+               hashlib.sha256(payload).hexdigest(), base]
+        result = subprocess.run(cmd, input=payload, capture_output=True, env=self.env, timeout=5)
+        self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+        return result
 
     @contextmanager
     def composing(self, route=KEY, *, client=None, command="write", expected=None):
@@ -88,6 +99,84 @@ class RetiringContact(unittest.TestCase):
         self.assertFalse(self.started.exists())
         self.install(CFG)
         self.assertEqual(self.status().stdout.strip(), "ready")
+
+    def test_stale_signup_cannot_restore_a_departed_chat(self):
+        earlier = self.active()
+        joining = {**CFG, "channels": [*CFG["channels"], uid(93)]}
+        self.install(self.updated)
+        active = self.client.resolve()
+        contents = set(active.parent.iterdir())
+        for baseline in (earlier, "none", "", "not-a-release"):
+            with self.subTest(baseline=baseline):
+                self.install(joining, previous=baseline, succeeds=False)
+                self.assertEqual(self.client.resolve(), active)
+                self.assertEqual(set(active.parent.iterdir()), contents)
+                self.assertNotEqual(self.status().returncode, 0)
+        self.install({**self.updated, "channels": [*self.updated["channels"], uid(93)]})
+        self.assertNotEqual(self.status().returncode, 0)
+
+    def test_corrupted_or_missing_active_package_requires_reconciliation(self):
+        previous = self.active()
+        self.former.write_bytes(b"not the confirmed client")
+        self.install(self.updated, previous=previous, succeeds=False)
+        self.former.unlink()
+        self.install(self.updated, previous=previous, succeeds=False)
+        self.install(self.updated, previous="none", succeeds=False)
+        self.assertTrue(self.client.is_symlink())
+        self.assertEqual(self.client.resolve(), self.former)
+
+    def test_parallel_installers_declaring_the_same_base_cannot_both_win(self):
+        previous = self.active()
+        payloads = [self.package(self.updated), self.package({**CFG, "guide": uid(93)})]
+        commands = [[sys.executable, "-IB", str(self.release), "install",
+                     hashlib.sha256(data).hexdigest(), previous] for data in payloads]
+        with ExitStack() as stack:
+            attempts = []
+            for cmd, data in zip(commands, payloads):
+                stream = stack.enter_context(tempfile.TemporaryFile())
+                stream.write(data)
+                stream.seek(0)
+                attempts.append(stack.enter_context(subprocess.Popen(
+                    cmd, env=self.env, stdin=stream, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE)))
+            for p in attempts:
+                p.communicate(timeout=8)
+            self.assertEqual(sorted(p.returncode for p in attempts), [0, 1])
+            winner = next(i for i, p in enumerate(attempts) if p.returncode == 0)
+            self.assertEqual(self.client.read_bytes(), payloads[winner])
+            self.assertEqual(len(list(self.former.parent.glob("*.pyz"))), 2)
+
+    def test_installer_requires_a_verified_starting_version(self):
+        data = self.package(self.updated)
+        cmd = [sys.executable, "-IB", str(self.release), "install",
+               hashlib.sha256(data).hexdigest()]
+        failed = subprocess.run(cmd, input=data, env=self.env, capture_output=True, timeout=5)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(self.client.resolve(), self.former)
+
+    def test_remote_install_command_preserves_the_reviewed_baseline(self):
+        data = self.package(self.updated)
+        archived = self.home / "next.pyz"
+        archived.write_bytes(data)
+        digest, previous = hashlib.sha256(data).hexdigest(), self.active()
+        config = str(self.home / "no network")
+        with patch("release.subprocess.run") as ssh:
+            with self.assertRaises(SystemExit):
+                deploy(archived, config, digest, "")
+            ssh.assert_not_called()
+            deploy(archived, config, digest, previous)
+            ssh.assert_called_once()
+            args = ssh.call_args.args[0]
+            self.assertEqual(args[:-1], ["ssh", "-F", config, "craft-vm"])
+            self.assertEqual(ssh.call_args.kwargs, {"input": data, "check": True})
+        # Run exactly the inline installer on a disposable, local HOME.
+        cmd = shlex.split(args[-1])
+        self.assertEqual(cmd[:3], ["python3", "-I", "-c"])
+        self.assertEqual(cmd[-3:], ["install", digest, previous])
+        for expected in (0, 1):
+            result = subprocess.run(cmd, input=data, capture_output=True, env=self.env, timeout=6)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertEqual(self.active(), digest)
 
     def test_a_current_contact_still_gets_the_message(self):
         with self.composing():

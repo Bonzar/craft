@@ -97,6 +97,62 @@ class DirectoryTests(unittest.TestCase):
         self.assertNotIn("role", json.dumps(config))
         self.assertNotIn(uid(32), json.dumps(config))
 
+    def test_one_hire_keeps_all_existing_contacts_and_desks(self):
+        from roster import onboard
+        candidate = dict(locations=self.locations, people=self.cards,
+                         bindings=[*self.grants, dict(employee=uid(32), channel=uid(82), admitted=True)],
+                         complete=True, intake_head=uid(30))
+        active = self.build()
+        expected = {**active, "channels": [uid(80), uid(81), uid(82)]}
+        self.assertEqual(onboard(active, uid(32), candidate), expected)
+        self.assertEqual(active, self.build())
+        # A retry can never open or attach another chat.
+        with self.assertRaises(ValueError):
+            onboard(expected, uid(32), candidate)
+        for edit in ({"bindings": candidate["bindings"][1:]},
+                     {"bindings": candidate["bindings"][::2]},
+                     {"bindings": self.grants}, {"complete": False},
+                     {"intake_head": uid(31)}, {"hr_contact": uid(31)},
+                     {"locations": {**self.locations, "board": uid(44)}}):
+            with self.subTest(edit=list(edit)), self.assertRaises(ValueError):
+                onboard(active, uid(32), {**candidate, **edit})
+        with self.assertRaises(ValueError):
+            onboard(active, uid(30), candidate)
+        for field, value in (("state", None), ("state", "Завершил работу"),
+                             ("availability", "По согласованию")):
+            with self.subTest(field=field, value=value), patch.dict(
+                    self.cards[2]["properties"], {field: value}), self.assertRaises(ValueError):
+                onboard(active, uid(32), candidate)
+
+    def test_single_admission_cli_verifies_the_supplied_active_package(self):
+        channel = Path(delivery.__file__).parent
+        payload = dict(locations=self.locations, people=self.cards, complete=True,
+                       intake_head=uid(30), joining=uid(32),
+                       bindings=[*self.grants, dict(employee=uid(32), channel=uid(82), admitted=True)])
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = Path(tmp) / "base.json"
+            baseline.write_text(json.dumps(self.build()))
+            package = Path(tmp) / "active.pyz"
+            package.write_bytes(pack(baseline))
+            sha = hashlib.sha256(package.read_bytes()).hexdigest()
+
+            def attempt(pinned, changes):
+                return subprocess.run(
+                    [sys.executable, "-IB", str(channel / "roster.py"), "--join", str(package), pinned],
+                    cwd=tmp, input=json.dumps({**payload, **changes}), capture_output=True,
+                    text=True, timeout=5)
+
+            result = attempt(sha, {})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout),
+                             {**self.build(), "channels": [uid(80), uid(81), uid(82)]})
+            for digest, edit in (("a" * 64, {}), (sha, {"joining": uid(31)}),
+                                 (sha, {"bindings": payload["bindings"][::2]})):
+                failure = attempt(digest, edit)
+                self.assertNotEqual(failure.returncode, 0)
+                self.assertEqual(failure.stdout, "")
+                self.assertNotIn(uid(32), failure.stderr)
+
     def test_craft_employee_ids_keep_their_case_without_expanding_chat_access(self):
         employee = uid(30).upper()
         self.cards[0]["id"] = employee
@@ -1325,7 +1381,8 @@ else:
 
         def install(payload, *, expected=None, succeeds=True):
             digest = expected or hashlib.sha256(payload).hexdigest()
-            proc = subprocess.run([sys.executable, "-IB", str(release), "install", digest],
+            previous = client.resolve().stem if client.is_symlink() else "none"
+            proc = subprocess.run([sys.executable, "-IB", str(release), "install", digest, previous],
                                   input=payload, capture_output=True, env=env, timeout=8)
             self.assertEqual(proc.returncode == 0, succeeds, proc.stderr)
             if succeeds:
