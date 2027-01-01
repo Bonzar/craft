@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from uuid import UUID
@@ -161,7 +162,7 @@ class DeliveryTests(unittest.TestCase):
         independent = uid(6), *second[1:]
         try:
             self.assertTrue(started.wait(8))
-            self.assertEqual(run(self.path, "send", execute=self.fail), "recorded")
+            self.assertEqual(run(self.path, "send", execute=self.fail), "busy")
             self.assertEqual(run(self.path, "send", independent), "deliver")
             for op in ("send", "write"):
                 state = action(CFG, self.path, op, second, 1001, interactive=True,
@@ -230,13 +231,14 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(run(self.path, "send", execute=launch), "deliver")
         self.assertEqual(run(self.path, "send", assignment), "deliver")
 
-    def test_unknown_outcome_releases_chat_but_never_replays_the_same_work(self):
+    def test_unknown_outcome_releases_chat_and_allows_the_same_request(self):
         def fail(*_):
             raise OSError("lost contact")
         with self.assertRaises(OSError):
             run(self.path, "send", execute=fail)
-        self.assertEqual(run(self.path, "send", execute=lambda *_: self.fail("sent twice")),
-                         "recorded")
+        self.assertEqual(run(self.path, "status"), "ready")
+        self.assertEqual(run(self.path, "send"), "deliver")
+        self.assertEqual(run(self.path, "send", execute=self.fail), "recorded")
         self.assertEqual(run(self.path, "send", (KEY[0], KEY[1], uid(76))), "deliver")
 
     def test_process_exit_frees_the_chat_without_erasing_the_attempt(self):
@@ -250,6 +252,7 @@ class DeliveryTests(unittest.TestCase):
             task.kill()
             task.join(8)
         self.assertFalse(task.is_alive())
+        self.assertEqual(run(self.path, "send"), "deliver")
         self.assertEqual(run(self.path, "send"), "recorded")
         self.assertEqual(run(self.path, "send", (KEY[0], uid(72), uid(73))), "deliver")
 
@@ -341,16 +344,18 @@ print("private output", flush=True)
         self.fake_cli("sys.stdin.read()\nprint('started', flush=True)\n" + busy + "sys.exit(1)\n")
         with self.assertRaises(OSError):
             run(self.path, "send", execute=delivery.submit)
-        self.assertEqual(run(self.path, "status"), "recorded")
+        self.assertEqual(run(self.path, "status"), "ready")
+        self.assertEqual(action(CFG, self.path, "status", KEY, 1500, interactive=False,
+                                execute=None, elapsed=True), "recorded 500")
 
-    def test_private_output_and_unknown_error_never_authorize_a_repeat(self):
+    def test_private_output_is_not_a_receipt_or_a_rejection(self):
         self.fake_cli("sys.stdin.read()\nprint('private ' * 20000)\nsys.exit(1)\n")
         with self.assertRaises(OSError) as caught:
             run(self.path, "send", execute=delivery.submit)
         self.assertNotIn("private", str(caught.exception))
-        self.assertEqual(run(self.path, "status"), "recorded")
+        self.assertEqual(run(self.path, "status"), "ready")
 
-    def test_cloud_start_survives_a_failed_wait_without_authorizing_a_retry(self):
+    def test_cloud_start_survives_a_failed_wait_and_allows_a_retry(self):
         header = '{"type":"thread.started","thread_id":"' + KEY[0] + '"}\n'
         self.fake_cli(f"""
 sys.stdin.read()
@@ -362,7 +367,8 @@ sys.exit(1)
 """)
         with self.assertRaises(delivery.StartedWithoutResult):
             run(self.path, "send", execute=delivery.submit)
-        self.assertEqual(run(self.path, "status"), "recorded")
+        self.assertEqual(run(self.path, "status"), "ready")
+        self.assertEqual(run(self.path, "send"), "deliver")
         self.assertEqual(run(self.path, "send", execute=self.fail), "recorded")
 
     def test_only_the_admitted_turn_on_stdout_proves_a_start(self):
@@ -392,7 +398,9 @@ sys.exit(1)
         self.fake_cli("print('started', flush=True)\n" + rejected)
         with self.assertRaises(OSError):
             run(self.path, "send", execute=delivery.submit)
-        self.assertEqual(run(self.path, "status"), "recorded")
+        self.assertEqual(run(self.path, "status"), "ready")
+        self.assertEqual(action(CFG, self.path, "status", KEY, 1500, interactive=False,
+                                execute=None, outcome=True), "uncertain")
 
     def test_installed_prompt_hides_route_and_note_and_does_not_forward_output(self):
         directory = self.path / "directory.json"
@@ -452,7 +460,7 @@ sys.exit(1)
             self.assertEqual(follow_up.stdout.strip(), state)
             self.assertEqual(follow_up.stderr, "")
 
-    def failed_client_screen(self, script):
+    def failed_client_screen(self, script, admitted=False):
         directory = self.path / "directory.json"
         directory.write_text(json.dumps(CFG))
         self.fake_cli(script)
@@ -471,18 +479,21 @@ sys.exit(1)
                 self.assertTrue(select.select([master], [], [], 4)[0])
                 self.assertIn("Адреса и параметры", os.read(master, 512).decode())
                 os.write(master, (" ".join(KEY) + "\n").encode())
-                self.assertNotEqual(proc.wait(5), 0)
+                self.assertEqual(proc.wait(5), 0 if admitted else 1)
                 screen = os.read(master, 4096).decode()
             finally:
                 if proc.poll() is None:
                     proc.kill()
-        for phrase in ("Не дублируй", "карточк"):
+        for phrase in (("deliver",) if admitted else ("повтори сообщение до успеха", "карточк")):
             self.assertIn(phrase, screen)
         for hidden in (*KEY, "private", "blocked", "receipt", "квитанц", "подтверди"):
             self.assertNotIn(hidden, screen)
         check = subprocess.run([*args, "status"], input=" ".join(KEY), text=True,
                                capture_output=True, check=True, env=env, timeout=5)
-        self.assertEqual(check.stdout.strip(), "recorded")
+        self.assertEqual(check.stdout.strip(), "recorded" if admitted else "ready")
+        check = subprocess.run([*args, "status"], input=" ".join((*KEY, "--outcome")),
+                               text=True, capture_output=True, check=True, env=env, timeout=5)
+        self.assertEqual(check.stdout.strip(), "accepted" if admitted else "uncertain")
         return screen
 
     def test_failed_submission_gives_a_human_next_step_and_does_not_ask_for_a_receipt(self):
@@ -490,6 +501,32 @@ sys.exit(1)
             "print(sys.stdin.read())\nprint('private failure')\nsys.exit(1)\n")
         self.assertIn("помощ", screen)
         self.assertIn("Неясно", screen)
+
+    def test_retry_across_installed_processes_keeps_one_task_and_private_prompts(self):
+        self.failed_client_screen("sys.stdin.read()\nsys.exit(1)\n")
+        self.fake_cli("assert sys.stdin.read().count('blockId=') >= 2\n")
+        argv = [sys.executable, "-IB", str(self.path / ".local/bin/company-handover")]
+        env = {**os.environ, "HOME": str(self.path)}
+        for suffix, wanted in [("", "deliver"), ("", "recorded"), (" --repeat", "deliver")]:
+            master, slave = os.openpty()
+            self.addCleanup(os.close, master)
+            self.addCleanup(os.close, slave)
+            with subprocess.Popen([*argv, "send"], stdin=slave, stdout=slave, stderr=slave,
+                                  start_new_session=True, env=env) as proc:
+                try:
+                    self.assertTrue(select.select([master], [], [], 4)[0])
+                    self.assertIn("Адреса и параметры", os.read(master, 512).decode())
+                    os.write(master, (" ".join(KEY) + suffix + "\n").encode())
+                    self.assertEqual(proc.wait(5), 0)
+                    self.assertEqual(os.read(master, 4096).decode().strip(), wanted)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        check = subprocess.run([*argv, "status"], input=" ".join((*KEY, "--outcome")),
+                               text=True, capture_output=True, check=True, env=env, timeout=5)
+        self.assertEqual(check.stdout.strip(), "success")
+        with sqlite3.connect(self.path / ".local/state/company-handover/handover.sqlite") as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM handover").fetchone(), (1,))
 
     def test_packed_client_distinguishes_start_from_result_without_showing_the_reply(self):
         screen = self.failed_client_screen(f"""
@@ -499,10 +536,131 @@ print('{{"type":"thread.started","thread_id":"{KEY[0]}"}}', flush=True)
 print('{{"type":"turn.started"}}', flush=True)
 print('private text')
 sys.exit(1)
-""")
-        self.assertIn("начал обрабатывать сообщение", screen)
-        self.assertIn("Результат неизвестен", screen)
+""", admitted=True)
+        self.assertEqual(screen.strip(), "deliver")
         self.assertNotIn("Неясно, дошло", screen)
+
+    def test_packed_assignment_and_return_share_the_version_fence_across_processes(self):
+        directory = self.path / "directory.json"
+        directory.write_text(json.dumps(CFG))
+        self.fake_cli("assert sys.stdin.read().count('blockId=') >= 2\n")
+        (self.path / "delivery.py").write_text(Path(delivery.__file__).read_text().replace(
+            'CODEX = "/usr/local/bin/codex"', f"CODEX = {delivery.CODEX!r}"))
+        client = self.activate_fixture(directory)
+        argv = [sys.executable, "-IB", str(client)]
+        env = {**os.environ, "HOME": str(self.path)}
+        card = KEY[1]
+        before = f"{KEY[0]} {card} {card} --assign --owner {uid(8)} --revision {REV}"
+        after = f"{uid(8)} {card} {KEY[2]} --assign"
+
+        def ready(route):
+            status = subprocess.run([*argv, "status"], input=route + "\n", text=True,
+                                    capture_output=True, check=True, env=env, timeout=5)
+            self.assertRegex(status.stdout, r"^ready [0-9]+\.[a-f0-9]{64}\n$")
+            return route + " --snapshot " + status.stdout.strip().split()[1]
+
+        def offer(route):
+            master, slave = os.openpty()
+            self.addCleanup(os.close, master)
+            self.addCleanup(os.close, slave)
+            with subprocess.Popen([*argv, "send"], stdin=slave, stdout=slave, stderr=slave,
+                                  start_new_session=True, env=env) as proc:
+                try:
+                    self.assertTrue(select.select([master], [], [], 4)[0])
+                    self.assertIn("Адреса и параметры", os.read(master, 512).decode())
+                    os.write(master, (route + "\n").encode())
+                    self.assertEqual(proc.wait(5), 0)
+                    return os.read(master, 4096).decode().strip()
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        self.assertEqual(offer(ready(before)), "deliver")
+        old = ready(before + " --repeat")
+        self.assertEqual(offer(ready(after)), "deliver")
+        self.assertEqual(offer(old), "unavailable")
+        self.assertEqual(offer(ready(after + " --repeat")), "deliver")
+
+    def test_an_open_chat_without_the_matching_turn_is_not_admission(self):
+        screen = self.failed_client_screen(f"""
+sys.stdin.read()
+print('{{"type":"thread.started","thread_id":"{KEY[0]}"}}', flush=True)
+print('{{"type":"turn.started"}}', file=sys.stderr)
+sys.exit(1)
+""")
+        self.assertIn("Неясно", screen)
+
+    def test_two_chats_can_reply_before_the_first_turn_finishes(self):
+        """The second worker needs the first caller to return before it can reply."""
+        directory = self.path / "directory.json"
+        directory.write_text(json.dumps(CFG))
+        ready, reply, finished = [self.path / name for name in ("started", "reply", "done")]
+        self.fake_cli(f"""
+import time
+from pathlib import Path
+target = sys.argv[-2]
+assert sys.stdin.read().count('blockId=') >= 2
+print('{{"type":"thread.started","thread_id":"' + target + '"}}', flush=True)
+print('{{"type":"turn.started"}}', flush=True)
+if target == {KEY[0]!r}:
+    Path({str(ready)!r}).touch()
+    for i in range(1000):
+        if Path({str(reply)!r}).exists():
+            break
+        time.sleep(0.01)
+    print("private" * 30000)
+    print("private" * 30000, file=sys.stderr)
+    Path({str(finished)!r}).touch()
+    sys.exit(1)
+else:
+    Path({str(reply)!r}).touch()
+""")
+        code = Path(delivery.__file__).read_text().replace(
+            'CODEX = "/usr/local/bin/codex"', f"CODEX = {delivery.CODEX!r}")
+        (self.path / "delivery.py").write_text(code)
+        client = self.activate_fixture(directory)
+        env = {**os.environ, "HOME": str(self.path)}
+        def send(key):
+            master, slave = os.openpty()
+            self.addCleanup(os.close, master)
+            self.addCleanup(os.close, slave)
+            with subprocess.Popen([sys.executable, "-IB", str(client), "send"],
+                                  stdin=slave, stdout=slave, stderr=slave,
+                                  start_new_session=True, env=env) as proc:
+                try:
+                    self.assertTrue(select.select([master], [], [], 4)[0])
+                    self.assertIn("Адреса и параметры", os.read(master, 512).decode())
+                    os.write(master, (" ".join(key) + "\n").encode())
+                    self.assertEqual(proc.wait(3), 0)
+                    return os.read(master, 4096).decode().strip()
+                finally:
+                    if proc.poll() is None:
+                        reply.touch()
+                        proc.kill()
+        try:
+            self.assertEqual(send(KEY), "deliver")
+            self.assertFalse(finished.exists())
+            # Only the CLI output reader is still active. It must not hold
+            # the chat or the installation while the other side replies.
+            import fcntl
+            from contextlib import ExitStack
+            with ExitStack() as pinned:
+                self.assertTrue(delivery.claim_chat(
+                    pinned, self.path / ".local/state/company-handover", KEY[0]))
+                fd = os.open(client.resolve().parent, os.O_RDONLY | os.O_DIRECTORY)
+                pinned.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(send((uid(6), *KEY[1:])), "deliver")
+            for _ in range(200):
+                if finished.exists():
+                    break
+                time.sleep(.01)
+            self.assertTrue(ready.exists() and reply.exists() and finished.exists())
+            self.assertEqual(send(KEY), "recorded")
+            result = action(CFG, self.path / ".local/state/company-handover",
+                            "status", KEY, 1000, outcome=True, interactive=False, execute=None)
+            self.assertEqual(result, "accepted")
+        finally:
+            reply.touch()
 
     def test_native_craft_row_and_clarification_keep_exact_case(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5))
@@ -573,12 +731,13 @@ sys.exit(1)
         for term in ("--env", "resume", "создай", uid(6), config["guide"]):
             self.assertNotIn(term, sent[0][-1])
 
-    def test_uncertain_outcome_does_not_resend_without_a_review(self):
+    def test_uncertain_outcome_retries_without_a_review(self):
         def crash(*_):
             raise OSError()
         with self.assertRaises(OSError):
             run(self.path, "send", execute=crash)
-        self.assertEqual(run(self.path, "send", now=9999), "recorded")
+        self.assertEqual(run(self.path, "send", now=9999), "deliver")
+        self.assertEqual(run(self.path, "send", now=10000), "recorded")
 
     def test_executable_missing_before_launch_leaves_only_this_message_pending(self):
         def missing(*_):
@@ -609,14 +768,15 @@ sys.exit(1)
                            check=True, timeout=4)
         with self.assertRaises(subprocess.CalledProcessError):
             run(self.path, "send", execute=quit_after_start)
-        self.assertEqual(run(self.path, "status", now=1600), "recorded")
+        self.assertEqual(run(self.path, "status", now=1600), "ready")
 
     def test_denied_access_never_becomes_an_automatic_retry(self):
         def denied(*_):
             raise PermissionError("permission denied")
         with self.assertRaises(PermissionError):
             run(self.path, "send", execute=denied)
-        self.assertEqual(run(self.path, "status", now=2200), "recorded")
+        self.assertEqual(run(self.path, "status", now=2200), "unavailable")
+        self.assertEqual(run(self.path, "send", now=2201, execute=self.fail), "unavailable")
 
     def test_elapsed_is_time_since_attempt_not_opening_the_editor(self):
         clock = [1000]

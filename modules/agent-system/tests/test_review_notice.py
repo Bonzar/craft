@@ -56,7 +56,7 @@ class ReviewNoticeTests(unittest.TestCase):
         self.assertEqual(self.notice("send"), "unavailable")
         with self.assertRaises(delivery.SubmissionUncertain):
             self.handoff(op="write")
-        self.assertEqual(self.handoff(execute=self.fail), "recorded")
+        self.assertEqual(self.handoff(op="status"), "ready")
         for something_else in (dict(worker=uid(8)), dict(owner=uid(7)), dict(card=uid(81)),
                                dict(link=uid(82)), dict(revision=NEW_REV), dict(at=1599)):
             self.assertEqual(self.notice("send", **something_else), "unavailable")
@@ -87,28 +87,49 @@ class ReviewNoticeTests(unittest.TestCase):
     def test_no_retroactive_binding_on_an_old_attempt(self):
         with self.assertRaises(delivery.SubmissionUncertain):
             checked_action(CFG, self.path, "send", KEY, 1000, interactive=True, execute=failed)
-        self.assertEqual(self.handoff(execute=self.fail), "recorded")
+        self.assertEqual(self.handoff(op="status"), "ready")
         self.assertEqual(self.notice("send"), "unavailable")
 
+    def delay_outcome(self, refusal, after_launch):
+        """Delay processing of one error after the real launch fence is down.
+
+        A replacement cannot run *during* the old launch any more. A late
+        failure after admission still must not damage a newer assignment.
+        """
+        from unittest.mock import patch
+        original = delivery.launch
+        def one(*args):
+            return refusal(*args)
+        def delayed(guard, execute, target, body):
+            try:
+                return original(guard, execute, target, body)
+            finally:
+                if execute is one:
+                    after_launch()
+        patcher = patch.object(delivery, "launch", delayed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return one
+
     def test_a_late_failure_cannot_obscure_the_new_reviewer(self):
-        def switch(*_):
+        def switch():
             with self.assertRaises(delivery.SubmissionUncertain):
                 self.handoff(worker=uid(6), link=uid(74), at=1001)
-            raise delivery.SubmissionUncertain()
         with self.assertRaises(delivery.SubmissionUncertain):
-            self.handoff(execute=switch)
+            self.handoff(execute=self.delay_outcome(failed, switch))
         self.assertEqual(self.notice("send"), "unavailable")
         self.assertEqual(self.notice("send", worker=uid(6), link=uid(74), at=1601), "deliver")
         self.assertEqual(len(self.sent), 1)
 
-    def test_an_uncertain_notice_does_not_repeat_or_change_the_review(self):
+    def test_an_uncertain_notice_retries_without_changing_the_review(self):
         with self.assertRaises(delivery.SubmissionUncertain):
             self.handoff()
         self.assertEqual(self.notice("send", execute=busy), "busy")
         with self.assertRaises(delivery.SubmissionUncertain):
             self.notice("send", execute=failed)
+        self.assertEqual(self.notice("send"), "deliver")
         self.assertEqual(self.notice("send"), "recorded")
-        self.assertEqual(self.handoff(execute=self.fail), "recorded")
+        self.assertEqual(self.handoff(op="status"), "ready")
 
     def test_new_assignment_cancels_the_notice_and_keeps_its_own_warning(self):
         with self.assertRaises(delivery.SubmissionUncertain):
@@ -225,7 +246,7 @@ class ReviewNoticeTests(unittest.TestCase):
                    review=True, no_notice=True, revision=NEW_REV)
         self.assertEqual(self.notice("send", at=2201), "unavailable")
         self.assertEqual(self.handoff(worker=b, at=2202, revision=NEW_REV,
-                                     execute=self.unexpected), "recorded")
+                                     op="status"), "ready")
         self.assertEqual(self.notice("send", at=2802, worker=b, revision=NEW_REV),
                          "unavailable")
         self.assertEqual(self.sent, [])
@@ -319,10 +340,15 @@ class ReviewNoticeTests(unittest.TestCase):
                           interactive=True, execute=self.unexpected, read_note=self.unexpected,
                           review=True, revision=stamp, **options)
         later = "2025-09-10T08:02:00.000+03:00"
-        for who, stamp in ((self.worker, NEW_REV), (b, REV)):
-            for op in ("write", "send"):
-                self.assertEqual(observe(who, stamp, op, no_notice=True), "recorded")
-                self.assertEqual(self.notice(at=1701, revision=NEW_REV), "ready")
+        # Missing the optional return address does not change the reviewer.
+        # The failed send can retry. Observation alone must not send or
+        # silently retire the outstanding notice.
+        self.assertEqual(observe(self.worker, NEW_REV, "status", no_notice=True), "ready")
+        self.assertEqual(observe(self.worker, NEW_REV, recorded_only=True), "unavailable")
+        self.assertEqual(self.notice(at=1701, revision=NEW_REV), "ready")
+        for op in ("write", "send"):
+            self.assertEqual(observe(b, REV, op, no_notice=True), "recorded")
+            self.assertEqual(self.notice(at=1701, revision=NEW_REV), "ready")
         self.assertEqual(observe(b, later, "status", no_notice=True), "recorded")
         self.assertEqual(observe(b, later, recorded_only=True, can_launch=lambda: False),
                          "unavailable")
@@ -401,10 +427,9 @@ class ReviewNoticeTests(unittest.TestCase):
         b = uid(6)
         prior = (b, self.card, self.link)
         last = "2025-09-10T08:12:00.000+03:00"
-        def held(*_):
+        def held():
             reserved.set()
             self.assertTrue(release.wait(8))
-            raise delivery.NotSubmitted("busy")
         def compose():
             opened.set()
             self.assertTrue(finish.wait(8))
@@ -414,7 +439,7 @@ class ReviewNoticeTests(unittest.TestCase):
                           review=True, revision=NEW_REV, owner=self.owner,
                           read_note=compose, execute=self.unexpected)
         with ThreadPoolExecutor(max_workers=2) as pool:
-            attempt = pool.submit(self.handoff, worker=b, execute=held)
+            attempt = pool.submit(self.handoff, worker=b, execute=self.delay_outcome(busy, held))
             try:
                 self.assertTrue(reserved.wait(8))
                 if draft:
@@ -424,7 +449,8 @@ class ReviewNoticeTests(unittest.TestCase):
                     with self.assertRaises(delivery.SubmissionUncertain):
                         self.handoff(at=1050, revision=NEW_REV)
                     self.assertEqual(self.notice(at=1650, revision=NEW_REV), "ready")
-                self.assertEqual(self.handoff(worker=b, op="status"), "recorded")
+                self.assertEqual(self.handoff(worker=b, op="status"),
+                                 "busy" if draft else "recorded")
                 def withdraw():
                     release.set()
                     self.assertEqual(attempt.result(timeout=8), "busy")
@@ -519,12 +545,11 @@ class ReviewNoticeTests(unittest.TestCase):
         reserved, release = Event(), Event()
         b, c = uid(6), uid(7)
         prior = (b, self.card, self.link)
-        def held(*_):
+        def held():
             reserved.set()
             self.assertTrue(release.wait(8))
-            raise delivery.NotSubmitted("busy")
         with ThreadPoolExecutor(max_workers=2) as pool:
-            attempt = pool.submit(self.handoff, worker=b, execute=held)
+            attempt = pool.submit(self.handoff, worker=b, execute=self.delay_outcome(busy, held))
             try:
                 self.assertTrue(reserved.wait(8))
                 with self.assertRaises(delivery.SubmissionUncertain):
