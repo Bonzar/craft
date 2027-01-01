@@ -102,6 +102,23 @@ test("the active view returns typed rows, without loading closed work",async()=>
   }
 });
 
+test("a bare empty view in a batch is valid only at its exact view position",async()=>{
+  const view=id(88),empty="No matching items in the remaining rows.";
+  const q={...reads[2],view},index={id:board,type:"collection",view,items:[]};
+  const f=setup();
+  for (const rows of [[q],[reads[0],q],[q,reads[0]],[reads[0],q,reads[1]]]) {
+    const blocks=rows.map(x=>block(x===reads[0]?1:4));
+    f.r.push(text(rows.map((x,i)=>x===q?empty:row(blocks[i])).join("\n\n")));
+    assert.deepEqual(await f.port.read(rows),rows.map((x,i)=>x===q?index:blocks[i]));
+  }
+  for(const [rows,reply] of [[[q],{...text(empty),isError:true}],[[reads[0]],text(empty)],
+      [[q],text(empty+"\nNext page: cursor")],[[q,reads[0]],text(empty)],
+      [[q,reads[0]],text(row(block(1))+"\n\n"+empty)]]){
+    f.r.push(reply);
+    await assert.rejects(()=>f.port.read(rows));
+  }
+});
+
 test("the bridge for a published result has no Craft editing operation",async()=>{
   const f=setup();
   assert.equal("save" in f.port,false);
