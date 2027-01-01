@@ -407,6 +407,28 @@ class RetryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.call(discussion=True, **opts)
 
+    def test_status_only_selects_a_delivery_result_without_opening_a_chat(self):
+        def unexpected(*args):
+            self.fail("a status query must not ask for text or start a turn")
+
+        def status(material):
+            return action(CFG, self.state, "status", KEY, 2000, interactive=False,
+                          outcome=True, discussion=material, read_note=unexpected,
+                          can_launch=unexpected, execute=unexpected)
+
+        self.assertEqual(status(True), "ready")
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("send", snapshot=self.ticket(KEY, assign=True), assign=True,
+                      error=delivery.SubmissionUncertain())
+        self.assertEqual(status(True), "ready")
+        self.assertEqual(self.call("write", snapshot=self.ticket(KEY)), "deliver")
+        with sqlite3.connect(self.state / "handover.sqlite") as db:
+            before = list(db.iterdump())
+            for material, expected in [(False, "uncertain"), (True, "accepted")]:
+                self.assertEqual(status(material), expected)
+            self.assertEqual(list(db.iterdump()), before)
+        self.assertNotIn(self.note, "\n".join(before))
+
     def test_discussion_cannot_create_a_receipt_for_a_locally_busy_review(self):
         from unittest.mock import patch
         review = dict(review=True, revision=REV, owner=uid(7))
