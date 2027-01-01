@@ -310,6 +310,14 @@ contract("work is visible in the original card", "в исходной карто
 contract("direct reply only for assigned work", "По уже назначенной зависимости",
   "непосредственно запросившему", "Обязательных посредников и повторного согласования у руководителей нет",
   "Новое назначение по этому пути не выдавай");
+contract("delivery status is distinct from starting a turn",
+  "status", "--outcome", "--discussion", "из журнала доставки", "не открывает чат",
+  "При отказе в проверке статуса", "сверь дело");
+contract("yield only on verified mutual work", "Если встречной просьбы нет, продолжай попытки",
+  "оба ждёте друг друга", "выполни встречную просьбу", "оба поручения", "повторном `busy yield`");
+check(company.includes("Перед паузой") && company.includes("по приоритету") &&
+  company.includes("Получив несколько копий, выполни работу один раз"),
+  "the recipient can progress other work without replaying actions");
 contract("preserve interrupted work", "До переключения", "остаток, владельца и шаг возобновления",
   "Оставь её открытой", "вернись к очереди");
 contract("actual interruption", "При угрозе сроку", "руководитель направления",
