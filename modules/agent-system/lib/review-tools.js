@@ -236,7 +236,35 @@
   }
   // The caller owns the promises. There is no server, storage, or timer
   // outside this call. Release the slot as soon as the target starts.
-  const outgoing=new Map();
+  const outgoing=new Set();
+  async function enqueue(key,run) {
+    // Reserve before the first read. A review can name a colleague while
+    // another call uses their ID. Match both until the name is resolved.
+    const earlier=[...outgoing];
+    let release,blocked=false;
+    const slot={key,done:new Promise(resolve=>{release=resolve;})};
+    outgoing.add(slot);
+    async function turn(employee,name) {
+      slot.key=employee;
+      const prior=earlier.filter(x=>x.key===employee || x.key===name);
+      earlier.length=0;
+      if(!prior.length)return "ready";
+      const refusals=await Promise.all(prior.map(x=>x.done));
+      return refusals.some(Boolean)?"denied":"waited";
+    }
+    try {
+      const result=await run(turn);
+      blocked=result.kind==="stopped" && result.detail==="denied";
+      return result;
+    } catch(error) {
+      blocked=denied(error);
+      throw error;
+    } finally {
+      outgoing.delete(slot);
+      release(blocked);
+    }
+  }
+
   async function send(input,current,mode="preview") {
     check(input && typeof current==="function" && ["preview","submit"].includes(mode));
     const {staff,employee,author,text,card,source,notice}=input;
@@ -301,7 +329,7 @@
       });
       return parties.includes(self) && parties.includes(employee);
     }
-    let route,target,by;
+    let route,target,by,recipient;
     async function verify() {
       const [team,job]=await read(queries);
       check(team.type==="collection" && Array.isArray(team.items),"incomplete staff");
@@ -325,20 +353,15 @@
         fields?.result?.reference?.blockId,fields?.review?.reference?.blockId,material(parts[0])]);
       if(route!==undefined && mark!==route)return false;
       if(await current(job,person)!==true)return false;
-      route=mark;target=links[0];by=name;
+      route=mark;target=links[0];by=name;recipient=person.title;
       return true;
     }
     if (mode==="preview") return {kind:await verify()?"preview":"changed"};
-    const prior=outgoing.get(employee);
-    // Pin the source now, then recheck at the front of the queue and again
-    // after terminal admission. A failed read must never release a later
-    // request ahead of one that is still pending.
-    const prepared=verify().then(ok=>({ok}),error=>({error}));
-    async function run(priorResult) {
-      if (priorResult?.kind==="stopped" && priorResult.detail==="denied")return priorResult;
-      const initial=await prepared;
-      if ("error" in initial) throw initial.error;
-      if (!initial.ok || (prior && !await verify()))return {kind:"changed"};
+    return enqueue(employee,async turn=>{
+      if(!await verify())return {kind:"changed"};
+      const position=await turn(employee,recipient);
+      if(position==="denied")return {kind:"stopped",detail:"denied"};
+      if(position==="waited" && !await verify())return {kind:"changed"};
       const body=limited?{thread:target,space,source,author:by,notice}:
         {thread:target,text:by+" · "+text,...(linked?{space,card,source}:{})};
       const reason="Передать рабочее сообщение через Codex CLI от "+by+
@@ -371,15 +394,8 @@
         previous={kind:result.kind,required,elapsed,backoff:wait,retryAfter};
         wait=Math.min(60,wait*2);
       }
-    }
-    const work=(prior??Promise.resolve()).then(run,error=>{
-      if(denied(error))throw error;
-      return run();
     });
-    outgoing.set(employee,work);
-    try {return await work;}
-    finally {if(outgoing.get(employee)===work)outgoing.delete(employee);}
   }
-  const port={read,write,delay:pause,send};
+  const port={read,write,delay:pause,send,enqueue};
   return port;
 })

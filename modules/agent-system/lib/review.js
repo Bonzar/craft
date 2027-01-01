@@ -115,6 +115,11 @@
         (queue!==undefined && !valid(queue)) ||
         !message(input.question) || !plain(input.reviewer,160)) return state("invalid");
     const request={...input};
+    const run=turn=>deliver(request,mode,turn);
+    return mode==="submit" && typeof io.enqueue==="function" ? io.enqueue(request.reviewer,run) : run();
+  };
+
+  async function deliver(request,mode,turn) {
     let first=await inspect(request);
     // Craft mirrors a new reviewer into their queue asynchronously.
     // Re-read once without writing a second copy of the assignment.
@@ -132,6 +137,12 @@
 
     const unchanged=v=>v.kind==="assigned" && same(v.context,first.context) &&
       v.revision===first.revision && same(v.route,first.route);
+    if(turn) {
+      const {employee,name}=first.context.peer;
+      const position=await turn(employee,name);
+      if(position==="denied")return state("stopped","denied");
+      if(position==="waited" && !unchanged(await inspect(request)))return state("changed","queue");
+    }
     let wait=5,previous;
     for (;;) {
       // Permission may take longer than the job. Check the live assignment
@@ -161,5 +172,5 @@
       if (retryAfter) Object.assign(previous,{backoff:wait,retryAfter});
       wait=Math.min(60,wait*2);
     }
-  };
+  }
 })

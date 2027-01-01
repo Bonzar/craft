@@ -22,7 +22,8 @@ function fixture(self) {
       f.reads.push(command);
       if(f.throttle){f.throttle=false;return {isError:true,content:[{type:"text",text:
         "McpServerError: Craft space request limit exceeded. Retry after 17 seconds."}]};}
-      const records=[f.roster,f.job];
+      if(f.beforeRead)await f.beforeRead(command);
+      const records=[f.roster,f.job,...(f.board?[f.board]:[])];
       return {content:command.split("; ").map(query=>{
         const value=records.find(x=>x.id===query.split(" ")[2]);assert.ok(value);
         return {type:"text",text:JSON.stringify({data:[value]})};
@@ -366,4 +367,87 @@ test("a known staff sender cannot address itself, use another name or keep writi
   f.pause=()=>{f.roster.items[1].properties.state="Архив";};
   assert.equal((await f.io.send({...request,author:"Peer3"},agreed,"submit")).kind,"changed");
   assert.equal(f.inputs.length,1);
+});
+
+const review=Function("return "+readFileSync(new URL("../lib/review.js",import.meta.url),"utf8"))();
+function mixed() {
+  const f=fixture(id(3));
+  const rel=n=>({relations:[{blockId:id(n)}]});
+  f.roster.items.push(member(4));
+  f.roster.items[0].properties.reviews=rel(5);
+  Object.assign(f.job,{title:"Work",metadata:{lastModifiedAt:"2026-11-01T00:00:00Z"},
+    properties:{status:"На проверке",reviewer:rel(2),assignee:rel(3),owner:rel(4),
+      result:{reference:{blockId:id(6)},title:"Published"},version:"v1"}});
+  f.board={id:id(7),type:"collection",items:[f.job]};
+  const run=review(f.io,{board:id(7),staff:id(1),self:id(3)});
+  f.ask=(key="Peer2",question="Review")=>run({task:id(5),reviewer:key,question},"submit");
+  f.say=(n=2)=>f.io.send({...request,employee:id(n),author:"Peer3",text:"Message"},()=>true,"submit");
+  return f;
+}
+function gate(){
+  let open;
+  const wait=new Promise(resolve=>{open=resolve;});
+  return {open,wait};
+}
+
+test("ordinary calls and reviews share a recipient queue in either order",async()=>{
+  for(const first of ["ask","say"])for(const key of ["Peer2",id(2)]){
+    const f=mixed(),held=gate(),resume=gate();
+    f.replies=["busy"];
+    f.pause=async()=>{held.open();await resume.wait;};
+    const a=first==="ask"?f.ask(key):f.say();
+    await held.wait;
+    const b=first==="ask"?f.say():f.ask(key);
+    assert.equal((await f.say(4)).kind,"submitted");
+    await new Promise(resolve=>setImmediate(resolve));
+    const before=f.inputs.map(x=>x.thread);
+    resume.open();
+    assert.deepEqual((await Promise.all([a,b])).map(x=>x.kind),["submitted","submitted"]);
+    assert.deepEqual(before,[id(102),id(104)]);
+    const heading=first==="ask"?"Review":"Message";
+    assert.deepEqual(f.inputs.filter(x=>x.thread===id(102)).map(x=>x.text),
+      [heading,heading,first==="ask"?"Message":"Review"].map(x=>"Peer3 · "+x));
+  }
+});
+
+test("a delayed initial lookup cannot invert the two entry points or stall another colleague",async()=>{
+  for (const first of ["ask","say"]) {
+    const f=mixed(),resume=gate(),held=gate();
+    f.beforeRead=async()=>{f.beforeRead=null;held.open();await resume.wait;};
+    const a=first==="ask"?f.ask():f.say();
+    await held.wait;
+    const b=first==="ask"?f.say():f.ask();
+    await f.say(4);
+    await new Promise(resolve=>setImmediate(resolve));
+    const before=f.inputs.map(x=>x.thread);
+    resume.open();await Promise.all([a,b]);
+    assert.deepEqual(before,[id(104)]);
+    assert.deepEqual(f.inputs.slice(1).map(x=>x.text),
+      (first==="ask"?["Review","Message"]:["Message","Review"]).map(x=>"Peer3 · "+x));
+  }
+});
+
+test("a queued review checks its original version before requesting a terminal",async()=>{
+  const f=mixed(),resume=gate(),held=gate();
+  f.replies=["busy"];
+  f.pause=async()=>{held.open();await resume.wait;};
+  const a=f.say();
+  await held.wait;
+  const b=f.ask();
+  await new Promise(resolve=>setImmediate(resolve));
+  f.job.properties.version="v2";
+  resume.open();
+  assert.deepEqual((await Promise.all([a,b])).map(x=>x.kind),["changed","changed"]);
+  assert.equal(f.calls.length,1);
+});
+
+test("a denied request also stops mixed calls already waiting on that route",async()=>{
+  for(const first of ["ask","say"]){
+    const f=mixed();f.blocked=true;
+    const requests=first==="ask"?[f.ask(),f.say(),f.ask(id(2))]:[f.say(),f.ask(),f.say()];
+    const result=await Promise.all(requests);
+    assert.ok(result.every(r=>r.kind==="stopped" && r.detail==="denied"));
+    assert.equal(f.calls.length,1);
+    assert.equal(f.inputs.length,0);
+  }
 });
