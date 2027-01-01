@@ -486,16 +486,19 @@ def receipt_for(db, key):
         WHERE h.recipient=? AND h.card=? AND h.source=?""", key).fetchone()
 
 
-def separate_material(db, key):
+def move_receipt(db, key, prefix):
     """Keep the previous timestamp out of the old client's exact-key lookup.
 
-    Like a pending notice this is an internal key, never a new Craft link.
-    An older client must still be able to deliver if the first request was
-    locally busy. Keep only the last superseded material per link.
+    Keep at most one superseded receipt per internal key. Neither the
+    original link on the wire nor the rollback client's lookup changes.
     """
     for table in ("handover", "delivery_outcome"):
         db.execute(f"""UPDATE OR REPLACE {table} SET source=?
-            WHERE recipient=? AND card=? AND source=?""", ("material:" + key[2], *key))
+            WHERE recipient=? AND card=? AND source=?""", (prefix + key[2], *key))
+
+
+def review_notice(owner, card, source):
+    return owner, card, "pending-review:" + source
 
 
 def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assign=False,
@@ -722,7 +725,7 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
                 WHERE card=? AND worker<>? AND status!='retired'""", (card, target))
             advance_epoch(db, card)
         if promote:
-            separate_material(db, key)
+            move_receipt(db, key, "material:")
         # Persist a confirmed routing change before testing chat occupancy.
         # A busy chat must not create an attempt or restore a stale owner.
         if claim is not None and not claim():
@@ -747,6 +750,13 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
                     int(is_discussion)))
         if assigning and (not prior or returned) and owner is not None:
             if review_source is not None:
+                # The same owner and link may have already been warned
+                # about another reviewer. Rotate that receipt only at the
+                # first reservation, never on a retry or a routine edit.
+                previous = review_notice(owner, card, review_source)
+                warning = receipt_for(db, previous)
+                if warning and not warning[2] and warning[3] != "denied":
+                    move_receipt(db, previous, "previous:")
                 db.execute("UPDATE review_target SET owner=? WHERE card=?", (owner, card))
             else:
                 db.execute("INSERT OR REPLACE INTO notice_target VALUES(?,?,?,?)",
@@ -883,7 +893,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
             # An owner seeing a delay has not taken the work. Keep the notice
             # distinct from the task and never send the worker another message.
             if pending_for is not None and review:
-                key = (target, card, "pending-review:" + source)
+                key = review_notice(target, card, source)
                 base = "craftdocs://open?spaceId=" + config["space"] + "&blockId="
                 body = (f'По [этой версии]({base}{source}) ещё нет заключения. '
                         f'Посмотри, нужна ли помощь с [проверкой]({base}{card}).')

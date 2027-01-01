@@ -593,11 +593,11 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.call("send", at=1601, **alert), "deliver")
         self.assertEqual(len(self.sent), 2)
 
-    def returned_review(self, owner=uid(9), first=None):
+    def returned_review(self, owner=uid(9), first=None, warn_b=False):
         # A first reviews this exact document, then B replaces A. B's
         # uncertain delivery earns a notice only until A takes it back.
         a = dict(review=True, owner=uid(7), revision=REV)
-        b = dict(review=True, owner=uid(8), revision=NEW_REV)
+        b = dict(review=True, owner=owner if warn_b else uid(8), revision=NEW_REV)
         other = (uid(6), *KEY[1:])
         if first is None:
             self.assertEqual(self.call("send", snapshot=self.ticket(KEY, **a), **a), "deliver")
@@ -607,8 +607,11 @@ class RetryTests(unittest.TestCase):
         with self.assertRaises(delivery.SubmissionUncertain):
             self.call("write", other, 1100, snapshot=self.ticket(other, **b),
                       error=delivery.SubmissionUncertain(), **b)
-        old = dict(key=(uid(8), *KEY[1:]), pending_for=other[0], review=True, revision=NEW_REV)
+        old = dict(key=(b["owner"], *KEY[1:]), pending_for=other[0], review=True, revision=NEW_REV)
         self.assertEqual(self.call(at=1700, **old), "ready")
+        if warn_b:
+            self.assertEqual(self.call("send", at=1800, **old), "deliver")
+            self.assertEqual(self.call("send", at=1801, **old), "recorded")
         stamp = "2025-09-10T08:12:00.000+03:00"
         new = dict(review=True, revision=stamp, **(dict(owner=owner) if owner else dict(no_notice=True)))
         kind, mark = self.call(at=2000, **new).split()
@@ -616,7 +619,7 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.call("write", at=2000, snapshot=mark, recorded_only=True, **new),
                          "recorded")
         self.assertEqual(self.call(at=2001, **old), "unavailable")
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), 3 if warn_b else 2)
         self.assertEqual(self.call(at=2001, elapsed=True), "recorded 1001")
         notice = dict(key=(uid(9), *KEY[1:]), pending_for=KEY[0], review=True, revision=stamp)
         self.assertEqual(self.call(at=2001, **notice), "unavailable")
@@ -690,9 +693,9 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.call(at=3599, **notice), "unavailable")
         self.assertEqual(self.call(at=3600, **notice), "ready")
 
-    def edited_return(self, lock, op, observe=False):
+    def edited_return(self, lock, op, observe=False, warn_b=False):
         from unittest.mock import patch
-        route, notice = self.returned_review()
+        route, notice = self.returned_review(warn_b=warn_b)
         old = self.ticket(KEY, **route)
         with patch.object(delivery, lock, return_value=False):
             self.assertEqual(self.call(op, at=2100, snapshot=old, **route), "busy")
@@ -709,7 +712,35 @@ class RetryTests(unittest.TestCase):
                       error=delivery.SubmissionUncertain(), **route)
         self.assertEqual(self.call(at=2769, **notice), "unavailable")
         self.assertEqual(self.call(at=2770, **notice), "ready")
-        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(self.call("send", at=2770, **notice), "deliver")
+        self.assertEqual(self.call("send", at=2771, **notice), "recorded")
+        self.assertEqual(len(self.sent), 5 if warn_b else 4)
+
+    def test_previous_reviewer_notice_does_not_cover_a_return_after_busy(self):
+        self.edited_return("claim_route", "send", warn_b=True)
+
+    def test_prior_notice_does_not_cover_a_return_after_edit_and_observation(self):
+        self.edited_return("claim_chat", "write", observe=True, warn_b=True)
+
+    def test_notice_survives_an_edit_but_not_a_different_reviewer(self):
+        owner = uid(9)
+        who = (owner, *KEY[1:])
+        for i, worker in enumerate((KEY[0], KEY[0], uid(6))):
+            at = 1000 + 900 * i
+            stamp = (REV, NEW_REV, "2025-09-10T08:19:00.000+03:00")[i]
+            key = (worker, *KEY[1:])
+            route = dict(review=True, owner=owner, revision=stamp, repeat=i == 1)
+            with self.assertRaises(delivery.SubmissionUncertain):
+                self.call("send", key, at=at, snapshot=self.ticket(key, **route),
+                          error=delivery.SubmissionUncertain(), **route)
+            notice = dict(review=True, pending_for=worker, revision=stamp)
+            if i == 1:
+                self.assertEqual(self.call("send", who, at+600, **notice), "recorded")
+                continue
+            self.assertEqual(self.call("send", who, at+599, **notice), "unavailable")
+            self.assertEqual(self.call("send", who, at+600, **notice), "deliver")
+            self.assertEqual(self.call("send", who, at+601, **notice), "recorded")
+        self.assertEqual([t for t, _ in self.sent].count(owner), 2)
 
     def test_edited_return_after_chat_lock_starts_at_first_possible_write(self):
         self.edited_return("claim_chat", "write")
