@@ -12,6 +12,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "lib" / "budget.py"
 EXAMPLE = Path(__file__).with_name("budget_example.json")
+LATE = Path(__file__).with_name("budget_late.json")
 sys.path.insert(0, str(SCRIPT.parent))
 from budget import Hold, Meter, calculate, plan, upper
 
@@ -46,6 +47,37 @@ def fact(step, state, *, ticket=None, **extra):
 def settled(step, finished, long=100, single=False, *, ticket=None):
     return fact(step, "settled", ticket=ticket, finished=finished,
                 actual=[long] if single else [150, long])
+
+
+def late_cost(single=True, moved=False, fresh=False):
+    """Late cost in the final estimate. No intervening recomputation or service."""
+    def sample(t, spent=0, short=0, **kwargs):
+        return frame(t, spent, short, single=single, **kwargs)
+    def job(step, price):
+        return ask(step, price, single)
+    through = [1200] if single else [1200, 1200]
+    trace = [
+        dict(now=0, meter=sample(0, **event(3000, single=single)), requests=[job(1, 100)]),
+        dict(now=600, meter=sample(600), facts=[fact(1, "unknown")],
+             requests=[job(2, 80)]),
+        dict(now=840, meter=sample(840, 80, 150), facts=[settled(2, 840, 80, single)]),
+        dict(now=1200, meter=sample(1200, 80, 150), requests=[job(3, 115)]),
+        dict(now=1201, meter=sample(1201, 80, 150, through=through,
+                                      **({} if moved else event(0, 3000, single))),
+             facts=[fact(3, "refused")]),
+        dict(now=1202, permission=True, preview=True, requests=[job(4, 115)]),
+    ]
+    if moved:
+        trace.append(dict(now=1202, meter=sample(1202, 80, 150, through=through,
+                                                 **event(0, 3000, single))))
+    last = dict(now=1203, facts=[settled(1, 1203, 200, single)], preview=True,
+                requests=[job(4, 115), job(5, 114)])
+    if fresh:
+        last['meter'] = sample(1203, 80, 150, through=through)
+    else:
+        last['permission'] = True
+    trace.append(last)
+    return trace
 
 
 def signals(actual, single=False, at=3000, target=0, prior="refused"):
@@ -105,7 +137,7 @@ class TestWindow(unittest.TestCase):
                 seq = signals([100]*n, single, at)
                 out = run(seq)[-1]
                 self.assertEqual((out["carry"][-1], out["budget"][-1]), (0, 100))
-                self.assertEqual(statuses(out), ["reserved", "window", "window"])
+                self.assertEqual(statuses(out), ["fits", "window", "window"])
                 self.assertEqual((out["spent"][-1], out["left"][-1]), (100, 0))
                 again = run([*seq, seq[-1]])[-1]
                 self.assertEqual(statuses(again), ["held", "window", "window"])
@@ -119,7 +151,7 @@ class TestWindow(unittest.TestCase):
                     prev, now = run(seq)[-2:]
                     self.assertEqual(prev["carry"][-1], n*860)
                     self.assertEqual((now["carry"][-1], now["budget"][-1]), (0, 100))
-                    self.assertEqual(statuses(now).count("reserved"), int(mode == "refused"))
+                    self.assertEqual(statuses(now).count("fits"), int(mode == "refused"))
                     self.assertEqual(now["spent"][-1], 100)
                     self.assertEqual(now["active"], 1)
 
@@ -129,7 +161,7 @@ class TestWindow(unittest.TestCase):
             u = 20*n
             seq[-1]["requests"] = [ask(n+2, u+1, single), ask(n+3, u, single)]
             last = run(seq)[-1]
-            self.assertEqual(statuses(last), ["window", "reserved"])
+            self.assertEqual(statuses(last), ["window", "fits"])
             self.assertEqual((last["carry"][-1], last["budget"][-1], last["left"][-1]),
                              (u, 100+u, 0))
 
@@ -161,13 +193,13 @@ class TestWindow(unittest.TestCase):
             for view in (prev, out):
                 self.assertEqual((view["carry"][-1], view["budget"][-1]),
                                  (6, 112) if target else (0, 100))
-            self.assertEqual(statuses(out), ["reserved", "window", "window"])
+            self.assertEqual(statuses(out), ["fits", "window", "window"])
 
     def test_confirmed_zero_cost_funds_one_extra_step(self):
         for single in (True, False):
             out = run(signals([0], single, prior="accepted"))[-1]
             self.assertEqual((out["carry"][-1], out["budget"][-1]), (100, 200))
-            self.assertEqual(statuses(out), ["held", "reserved", "window"])
+            self.assertEqual(statuses(out), ["held", "fits", "window"])
             self.assertEqual((out["spent"][-1], out["left"][-1]), (200, 0))
 
     def test_change_between_reserving_and_using(self):
@@ -203,7 +235,7 @@ class TestWindow(unittest.TestCase):
                      requests=[ask(3, cap+1, True), ask(4, cap, True)])]
             out = run(seq)[-1]
             self.assertEqual((out["carry"], out["budget"]), ([u], [cap]))
-            self.assertEqual(statuses(out), ["window", "reserved"])
+            self.assertEqual(statuses(out), ["window", "fits"])
             self.assertEqual(out["left"], [0])
 
     def test_repeat_refusal_attaches_only_to_its_original_attempt(self):
@@ -230,7 +262,7 @@ class TestWindow(unittest.TestCase):
         result = run(seq)
         self.assertEqual([r["status"] for r in result],
                          ["exhausted", "blocked", "full-required", "exhausted", "calculated"])
-        self.assertEqual(statuses(result[-1]), ["reserved"])
+        self.assertEqual(statuses(result[-1]), ["fits"])
 
     def test_permission_and_freshness(self):
         seq = [dict(now=0, meter=frame(0)),
@@ -265,7 +297,7 @@ class TestWindow(unittest.TestCase):
         result = run(seq)
         self.assertEqual(result[2]["status"], "reset-unverified")
         self.assertEqual(result[3]["carry"], [150, 0])
-        self.assertEqual(statuses(result[3]), ["reserved"])
+        self.assertEqual(statuses(result[3]), ["fits"])
 
     def test_exact_boundary_requires_recovery_of_that_quota(self):
         for single in (True, False):
@@ -288,7 +320,7 @@ class TestWindow(unittest.TestCase):
                     self.assertEqual(out["status"], "reset-unverified")
                     self.assertEqual((out["left"], out["decisions"]), (None, []))
                 self.assertEqual(ok["carry"][-1], 0)
-                self.assertEqual(statuses(ok), ["done", "reserved"])
+                self.assertEqual(statuses(ok), ["done", "fits"])
 
     def test_anonymous_correction_needs_same_axis_period_and_time(self):
         for single in (True, False):
@@ -311,7 +343,7 @@ class TestWindow(unittest.TestCase):
                 out = run(seq)[-1]
                 if variant == "same":
                     self.assertEqual((out["carry"][-1], out["budget"][-1]), (0, 100))
-                    self.assertEqual(statuses(out), ["reserved", "window", "window"])
+                    self.assertEqual(statuses(out), ["fits", "window", "window"])
                 else:
                     self.assertEqual(out["status"], "period" if variant == "period"
                                      else "reset-change")
@@ -336,7 +368,7 @@ class TestWindow(unittest.TestCase):
             first, wait, next_step = run(seq)
             self.assertEqual(first["budget"], [100] if single else [300, 100])
             self.assertEqual(statuses(wait), ["window"])
-            self.assertEqual(statuses(next_step), ["done", "reserved"])
+            self.assertEqual(statuses(next_step), ["done", "fits"])
             self.assertEqual(next_step["cycle"], 2)
             self.assertEqual(run(json.loads(json.dumps(seq))), [first, wait, next_step])
 
@@ -411,7 +443,7 @@ class TestWindow(unittest.TestCase):
                 requests = [ask(i+1, g.randint(1, 500), single) for i in range(5)]
                 seats = g.randint(0, 5)
                 out = run([dict(now=0, meter=f, requests=requests)], seats=seats)[0]
-                selected = [a for a, status in zip(requests, statuses(out)) if status == "reserved"]
+                selected = [a for a, status in zip(requests, statuses(out)) if status == "fits"]
                 self.assertEqual(len(selected), out["active"])
                 self.assertLessEqual(len(selected), seats)
                 self.assertEqual([sum(job["cost"][i] for job in selected)
@@ -421,6 +453,138 @@ class TestWindow(unittest.TestCase):
                     self.assertLessEqual(out["spent"][-1], max(0, r-1200))
                     if not single:
                         self.assertLessEqual(out["spent"][0], max(0, q-1400))
+
+
+class TestEstimate(unittest.TestCase):
+    def test_late_cost_and_cancellation_on_either_side_of_a_quote(self):
+        for single, moved, fresh in product((False, True), repeat=3):
+            with self.subTest(single=single, moved=moved, fresh=fresh):
+                seq = late_cost(single, moved, fresh)
+                trace = run(seq)
+                if not moved:
+                    self.assertEqual((trace[4]["carry"][-1], trace[4]["budget"][-1]), (20, 120))
+                quote, final = trace[5], trace[-1]
+                self.assertEqual(statuses(quote), ["fits"])
+                self.assertNotIn("ticket", quote["decisions"][0])
+                self.assertEqual((final["carry"][-1], final["budget"][-1]), (17, 114))
+                self.assertEqual(final["spent_before"][-1], 0)
+                self.assertEqual(final["available_before"][-1], 4520 if fresh else
+                                 (4519 if moved else 4518))
+                self.assertEqual(statuses(final), ["window", "fits"])
+                self.assertEqual(final["left"][-1], 0)
+                self.assertEqual(final["parallel_limit"], 1)
+                self.assertTrue(all(x["launch_authorized"] is False for x in trace))
+                # Both actual debits are retained. The withdrawn estimate is not a debit.
+                again = dict(seq[-1], requests=[ask(k, 114, single) for k in (1, 2, 4)])
+                self.assertEqual(statuses(run([*seq, again])[-1]), ["done", "done", "fits"])
+                self.assertEqual(run([*seq, seq[-1]])[-1], final)
+
+    def test_late_fact_never_releases_an_actual_or_unknown_reservation(self):
+        for state in ("unknown", "accepted", "reserved"):
+            seq = late_cost()
+            seq[5]["preview"] = False
+            if state != "reserved":
+                seq[-1]["facts"].append(fact(4, state))
+            seq[-1]["check"] = [4]
+            out = run(seq)[-1]
+            self.assertEqual(out["checks"], [False])
+            self.assertEqual((out["spent_before"], out["budget"]), ([115], [114]))
+            self.assertEqual(statuses(out), ["held", "window"])
+            self.assertEqual(out["parallel_limit"], 0)
+            if state == "reserved":
+                follow = dict(now=1204, permission=True, facts=[fact(4, "refused")],
+                              requests=[ask(4, 115, True), ask(5, 114, True)])
+                self.assertEqual(statuses(run(seq + [follow])[-1]), ["window", "fits"])
+
+    def test_stale_watermark_does_not_override_newer_costs(self):
+        seq = late_cost(moved=True)
+        seq[4]["meter"]["through"] = [1201]
+        bad, retry = run(seq)[-2:]
+        self.assertEqual((bad["status"], bad["unknown"]), ("watermark", ["through"]))
+        self.assertEqual((bad["left"], retry["parallel_limit"]), (None, None))
+        self.assertEqual(retry["status"], "full-required")
+
+    def test_two_terminals_never_receive_an_authorization(self):
+        def batch(steps):
+            return dict(now=0, meter=frame(0, single=True), preview=True,
+                        requests=[ask(k, 60, True) for k in steps])
+        combined = run([batch((1, 2))])[0]
+        self.assertEqual((combined["budget"], combined["parallel_limit"]), ([100], 1))
+        self.assertEqual(statuses(combined), ["fits", "window"])
+        for separate in (batch((1,)), batch((2,))):
+            out = run([separate])[0]
+            self.assertEqual(out["parallel_limit"], 1)
+            self.assertIs(out["launch_authorized"], False)
+            self.assertNotIn("ticket", out["decisions"][0])
+        self.assertIs(combined["launch_authorized"], False)
+        self.assertEqual(run([batch((1, 2))]*2), [combined]*2)
+
+    def test_priority_precedes_input_order_and_never_uses_forecast_twice(self):
+        for seats, expected in ((1, ["fits", "no-seat", "priority"]),
+                                (2, ["fits", "fits", "no-seat"])):
+            steps = [dict(ask(i, 50, True), priority=p) for i, p in
+                     ((1, "ordinary"), (2, "personal"), (3, "interactive"))]
+            out = run([dict(now=0, meter=frame(0, single=True), requests=steps)], seats)[0]
+            self.assertEqual([x["step"] for x in out["decisions"]], [3, 2, 1])
+            self.assertEqual(statuses(out), expected)
+            self.assertEqual(out["reserve_before"], [1200])
+            self.assertEqual(out["available"], [4800-50*seats])
+            self.assertEqual(out["parallel_limit"], seats)
+        steps[2]["cost"] = [4900]
+        out = run([dict(now=0, meter=frame(0, single=True), requests=steps)])[0]
+        self.assertEqual(statuses(out), ["insufficient", "priority", "priority"])
+        self.assertEqual(out["parallel_limit"], 0)
+
+    def test_reference_windows_and_useful_work_bound(self):
+        for changes, length, budget, count in (
+                ({}, 600, [300, 100], 1),
+                (dict(remaining=[5000, 3600]), 1200, [600, 100], 1),
+                (dict(announced=[0, 7200]), 600, [300, 100], 1),
+                (event(7200), 600, [300, 400], 2)):
+            out = run([dict(now=0, meter=frame(0, **changes),
+                            requests=[ask(1), ask(2), ask(3)])])[0]
+            self.assertEqual(out["window_seconds"], length)
+            self.assertEqual(out["reserve_before"], [1400, 1200])
+            self.assertEqual(out["available_before"], [3600, 2400 if length == 1200 else 4800])
+            self.assertEqual((out["budget"], out["parallel_limit"]), (budget, count))
+        one = run([dict(now=0, meter=frame(0, **event(7200)), requests=[ask(8)])])[0]
+        self.assertEqual(one["parallel_limit"], 1)
+
+    def test_incomplete_measurement_hides_money_and_time(self):
+        for key in ("remaining", "lag", "personal", "max_age", "allowed", "limits",
+                    "external", "error", "rate", "measured", "resets", "through"):
+            damaged = frame(1)
+            del damaged[key]
+            out = run([dict(now=0, meter=frame(0), requests=[ask(1)]),
+                       dict(now=1, meter=damaged, requests=[ask(2)])])[-1]
+            self.assertIn(key, out["unknown"])
+            for name in ("left", "budget", "reserve_before", "available_before",
+                         "window_seconds", "parallel_limit"):
+                self.assertIsNone(out[name])
+            self.assertIs(out["launch_authorized"], False)
+            self.assertNotIn("end", out)
+            self.assertEqual(out["decisions"], [])
+        out = run([dict(now=0, permission=True, requests=[ask(1)])])[0]
+        self.assertEqual(out["unknown"], ["meter"])
+
+    def test_exhaustion_and_partial_readings_after_denial(self):
+        initial = frame(0, remaining=[0, 6000])
+        partial = frame(5, recovered=[True, False])
+        del partial["lag"]
+        seq = [dict(now=0, meter=initial),
+               dict(now=1, permission=False),
+               dict(now=2, permission=True),
+               dict(now=3, meter=frame(3)),
+               dict(now=5, meter=partial),
+               dict(now=6, permission=True),
+               dict(now=7, meter=frame(7, recovered=[False, True])),
+               dict(now=8, meter=frame(8, recovered=[True, False]), requests=[ask(1)])]
+        result = run(seq)
+        self.assertEqual([x["status"] for x in result],
+                         ["exhausted", "blocked", "full-required", "exhausted", "incomplete",
+                          "full-required", "exhausted", "calculated"])
+        self.assertTrue(all(x["budget"] is None for x in result[:-1]))
+        self.assertEqual(result[-1]["parallel_limit"], 1)
 
 
 class TestTerminal(unittest.TestCase):
@@ -438,7 +602,7 @@ class TestTerminal(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 self.assertEqual(node.level, 0)
                 names.add(node.module)
-        self.assertLessEqual(names, {"dataclasses", "decimal", "typing", "json", "sys"})
+        self.assertLessEqual(names, {"copy", "dataclasses", "decimal", "typing", "json", "sys"})
 
     def test_two_processes_same_input_same_bytes(self):
         data = EXAMPLE.read_bytes()
@@ -446,10 +610,64 @@ class TestTerminal(unittest.TestCase):
         self.assertEqual((first.returncode, replay.returncode), (0, 0))
         self.assertEqual(first.stdout, replay.stdout)
         out = json.loads(first.stdout)
-        self.assertEqual(out, calculate(**json.loads(data)))
-        self.assertEqual(out[-2]["carry"], [2580])
-        self.assertEqual((out[-1]["carry"], out[-1]["budget"]), ([0], [100]))
-        self.assertEqual(statuses(out[-1]), ["reserved", "window", "window"])
+        trace = calculate(**json.loads(data))
+        self.assertEqual(out, trace[-1])
+        self.assertEqual(trace[-2]["carry"], [2580])
+        self.assertEqual((out["carry"], out["budget"]), ([0], [100]))
+        self.assertEqual(statuses(out), ["fits", "window", "window"])
+        self.assertIs(out["launch_authorized"], False)
+
+    def test_late_example_is_reproducible_in_one_command(self):
+        data = LATE.read_bytes()
+        self.assertEqual(json.loads(data)["events"], late_cost(fresh=True))
+        answer = self.invoke(data)
+        self.assertEqual((answer.returncode, answer.stderr), (0, b""))
+        out = json.loads(answer.stdout)
+        self.assertEqual(out, run(late_cost(fresh=True))[-1])
+        self.assertEqual((out["reserve_before"], out["available_before"]), ([1400], [4520]))
+        self.assertEqual((out["carry"], out["budget"]), ([17], [114]))
+        self.assertEqual(statuses(out), ["window", "fits"])
+        self.assertEqual(out["parallel_limit"], 1)
+        self.assertIs(out["launch_authorized"], False)
+
+    def test_two_independent_processes_cannot_claim_any_real_budget(self):
+        # Both processes have only a copy of the same counters.
+        procs = [subprocess.Popen([sys.executable, "-IBS", str(SCRIPT)], cwd=ROOT, env={},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) for _ in range(2)]
+        try:
+            for uid, proc in enumerate(procs, 1):
+                data = dict(tick=600, seats=3, events=[
+                    dict(now=0, meter=frame(0, single=True), preview=True,
+                         requests=[ask(uid, 60, True)])])
+                result, errors = proc.communicate(json.dumps(data).encode(), timeout=10)
+                self.assertEqual((proc.returncode, errors), (0, b""))
+                out = json.loads(result)
+                self.assertEqual((out["budget"], out["parallel_limit"]), ([100], 1))
+                self.assertIs(out["launch_authorized"], False)
+                self.assertEqual(out["decisions"], [{"step": uid, "status": "fits"}])
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+
+    def test_missing_fields_have_names_and_no_estimate(self):
+        first = json.loads(LATE.read_bytes())
+        for part in ("tick", "seats", "requests.seconds", "requests.cost", "facts.actual"):
+            data = json.loads(json.dumps(first))
+            if "." in part:
+                group, field = part.split(".")
+                del data["events"][-1][group][0][field]
+            else:
+                del data[part]
+            result = self.invoke(json.dumps(data).encode())
+            self.assertEqual(result.returncode, 0)
+            out = json.loads(result.stdout)
+            self.assertEqual(out["unknown"], [part])
+            self.assertIs(out["launch_authorized"], False)
+            self.assertIsNone(out["budget"])
+            self.assertIsNone(out["parallel_limit"])
 
     def test_malformed_trace_returns_no_partial_decision(self):
         ok = json.loads(EXAMPLE.read_bytes())
@@ -458,7 +676,8 @@ class TestTerminal(unittest.TestCase):
                      json.dumps(ok).encode(), b'{"unrecognized":"private-placeholder"}'):
             result = self.invoke(data)
             self.assertEqual((result.returncode, result.stdout), (2, b""))
-            self.assertEqual(json.loads(result.stderr), {"status": "invalid-scenario"})
+            self.assertEqual(json.loads(result.stderr),
+                             {"status": "invalid-scenario", "launch_authorized": False})
 
 
 if __name__ == "__main__":

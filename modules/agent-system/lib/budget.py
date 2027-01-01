@@ -3,7 +3,8 @@
 Inputs are supplied by the caller. No I/O in the calculator, no jobs are executed.
 The optional command line reads one JSON scenario from stdin and prints its estimates.
 """
-from dataclasses import dataclass, fields, replace
+from copy import deepcopy
+from dataclasses import MISSING, dataclass, fields, replace
 from decimal import Decimal, ROUND_CEILING
 from typing import NamedTuple
 
@@ -11,6 +12,7 @@ from typing import NamedTuple
 WEEKLY = ("weekly",)
 DUAL = ("short", "weekly")
 UNIT = 10_000
+PRIORITY = {'interactive': 0, 'personal': 1, 'ordinary': 2}
 
 
 def upper(percent):
@@ -116,18 +118,41 @@ class Meter:
 
         return self.net(now, outstanding)
 
-    def net(self, now, outstanding):
-        """Arithmetic only. Also used to reprice a window that cannot admit work."""
+    def reserve(self, now, outstanding):
+        """Amounts covered before considering this batch, separately per quota."""
         age = now - self.measured
         if not _vector(outstanding, len(self.axes)):
             raise Hold("missing-coverage")
 
-        def net(i):
+        def protected_amount(i):
             protected = self.interactive[i] + self.personal[i]
             margin = self.error[i] + self.external[i] + outstanding[i] + protected
             margin += _ceil(self.rate[i] * (age + self.lag), 60)
-            return max(0, self.remaining[i] - margin)
-        return tuple(net(i) for i in self.axes)
+            return margin
+        return tuple(protected_amount(i) for i in self.axes)
+
+    def net(self, now, outstanding):
+        reserve = self.reserve(now, outstanding)
+        return tuple(max(0, self.remaining[i] - reserve[i]) for i in self.axes)
+
+
+METER_KEYS = {f.name for f in fields(Meter) if f.default is MISSING}
+
+
+def _unknown(why, missing=()):
+    """Expose the absent evidence even when a previous calculation was valid."""
+    if missing:
+        return sorted(missing)
+    reason = {
+        "limits-unknown": "limits", "limits-changed": "limits",
+        "permission-unknown": "allowed", "blocked": "fresh-allowed-meter",
+        "full-required": "fresh-allowed-meter", "invalid": "valid-meter",
+        "missing": "meter", "stale": "fresh-meter", "out-of-order": "newer-meter",
+        "watermark": "through", "period": "confirmed-period",
+        "reset-change": "confirmed-event", "reset-unverified": "recovered",
+        "exhausted": "recovered",
+    }
+    return [reason.get(why, "meter")]
 
 
 def _share(gross, carry, width, horizon):
@@ -210,6 +235,7 @@ class _Budget:
         self.history = []
         self.debits = {}
         self.revised = False
+        self.missing = set()
 
     def _effective(self):
         m = self.meter
@@ -354,9 +380,6 @@ class _Budget:
         return d.cycle < self.cycle and state in ("refused", "settled")
 
     def _reserve(self, m, seats, *, step, cost, seconds):
-        if (not _nat(step) or not step or not _nat(seconds) or not seconds or
-                not _vector(cost, len(m.axes), UNIT) or min(cost) <= 0):
-            raise ValueError("invalid step")
         for d in self.debits.values():
             if d.step == step and d.state != "refused":
                 raise Hold("done" if d.finished is not None else "held")
@@ -391,7 +414,7 @@ class _Budget:
             raise Hold("window")
         ticket = len(self.debits) + 1
         self.debits[ticket] = _Debit(step, self.cycle, self.now, seconds, tuple(cost))
-        return {"status": "reserved", "ticket": ticket, "slots": slots}
+        return {"status": "fits", "ticket": ticket}
 
     def _check(self, m, seats, ticket):
         """Would an unconsumed reservation still fit the revised window?"""
@@ -409,6 +432,7 @@ class _Budget:
                     for i, w in enumerate(self.window)))
 
     def _reading(self, meter, permission):
+        self.missing.clear()
         if meter is not None and permission is not None:
             raise ValueError("two permission sources")
         if meter is None:
@@ -416,15 +440,41 @@ class _Budget:
                 self.denied_at = self.now
                 raise Hold("blocked")
             if permission is not True:
+                if self.meter is None:
+                    self.missing.update(("meter", "allowed"))
                 raise Hold("permission-unknown")
             if self.barrier >= 0:
                 raise Hold("full-required")
         else:
             if not isinstance(meter, dict):
                 raise ValueError("invalid meter")
-            raw = Meter(**meter)
-            if raw.allowed is False:
+            if meter.get("allowed") is False:
                 self.denied_at = self.now
+            self.missing.update(k for k in METER_KEYS if meter.get(k) is None)
+            if self.missing:
+                axes = meter.get("limits")
+                if isinstance(axes, list) and tuple(axes) in (WEEKLY, DUAL):
+                    values = meter.get("remaining")
+                    if _vector(values, len(axes), UNIT):
+                        self.frozen.update(k for k, v in zip(axes, values) if v == 0)
+                # An incomplete counter is not a permission-only signal.
+                self.barrier = max(self.barrier, self.now)
+                if meter.get("limits") is None:
+                    self.missing.add("limits")
+                if meter.get("allowed") is None:
+                    self.missing.add("allowed")
+                raise Hold("incomplete")
+            raw = Meter(**meter)
+            if raw.allowed is not None and type(raw.allowed) is not bool:
+                self.missing.add("allowed")
+            for key in ("measured", "lag", "max_age"):
+                if not _nat(getattr(raw, key)):
+                    self.missing.add(key)
+            if raw.known_limits():
+                for k in ("remaining", "resets", "through", "error", "external",
+                          "rate", "interactive", "personal"):
+                    if not _vector(getattr(raw, k), len(raw.limits)):
+                        self.missing.add(k)
             try:
                 self._observe(raw)
             except Hold:
@@ -446,44 +496,85 @@ class _Budget:
         return m
 
     def signal(self, *, now, meter=None, permission=None, facts=(), requests=(), check=(),
-               seats=None):
-        """Process evidence first, then the observation, then competing estimates."""
+               seats=None, preview=False):
+        """Price the latest facts and the candidates in one call, without side effects."""
         if not _nat(now) or now < self.now:
             raise ValueError("out-of-order event")
         if not all(isinstance(v, (list, tuple)) for v in (facts, requests, check)):
             raise ValueError("invalid event")
         seats = self.seats if seats is None else seats
-        if not _nat(seats) or seats > self.seats:
-            raise ValueError("invalid signal capacity")
+        if not _nat(seats) or seats > self.seats or type(preview) is not bool:
+            raise ValueError("invalid signal")
         self.now = now
         for fact in facts:
             self.revised |= self._fact(**fact)
         try:
             m = self._reading(meter, permission)
         except Hold as exc:
-            # Never display an old spendable balance when an input is missing.
+            # Unknown is distinct from a measured zero. Never predict a restart.
             return {"now": now, "status": str(exc), "cycle": self.cycle,
-                    "decisions": [], "checks": [False]*len(check), "left": None}
+                    "unknown": _unknown(str(exc), self.missing),
+                    "decisions": [], "checks": [False]*len(check), "left": None,
+                    "window_seconds": None, "reserve_before": None, "available_before": None,
+                    "parallel_limit": None, "budget": None, "launch_authorized": False}
 
         self._resize(m, revised=self.revised)
         self.revised = False
-        decisions = []
+        # A proposed step has no durable charge. Keep all observed facts but discard
+        # the preview's temporary allocation, even if the next input has no requests.
+        sample = deepcopy(self) if preview else self
+        return sample._estimate(m, seats, requests, check, preview)
+
+    def _estimate(self, m, seats, requests, check, preview):
+        unseen, used_before, active_before = self._usage()
+        reserve = m.reserve(self.now, unseen)
+        before = m.net(self.now, unseen)
+        queue = []
         for request in requests:
-            try:
-                decisions.append(self._reserve(m, seats, **request))
-            except Hold as exc:
-                decisions.append({"status": str(exc)})
+            if not isinstance(request, dict):
+                raise ValueError("invalid request")
+            item = dict(request)
+            group = item.pop("priority", "ordinary")
+            if (group not in PRIORITY or set(item) != {"step", "cost", "seconds"} or
+                    not _nat(item["step"]) or not item["step"] or
+                    not _nat(item["seconds"]) or not item["seconds"] or
+                    not _vector(item["cost"], len(m.limits), UNIT) or min(item["cost"]) <= 0):
+                raise ValueError("invalid request")
+            queue.append((PRIORITY[group], item))
+        decisions = []
+        # Stable order within each class. Do not spend a higher class's unmet need.
+        stalled = None
+        for rank, item in sorted(queue, key=lambda x: x[0]):
+            if stalled is not None and rank > stalled:
+                decision = {"status": "priority"}
+            else:
+                try:
+                    decision = self._reserve(m, seats, **item)
+                except Hold as exc:
+                    decision = {"status": str(exc)}
+                    if str(exc) not in ("done", "held"):
+                        stalled = rank
+            if preview:
+                decision.pop("ticket", None)
+            decisions.append(dict(step=item["step"], **decision))
+
         unseen, used, active = self._usage()
         spent = used.get(self.cycle, [0]*len(m.axes))
         net = m.usable(self.now, unseen)
         live = bool(self.window and self.now < self.window[0].end)
-        return {"now": now, "status": "calculated", "cycle": self.cycle,
+        return {"now": self.now, "status": "calculated", "cycle": self.cycle,
+                "launch_authorized": False, "preview": preview, "limits": list(m.limits),
+                "window_seconds": self.window[0].end - self.window[0].start if live else None,
+                "reserve_before": list(reserve), "available_before": list(before),
+                "spent_before": used_before.get(self.cycle, [0]*len(m.axes)),
+                "seats_free_before": max(0, seats-active_before),
+                "parallel_limit": sum(x["status"] == "fits" for x in decisions),
                 "decisions": decisions, "checks": [self._check(m, seats, t) for t in check],
                 "active": active, "seats_free": max(0, seats-active),
                 "spent": spent, "available": list(net),
-                "end": self.window[0].end if self.window else None,
+                "end": self.window[0].end if live else None,
                 "carry": [w.carry for w in self.window],
-                "budget": [w.budget for w in self.window],
+                "budget": [w.budget for w in self.window] if live else [],
                 "left": [min(net[i], max(0, w.budget - spent[i]))
                          for i, w in enumerate(self.window)] if live else None}
 
@@ -494,6 +585,30 @@ def calculate(*, tick, seats, events):
         raise ValueError("expected an event list")
     budget = _Budget(tick=tick, seats=seats)
     return [budget.signal(**event) for event in events]
+
+
+def _missing_inputs(data):
+    """Report only schema field names, never the caller's payload."""
+    if not isinstance(data, dict) or set(data) - {"tick", "seats", "events"}:
+        raise ValueError("invalid scenario")
+    missing = {key for key in ("tick", "seats", "events") if data.get(key) is None}
+    if missing:
+        return sorted(missing)
+    for event in data["events"]:
+        if not isinstance(event, dict):
+            raise ValueError("invalid event")
+        if event.get("now") is None:
+            missing.add("now")
+        for group, fields in (("requests", ("step", "cost", "seconds")),
+                              ("facts", ("step", "ticket", "state"))):
+            for entry in event.get(group, ()):
+                if not isinstance(entry, dict):
+                    raise ValueError("invalid item")
+                keys = fields
+                if group == "facts" and entry.get("state") == "settled":
+                    keys = (*keys, "actual", "finished")
+                missing.update(group + "." + k for k in keys if entry.get(k) is None)
+    return sorted(missing)
 
 
 def main():
@@ -508,9 +623,13 @@ def main():
 
     try:
         scenario = json.load(sys.stdin, object_pairs_hook=unique)
-        result = calculate(**scenario)
+        missing = _missing_inputs(scenario)
+        reports = [] if missing else calculate(**scenario)
+        result = reports[-1] if reports else {
+            "status": "missing", "unknown": missing or ["events"], "launch_authorized": False,
+            "window_seconds": None, "parallel_limit": None, "budget": None, "left": None}
     except (TypeError, ValueError, RecursionError):
-        print('{"status":"invalid-scenario"}', file=sys.stderr)
+        print('{"status":"invalid-scenario","launch_authorized":false}', file=sys.stderr)
         return 2
     print(json.dumps(result, separators=(",", ":"), allow_nan=False))
     return 0
