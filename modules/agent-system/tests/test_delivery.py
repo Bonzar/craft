@@ -18,8 +18,8 @@ import io
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "channel"))
 import delivery
 from delivery import action, validate
-from release import pack
-from roster import directory
+from release import contact_hash, pack
+from roster import directory, reviewed
 
 
 def uid(n):
@@ -115,6 +115,123 @@ class DirectoryTests(unittest.TestCase):
         self.assertEqual(config, self.build())
         self.assertNotIn("role", json.dumps(config))
         self.assertNotIn(uid(32), json.dumps(config))
+
+    def test_one_hire_keeps_all_existing_contacts_and_desks(self):
+        from roster import onboard
+        candidate = dict(locations=self.locations, people=self.cards,
+                         bindings=[*self.grants, dict(employee=uid(32), channel=uid(82), admitted=True)],
+                         complete=True, intake_head=uid(30))
+        active = self.build()
+        expected = {**active, "channels": [uid(80), uid(81), uid(82)]}
+        self.assertEqual(onboard(active, uid(32), candidate), expected)
+        self.assertEqual(active, self.build())
+        # A retry can never open or attach another chat.
+        with self.assertRaises(ValueError):
+            onboard(expected, uid(32), candidate)
+        for edit in ({"bindings": candidate["bindings"][1:]},
+                     {"bindings": candidate["bindings"][::2]},
+                     {"bindings": self.grants}, {"complete": False},
+                     {"intake_head": uid(31)}, {"hr_contact": uid(31)},
+                     {"locations": {**self.locations, "board": uid(44)}}):
+            with self.subTest(edit=list(edit)), self.assertRaises(ValueError):
+                onboard(active, uid(32), {**candidate, **edit})
+        with self.assertRaises(ValueError):
+            onboard(active, uid(30), candidate)
+        for field, value in (("state", None), ("state", "Завершил работу"),
+                             ("availability", "По согласованию")):
+            with self.subTest(field=field, value=value), patch.dict(
+                    self.cards[2]["properties"], {field: value}), self.assertRaises(ValueError):
+                onboard(active, uid(32), candidate)
+
+    def test_full_cli_requires_a_grant_for_every_direct_recipient(self):
+        # Pagination being complete says nothing about an omitted admission.
+        source = Path(delivery.__file__).with_name("roster.py")
+        snapshot = dict(locations=self.locations, people=self.cards, bindings=self.grants,
+                        complete=True, intake_head=uid(30))
+        def attempt():
+            return subprocess.run([sys.executable, "-IB", str(source)],
+                                  input=json.dumps(snapshot), text=True,
+                                  capture_output=True, timeout=5)
+        missing = attempt()
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertNotIn(uid(32), missing.stderr)
+        self.assertEqual(missing.stdout, "")
+        self.cards[2]["properties"]["availability"] = "По согласованию"
+        ok = attempt()
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(json.loads(ok.stdout), self.build())
+
+    def test_single_admission_cli_verifies_the_supplied_active_package(self):
+        channel = Path(delivery.__file__).parent
+        payload = dict(locations=self.locations, people=self.cards, complete=True,
+                       intake_head=uid(30), joining=uid(32),
+                       bindings=[*self.grants, dict(employee=uid(32), channel=uid(82), admitted=True)])
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = Path(tmp) / "base.json"
+            baseline.write_text(json.dumps(self.build()))
+            package = Path(tmp) / "active.pyz"
+            package.write_bytes(pack(baseline))
+            sha = hashlib.sha256(package.read_bytes()).hexdigest()
+
+            def attempt(pinned, changes):
+                return subprocess.run(
+                    [sys.executable, "-IB", str(channel / "roster.py"), "--join", str(package), pinned],
+                    cwd=tmp, input=json.dumps({**payload, **changes}), capture_output=True,
+                    text=True, timeout=5)
+
+            token = sha + "." + "c" * 32
+            payload["baseline"] = token
+            result = attempt(token, {})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout),
+                             {**self.build(), "channels": [uid(80), uid(81), uid(82)]})
+            wrong = "a" * 64 + "." + "c" * 32
+            for digest, edit in ((wrong, {"baseline": wrong}), (sha, {"baseline": sha}),
+                                 (token, {"baseline": sha + ".legacy"}),
+                                 (token, {"joining": uid(31)}),
+                                 (token, {"bindings": payload["bindings"][::2]})):
+                failure = attempt(digest, edit)
+                self.assertNotEqual(failure.returncode, 0)
+                self.assertEqual(failure.stdout, "")
+                self.assertNotIn(uid(32), failure.stderr)
+
+    def test_explicit_departure_or_replacement_preserves_unrelated_contacts(self):
+        active = self.build()
+        self.cards[1]["properties"]["state"] = "Завершил работу"
+        self.cards[2]["properties"]["availability"] = "По согласованию"
+        snapshot = dict(locations=self.locations, people=self.cards, bindings=self.grants[:1],
+                        complete=True, intake_head=uid(30))
+        change = {"remove": [uid(81)]}
+        for edit in ({}, {"change": {}}, {"change": {"remove": [uid(80)]}},
+                     {"change": change, "joining": None}, {"change": {"remove": [uid(81)] * 2}},
+                     {"change": {"set": {"channels": [uid(80)]}}}):
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                reviewed({**snapshot, **edit}, active)
+        self.assertEqual(reviewed({**snapshot, "change": change}, active)["channels"], [uid(80)])
+        # A replacement changes the set but not the number of addresses.
+        self.cards[2]["properties"]["availability"] = "Принимает задачи"
+        snapshot["bindings"].append(dict(employee=uid(32), channel=uid(82), admitted=True))
+        with self.assertRaises(ValueError):
+            reviewed({**snapshot, "change": change}, active)
+        change["add"] = [uid(82)]
+        self.assertEqual(reviewed({**snapshot, "change": change}, active)["channels"],
+                         [uid(80), uid(82)])
+        snapshot["intake_head"] = uid(32)
+        with self.assertRaises(ValueError):
+            reviewed({**snapshot, "change": change}, active)
+        change["set"] = {"intake": uid(82)}
+        self.assertEqual(reviewed({**snapshot, "change": change}, active)["intake"], uid(82))
+
+    def test_cannot_disguise_a_hire_as_a_change_of_intake(self):
+        active = self.build()
+        self.grants.append(dict(employee=uid(32), channel=uid(82), admitted=True))
+        source = dict(locations=self.locations, people=self.cards, bindings=self.grants,
+                      complete=True, intake_head=uid(32))
+        change = {"add": [uid(82)], "set": {"intake": uid(82)}}
+        for edit in ({"change": change}, {"joining": uid(32)},
+                     {"change": None, "joining": uid(32)}):
+            with self.assertRaises(ValueError):
+                reviewed({**source, **edit}, active)
 
     def test_craft_employee_ids_keep_their_case_without_expanding_chat_access(self):
         employee = uid(30).upper()
@@ -1479,9 +1596,13 @@ else:
             with patch("release.__file__", str(self.path / "release.py")):
                 return pack(config)
 
-        def install(payload, *, expected=None, succeeds=True):
+        def install(payload, *, expected=None, succeeds=True, contacts=None):
             digest = expected or hashlib.sha256(payload).hexdigest()
-            proc = subprocess.run([sys.executable, "-IB", str(release), "install", digest],
+            previous = subprocess.check_output([sys.executable, "-IB", str(release), "current"],
+                                               text=True, env=env, timeout=5).strip()
+            change = ["--contacts", contact_hash(contacts)] if contacts else []
+            proc = subprocess.run([sys.executable, "-IB", str(release), "install", digest, previous,
+                                   *change],
                                   input=payload, capture_output=True, env=env, timeout=8)
             self.assertEqual(proc.returncode == 0, succeeds, proc.stderr)
             if succeeds:
@@ -1531,8 +1652,9 @@ else:
         invalid = subprocess.run([sys.executable, "-IB", str(client), "send", *KEY,
                                   "--elapsed"], env=env, capture_output=True, timeout=5)
         self.assertNotEqual(invalid.returncode, 0)
-        updated = build({**active, "contacts": uid(30)})
-        install(updated)
+        after = {**active, "contacts": uid(30)}
+        updated = build(after)
+        install(updated, contacts=after)
         self.assertEqual(status().stdout.strip(), "recorded")
         self.assertEqual(notice(REV).stdout.strip(), "ready")
         self.assertEqual(status(route).stdout.strip(), "ready")
@@ -1547,10 +1669,10 @@ else:
                           (hashlib.sha256(broken).hexdigest() + ".pyz")).exists())
         (self.path / "delivery.py").write_text(isolated)
         # Rebuild the earlier configuration with the current grants.
-        install(build(active))
+        install(build(active), contacts=active)
         self.assertEqual(status().stdout.strip(), "recorded")
         self.assertNotEqual(status(former).returncode, 0)
-        install(updated)
+        install(updated, contacts=after)
         self.assertEqual(status().stdout.strip(), "recorded")
 
 
