@@ -13,7 +13,7 @@ function fixture(self) {
   let now=0;
   const Clock=class extends Date {static now(){return now;}};
   const factory=Function("Date","return "+bridge)(Clock);
-  const f={calls:[],decisions:[],inputs:[],reads:[],delays:[],notices:[],replies:[],
+  const f={calls:[],writes:0,decisions:[],inputs:[],reads:[],delays:[],notices:[],replies:[],
     roster:{id:id(1),type:"collection",items:[member(2),member(3)]},
     job:{id:id(5),type:"collectionItem",properties:{status:"Назначена"},
       content:[{type:"text",id:id(6),markdown:"Current"}]}};
@@ -22,6 +22,10 @@ function fixture(self) {
       f.reads.push(command);
       if(f.throttle){f.throttle=false;return {isError:true,content:[{type:"text",text:
         "McpServerError: Craft space request limit exceeded. Retry after 17 seconds."}]};}
+      if(f.readError) {
+        const text=f.readError;f.readError=null;
+        return {isError:true,content:[text].flat().map(t=>({type:"text",text:t}))};
+      }
       if(f.beforeRead)await f.beforeRead(command);
       const records=[f.roster,f.job,...(f.board?[f.board]:[])];
       return {content:command.split("; ").map(query=>{
@@ -32,10 +36,19 @@ function fixture(self) {
     exec_command:async o=>{
       f.calls.push(o.cmd);f.decisions.push(o.justification);
       if(f.beforePrompt)f.beforePrompt();
+      if(f.badPrompt)return {session_id:f.calls.length,output:"invalid prompt"};
       if(f.blocked)return {exit_code:1,output:"Approval rejected"};
       return {session_id:f.calls.length,output:"Сообщение в рабочий чат: "};
     },
     write_stdin:async o=>{
+      f.writes++;
+      if(f.steps?.length) {
+        if(o.chars)f.inputs.push(JSON.parse(o.chars));
+        const step=f.steps.shift();
+        if(step instanceof Error)throw step;
+        return {session_id:o.session_id,output:step};
+      }
+      if(f.onInput)f.onInput(o);
       if(o.chars==="\u0003")return {exit_code:1,output:""};
       const payload=JSON.parse(o.chars);f.inputs.push(payload);
       const result=f.replies.shift()??"accepted";
@@ -47,6 +60,41 @@ function fixture(self) {
   f.io.onBusy=task=>f.notices.push(task);
   return f;
 }
+
+test("a temporary read failure is retried, a simultaneous policy decision stops it",async()=>{
+  const f=fixture();f.readError="HTTP 500 Internal Server Error";
+  assert.equal((await f.io.send(request,current,"submit")).kind,"submitted");
+  assert.deepEqual(f.delays,[5]);
+  assert.equal(f.inputs.length,1);
+  for (const reason of ["approval required","blocked by policy","action not allowed","authentication required"]) {
+    const q=fixture();q.readError="HTTP 503 "+reason;
+    const [first,second]=await Promise.allSettled([
+      q.io.send(request,current,"submit"),q.io.send(request,current,"submit")
+    ]);
+    assert.equal(first.status,"rejected");
+    assert.equal(first.reason.message,"read denied");
+    assert.deepEqual(second.value,{kind:"stopped",detail:"denied"});
+    assert.deepEqual(q.delays,[]);
+    assert.equal(q.reads.length,2);
+    assert.equal(q.calls.length,0);
+  }
+});
+
+test("joint reads honor every stop and the longest service pause",async()=>{
+  const f=fixture();f.readError=["HTTP 500","HTTP 403 Forbidden"];
+  await assert.rejects(()=>f.io.send(request,current,"submit"),/read denied/);
+  assert.deepEqual(f.delays,[]);
+  assert.equal(f.calls.length,0);
+  const other=fixture();other.readError=["HTTP 500","invalid cursor"];
+  await assert.rejects(()=>other.io.send(request,current,"submit"),/read failed/);
+  assert.deepEqual(other.delays,[]);
+  assert.equal(other.calls.length,0);
+  const busy=fixture();busy.readError=["HTTP 500 Retry-After: 11","HTTP 503 Retry-After: 39"];
+  assert.equal((await busy.io.send(request,current,"submit")).kind,"submitted");
+  assert.deepEqual(busy.delays,[39]);
+  assert.equal(busy.inputs.length,1);
+});
+
 test("ordinary sends are read-only by default; pinned source and recipient must exist",async()=>{
   const f=fixture();
   assert.equal((await f.io.send(request,current)).kind,"preview");
@@ -114,6 +162,17 @@ test("a throttled read is repeated before admission and only one input is sent",
   assert.equal((await f.io.send(request,current,"submit")).kind,"submitted");
   assert.deepEqual(f.delays,[17]);assert.equal(f.reads.length,3);
   assert.equal(f.inputs.length,1);
+});
+
+test("only known stop reasons can leave the terminal and none justify a retry",async()=>{
+  for (const reason of ["dns","transport","timeout","conflict","quota","target","server",
+      "request","start","handshake","resume","command","local"]) {
+    const f=fixture();f.replies=["stopped "+reason];
+    assert.deepEqual(await f.io.send(request,current,"submit"),{kind:"stopped",detail:reason});
+    assert.equal(f.calls.length,1);
+  }
+  const g=fixture();g.replies=["stopped /private-example/address"];
+  assert.deepEqual(await g.io.send(request,current,"submit"),{kind:"stopped",detail:"invalid"});
 });
 
 test("a denial or a wrong recipient is never retried",async()=>{
@@ -389,6 +448,74 @@ function gate(){
   const wait=new Promise(resolve=>{open=resolve;});
   return {open,wait};
 }
+
+test("a received stop survives loss of the terminal before exit",async()=>{
+  for(const method of ["ask","say"])for(const reason of [
+    "denied","wrong-target","stopped","stopped quota","unsupported"
+  ]) for(const cut of [0,1,reason.length]) {
+    const f=mixed(),signal=reason+"\r\n";
+    f.steps=[signal.slice(0,cut),signal.slice(cut),Error("connection reset"),Error("session not found")];
+    const result=await f[method]();
+    assert.deepEqual(result,{kind:"stopped",detail:reason.split(" ").at(-1)});
+    assert.equal(f.inputs.length,1);
+    assert.equal(f.calls.length,1);
+    assert.deepEqual(f.delays,[]);
+  }
+});
+
+test("a late refusal never inherits a retry from an earlier signal",async()=>{
+  for(const method of ["say","ask"])for(const steps of [
+    ["busy 17\n","denied\n"],["denied\n","busy\n"],
+    ["denied",Error("connection reset"),Error("lost")],
+    ["unknown\ndenied\n",Error("lost"),Error("lost")]
+  ]) {
+    const f=mixed();f.steps=steps;
+    const result=await f[method]();
+    assert.deepEqual(result,{kind:"stopped",detail:"denied"});
+    assert.equal(f.calls.length,1);
+    assert.equal(f.inputs.length,1);
+    assert.deepEqual(f.delays,[]);
+  }
+});
+
+test("a lost exit after a temporary reply keeps the longest known delay",async()=>{
+  for(const method of ["ask","say"])for(const [wire,after] of [[35,12],[9,38]]) {
+    const f=mixed();
+    f.steps=["busy "+wire+"\n",Error("connection reset, Retry-After: "+after),Error("lost")];
+    const result=await f[method]();
+    assert.equal(result.kind,"submitted");
+    assert.deepEqual(f.delays,[Math.max(wire,after)]);
+    assert.equal(f.inputs.length,2);
+    assert.deepEqual(f.inputs[0],f.inputs[1]);
+    assert.equal(f.notices.length,1);
+  }
+});
+
+test("terminal and read exceptions never echo a private tool diagnostic",async()=>{
+  const secret="SENTINEL-PRIVATE";
+  for(const method of ["ask","say"]) {
+    for (const step of ["launch","stdin","probe","cancel","read"]) {
+      const f=mixed();
+      const refuse=()=>{throw new Error("Approval request rejected by user "+secret);};
+      if(step==="launch")f.beforePrompt=refuse;
+      if(step==="read")f.beforeRead=()=>{throw new Error("unexpected "+secret);};
+      if(step==="cancel")f.badPrompt=true;
+      f.onInput=({chars})=>{
+        if(step==="probe" && chars)throw Error("connection reset "+secret);
+        refuse();
+      };
+      await assert.rejects(f[method](),e=>e instanceof Error && !e.stack.includes(secret) &&
+        (step==="read"?e.message==="read failed":e.message==="terminal denied"));
+      assert.deepEqual(f.delays,[]);
+      assert.equal(f.calls.length,step==="read"?0:1);
+      assert.equal(f.writes,step==="probe"?2:["launch","read"].includes(step)?0:1);
+    }
+    const f=mixed();
+    f.beforePrompt=()=>{throw Error("unclassified "+secret);};
+    await assert.rejects(f[method](),e=>e.message==="terminal failed" && !e.stack.includes(secret));
+    assert.equal(f.calls.length,1);
+  }
+});
 
 test("ordinary calls and reviews share a recipient queue in either order",async()=>{
   for(const first of ["ask","say"])for(const key of ["Peer2",id(2)]){

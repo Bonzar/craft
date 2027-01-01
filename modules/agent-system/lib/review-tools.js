@@ -55,7 +55,7 @@
     // to an explicit policy error; only remove the transport phrase itself.
     const text=String(value).replace(retryHeader(),"")
       .replace(/\b(?:connection (?:was )?refused|ECONNREFUSED)\b/gi,"");
-    return /denied|forbidden|unauthori[sz]ed|not authori[sz]ed|permission|refused|rejected|not permitted|\b(?:EPERM|EACCES|40[13])\b|отказ|отклон|запрещ/i.test(text);
+    return /denied|forbidden|unauthori[sz]ed|not authori[sz]ed|permission|refused|rejected|not (?:permitted|allowed)|blocked by policy|(?:approval|authentication) required|\b(?:EPERM|EACCES|40[13])\b|отказ|отклон|запрещ/i.test(text);
   }
   function minimum(value) {
     let seconds=0;
@@ -65,7 +65,7 @@
     }
     return seconds;
   }
-  const transient=s=>/^(?:(?:McpServerError|Error): )?(?:HTTP )?(?:429|50[234]|rate limit|Craft space request limit exceeded|network timeout|temporarily unavailable|connection (?:reset|failed|refused)|ECONNREFUSED)\b/i.test(s);
+  const transient=s=>/^(?:(?:McpServerError|Error): )?(?:HTTP )?(?:429|50[0234]|rate limit|Craft space request limit exceeded|network timeout|temporarily unavailable|connection (?:reset|failed|refused)|ECONNREFUSED)\b/i.test(s);
   function parse(queries,parts) {
     check(parts.length===queries.length,"incomplete batch");
     return parts.map((s,i)=>{
@@ -100,14 +100,17 @@
       let res;
       try {res=await tools.mcp__codex_apps__craft_craft_read({command});}
       catch(e) {
-        if (denied(e.message) || !transient(e.message)) throw e;
-        res={isError:true,content:[{type:"text",text:e.message}]};
+        const text=String(e?.message??e);
+        if (denied(text)) throw Error("read denied");
+        if (!transient(text)) throw Error("read failed");
+        res={isError:true,content:[{type:"text",text}]};
       }
       const parts=responses(res);
-      const error=parts.find(p=>!p.startsWith("{") && !p.startsWith("Collection: "));
-      if (!res.isError && !error) return parse(qs,parts);
-      check(error && !denied(error) && transient(error),"read failed");
-      const after=minimum(error);
+      const errors=parts.filter(p=>!p.startsWith("{") && !p.startsWith("Collection: "));
+      if (!res.isError && !errors.length) return parse(qs,parts);
+      if (errors.some(denied)) throw Error("read denied");
+      check(errors.length && errors.every(transient),"read failed");
+      const after=errors.reduce((max,s)=>Math.max(max,minimum(s)),0);
       check(Number.isSafeInteger(after) && after<=3600,"read throttled");
       await pause(Math.max(wait,after));
       wait=Math.min(60,wait*2);
@@ -150,6 +153,12 @@
     return terminal({thread:target,space,card,source,text},reason,previous,verify);
   }
 
+  function terminalError(error) {
+    // A tool exception can include the command, the prompt or connection details.
+    if (!denied(error)) return Error("terminal failed");
+    return Error(/auto review denied/i.test(String(error))?"auto review denied":"terminal denied");
+  }
+
   async function terminal(body,reason,previous,verify) {
     check(typeof verify==="function" && typeof repo==="string" &&
       /^\/(?:[\w-][\w.-]*\/)*craft$/.test(repo),"expected a trusted work directory");
@@ -182,26 +191,41 @@
         workdir:repo,tty:true,sandbox_permissions:"require_escalated",justification,
         yield_time_ms:1300,max_output_tokens:130});
     } catch (e) {
-      if (denied(e) || !transient(String(e))) throw e;
+      if (denied(e) || !transient(String(e))) throw terminalError(e);
       return interrupted("unknown",minimum(e));
     }
+    const failure=signal=>{
+      if (["denied","wrong-target","stopped","unsupported"].includes(signal)) return {kind:signal};
+      const halt=/^stopped (dns|transport|timeout|conflict|quota|target|server|request|start|handshake|resume|command|local)$/.exec(signal);
+      if(halt)return {kind:halt[1]};
+      const status=/^(busy|disconnected|unknown)(?: ([1-9]\d*))?$/.exec(signal);
+      if (!status) return {kind:"invalid"};
+      return interrupted(status[1],Number(status[2]??0));
+    };
     const prompt="Сообщение в рабочий чат: ";
-    const cancel=()=>tools.write_stdin({session_id:t.session_id,chars:"\u0003",yield_time_ms:1000});
+    const cancel=async()=>{
+      try {await tools.write_stdin({session_id:t.session_id,chars:"\u0003",yield_time_ms:1000});}
+      catch(error) {throw terminalError(error);}
+    };
+    let received;
     for (;;) {
       check(typeof t?.output==="string" && (t.session_id!=null || Number.isInteger(t.exit_code)),
         "command not admitted");
       output+=t.output;
       const signal=output.trim();
+      // The helper prints one line. A complete failure is authoritative even
+      // if the terminal disappears while we collect the exit status.
+      if (sent && /(?:^|[\r\n])denied(?:$|[\r\n])/.test(signal) &&
+          (received || t.session_id==null || signal!=="denied")) return {kind:"denied"};
+      if (received) return signal===received ? failure(received) : {kind:"invalid"};
       if (sent && signal==="accepted" && (t.exit_code===0 || t.session_id!=null))
         return t.session_id==null ? {kind:"accepted"} : {kind:"accepted",session:t.session_id};
       if (t.session_id==null) {
         if (!sent && denied(signal))return {kind:"denied"};
         if (!sent || t.exit_code!==1) return {kind:"invalid"};
-        if (["denied","wrong-target","stopped","unsupported"].includes(signal)) return {kind:signal};
-        const status=/^(busy|disconnected|unknown)(?: ([1-9]\d*))?$/.exec(signal);
-        if (!status) return {kind:"invalid"};
-        return interrupted(status[1],Number(status[2]??0));
+        return failure(signal);
       }
+      if (sent && signal && /[\r\n]$/.test(output) && failure(signal).kind!=="invalid") received=signal;
       let chars="";
       if (!sent && output.trimStart()===prompt) {
         let current;
@@ -219,18 +243,25 @@
         t=await tools.write_stdin({session_id,chars,
           yield_time_ms:chars?5000:10000,max_output_tokens:100});
       } catch (error) {
-        if (!sent || denied(error)) throw error;
+        if (!sent || denied(error)) throw terminalError(error);
         retryFloor=Math.max(retryFloor,minimum(error));
+        const lost=()=>{
+          if (received) return failure(received);
+          if (signal==="denied" || signal==="wrong-target" || signal==="unsupported" ||
+              /^stopped(?: |$)/.test(signal)) return failure(signal);
+          return interrupted();
+        };
         // The input may have arrived. Read the original terminal once without
         // repeating it. If the handle was lost, the caller rechecks the case
         // after backoff before even asking for another terminal.
         try {
           t=await tools.write_stdin({session_id,chars:"",yield_time_ms:10000,max_output_tokens:100});
         } catch (probe) {
-          if (denied(probe)) throw probe;
-          return interrupted("unknown",minimum(probe));
+          if (denied(probe)) throw terminalError(probe);
+          retryFloor=Math.max(retryFloor,minimum(probe));
+          return lost();
         }
-        if (!t || (!t.output?.trim() && t.session_id==null && !output.trim())) return interrupted();
+        if (!t || (!t.output?.trim() && t.session_id==null && !output.trim())) return lost();
       }
     }
   }

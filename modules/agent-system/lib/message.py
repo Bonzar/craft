@@ -73,7 +73,9 @@ def error_events(prefix):
             if isinstance(obj, dict):
                 for key in ("message", "code", "status", "status_code"):
                     if isinstance(obj.get(key), (str, int)):
-                        yield str(obj[key])
+                        # A count or an RPC code of 500 is not an HTTP response.
+                        status = key in ("status", "status_code") and str(obj[key]) == "500"
+                        yield "HTTP 500" if status else str(obj[key])
                 for key in ("retry_after", "retry_after_seconds"):
                     if type(obj.get(key)) is int:
                         yield "Retry-After: " + str(obj[key])
@@ -174,6 +176,26 @@ def different_address(record, target):
     return False
 
 
+def stop_reason(errors, code):
+    """Use fixed categories only. Never display exception text or thread data."""
+    for pattern, name in (
+        (r"\busage limit\b|\bquota\b|out of credits", "quota"),
+        (r"could not resolve hostname|name or service not known|dns lookup", "dns"),
+        (r"\b409\b|already (?:running|in progress)|\bconflict\b", "conflict"),
+        (r"\b404\b|(?:thread|conversation|task) (?:was )?not found|no such thread", "target"),
+        (r"\binternal server error\b", "server"),
+        (r"timeout|timed out|deadline exceeded", "timeout"),
+        (r"-32602\b|invalid (?:parameters|params)|bad request", "request"),
+        (r"handshake|websocket|tls error", "handshake"),
+        (r"turn submission|before retrying submission|turn/start|failed to start (?:a )?turn", "start"),
+        (r"failed to resume|thread/resume|unable to resume", "resume"),
+    ):
+        if re.search(pattern, errors, re.I):
+            return "stopped " + name
+    return {255: "stopped transport", 126: "stopped command",
+            127: "stopped command"}.get(code, "stopped")
+
+
 def outcome(target, out, err, code, *, eof=True):
     start = preamble(target, out, eof=eof)
     if start:
@@ -182,9 +204,10 @@ def outcome(target, out, err, code, *, eof=True):
         return "wrong-target"
     diagnostic = "\n".join([err.decode("utf8", errors="replace"), *error_events(out)])
     errors = re.sub(r"\bretry[- ]after[ \t]*:?[ \t]*\d+\b", "", diagnostic, flags=re.I)
-    if re.search(r"denied|forbidden|unauthori[sz]ed|not authorized|not logged in|"
+    if re.search(r"denied|forbidden|unauthori[sz]ed|not authori[sz]ed|not logged in|"
                  r"authentication failed|host key verification failed|host identification has changed|"
-                 r"operation not permitted|access refused|approval rejected|\b(?:EPERM|EACCES)\b|"
+                 r"not (?:permitted|allowed)|(?:access|approval) refused|rejected|blocked by policy|"
+                 r"(?:approval|permission|authentication) required|отклон|запрещ|\b(?:EPERM|EACCES)\b|"
                  r"\b40[13]\b", errors, re.I):
         return "denied"
     if "unexpected argument '--cloud'" in diagnostic:
@@ -195,10 +218,13 @@ def outcome(target, out, err, code, *, eof=True):
     elif re.search(r"connection (?:was )?(?:reset|closed|timed out|refused)|\bECONNREFUSED\b|"
                    r"broken pipe|network is unreachable|temporary failure", diagnostic, re.I):
         status = "disconnected"
-    elif wait or re.search(r"\b(?:429|50[234]|rate limit|temporarily unavailable)\b", diagnostic, re.I):
+    elif wait or re.search(r"\b(?:429|50[234]|rate limit|temporarily unavailable)\b|"
+                           r"\bHTTP(?:/\d+(?:\.\d+)?)? 500\b|"
+                           r"\b(?:(?:request|socket) (?:timeout|timed out)|ETIMEDOUT)\b",
+                           diagnostic, re.I):
         status = "unknown"
     elif code != 0 and diagnostic.strip():
-        return "stopped"
+        return stop_reason(errors, code)
     else:
         status = "unknown"
     return status if not wait else f"{status} {wait}"
@@ -284,8 +310,10 @@ if __name__ == "__main__":
         status = main()
     except (EOFError, ValueError, RecursionError, getpass.GetPassWarning):
         status = "invalid"
+    except PermissionError:
+        status = "denied"
     except OSError:
-        status = "stopped"
+        status = "stopped local"
     if status != "accepted":
         print(status)
         sys.exit(1)
