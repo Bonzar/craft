@@ -170,6 +170,29 @@ class RetiringContact(unittest.TestCase):
         self.assertNotEqual(self.active(), current)
         self.assertNotEqual(self.status().returncode, 0)
 
+    def test_busy_window_skips_install_instead_of_switching_after_release(self):
+        fd = os.open(self.former.parent, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        base = self.active()
+        marker = os.readlink(self.client)
+        before = set(self.former.parent.iterdir())
+        for lock in (fcntl.LOCK_SH, fcntl.LOCK_EX):
+            for cfg, contacts in ((CFG, False), (self.updated, True)):
+                with self.subTest(lock=lock, contacts=contacts):
+                    fcntl.flock(fd, lock | fcntl.LOCK_NB)
+                    try:
+                        stopped = self.install(cfg, previous=base, contacts=contacts, succeeds=False)
+                    finally:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    self.assertIn(b'busy', stopped.stderr)
+                    self.assertNotIn(b'Traceback', stopped.stderr)
+                    self.assertEqual(self.active(), base)
+                    self.assertEqual(os.readlink(self.client), marker)
+                    self.assertEqual(set(self.former.parent.iterdir()), before)
+        self.assertFalse(self.started.exists())
+        self.install(self.updated, contacts=True)
+        self.assertNotEqual(self.active(), base)
+
     def test_parallel_installers_declaring_the_same_base_cannot_both_win(self):
         previous = self.active()
         rosters = [self.updated, {**CFG, "guide": uid(93)}]
