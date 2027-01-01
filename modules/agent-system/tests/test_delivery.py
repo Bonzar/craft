@@ -1218,6 +1218,18 @@ else:
                         self.assertNotRegex(guidance.casefold(), "получил|подтверди|доставк")
                     self.assertEqual(human.split("\n\n")[1], fallback.split("\n\n")[1])
 
+    def test_employee_checks_their_own_queue_before_waiting_on_a_colleague(self):
+        for source in (KEY[1], KEY[2]):
+            for note in (None, "Проверь материал.", "🟢" * 500):
+                with self.subTest(source=source, note_length=len(note or "")):
+                    body = delivery.message(CFG, KEY[0], KEY[1], source, note)
+                    self.assertEqual(body.count("проверь свои назначения в «К действию»"), 1)
+                    self.assertIn("по приоритету", body)
+                    self.assertLessEqual(len(body.encode("utf-8")), 4096)
+        desk = dict(CFG, inbox=uid(61), intake=KEY[0], workguide=uid(62))
+        self.assertNotIn("К действию", delivery.message(desk, KEY[0], desk["inbox"], KEY[2]))
+        self.assertNotIn("К действию", delivery.message(desk, *KEY, question=True))
+
     def test_inbox_question_needs_two_links_and_no_new_assignment(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62))
         calls = []

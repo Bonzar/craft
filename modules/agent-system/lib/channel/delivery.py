@@ -316,7 +316,9 @@ def message(config, target, card, source, note=None, *, question=False):
         'даже если запись о нём пропала. Готовое не повторяй. При сомнении сначала выясни исход. '
         'Если ты исполнитель и дело ещё не начато, отметь начало. '
         'Если нужно решение владельца, сразу передай ему новый вывод '
-        'со ссылкой и поясни, что это меняет.')
+        'со ссылкой и поясни, что это меняет. '
+        'Перед паузой проверь свои назначения в «К действию». '
+        'Продолжи ближайшее доступное дело по приоритету.')
     if note is not None:
         # A colleague writes their own question in the terminal. The shell never
         # parses it. Links come only from the checked workspace coordinates.
