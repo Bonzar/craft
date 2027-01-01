@@ -23,6 +23,17 @@ turn = '{"type":"turn.started"}\n'
 profile = ("/example/client.conf", "example-host", "/example/bin/codex")
 
 class Direct(unittest.TestCase):
+    def test_link_only_notice_has_one_label_and_the_attributed_author(self):
+        for kind, label in [("consult", "Вопрос о готовности"), ("clarify", "Уточнение")]:
+            body = dict(thread=uid(1), space=uid(2), source=uid(3), author="Янтарь", notice=kind)
+            self.assertEqual(message.format_message(body),
+                             f"Янтарь · [{label}](craftdocs://open?spaceId={uid(2)}&blockId={uid(3)})")
+            for change in ({"text": "Start now"}, {"notice": "assign"}, {"notice": []},
+                           {"author": "A\nB"}, {"author": "link](https://example.test)"},
+                           {"source": "bad"}, {"card": uid(3)}, {"author": ""}):
+                with self.assertRaises(ValueError):
+                    message.format_message({**body, **change})
+
     def test_profile_is_supplied_separately_and_cannot_contain_command_text(self):
         with patch.object(message.subprocess, "Popen") as command:
             for arg in [(), ("/a", "host"), ("/a","host","/a/codex","extra"),

@@ -9,7 +9,7 @@ const current=job=>job.properties.status==="Назначена";
 const chat=n=>({markdown:"[Написать в рабочий чат](https://chatgpt.com/local/"+id(n)+")"});
 const member=n=>({id:id(n),title:"Peer"+n,type:"collectionItem",properties:{state:"Работает",
   availability:"Принимает задачи"},content:[chat(n+100)]});
-function fixture() {
+function fixture(self) {
   let now=0;
   const Clock=class extends Date {static now(){return now;}};
   const factory=Function("Date","return "+bridge)(Clock);
@@ -41,7 +41,7 @@ function fixture() {
       if(f.live)return {session_id:o.session_id,output:"accepted\n"};
       return {exit_code:result==="accepted"?0:1,output:result+"\n"};
     }
-  },{repo:"/example/craft",space:id(4),profile:["/example/ssh.conf","example-host","/example/bin/codex"],
+  },{self,repo:"/example/craft",space:id(4),profile:["/example/ssh.conf","example-host","/example/bin/codex"],
      delay:async seconds=>{f.delays.push(seconds);if(f.pause)await f.pause(seconds);now+=1000*seconds;}});
   f.io.onBusy=task=>f.notices.push(task);
   return f;
@@ -237,4 +237,133 @@ test("a confirmed start releases the queue and returns the live terminal for the
     f.io.send({...request,text:"Next"},current,"submit")]);
   assert.deepEqual(sent,[{kind:"submitted",session:1},{kind:"submitted",session:2}]);
   assert.equal(f.inputs.length,2);
+});
+
+const consult={staff:id(1),employee:id(2),card:id(5),source:id(6),notice:"consult"};
+const clarify={...consult,notice:"clarify"};
+function restricted() {
+  const f=fixture(id(3));
+  const [recipient,actor]=f.roster.items;
+  recipient.title="Аметист";actor.title="Янтарь";
+  recipient.properties.availability="По согласованию";
+  recipient.properties.manager={reference:{blockId:actor.id}};
+  f.job.content[0].markdown="[Янтарь](block://"+actor.id+") · [Аметист](block://"+recipient.id+")?";
+  return f;
+}
+const agreed=()=>true;
+test("ordinary messages need a direct destination, even if a caller approves stale data",async()=>{
+  for (const availability of ["По согласованию",undefined,"Без связи"]) {
+    const f=fixture();f.roster.items[0].properties.availability=availability;
+    assert.equal((await f.io.send(request,agreed,"submit")).kind,"changed");
+    assert.equal(f.calls.length,0);
+  }
+});
+test("only the active manager can forward a signed readiness question, without a work order",async()=>{
+  const f=restricted();
+  assert.equal((await f.io.send(consult,agreed,"submit")).kind,"submitted");
+  assert.deepEqual(f.inputs,[{thread:id(102),space:id(4),source:id(6),author:"Янтарь",notice:"consult"}]);
+  for(const change of [
+    f=>f.roster.items[0].properties.manager.reference.blockId=id(8),
+    f=>f.roster.items[1].properties.state="Архив",
+    f=>f.job.content[0].markdown="> "+f.job.content[0].markdown,
+    f=>f.job.content[0].markdown="[Янтарь](block://"+id(3)+")?",
+    f=>f.job.properties.status="Закрыта"
+  ]) {
+    const g=restricted();change(g);
+    assert.equal((await g.io.send(consult,agreed,"submit")).kind,"changed");
+    assert.equal(g.calls.length,0);
+  }
+});
+test("a change of manager during a busy turn withdraws the previous route",async()=>{
+  const f=restricted();f.replies=["busy"];
+  f.pause=()=>{f.roster.items[0].properties.manager.reference.blockId=id(8)};
+  assert.equal((await f.io.send(consult,agreed,"submit")).kind,"changed");
+  assert.equal(f.inputs.length,1);
+});
+test("limited notices reject arbitrary text, authors, self-addressing and missing sources",async()=>{
+  const f=restricted();
+  for(const change of [{author:"Peer"},{text:"Do work"},{notice:"assign"},
+    {employee:id(3)},{source:id(5)},{source:undefined}]){
+    await assert.rejects(()=>f.io.send({...consult,...change},agreed,"submit"));
+  }
+  await assert.rejects(()=>fixture().io.send(consult,agreed,"submit"));
+  assert.equal(f.inputs.length,0);
+});
+
+function shared() {
+  const f=restricted();
+  f.job.properties={status:"В работе",version:"A",owner:{relations:[{blockId:id(3)}]},
+    assignee:{relations:[{blockId:id(2)}]}};
+  f.roster.items[1].properties.availability="По согласованию";
+  f.roster.items[1].properties.manager={reference:{blockId:id(91)}};
+  f.roster.items[0].properties.manager={reference:{blockId:id(92)}};
+  return f;
+}
+test("participants with different managers can clarify the same current case",async()=>{
+  for(const direct of [null,0,1]){
+    const f=shared();
+    if(direct!==null)f.roster.items[direct].properties.availability="Принимает задачи";
+    assert.equal((await f.io.send(clarify,agreed,"submit")).kind,"submitted");
+    assert.deepEqual(f.inputs,[{thread:id(102),space:id(4),source:id(6),author:"Янтарь",notice:"clarify"}]);
+  }
+});
+test("a mention alone cannot create a participant or revive a finished assignment",async()=>{
+  for(const change of [
+    f=>f.job.properties.status="Назначена",f=>f.job.properties.status="Отменена",
+    f=>f.job.properties.assignee.relations=[],f=>f.job.properties.owner.relations=[],
+    f=>f.job.content[0].markdown="[Other](block://"+id(9)+") "+f.job.content[0].markdown
+  ]){
+    const f=shared();change(f);
+    assert.equal((await f.io.send(clarify,agreed,"submit")).kind,"changed");
+    assert.equal(f.inputs.length,0);
+  }
+  const f=shared();f.replies=["busy"];
+  f.pause=()=>{f.job.properties.due="2030-12-31"};
+  assert.equal((await f.io.send(clarify,agreed,"submit")).kind,"changed");
+  assert.equal(f.inputs.length,1);
+});
+
+function pack(f) {
+  const entry={id:id(20),type:"collectionItem",title:"Three boxes",properties:{count:3,unit:"box"}};
+  const list={id:id(19),type:"collection",items:[entry]};
+  f.job.content[0]={id:id(6),type:"page",markdown:"List",content:[list]};
+  return list;
+}
+
+test("rows inside a linked page are checked on retry and before the first queued input",async()=>{
+  for(const mutate of [list=>list.items[0].properties.count=1,
+    list=>list.items[0].title="One box",list=>list.items.pop(),list=>delete list.items,
+    list=>list.items[0].properties.values=[{value:"one"}]]) {
+    const f=fixture(),list=pack(f);
+    f.replies=["busy"];
+    let ready;
+    const queued=new Promise(resolve=>{ready=resolve;});
+    f.pause=async()=>{await queued;mutate(list);};
+    const first=f.io.send(request,current,"submit");
+    const second=f.io.send({...request,text:"Other check"},job=>{ready();return current(job);},"submit");
+    const results=await Promise.all([first,second]);
+    assert.deepEqual(results.map(x=>x.kind),["changed","changed"]);
+    assert.equal(f.inputs.length,1);
+  }
+});
+
+test("a reordered object is still current; a partial collection cannot prove freshness",async()=>{
+  const f=fixture(),list=pack(f);
+  f.replies=["busy"];
+  f.pause=()=>{list.items[0].properties={unit:"box",count:3}};
+  assert.equal((await f.io.send(request,current,"submit")).kind,"submitted");
+  const g=fixture();delete pack(g).items;
+  assert.equal((await g.io.send(request,current,"submit")).kind,"changed");
+  assert.equal(g.inputs.length,0);
+});
+
+test("a known staff sender cannot address itself, use another name or keep writing after leaving",async()=>{
+  await assert.rejects(()=>fixture(id(2)).io.send(request,agreed,"submit"));
+  const g=fixture(id(3));
+  assert.equal((await g.io.send(request,agreed,"submit")).kind,"changed");
+  assert.equal(g.inputs.length,0);
+  const f=fixture(id(3));f.replies=["busy"];
+  f.pause=()=>{f.roster.items[1].properties.state="Архив";};
+  assert.equal((await f.io.send({...request,author:"Peer3"},agreed,"submit")).kind,"changed");
+  assert.equal(f.inputs.length,1);
 });

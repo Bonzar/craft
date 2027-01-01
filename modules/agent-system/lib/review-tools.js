@@ -1,4 +1,4 @@
-(function reviewTools(tools,{repo,delay,space,profile}={}) {
+(function reviewTools(tools,{repo,delay,space,profile,self}={}) {
   // The trusted caller supplies the local profile, never a document or message.
   const connection=Array.isArray(profile)?Array.from(profile):[];
   // Both capabilities come from the current session. The VM never gets
@@ -239,42 +239,93 @@
   const outgoing=new Map();
   async function send(input,current,mode="preview") {
     check(input && typeof current==="function" && ["preview","submit"].includes(mode));
-    const {staff,employee,author,text,card,source}=input;
+    const {staff,employee,author,text,card,source,notice}=input;
     ids(staff,employee);
     check(staff!==employee);
+    if(self!==undefined) {ids(self); check(![staff,employee].includes(self));}
     const linked=card!==undefined || source!==undefined;
     if (linked) {
       ids(space,card,source);
       check(![staff,employee].includes(card) && ![staff,employee].includes(source));
     }
-    message(author); message(text);
-    const line=author+" · "+text;
-    message(line);
+    const limited=notice!==undefined;
+    if (limited) {
+      ids(self);
+      check(["consult","clarify"].includes(notice) && linked && source!==card &&
+        ![staff,employee,card,source].includes(self) &&
+        Object.keys(input).every(k=>["employee","staff","card","source","notice"].includes(k)));
+    } else {
+      message(author); message(text); message(author+" · "+text);
+    }
     const chat=/^\[Написать в рабочий чат\]\(https:\/\/chatgpt\.com\/local\/([a-f0-9-]{36})\)$/i;
     const addresses=p=>(p.content??[]).map(b=>b.markdown?.match(chat)?.[1].toLowerCase()).filter(Boolean);
     const queries=[{id:staff,depth:2}];
     if (linked) queries.push({id:card,depth:-1,metadata:true});
     const members=v=>v?.relations?.map(x=>x.blockId).sort();
-    const material=b=>b && [b.id,b.type,b.markdown,b.rawCode,b.title,b.content?.map(material)];
-    let route,target;
+    // Compare all source fields, including collection rows and their typed
+    // properties. Object key order is immaterial. Array order is significant.
+    function material(value) {
+      if(Array.isArray(value))return value.map(material);
+      if(!value || typeof value!=="object")return value;
+      return Object.fromEntries(Object.keys(value).sort().map(k=>[k,material(value[k])]));
+    }
+    function completeSource(block) {
+      if(!block || !uuid.test(block.id))return false;
+      if(block.type==="collection" && !Array.isArray(block.items))return false;
+      return [block.items,block.content].every(children=>children==null ||
+        (Array.isArray(children) && children.every(completeSource)));
+    }
+    const direct="Принимает задачи",consult="По согласованию";
+    const active=p=>p?.state==="Работает" && [direct,consult].includes(p.availability);
+    function signedQuestion(b) {
+      if(b.type!=="text" || typeof b.markdown!=="string")return false;
+      const body=b.markdown.replace(/\x60[^\x60]*\x60/g,"").replace(/^\s*>.*$/gm,"").trim()
+        .replace(/^\[[^\]]+\]\(date:\/\/[^)]+\)\s*(?:·\s*)?/,"").replace(/^\*{1,2}/,"");
+      return body.match(/^\[[^\]]+\]\(block:\/\/([a-f0-9-]+)\)/i)?.[1]===self &&
+        body.includes("](block://"+employee+")");
+    }
+    function canNotify(person,actor,job,part) {
+      if (!actor || actor.type!=="collectionItem" || !active(actor.properties) ||
+          typeof actor.title!=="string" || !/^\p{L}[\p{L}\p{N}-]{0,47}$/u.test(actor.title) ||
+          !signedQuestion(part))return false;
+      const p=person.properties,fields=job.properties;
+      if (notice==="consult") {
+        const open=job.taskInfo?.state==="todo" || (job.type==="collectionItem" &&
+          ["В плане","Назначена","В работе","На проверке","На решении","Ждём"].includes(fields?.status));
+        return open && p.availability===consult && p.manager?.reference?.blockId===self;
+      }
+      if(job.type!=="collectionItem" || !["В работе","На проверке","На решении","Ждём"].includes(fields?.status) ||
+          ![p.availability,actor.properties.availability].includes(consult))return false;
+      const parties=[fields.owner,fields.assignee,fields.reviewer].flatMap(v=>{
+        const ids=members(v);return ids?.length===1?ids:[];
+      });
+      return parties.includes(self) && parties.includes(employee);
+    }
+    let route,target,by;
     async function verify() {
       const [team,job]=await read(queries);
       check(team.type==="collection" && Array.isArray(team.items),"incomplete staff");
       const people=team.items.filter(p=>p.id===employee);
       if(people.length!==1 || people[0].type!=="collectionItem")return false;
       const [person]=people,links=addresses(person),p=person.properties;
-      if (p?.state!=="Работает" || links.length!==1 || !uuid.test(links[0]) ||
+      if (!active(p) || (!limited && p.availability!==direct) || links.length!==1 || !uuid.test(links[0]) ||
           team.items.some(other=>other!==person && addresses(other).includes(links[0])))return false;
       const parts=linked && card!==source ? job.content?.filter(b=>b.id===source) : [job];
-      if(parts?.length!==1)return false;
+      if(parts?.length!==1 || (linked && !completeSource(parts[0])))return false;
+      const actors=self!==undefined?team.items.filter(b=>b.id===self):[];
+      if(!limited && self!==undefined && (actors.length!==1 || actors[0].type!=="collectionItem" ||
+          actors[0].title!==author || !active(actors[0].properties)))return false;
+      if(limited && (actors.length!==1 || !canNotify(person,actors[0],job,parts[0])))return false;
+      const name=limited?actors[0].title:author;
       // A later note elsewhere in the case is not a new version of this request.
       const fields=job?.properties;
-      const mark=JSON.stringify([links[0],person.title,p.role,p.availability,fields?.version,
+      const mark=JSON.stringify([links[0],person.title,p.role,p.availability,p.manager?.reference?.blockId,
+        name,fields?.version,fields?.due,
         fields?.status,members(fields?.owner),members(fields?.assignee),members(fields?.reviewer),
         fields?.result?.reference?.blockId,fields?.review?.reference?.blockId,material(parts[0])]);
       if(route!==undefined && mark!==route)return false;
       if(await current(job,person)!==true)return false;
-      route=mark;target=links[0];
+      route=mark;target=links[0];by=name;
       return true;
     }
     if (mode==="preview") return {kind:await verify()?"preview":"changed"};
@@ -288,10 +339,12 @@
       const initial=await prepared;
       if ("error" in initial) throw initial.error;
       if (!initial.ok || (prior && !await verify()))return {kind:"changed"};
-      const body={thread:target,text:line,...(linked?{space,card,source}:{})};
-      const reason="Передать рабочее сообщение через Codex CLI от "+author+
+      const body=limited?{thread:target,space,source,author:by,notice}:
+        {thread:target,text:by+" · "+text,...(linked?{space,card,source}:{})};
+      const reason="Передать рабочее сообщение через Codex CLI от "+by+
         " сотруднику "+employee+" в чат "+target+". "+
-        (linked?"Дело "+card+", материал "+source+". ":"")+"Текст «"+text+"».";
+        (linked?"Дело "+card+", материал "+source+". ":"")+
+        (limited?"Только подписанная ссылка, вид "+notice+", автор "+self+".":"Текст «"+text+"».");
       let wait=5,previous,unavailable=false;
       for(;;) {
         const result=await terminal(body,reason,previous,verify);
