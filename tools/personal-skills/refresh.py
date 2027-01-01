@@ -3,6 +3,7 @@
 import argparse
 from collections import defaultdict
 import hashlib
+from html.parser import HTMLParser
 from io import BytesIO
 import json
 import os
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from urllib.parse import unquote, urlsplit
 import zipfile
 
 
@@ -225,13 +227,70 @@ def recover_reference(repo, base_inventory, snapshot):
     return result
 
 
+class HtmlTargets(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        for key, value in attrs:
+            if key in ("href", "src") and value:
+                self.links.append(value)
+
+
+def targets(markdown):
+    """Resolve CommonMark definitions, including shortcut and image references."""
+    try:
+        proc = subprocess.run(["pandoc", "--sandbox", "--from=commonmark", "--to=json"],
+                              input=markdown, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=15, check=True)
+        parsed = json.loads(proc.stdout)
+        pending = [parsed["blocks"]]
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError):
+        raise Refused("cannot parse Markdown with Pandoc in sandbox mode") from None
+    links = []
+    while pending:
+        part = pending.pop()
+        if isinstance(part, list):
+            pending.extend(part)
+        elif isinstance(part, dict):
+            kind, data = part.get("t"), part.get("c")
+            if kind in ("Link", "Image"):
+                links.append(data[-1][0])
+            elif kind in ("RawInline", "RawBlock") and data[0] == "html":
+                html = HtmlTargets()
+                html.feed(data[1])
+                html.close()
+                links.extend(html.links)
+            pending.extend(part.values())
+    return links
+
+
+def check_target(name, link, inventory_paths):
+    slug, item = name.split("/", 1)
+    if re.match(r"(?i)^(https?|block|date)://", link):
+        return
+    location = urlsplit(link)
+    if location.scheme or location.netloc:
+        raise Refused("unreviewed link scheme in " + name)
+    if not location.path:
+        return
+    path = unquote(location.path, errors="strict")
+    target = posixpath.normpath(posixpath.join(posixpath.dirname(item), path))
+    # Check relative to the root of the individual archive. Even a path
+    # returning to an identically named directory cannot leave that root.
+    if (target.startswith(("/", "../")) or target == ".." or "\\" in path
+            or slug + "/" + target not in inventory_paths):
+        raise Refused("broken package link in " + name)
+
+
 def compile_files(repo, old, new, reference):
     before, after = origins(old), origins(new)
     if set(reference) != before.keys():
         raise Refused("reference and module inventory differ")
     if before != after or old[2] != new[2]:
         raise Refused("module membership, dependencies or file mapping changed")
-    blobs = {}
+    blobs, links = {}, {}
 
     def fetch(oid):
         if oid not in blobs:
@@ -261,15 +320,10 @@ def compile_files(repo, old, new, reference):
         if re.search(r"(?i)\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", text):
             raise Refused("specific identifier requires review in " + name)
         slug = name.split("/", 1)[0]
-        for link in re.findall(r"\]\(([^)\n]+)\)", text):
-            target = link.split("#", 1)[0]
-            if not target or re.match(r"(?i)^(https?|block|date)://", target):
-                continue
-            if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
-                raise Refused("unreviewed link scheme in " + name)
-            destination = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
-            if not destination.startswith(slug + "/") or destination not in after:
-                raise Refused("broken package link in " + name)
+        if result[name] not in links:
+            links[result[name]] = targets(result[name])
+        for link in links[result[name]]:
+            check_target(name, link, after)
         if name.endswith("/SKILL.md"):
             header = text.split("\n---", 1)
             if (len(header) != 2 or not header[0].startswith("---\n")

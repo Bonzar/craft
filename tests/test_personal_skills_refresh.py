@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -294,6 +295,70 @@ class RefreshTests(unittest.TestCase):
         self.put("left/skill/SKILL.md", self.a + b"[read](./missing.md)\n")
         self.tip = self.commit()
         self.assertIn("left/SKILL.md", self.run_cli(ok=False))
+        self.assertFalse(self.output.exists())
+
+    def test_reference_links_are_checked_in_the_nested_skill_and_its_consumer(self):
+        text = self.a + b"\n[Read][steps]\n\n[steps]: refs/gone.md\n"
+        self.put("left/skill/SKILL.md", text)
+        self.tip = self.commit()
+        self.assertIn("broken package link", self.run_cli(ok=False))
+        self.assertFalse(self.output.exists())
+        self.put("left/skill/SKILL.md",
+                 self.a + b"\n[Read][steps]\n\n[steps]: <references/a.md#here> 'Title'\n")
+        self.tip = self.commit()
+        self.run_cli()
+        self.run_cli(verify=True)
+        with zipfile.ZipFile(self.output) as z:
+            for folder in ("left", "right"):
+                self.assertEqual(z.read("mirror/" + folder + "/references/a.md"), b"v1\n")
+
+    def test_copied_instruction_cannot_reference_a_file_present_only_in_the_consumer(self):
+        self.put("right/skill/guide.md", b"guide\n")
+        (self.reference / "right/guide.md").write_bytes(b"guide\n")
+        self.approved = fingerprint(self.reference)
+        self.base = self.commit()
+        self.put("left/skill/SKILL.md", self.a + b"\n[Guide][]\n\n[guide]: guide.md\n")
+        self.tip = self.commit()
+        self.assertIn("left/SKILL.md", self.run_cli(ok=False))
+        self.assertFalse(self.output.exists())
+
+    def test_reference_in_a_single_cloud_copy_is_verified_in_its_own_package(self):
+        (self.reference / "right/extra.md").write_bytes(b"[Self]\n\n[Self]: absent.md\n")
+        self.approved = fingerprint(self.reference)
+        self.assertIn("right/extra.md", self.run_cli(ok=False))
+        self.assertFalse(self.output.exists())
+
+    def test_markdown_examples_are_not_live_links(self):
+        text = (b"\n`[example](gone.md)`\n\n~~~md\n[other](missing.md)\n~~~\n"
+                b"\n[Guide][read]\n\n[read]:\n  references/a.md\n")
+        self.put("left/skill/SKILL.md", self.a + text)
+        self.tip = self.commit()
+        self.run_cli()
+        self.run_cli(verify=True)
+
+    def test_encoded_missing_images_and_html_references_are_checked(self):
+        for content in (b"![missing][ref]\n\n[ref]: absent.md", b"[link](../left/note.md)",
+                        b"[link](%2e%2e/left/note.md)", b"[file](//host/path)",
+                        b'<a href="absent.md">Read</a>', b'<img src="absent.png">'):
+            with self.subTest(content=content):
+                self.put("left/skill/SKILL.md", self.a + b"\n" + content + b"\n")
+                self.tip = self.commit()
+                self.assertIn("left/SKILL.md", self.run_cli(ok=False))
+                self.assertFalse(self.output.exists())
+
+    def test_unavailable_markdown_parser_refuses_build(self):
+        import shutil
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "git").symlink_to(shutil.which("git"))
+        env = os.environ.copy()
+        env["PATH"] = str(bin_dir)
+        result = subprocess.run([sys.executable, "-IB", str(CLI), str(self.repo), str(self.output),
+                                 "--commit", self.tip, "--base", self.base,
+                                 "--reference", str(self.reference), "--reference-sha256", self.approved],
+                                env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Pandoc", result.stderr)
         self.assertFalse(self.output.exists())
 
     def test_machine_specific_and_private_links_need_review(self):
