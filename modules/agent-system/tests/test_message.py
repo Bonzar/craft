@@ -36,7 +36,7 @@ class Direct(unittest.TestCase):
                 message.send(dict(request,profile=profile),profile)
             command.assert_not_called()
 
-    def run_cli(self, out="", err="", code=0, fields=None):
+    def run_cli(self, out="", err="", code=0, fields=None, *, flood=True):
         actual = subprocess.Popen
         def fake(argv, **kw):
             self.assertEqual(argv, ["ssh", "-T", "-F", *profile, "exec",
@@ -50,7 +50,7 @@ class Direct(unittest.TestCase):
                        "sys.stderr.write(" + repr(err) + ")\n"
                        "sys.stdout.write(" + repr(out) + ")\n"
                        "sys.stdout.buffer.flush()\n"
-                       "sys.stdout.write('X' * " + str(300000 if out else 0) + ")\n"
+                       "sys.stdout.write('X' * " + str(300000 if out and flood else 0) + ")\n"
                        "sys.exit(" + str(code) + ")\n")
             return actual([sys.executable,"-IBc",program], **kw)
         capture = io.StringIO()
@@ -146,6 +146,30 @@ class Direct(unittest.TestCase):
             self.assertEqual(message.retry_minimum("Retry-After: Thu, 01 Jan 1970 00:00:35 GMT"), 35)
         self.assertEqual(message.retry_minimum("retry after 9.1 seconds"), 10)
         self.assertEqual(message.retry_minimum("unrelated log 2026-01-01"),0)
+        self.assertEqual(message.retry_minimum("Retry-After: 8, retry-after:45.1"),46)
+
+    def test_completed_events_at_eof_and_field_order(self):
+        reset="Connection reset by peer\n"
+        header=json.dumps({"thread_id":uid(1),"type":"thread.started"})
+        for one in [start.rstrip(),header, "  "+header+"  "]:
+            for tail in [turn.strip(), " "+turn.strip()+" \r\n", '{"extra":1, "type":"turn.started"}']:
+                data=one+"\r\n"+tail
+                self.assertEqual(self.run_cli(data,reset,255,flood=False),"accepted")
+                self.assertEqual(message.outcome(uid(1),data.encode(),reset.encode(),255),"accepted")
+        for end in [turn[:-2],turn.rstrip()+"x",'{"type":"turn.started","type":"turn.failed"}']:
+            self.assertEqual(self.run_cli(start+end,reset,255,flood=False),"disconnected")
+        self.assertEqual(self.run_cli(header.replace(uid(1),uid(5))+"\n"+turn,reset,255,flood=False),
+                         "wrong-target")
+        self.assertEqual(self.run_cli(start+json.dumps({"thread_id":uid(5),"type":"turn.started"}),
+                                      reset,255,flood=False),"wrong-target")
+
+    def test_splits_at_every_byte_of_the_native_header(self):
+        data=(start+turn).encode()
+        for cut in range(len(data)+1):
+            out=data[:cut]
+            self.assertEqual(message.outcome(uid(1),out,b"Connection reset by peer",255),
+                             "accepted" if cut>=len(data)-1 else "disconnected",cut)
+        self.assertEqual(message.outcome(uid(1),data+b"x"*20000,b"",0),"accepted")
 
     def test_reject_duplicate_keys(self):
         with self.assertRaises(ValueError):

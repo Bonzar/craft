@@ -49,7 +49,17 @@
       return b.text.trim().split(/\n+(?=\{"data":|Collection: )/);
     });
   }
-  const denied=s=>/denied|forbidden|unauthorized|permission|refused|rejected|\b40[13]\b|отказ|отклон|запрещ/i.test(s);
+  const retryHeader=()=>/\bretry[- ]after(?:[ \t]*:[ \t]*|[ \t]+)([A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT|\d+(?:\.\d+)?)/gi;
+  const denied=s=>/denied|forbidden|unauthorized|permission|refused|rejected|\b40[13]\b|отказ|отклон|запрещ/i
+    .test(String(s).replace(retryHeader(),""));
+  function minimum(value) {
+    let seconds=0;
+    for (const [,hint] of String(value).matchAll(retryHeader())) {
+      const n=/^\d/.test(hint)?Number(hint):(Date.parse(hint)-Date.now())/1000;
+      if (!Number.isNaN(n)) seconds=Math.max(seconds,Math.ceil(n));
+    }
+    return seconds;
+  }
   const transient=s=>/^(?:(?:McpServerError|Error): )?(?:HTTP )?(?:429|50[234]|rate limit|Craft space request limit exceeded|network timeout|temporarily unavailable|connection (?:reset|failed))\b/i.test(s);
   function parse(queries,parts) {
     check(parts.length===queries.length,"incomplete batch");
@@ -92,7 +102,7 @@
       const error=parts.find(p=>!p.startsWith("{") && !p.startsWith("Collection: "));
       if (!res.isError && !error) return parse(qs,parts);
       check(error && !denied(error) && transient(error),"read failed");
-      const after=Number(error.match(/retry[- ]after[: ]+(\d+)/i)?.[1]??0);
+      const after=minimum(error);
       check(Number.isSafeInteger(after) && after<=3600,"read throttled");
       await pause(Math.max(wait,after));
       wait=Math.min(60,wait*2);
@@ -155,7 +165,12 @@
       yield_time_ms:1300,max_output_tokens:130});
     const prompt="Сообщение в рабочий чат: ";
     const cancel=()=>tools.write_stdin({session_id:t.session_id,chars:"\u0003",yield_time_ms:1000});
-    let sent=false, output="", empty=0;
+    let sent=false, output="", empty=0, retryFloor=0;
+    const interrupted=(kind="unknown",seconds=0)=>{
+      const retryAfter=Math.max(retryFloor,seconds);
+      if (!Number.isSafeInteger(retryAfter*1000)) return {kind:"invalid"};
+      return retryAfter ? {kind,retryAfter} : {kind};
+    };
     for (;;) {
       check(typeof t?.output==="string" && (t.session_id!=null || Number.isInteger(t.exit_code)),
         "command not admitted");
@@ -168,9 +183,7 @@
         if (["denied","wrong-target","stopped","unsupported"].includes(signal)) return {kind:signal};
         const status=/^(busy|disconnected|unknown)(?: ([1-9]\d*))?$/.exec(signal);
         if (!status) return {kind:"invalid"};
-        if (!status[2]) return {kind:status[1]};
-        const retryAfter=Number(status[2]);
-        return Number.isSafeInteger(retryAfter*1000) ? {kind:status[1],retryAfter} : {kind:"invalid"};
+        return interrupted(status[1],Number(status[2]??0));
       }
       let chars="";
       if (!sent && output.trimStart()===prompt) {
@@ -189,17 +202,18 @@
         t=await tools.write_stdin({session_id,chars,
           yield_time_ms:chars?5000:10000,max_output_tokens:100});
       } catch (error) {
-        if (!sent || denied(String(error))) throw error;
+        if (!sent || denied(error)) throw error;
+        retryFloor=Math.max(retryFloor,minimum(error));
         // The input may have arrived. Read the original terminal once without
         // repeating it. If the handle was lost, the caller rechecks the case
         // after backoff before even asking for another terminal.
         try {
           t=await tools.write_stdin({session_id,chars:"",yield_time_ms:10000,max_output_tokens:100});
         } catch (probe) {
-          if (denied(String(probe))) throw probe;
-          return {kind:"unknown"};
+          if (denied(probe)) throw probe;
+          return interrupted("unknown",minimum(probe));
         }
-        if (!t || (!t.output && t.session_id==null)) return {kind:"unknown"};
+        if (!t || (!t.output?.trim() && t.session_id==null && !output.trim())) return interrupted();
       }
     }
   }

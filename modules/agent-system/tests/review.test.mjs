@@ -430,7 +430,7 @@ test("two employee cards cannot share one address even with different case",asyn
 
 test("the published task goes through the local terminal only, with a new check on each attempt",async()=>{
   const bridge=Function("return "+readFileSync(new URL("../lib/review-tools.js",import.meta.url),"utf8"))();
-  for (const variant of ["ok","busy","disconnect","refusal","interrupted","reassigned","added-review"]) {
+  for (const variant of ["ok","busy","disconnect","refusal","interrupted","reassigned","added-review","throttled","lost-new-version"]) {
     const f=fixture(),prompts=[],commands=[],order=[];
     const port=bridge({
       async exec_command(opts) {
@@ -441,8 +441,10 @@ test("the published task goes through the local terminal only, with a new check 
       },
       async write_stdin({chars}) {
         if(chars==="\u0003") {order.push("cancel");return {output:"",exit_code:130};}
+        if (chars==="") throw Error("session not found");
         prompts.push(JSON.parse(chars));
         if(prompts.length===1) {
+          if(variant==="throttled" || variant==="lost-new-version") throw Error("429 Too Many Requests. Retry-After: 35");
           if(variant==="busy") return {exit_code:1,output:"busy\n"};
           if(variant==="disconnect" || variant==="added-review") return {exit_code:1,output:"disconnected\n"};
           if(variant==="refusal") return {exit_code:1,output:"denied\n"};
@@ -453,6 +455,8 @@ test("the published task goes through the local terminal only, with a new check 
     f.io.write=port.write;
     f.io.delay=async n=>{
       if (variant==="added-review") f.job.properties.review=link(7,"Готово");
+      if (variant==="throttled" || variant==="lost-new-version") assert.equal(n,35);
+      if (variant==="lost-new-version") f.job.properties.version="Two";
       return n*1000+8;
     };
     if(variant==="interrupted") {
@@ -466,16 +470,16 @@ test("the published task goes through the local terminal only, with a new check 
       assert.deepEqual(order,["cancel"]);
       assert.equal(prompts.length,0);assert.equal(r.kind,"changed");continue;
     }
-    const retry=["busy","disconnect"].includes(variant);
+    const retry=["busy","disconnect","throttled"].includes(variant);
     assert.equal(prompts.length,retry?2:1);
     assert.equal(commands.length,prompts.length);
     assert.deepEqual(prompts[0],{thread:id(24),card:id(5),source:id(6),space:id(90),
       text:"Автор · "+request.question});
     if(retry) {
       assert.deepEqual(prompts[1],prompts[0]);
-      assert.match(commands[1].justification,/5008 мс/);
+      assert.match(commands[1].justification,variant==="throttled"?/35008 мс.*35 с/:/5008 мс/);
     }
-    if(variant==="added-review") assert.equal(r.kind,"changed");
+    if(variant==="added-review" || variant==="lost-new-version") assert.equal(r.kind,"changed");
     else if(variant==="refusal") assert.equal(r.kind,"stopped");
     else assert.deepEqual(r,{kind:"submitted",session:17});
   }

@@ -73,9 +73,8 @@ def retry_minimum(diagnostic):
     from email.utils import parsedate_to_datetime
 
     seconds = 0
-    for match in re.finditer(r"\bretry[- ]after[ \t]*:?[ \t]+([^\r\n]+)|"
-                             r"\bretry-after:(\d+(?:\.\d+)?)\b", diagnostic, re.I):
-        value = (match[1] or match[2]).strip()
+    for match in re.finditer(r"\bretry[- ]after(?:[ \t]*:[ \t]*|[ \t]+)", diagnostic, re.I):
+        value = diagnostic[match.end():match.end()+120].split("\n", 1)[0].strip()
         delay = re.match(r"(\d+)(?:\.(\d+))?(?=\s|$|[,;])", value)
         if delay:
             amount = int(delay[1]) + int(bool((delay[2] or "").strip("0")))
@@ -91,14 +90,45 @@ def retry_minimum(diagnostic):
     return seconds
 
 
-def outcome(target, out, err, code):
-    # A broken connection can split the header inside the ID. Only a complete
-    # different ID proves a wrong address. Keep untrusted text out of the result.
-    other = re.match(rb'^\s*\{\s*"type"\s*:\s*"thread\.started"\s*,\s*"thread_id"\s*:\s*"([^"]+)"',out)
-    if other:
-        value = other[1].decode("ascii", errors="replace")
-        if ID.fullmatch(value) and value.lower() != target.lower():
+def preamble(target, out, *, eof):
+    """Only the first two JSONL records can acknowledge a turn.
+
+    EOF terminates a complete record; an arbitrary read boundary does not.
+    Never interpret later agent output as a receipt.
+    """
+    first, sep, rest = bytes(out).partition(b"\n")
+    if not sep and not eof:
+        return
+    try:
+        head = parse(first)
+        if not isinstance(head, dict) or head.get("type") != "thread.started":
+            return
+        recipient = head.get("thread_id")
+        if not isinstance(recipient, str) or not ID.fullmatch(recipient):
+            return
+        if recipient.lower() != target.lower():
             return "wrong-target"
+        second, sep, _ = rest.partition(b"\n")
+        if not sep and not eof:
+            return
+        event = parse(second)
+        if not isinstance(event, dict) or event.get("type") != "turn.started":
+            return
+        if "thread_id" in event:
+            other = event["thread_id"]
+            if not isinstance(other, str) or not ID.fullmatch(other):
+                return
+            if other.lower() != target.lower():
+                return "wrong-target"
+        return "accepted"
+    except (ValueError, RecursionError):
+        return
+
+
+def outcome(target, out, err, code, *, eof=True):
+    start = preamble(target, out, eof=eof)
+    if start:
+        return start
     diagnostic = "\n".join([err.decode("utf8", errors="replace"), *error_events(out)])
     errors = re.sub(r"\bretry[- ]after[ \t]*:?[ \t]*\d+\b", "", diagnostic, flags=re.I)
     if re.search(r"denied|forbidden|unauthori[sz]ed|not authorized|not logged in|"
@@ -125,10 +155,9 @@ def outcome(target, out, err, code):
 def observe(proc, target):
     # Only inspect the bounded preamble. After the two start events, drain
     # both descriptors without retaining the conversation or waiting to report.
-    header = b'{"type":"thread.started","thread_id":"' + target.encode("ascii") + b'"}\n'
-    begin = header + b'{"type":"turn.started"}\n'
     out, err = bytearray(), bytearray()
-    admitted = False
+    admitted = clipped = False
+    limit = 16384
     with selectors.DefaultSelector() as poll:
         poll.register(proc.stdout, selectors.EVENT_READ, out)
         poll.register(proc.stderr, selectors.EVENT_READ, err)
@@ -137,24 +166,26 @@ def observe(proc, target):
                 piece = os.read(key.fd, 65536)
                 if not piece:
                     poll.unregister(key.fd)
-                elif admitted:
+                if admitted:
                     continue
-                elif key.data is out:
-                    needed = max(0, len(begin)-len(out))
-                    out.extend(piece[:needed])
-                    if out == begin:
+                if key.data is out:
+                    left = limit - len(out)
+                    if len(piece) > left:
+                        clipped = True
+                    out.extend(piece[:left])
+                    # A record cut at the memory limit is not a real EOF.
+                    eof = not piece and not clipped
+                    if (eof or b"\n" in piece[:left]) and preamble(target, out, eof=eof) == "accepted":
                         admitted = True
                         print("accepted", flush=True)
                         out.clear()
                         err.clear()
-                    elif not begin.startswith(out):
-                        out.extend(piece[needed:needed+max(0,16384-len(out))])
                 else:
                     err.extend(piece)
-                    if len(err) > 16384:
-                        del err[8192:-8192]
+                    if len(err) > limit:
+                        del err[limit//2:-limit//2]
     code = proc.wait()
-    return "accepted" if admitted else outcome(target, out, err, code)
+    return "accepted" if admitted else outcome(target, out, err, code, eof=not clipped)
 
 
 def checked_profile(args):

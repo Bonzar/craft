@@ -241,3 +241,30 @@ test("connection settings come only from a trusted, separately validated executi
   assert.equal(g.shell[0].cmd,"python3 -IB modules/agent-system/lib/message.py /example/client.conf example-host /example/bin/codex");
   assert.ok(!g.stdin[0].chars.includes("example-host"));
 });
+
+test("a lost terminal retains the longest server minimum from either response",async()=>{
+  const failed=msg=>new Error(msg);
+  for(const [input,tail,expected] of [
+      ["429 Too Many Requests. Retry-After: 35",failed("session not found"),{kind:"unknown",retryAfter:35}],
+      ["Retry-after: 35",end("",1),{kind:"unknown",retryAfter:35}],
+      ["Retry-after: 35",failed("Retry-After: 75"),{kind:"unknown",retryAfter:75}],
+      ["Retry-after: 35",end("busy 10",1),{kind:"busy",retryAfter:35}],
+      ["Retry-after: 35",end("busy 71",1),{kind:"busy",retryAfter:71}],
+      ["Retry-after: 35",end("disconnected",1),{kind:"disconnected",retryAfter:35}],
+      ["Retry-After: 403",failed("session not found"),{kind:"unknown",retryAfter:403}],
+      ["retry after 34.2",failed("lost"),{kind:"unknown",retryAfter:35}],
+      ["retry-after: 17, retry-after: 38",failed("lost"),{kind:"unknown",retryAfter:38}],
+      ["Retry-After: 35",end("denied",1),{kind:"denied"}],
+      ["Retry-After: 35",end("accepted"),{kind:"accepted"}],
+      ["Retry-After: 35",end("wrong-target",1),{kind:"wrong-target"}]]) {
+    const f=setup();f.s=[session(addr),failed(input),tail];
+    assert.deepEqual(await f.port.write(route,undefined,agreed),expected);
+    assert.deepEqual(f.stdin.map(c=>c.session_id),[23,23]);
+    assert.equal(f.stdin[1].chars,"");
+    assert.equal(f.shell.length,1);
+  }
+  for(const tail of [failed("403 Forbidden"),failed("permission denied, Retry-After: 60")]) {
+    const f=setup();f.s=[session(addr),failed("Retry-after: 35"),tail];
+    await assert.rejects(()=>f.port.write(route,undefined,agreed));
+  }
+});
