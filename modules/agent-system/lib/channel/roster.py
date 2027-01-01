@@ -16,7 +16,7 @@ if __name__ == "__main__" and sys.flags.isolated:
     # -I omits the script directory. Load the checked-out sibling, never cwd.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from delivery import IDENT, craft_id, identifier, validate
+from delivery import IDENT, all_contacts, craft_id, identifier, validate
 
 
 LINK = re.compile(r"\[Написать в рабочий чат\]\(https://chatgpt\.com/local/("
@@ -78,10 +78,6 @@ def directory(locations, people, bindings, intake_head, *, complete, hr_contact=
             raise ValueError("no available personnel desk")
         result["hr"] = admitted[hr_contact]
     return validate(result)
-
-
-def all_contacts(config):
-    return set(config["channels"]).union(config.get("consult", ()))
 
 
 def onboard(active, joining, snapshot):

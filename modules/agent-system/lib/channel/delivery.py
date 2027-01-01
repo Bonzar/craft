@@ -281,6 +281,10 @@ def validate(config):
     return config
 
 
+def all_contacts(config):
+    return set(config["channels"]).union(config.get("consult", ()))
+
+
 def message(config, target, card, source, note=None, *, question=False, consult=False, clarify=False):
     # Board and task can live in different Craft documents. Address the block
     # in its space, without assuming it belongs to the board's document.
@@ -768,12 +772,23 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
     if consult or clarify:
         # --sender is only a claim. The recipient still checks the signed
         # source and its author in Craft. Neither mode can carry a work order.
-        manager = config.get("consult", {}).get(target)
-        if (not manager or consult == clarify or op == "write" or question or discussion
-                or assign or review or recorded_only or no_notice or card.lower() == source.lower()
-                or identifier(sender) not in config["channels"] or (consult and sender != manager)
+        limited = config.get("consult", {})
+        manager = limited.get(target)
+        if (consult == clarify or op == "write" or question or discussion or assign or review
+                or recorded_only or no_notice or card.lower() == source.lower()
+                or card in {config.get("inbox"), config.get("staff")}
+                or identifier(sender) == target
                 or any(x is not None for x in (owner, revision, pending_for, snapshot))):
-            raise ValueError("expected a limited contact and one specific question")
+            raise ValueError("expected one question between distinct colleagues")
+        if consult:
+            if sender != manager:
+                raise ValueError("expected the current manager of a limited contact")
+        else:
+            # A participant on limited intake can also ask the other party.
+            # Two direct contacts keep their existing route and receipt.
+            pair = {target, sender}
+            if not pair.issubset(all_contacts(config)) or pair.isdisjoint(limited):
+                raise ValueError("expected a limited contact and a registered colleague")
         # Never reuse a receipt for a job, a different purpose, or a manager
         # whose responsibilities were transferred to someone else.
         prefix = "consult:" + manager if consult else "clarify:" + sender

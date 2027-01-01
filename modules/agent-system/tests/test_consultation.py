@@ -11,12 +11,14 @@ from test_delivery import REV, action, capture, reviewed, uid, validate
 
 
 class Consultation(unittest.TestCase):
+    @staticmethod
+    def colleague(i, availability='Принимает задачи'):
+        link = f'[Написать в рабочий чат](https://chatgpt.com/local/{uid(i+100)})'
+        return dict(id=uid(i), type='collectionItem', content=[dict(markdown=link)],
+                    properties=dict(state='Работает', availability=availability))
+
     def setUp(self):
-        self.cards = [dict(id=uid(i), type='collectionItem',
-                           properties=dict(state='Работает', availability='Принимает задачи'),
-                           content=[dict(markdown=f'[Написать в рабочий чат](https://chatgpt.com/local/{uid(i+100)})')])
-                      for i in (1, 2, 3)]
-        self.cards[-1]['properties']['availability'] = 'По согласованию'
+        self.cards = [self.colleague(1), self.colleague(2), self.colleague(3, 'По согласованию')]
         self.bindings = [dict(employee=uid(i), channel=uid(i+100), admitted=True)
                          for i in (1, 2, 3)]
         self.locations = {name: uid(i+10) for i, name in enumerate(
@@ -262,6 +264,73 @@ class Consultation(unittest.TestCase):
         self.assertIn('участник', body)
         self.assertNotIn('готов помочь', body)
         self.assertNotIn('К действию', body)
+
+    def test_participants_on_limited_intake_can_clarify_in_either_direction(self):
+        # No right to take on new work follows from a shared question.
+        self.consult_only()
+        other = uid(104)
+        colleague = self.colleague(4, 'По согласованию')
+        self.cards.append(colleague)
+        self.bindings.append(dict(employee=uid(4), channel=other, admitted=True, scope='consult'))
+        for manager in (1, 2):
+            self.bindings[-1]['manager'] = uid(manager)
+            colleague['properties']['manager'] = {'reference': {'blockId': uid(manager)}}
+            linked = reviewed(self.snapshot)
+            for a, b in [(self.t, other), (other, self.t)]:
+                with self.subTest(manager=manager, sender=a, target=b):
+                    key = b, self.c, uid(300 + manager)
+                    q = dict(key=key, sender=a, clarify=True)
+                    self.assertEqual(self.send(linked, 'status', **q), 'ready')
+                    self.assertEqual(self.send(linked, **q), 'deliver')
+                    self.assertEqual(self.send(linked, 'status', outcome=True, **q), 'accepted')
+                    self.assertEqual(self.send(linked, repeat=True, **q), 'deliver')
+                    self.assertEqual(self.calls[-1], self.calls[-2])
+                    to, body = self.calls[-1]
+                    self.assertEqual(to, b)
+                    self.assertEqual(body.count('craftdocs://'), 1)
+                    self.assertIn('blockId=' + key[-1] + ')', body)
+                    self.assertIn('принят', body)
+                    self.assertNotIn('К действию', body)
+                    for rejected in [dict(consult=True, sender=a), dict(assign=True),
+                                     dict(sender=a, clarify=True, review=True)]:
+                        with self.assertRaises(ValueError):
+                            self.send(linked, key=key, **rejected)
+        self.assertEqual(len(self.calls), 8)
+        self.bindings.pop()
+        withdrawn = reviewed(self.snapshot)
+        for a, b in [(self.t, other), (other, self.t)]:
+            with self.assertRaises(ValueError):
+                self.send(withdrawn, key=(b, self.c, uid(302)), sender=a, clarify=True, repeat=True)
+        self.assertEqual(len(self.calls), 8)
+
+    def test_clarification_from_limited_to_direct_keeps_the_same_limits(self):
+        linked = self.consult_only()
+        q = dict(key=(uid(102), self.c, self.s), sender=self.t, clarify=True)
+        for card in (self.locations['inbox'], self.locations['staff']):
+            for dest in (uid(101), uid(102)):
+                with self.assertRaises(ValueError):
+                    self.send(linked, key=(dest, card, self.s), sender=self.t, clarify=True)
+        for invalid in (dict(sender=self.t), dict(consult=True, sender=self.t),
+                        dict(clarify=True, sender=uid(101)), dict(clarify=True, sender=uid(998)),
+                        dict(clarify=True, sender=self.t, question=True)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.send(linked, key=q['key'], **invalid)
+        with self.assertRaises(ValueError):
+            self.send(linked, 'write', read_note=lambda: 'Измени срок', **q)
+        self.assertFalse(self.calls)
+        self.assertEqual(self.send(linked, 'status', **q), 'ready')
+        self.assertEqual(self.send(linked, **q), 'deliver')
+        self.assertEqual(self.send(linked, 'status', outcome=True, **q), 'accepted')
+        self.assertEqual(self.send(linked, **q), 'recorded')
+        self.assertEqual(self.send(linked, repeat=True, **q), 'deliver')
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls[0], self.calls[1])
+        self.assertEqual(self.calls[0][1].count('craftdocs://'), 1)
+        self.assertIn('принят', self.calls[0][1])
+        self.assertNotIn('К действию', self.calls[0][1])
+        self.assertEqual(self.send(linked, 'status', key=q['key'], question=True), 'ready')
+        with self.assertRaises(ValueError):
+            self.send(self.direct, repeat=True, **q)
 
     def test_missing_or_paused_manager_fails_even_with_a_signed_question(self):
         self.consult_only()
