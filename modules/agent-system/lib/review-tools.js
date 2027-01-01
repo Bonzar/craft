@@ -170,7 +170,8 @@
       !path.split("/").some(x=>x==="." || x==="..");
     check(connection.length===3 && connection.every(arg=>typeof arg==="string") &&
       absolute(connection[0]) && /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(connection[1]) &&
-      absolute(connection[2]) && connection[2].endsWith("/codex"),"invalid execution profile");
+      (connection[2]==="codex" || (absolute(connection[2]) && connection[2].endsWith("/codex"))),
+      "invalid execution profile");
     let retry="";
     if (previous!==undefined) {
       const {kind,required,elapsed,backoff=required,retryAfter=0}=previous;
