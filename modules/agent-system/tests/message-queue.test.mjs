@@ -13,7 +13,7 @@ function fixture(self) {
   let now=0;
   const Clock=class extends Date {static now(){return now;}};
   const factory=Function("Date","return "+bridge)(Clock);
-  const f={calls:[],decisions:[],inputs:[],reads:[],delays:[],notices:[],replies:[],
+  const f={calls:[],writes:0,decisions:[],inputs:[],reads:[],delays:[],notices:[],replies:[],
     roster:{id:id(1),type:"collection",items:[member(2),member(3)]},
     job:{id:id(5),type:"collectionItem",properties:{status:"Назначена"},
       content:[{type:"text",id:id(6),markdown:"Current"}]}};
@@ -36,10 +36,12 @@ function fixture(self) {
     exec_command:async o=>{
       f.calls.push(o.cmd);f.decisions.push(o.justification);
       if(f.beforePrompt)f.beforePrompt();
+      if(f.badPrompt)return {session_id:f.calls.length,output:"invalid prompt"};
       if(f.blocked)return {exit_code:1,output:"Approval rejected"};
       return {session_id:f.calls.length,output:"Сообщение в рабочий чат: "};
     },
     write_stdin:async o=>{
+      f.writes++;if(f.onInput)f.onInput(o);
       if(o.chars==="\u0003")return {exit_code:1,output:""};
       const payload=JSON.parse(o.chars);f.inputs.push(payload);
       const result=f.replies.shift()??"accepted";
@@ -439,6 +441,32 @@ function gate(){
   const wait=new Promise(resolve=>{open=resolve;});
   return {open,wait};
 }
+
+test("terminal and read exceptions never echo a private tool diagnostic",async()=>{
+  const secret="SENTINEL-PRIVATE";
+  for(const method of ["ask","say"]) {
+    for (const step of ["launch","stdin","probe","cancel","read"]) {
+      const f=mixed();
+      const refuse=()=>{throw new Error("Approval request rejected by user "+secret);};
+      if(step==="launch")f.beforePrompt=refuse;
+      if(step==="read")f.beforeRead=()=>{throw new Error("unexpected "+secret);};
+      if(step==="cancel")f.badPrompt=true;
+      f.onInput=({chars})=>{
+        if(step==="probe" && chars)throw Error("connection reset "+secret);
+        refuse();
+      };
+      await assert.rejects(f[method](),e=>e instanceof Error && !e.stack.includes(secret) &&
+        (step==="read"?e.message==="read failed":e.message==="terminal denied"));
+      assert.deepEqual(f.delays,[]);
+      assert.equal(f.calls.length,step==="read"?0:1);
+      assert.equal(f.writes,step==="probe"?2:["launch","read"].includes(step)?0:1);
+    }
+    const f=mixed();
+    f.beforePrompt=()=>{throw Error("unclassified "+secret);};
+    await assert.rejects(f[method](),e=>e.message==="terminal failed" && !e.stack.includes(secret));
+    assert.equal(f.calls.length,1);
+  }
+});
 
 test("ordinary calls and reviews share a recipient queue in either order",async()=>{
   for(const first of ["ask","say"])for(const key of ["Peer2",id(2)]){

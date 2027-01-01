@@ -100,9 +100,10 @@
       let res;
       try {res=await tools.mcp__codex_apps__craft_craft_read({command});}
       catch(e) {
-        if (denied(e.message)) throw Error("read denied");
-        if (!transient(e.message)) throw e;
-        res={isError:true,content:[{type:"text",text:e.message}]};
+        const text=String(e?.message??e);
+        if (denied(text)) throw Error("read denied");
+        if (!transient(text)) throw Error("read failed");
+        res={isError:true,content:[{type:"text",text}]};
       }
       const parts=responses(res);
       const errors=parts.filter(p=>!p.startsWith("{") && !p.startsWith("Collection: "));
@@ -152,6 +153,12 @@
     return terminal({thread:target,space,card,source,text},reason,previous,verify);
   }
 
+  function terminalError(error) {
+    // A tool exception can include the command, the prompt or connection details.
+    if (!denied(error)) return Error("terminal failed");
+    return Error(/auto review denied/i.test(String(error))?"auto review denied":"terminal denied");
+  }
+
   async function terminal(body,reason,previous,verify) {
     check(typeof verify==="function" && typeof repo==="string" &&
       /^\/(?:[\w-][\w.-]*\/)*craft$/.test(repo),"expected a trusted work directory");
@@ -184,11 +191,14 @@
         workdir:repo,tty:true,sandbox_permissions:"require_escalated",justification,
         yield_time_ms:1300,max_output_tokens:130});
     } catch (e) {
-      if (denied(e) || !transient(String(e))) throw e;
+      if (denied(e) || !transient(String(e))) throw terminalError(e);
       return interrupted("unknown",minimum(e));
     }
     const prompt="Сообщение в рабочий чат: ";
-    const cancel=()=>tools.write_stdin({session_id:t.session_id,chars:"\u0003",yield_time_ms:1000});
+    const cancel=async()=>{
+      try {await tools.write_stdin({session_id:t.session_id,chars:"\u0003",yield_time_ms:1000});}
+      catch(error) {throw terminalError(error);}
+    };
     for (;;) {
       check(typeof t?.output==="string" && (t.session_id!=null || Number.isInteger(t.exit_code)),
         "command not admitted");
@@ -223,7 +233,7 @@
         t=await tools.write_stdin({session_id,chars,
           yield_time_ms:chars?5000:10000,max_output_tokens:100});
       } catch (error) {
-        if (!sent || denied(error)) throw error;
+        if (!sent || denied(error)) throw terminalError(error);
         retryFloor=Math.max(retryFloor,minimum(error));
         // The input may have arrived. Read the original terminal once without
         // repeating it. If the handle was lost, the caller rechecks the case
@@ -231,7 +241,7 @@
         try {
           t=await tools.write_stdin({session_id,chars:"",yield_time_ms:10000,max_output_tokens:100});
         } catch (probe) {
-          if (denied(probe)) throw probe;
+          if (denied(probe)) throw terminalError(probe);
           return interrupted("unknown",minimum(probe));
         }
         if (!t || (!t.output?.trim() && t.session_id==null && !output.trim())) return interrupted();

@@ -95,7 +95,8 @@ class Direct(unittest.TestCase):
         for refusal in ("This action was rejected due to unacceptable risk.",
                         "not authorised", "action not permitted", "permission required",
                         "blocked by policy", "approval required", "authentication required",
-                        "approval refused", "access not allowed", "запрещено политикой"):
+                        "approval refused", "access not allowed", "запрещено политикой",
+                        "Approval request rejected by user", "User rejected the request"):
             for hint in ("request timed out", "HTTP 500", "Retry-After: 30",
                          "connection refused", "remote thread already has an active turn"):
                 e = (refusal + "\n" + hint).encode()
