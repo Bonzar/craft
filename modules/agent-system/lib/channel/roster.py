@@ -16,7 +16,7 @@ if __name__ == "__main__" and sys.flags.isolated:
     # -I omits the script directory. Load the checked-out sibling, never cwd.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from delivery import IDENT, craft_id, identifier, validate
+from delivery import IDENT, all_contacts, craft_id, identifier, validate
 
 
 LINK = re.compile(r"\[Написать в рабочий чат\]\(https://chatgpt\.com/local/("
@@ -27,7 +27,7 @@ def directory(locations, people, bindings, intake_head, *, complete, hr_contact=
     """An employee can change roles. Only a single verified address can route work."""
     if complete is not True or not people or not bindings:
         raise ValueError("incomplete directory")
-    if {"channels", "intake", "roles", "hr"} & locations.keys():
+    if {"channels", "consult", "intake", "roles", "hr"} & locations.keys():
         raise ValueError("derive destinations from the directory")
     roster, addresses, linked = {}, {}, set()
     for card in people:
@@ -44,20 +44,35 @@ def directory(locations, people, bindings, intake_head, *, complete, hr_contact=
                 addresses[channel] = employee
                 linked.add(employee)
 
-    admitted = {}
+    admitted, consultations, checked = {}, {}, set()
     for binding in bindings:
         employee, channel = craft_id(binding["employee"]), identifier(binding["channel"])
-        if (employee in admitted or addresses.get(channel) != employee or
+        if (employee in checked or addresses.get(channel) != employee or
                 binding.get("admitted") is not True):
             raise ValueError("unconfirmed or mismatched employee binding")
+        checked.add(employee)
         props = roster[employee]["properties"]
-        if props.get("state") == "Работает" and props.get("availability") == "Принимает задачи":
+        # Neither a link nor an availability change grants permission to ask.
+        if "scope" in binding or "manager" in binding:
+            manager = craft_id(binding.get("manager"))
+            link = props.get("manager")
+            reference = link.get("reference") if isinstance(link, dict) else None
+            if (binding.get("scope") != "consult" or props.get("state") != "Работает"
+                    or props.get("availability") != "По согласованию"
+                    or not isinstance(reference, dict) or reference.get("blockId") != manager):
+                raise ValueError("invalid limited contact approval")
+            consultations[channel] = manager
+        elif props.get("state") == "Работает" and props.get("availability") == "Принимает задачи":
             admitted[employee] = channel
 
     head = craft_id(intake_head)
     if head not in admitted:
         raise ValueError("no available intake owner")
     result = {**locations, "channels": sorted(admitted.values()), "intake": admitted[head]}
+    if consultations:
+        if not set(consultations.values()).issubset(admitted):
+            raise ValueError("no approved manager contact")
+        result["consult"] = {chat: admitted[manager] for chat, manager in consultations.items()}
     if "staff" in locations or hr_contact is not None:
         if craft_id(hr_contact) not in admitted:
             raise ValueError("no available personnel desk")
@@ -71,11 +86,16 @@ def onboard(active, joining, snapshot):
     employee = craft_id(joining)
     candidate = directory(**snapshot)
     matches = [b["channel"] for b in snapshot["bindings"] if b["employee"] == employee]
-    if len(matches) != 1 or matches[0] in active["channels"]:
+    if len(matches) != 1 or matches[0] in all_contacts(active):
         raise ValueError("expected a new approved employee contact")
     # Rebuilding from a partial approval list can silently drop a colleague.
     # An intake transfer, departure or unrelated edit needs separate review.
-    expected = {**active, "channels": sorted([*active["channels"], matches[0]])}
+    chat = matches[0]
+    if chat in candidate.get("consult", {}):
+        limited = {**active.get("consult", {}), chat: candidate["consult"][chat]}
+        expected = {**active, "consult": limited}
+    else:
+        expected = {**active, "channels": sorted([*active["channels"], chat])}
     if expected != candidate:
         raise ValueError("expected only the new employee to join")
     return candidate
@@ -119,19 +139,23 @@ def reviewed(snapshot, active=None):
     # Intent comes from the approved personnel change, not a diff of the
     # generated package. Do not silently turn a rejected join into a transfer.
     if ("joining" in snapshot or not isinstance(change, dict)
-            or set(change) - {"add", "remove", "set"}):
+            or set(change) - {"add", "remove", "set", "consult"}):
         raise ValueError("missing or ambiguous contact decision")
-    added, removed, updates = (change.get("add", []), change.get("remove", []),
-                               change.get("set", {}))
-    if (not isinstance(added, list) or not isinstance(removed, list)
-            or not isinstance(updates, dict) or "channels" in updates):
-        raise ValueError("invalid contact decision")
+    # Approval ties a consultation to the current manager. Dropping the
+    # consultation never grants permission to assign work to that address.
+    previous, current = active.get("consult", {}), candidate.get("consult", {})
+    limited = {chat: current.get(chat) for chat in previous.keys() | current.keys()
+               if previous.get(chat) != current.get(chat)}
     old, new = set(active["channels"]), set(candidate["channels"])
-    edits = {k: v for k, v in candidate.items() if k != "channels" and active.get(k) != v}
-    if (not (edits or removed) or len(added) > len(removed)
-            or sorted(added) != sorted(new - old)
-            or sorted(removed) != sorted(old - new) or edits != updates
-            or active.keys() - candidate.keys()):
+    added, removed = change.get("add", []), change.get("remove", [])
+    edits = {k: v for k, v in candidate.items()
+             if k not in ("channels", "consult") and active.get(k) != v}
+    if (not isinstance(added, list) or not isinstance(removed, list)
+            or len(all_contacts(candidate)) > len(all_contacts(active))
+            or not (edits or removed or limited)
+            or sorted(added) != sorted(new - old) or sorted(removed) != sorted(old - new)
+            or change.get("set", {}) != edits or change.get("consult", {}) != limited
+            or active.keys() - candidate.keys() - {"consult"}):
         raise ValueError("contact decision does not match the directory")
     return candidate
 
