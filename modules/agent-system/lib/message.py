@@ -73,7 +73,9 @@ def error_events(prefix):
             if isinstance(obj, dict):
                 for key in ("message", "code", "status", "status_code"):
                     if isinstance(obj.get(key), (str, int)):
-                        yield str(obj[key])
+                        # A count or an RPC code of 500 is not an HTTP response.
+                        status = key in ("status", "status_code") and str(obj[key]) == "500"
+                        yield "HTTP 500" if status else str(obj[key])
                 for key in ("retry_after", "retry_after_seconds"):
                     if type(obj.get(key)) is int:
                         yield "Retry-After: " + str(obj[key])
@@ -202,9 +204,10 @@ def outcome(target, out, err, code, *, eof=True):
         return "wrong-target"
     diagnostic = "\n".join([err.decode("utf8", errors="replace"), *error_events(out)])
     errors = re.sub(r"\bretry[- ]after[ \t]*:?[ \t]*\d+\b", "", diagnostic, flags=re.I)
-    if re.search(r"denied|forbidden|unauthori[sz]ed|not authorized|not logged in|"
+    if re.search(r"denied|forbidden|unauthori[sz]ed|not authori[sz]ed|not logged in|"
                  r"authentication failed|host key verification failed|host identification has changed|"
-                 r"operation not permitted|access refused|approval rejected|\b(?:EPERM|EACCES)\b|"
+                 r"not (?:permitted|allowed)|(?:access|approval) refused|rejected|blocked by policy|"
+                 r"(?:approval|permission|authentication) required|отклон|запрещ|\b(?:EPERM|EACCES)\b|"
                  r"\b40[13]\b", errors, re.I):
         return "denied"
     if "unexpected argument '--cloud'" in diagnostic:

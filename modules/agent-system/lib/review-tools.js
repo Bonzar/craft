@@ -55,7 +55,7 @@
     // to an explicit policy error; only remove the transport phrase itself.
     const text=String(value).replace(retryHeader(),"")
       .replace(/\b(?:connection (?:was )?refused|ECONNREFUSED)\b/gi,"");
-    return /denied|forbidden|unauthori[sz]ed|not authori[sz]ed|permission|refused|rejected|not permitted|\b(?:EPERM|EACCES|40[13])\b|отказ|отклон|запрещ/i.test(text);
+    return /denied|forbidden|unauthori[sz]ed|not authori[sz]ed|permission|refused|rejected|not (?:permitted|allowed)|blocked by policy|(?:approval|authentication) required|\b(?:EPERM|EACCES|40[13])\b|отказ|отклон|запрещ/i.test(text);
   }
   function minimum(value) {
     let seconds=0;
@@ -65,7 +65,7 @@
     }
     return seconds;
   }
-  const transient=s=>/^(?:(?:McpServerError|Error): )?(?:HTTP )?(?:429|50[234]|rate limit|Craft space request limit exceeded|network timeout|temporarily unavailable|connection (?:reset|failed|refused)|ECONNREFUSED)\b/i.test(s);
+  const transient=s=>/^(?:(?:McpServerError|Error): )?(?:HTTP )?(?:429|50[0234]|rate limit|Craft space request limit exceeded|network timeout|temporarily unavailable|connection (?:reset|failed|refused)|ECONNREFUSED)\b/i.test(s);
   function parse(queries,parts) {
     check(parts.length===queries.length,"incomplete batch");
     return parts.map((s,i)=>{
@@ -100,14 +100,16 @@
       let res;
       try {res=await tools.mcp__codex_apps__craft_craft_read({command});}
       catch(e) {
-        if (denied(e.message) || !transient(e.message)) throw e;
+        if (denied(e.message)) throw Error("read denied");
+        if (!transient(e.message)) throw e;
         res={isError:true,content:[{type:"text",text:e.message}]};
       }
       const parts=responses(res);
-      const error=parts.find(p=>!p.startsWith("{") && !p.startsWith("Collection: "));
-      if (!res.isError && !error) return parse(qs,parts);
-      check(error && !denied(error) && transient(error),"read failed");
-      const after=minimum(error);
+      const errors=parts.filter(p=>!p.startsWith("{") && !p.startsWith("Collection: "));
+      if (!res.isError && !errors.length) return parse(qs,parts);
+      if (errors.some(denied)) throw Error("read denied");
+      check(errors.length && errors.every(transient),"read failed");
+      const after=errors.reduce((max,s)=>Math.max(max,minimum(s)),0);
       check(Number.isSafeInteger(after) && after<=3600,"read throttled");
       await pause(Math.max(wait,after));
       wait=Math.min(60,wait*2);

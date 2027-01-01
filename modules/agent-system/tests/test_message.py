@@ -91,6 +91,28 @@ class Direct(unittest.TestCase):
         self.assertEqual(self.run_cli("x"+start+turn),"unknown")
         self.assertEqual(self.run_cli(start.replace(uid(1),uid(8))+turn),"wrong-target")
 
+    def test_explicit_policy_and_access_outcomes_precede_retry_advice(self):
+        for refusal in ("This action was rejected due to unacceptable risk.",
+                        "not authorised", "action not permitted", "permission required",
+                        "blocked by policy", "approval required", "authentication required",
+                        "approval refused", "access not allowed", "запрещено политикой"):
+            for hint in ("request timed out", "HTTP 500", "Retry-After: 30",
+                         "connection refused", "remote thread already has an active turn"):
+                e = (refusal + "\n" + hint).encode()
+                out = json.dumps({"type": "turn.failed", "error": {"message": refusal}}).encode()
+                self.assertEqual(message.outcome(uid(1), b"", e, 1), "denied", refusal)
+                self.assertEqual(message.outcome(uid(1), out, hint.encode(), 1), "denied", refusal)
+
+    def test_only_explicit_http_status_500_is_transient(self):
+        for field in ("status", "status_code"):
+            for code in (500, "500"):
+                out = json.dumps({"type": "error", "error": {field: code}}).encode()
+                self.assertEqual(message.outcome(uid(1), out, b"", 1), "unknown")
+                self.assertEqual(message.outcome(uid(1), out, b"approval required", 1), "denied")
+        for field in ("message", "code"):
+            out = json.dumps({"type": "error", field: 500}).encode()
+            self.assertEqual(message.outcome(uid(1), out, b"", 1), "stopped")
+
     def test_specific_temporary_errors_keep_the_retry_policy(self):
         for message in ("HTTP 500 Internal Server Error", "HTTP/2 500", "request timed out",
                         "request timeout", "socket timeout", "read ETIMEDOUT"):

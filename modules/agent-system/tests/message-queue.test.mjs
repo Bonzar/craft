@@ -22,6 +22,10 @@ function fixture(self) {
       f.reads.push(command);
       if(f.throttle){f.throttle=false;return {isError:true,content:[{type:"text",text:
         "McpServerError: Craft space request limit exceeded. Retry after 17 seconds."}]};}
+      if(f.readError) {
+        const text=f.readError;f.readError=null;
+        return {isError:true,content:[text].flat().map(t=>({type:"text",text:t}))};
+      }
       if(f.beforeRead)await f.beforeRead(command);
       const records=[f.roster,f.job,...(f.board?[f.board]:[])];
       return {content:command.split("; ").map(query=>{
@@ -47,6 +51,41 @@ function fixture(self) {
   f.io.onBusy=task=>f.notices.push(task);
   return f;
 }
+
+test("a temporary read failure is retried, a simultaneous policy decision stops it",async()=>{
+  const f=fixture();f.readError="HTTP 500 Internal Server Error";
+  assert.equal((await f.io.send(request,current,"submit")).kind,"submitted");
+  assert.deepEqual(f.delays,[5]);
+  assert.equal(f.inputs.length,1);
+  for (const reason of ["approval required","blocked by policy","action not allowed","authentication required"]) {
+    const q=fixture();q.readError="HTTP 503 "+reason;
+    const [first,second]=await Promise.allSettled([
+      q.io.send(request,current,"submit"),q.io.send(request,current,"submit")
+    ]);
+    assert.equal(first.status,"rejected");
+    assert.equal(first.reason.message,"read denied");
+    assert.deepEqual(second.value,{kind:"stopped",detail:"denied"});
+    assert.deepEqual(q.delays,[]);
+    assert.equal(q.reads.length,2);
+    assert.equal(q.calls.length,0);
+  }
+});
+
+test("joint reads honor every stop and the longest service pause",async()=>{
+  const f=fixture();f.readError=["HTTP 500","HTTP 403 Forbidden"];
+  await assert.rejects(()=>f.io.send(request,current,"submit"),/read denied/);
+  assert.deepEqual(f.delays,[]);
+  assert.equal(f.calls.length,0);
+  const other=fixture();other.readError=["HTTP 500","invalid cursor"];
+  await assert.rejects(()=>other.io.send(request,current,"submit"),/read failed/);
+  assert.deepEqual(other.delays,[]);
+  assert.equal(other.calls.length,0);
+  const busy=fixture();busy.readError=["HTTP 500 Retry-After: 11","HTTP 503 Retry-After: 39"];
+  assert.equal((await busy.io.send(request,current,"submit")).kind,"submitted");
+  assert.deepEqual(busy.delays,[39]);
+  assert.equal(busy.inputs.length,1);
+});
+
 test("ordinary sends are read-only by default; pinned source and recipient must exist",async()=>{
   const f=fixture();
   assert.equal((await f.io.send(request,current)).kind,"preview");
