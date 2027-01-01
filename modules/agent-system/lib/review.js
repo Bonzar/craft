@@ -148,6 +148,9 @@
       if (!Number.isSafeInteger(retryAfter) || retryAfter<0 || !Number.isSafeInteger(retryAfter*1000))
         return state("unconfirmed","delay");
       const required=Math.max(wait,retryAfter);
+      // The caller can surface its own outstanding cards while delivery is
+      // pending. Do not substitute a different job or reuse the old snapshot.
+      if (result.kind==="busy" && typeof io.onBusy==="function") await io.onBusy(request.task);
       const elapsed=await io.delay(required);
       if (elapsed!==undefined && (!Number.isSafeInteger(elapsed) || elapsed<required*1000))
         return state("unconfirmed","delay");

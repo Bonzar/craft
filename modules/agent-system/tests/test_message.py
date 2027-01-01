@@ -171,6 +171,36 @@ class Direct(unittest.TestCase):
                              "accepted" if cut>=len(data)-1 else "disconnected",cut)
         self.assertEqual(message.outcome(uid(1),data+b"x"*20000,b"",0),"accepted")
 
+    def test_closed_foreign_destination_fences_retries_even_in_a_torn_record(self):
+        target,other=uid(1),uid(8)
+        reset="Connection reset by peer"
+        variants=['{"type":"thread.started","thread_id":"'+other+'"',
+                  '{"thread_id": "'+other+'", "type":"thread.started"',
+                  ' { "extra":{"thread_id":"'+target+'"} , "thread_id" : "'+other+'"',
+                  start+'{"type":"turn.started","thread_id":"'+other+'"']
+        for bare in variants:
+            close=bare.index(other)+len(other)+1
+            for length in range(len(bare)+1):
+                out=bare[:length].encode()
+                expect="wrong-target" if length>=close else "disconnected"
+                self.assertEqual(message.outcome(target,out,reset.encode(),255),expect,length)
+            for suffix in ["", " ", ',"extra":', "}", "}\r\n"]:
+                self.assertEqual(self.run_cli(bare+suffix,reset,255,flood=False),"wrong-target")
+        for out in ['{"nested":{"thread_id":"'+other+'"}',
+                    json.dumps({"message":"thread_id:"+other}),
+                    '{"type":"thread.started","thread_id":"'+other+'-more"',
+                    start+turn+json.dumps({"thread_id":other})]:
+            self.assertNotEqual(message.outcome(target,out.encode(),reset.encode(),255),"wrong-target")
+
+    def test_service_connection_loss_retries_but_never_overrides_a_policy_error(self):
+        for reason in ("Connection refused (os error 111)", "connect ECONNREFUSED",
+                       "Connection was refused", "broken pipe"):
+            event = json.dumps({"type":"error","message":reason})
+            self.assertEqual(self.run_cli(event, "", 1, flood=False), "disconnected")
+        for veto in ("operation not permitted", "access refused", "approval rejected", "permission denied",
+                     "403 Forbidden", "EPERM", "EACCES", "not authorized"):
+            self.assertEqual(self.run_cli("", "Connection refused; " + veto, 255), "denied")
+
     def test_reject_duplicate_keys(self):
         with self.assertRaises(ValueError):
             message.parse(json.dumps(request)[:-1] + ',"thread":"' + uid(1) + '"}')

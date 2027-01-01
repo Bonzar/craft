@@ -32,6 +32,20 @@ const preview = await review(request)
 
 Значение поля Craft типа `blockLink` передаётся как `{"title":"Пример","blockId":"<UUID>"}`. В ответе проверьте `title` и `reference.blockId`, у поля `relation` — `relations[].blockId`.
 
+## Чтение активной очереди
+
+`lib/work-queue.js` читает текущее представление. Дополнительно запрашивает только карточки, где нужна проверка ссылок. Не назначает работу, не посылает сообщения и не меняет текущий ход.
+
+```js
+const pending = workQueue(io, {board, active, self, office, rule})
+const items = await pending()
+io.onBusy = task => pending.report(task, notify)
+```
+
+`office` и `rule` — UUID подразделения и правила адресации вопроса. `self` — собственная запись. Порядок совпадает с представлением. Перед действием перечитайте найденную задачу. `check` означает, что по полям и ссылкам нельзя однозначно определить следующий шаг.
+
+`notify` получает локальное событие с идентификаторами или `queue-unavailable` при ошибке чтения. Вызов `onBusy` показывает остальные дела до паузы в `review`. Для обычной отправки `pending()` можно вызвать непосредственно после `busy`. Вывод не подтверждает доставку.
+
 ## Оценка доступной ёмкости
 
 `python3 -IB modules/agent-system/lib/capacity.py` возвращает оценку по окнам лимитов текущей сессии. `hold` и `unknown` не дают положительной оценки. Расчёт не резервирует ёмкость.
@@ -65,4 +79,5 @@ node tests/cloud-handoff.test.mjs
 node modules/agent-system/tests/notice.test.mjs
 node modules/agent-system/tests/review.test.mjs
 node modules/agent-system/tests/review-bridge.test.mjs
+node modules/agent-system/tests/work-queue.test.mjs
 ```

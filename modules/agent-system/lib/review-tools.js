@@ -50,8 +50,13 @@
     });
   }
   const retryHeader=()=>/\bretry[- ]after(?:[ \t]*:[ \t]*|[ \t]+)([A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT|\d+(?:\.\d+)?)/gi;
-  const denied=s=>/denied|forbidden|unauthorized|permission|refused|rejected|\b40[13]\b|отказ|отклон|запрещ/i
-    .test(String(s).replace(retryHeader(),""));
+  function denied(value) {
+    // "Connection refused" reports a failed transport. It can appear next
+    // to an explicit policy error; only remove the transport phrase itself.
+    const text=String(value).replace(retryHeader(),"")
+      .replace(/\b(?:connection (?:was )?refused|ECONNREFUSED)\b/gi,"");
+    return /denied|forbidden|unauthori[sz]ed|not authori[sz]ed|permission|refused|rejected|not permitted|\b(?:EPERM|EACCES|40[13])\b|отказ|отклон|запрещ/i.test(text);
+  }
   function minimum(value) {
     let seconds=0;
     for (const [,hint] of String(value).matchAll(retryHeader())) {
@@ -60,7 +65,7 @@
     }
     return seconds;
   }
-  const transient=s=>/^(?:(?:McpServerError|Error): )?(?:HTTP )?(?:429|50[234]|rate limit|Craft space request limit exceeded|network timeout|temporarily unavailable|connection (?:reset|failed))\b/i.test(s);
+  const transient=s=>/^(?:(?:McpServerError|Error): )?(?:HTTP )?(?:429|50[234]|rate limit|Craft space request limit exceeded|network timeout|temporarily unavailable|connection (?:reset|failed|refused)|ECONNREFUSED)\b/i.test(s);
   function parse(queries,parts) {
     check(parts.length===queries.length,"incomplete batch");
     return parts.map((s,i)=>{
@@ -160,17 +165,23 @@
     const justification="Передать вопрос назначенному проверяющему через Codex CLI. От "+author+" ("+sender+") к "+target+", владелец "+owner+". На проверке. Дело "+card+", материал "+source+
       ", версия "+JSON.stringify(version)+", отметка "+revision+". Вопрос «"+question+"»."+retry+
       " Только существующий чат, без чтения истории, установки и изменения прав.";
-    let t=await tools.exec_command({cmd:"python3 -IB modules/agent-system/lib/message.py "+connection.join(" "),
-      workdir:repo,tty:true,sandbox_permissions:"require_escalated",justification,
-      yield_time_ms:1300,max_output_tokens:130});
-    const prompt="Сообщение в рабочий чат: ";
-    const cancel=()=>tools.write_stdin({session_id:t.session_id,chars:"\u0003",yield_time_ms:1000});
     let sent=false, output="", empty=0, retryFloor=0;
     const interrupted=(kind="unknown",seconds=0)=>{
       const retryAfter=Math.max(retryFloor,seconds);
       if (!Number.isSafeInteger(retryAfter*1000)) return {kind:"invalid"};
       return retryAfter ? {kind,retryAfter} : {kind};
     };
+    let t;
+    try {
+      t=await tools.exec_command({cmd:"python3 -IB modules/agent-system/lib/message.py "+connection.join(" "),
+        workdir:repo,tty:true,sandbox_permissions:"require_escalated",justification,
+        yield_time_ms:1300,max_output_tokens:130});
+    } catch (e) {
+      if (denied(e) || !transient(String(e))) throw e;
+      return interrupted("unknown",minimum(e));
+    }
+    const prompt="Сообщение в рабочий чат: ";
+    const cancel=()=>tools.write_stdin({session_id:t.session_id,chars:"\u0003",yield_time_ms:1000});
     for (;;) {
       check(typeof t?.output==="string" && (t.session_id!=null || Number.isInteger(t.exit_code)),
         "command not admitted");

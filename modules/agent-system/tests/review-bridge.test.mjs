@@ -268,3 +268,42 @@ test("a lost terminal retains the longest server minimum from either response",a
     await assert.rejects(()=>f.port.write(route,undefined,agreed));
   }
 });
+
+test("transport refusal is not permission denial, even when the response was lost",async()=>{
+  for(const reason of ["Connection refused (os error 111)","connect ECONNREFUSED",
+      "An existing connection was refused","TCP connection refused"]) {
+    for(const errors of [
+        [new Error("429 Retry-After: 35"),new Error(reason)],
+        [new Error(reason),new Error("429 Retry-After: 35")],
+        [new Error("429 Retry-After:35"),end("disconnected",1)]]) {
+      const f=setup();f.s=[session(addr),...errors];
+      const r=await f.port.write(route,undefined,agreed);
+      assert.ok(["unknown","disconnected"].includes(r.kind));
+      assert.equal(r.retryAfter,35);
+      assert.equal(f.shell.length,1);
+      assert.deepEqual(f.stdin.map(x=>!!x.chars),[true,false]);
+    }
+  }
+  for(const reason of ["permission denied","403","access refused","approval rejected",
+      "Connection refused: operation not permitted","Connection refused; access denied",
+      "Connection refused: 401 Unauthorized","EACCES","EPERM","отказано в доступе"]) {
+    for(const first of [true,false]) {
+      const f=setup();
+      f.s=[session(addr),...(first?[]:[new Error("connection reset")]),new Error(reason)];
+      await assert.rejects(()=>f.port.write(route,undefined,agreed));
+      assert.equal(f.stdin.length,first?1:2);
+    }
+  }
+});
+
+test("a failed terminal launch never enters text or retries an authorization failure",async()=>{
+  const f=setup();f.s=[new Error("429 Retry-After: 35")];
+  assert.deepEqual(await f.port.write(route,undefined,agreed),{kind:"unknown",retryAfter:35});
+  assert.equal(f.stdin.length,0);
+  for(const err of ["Connection refused: permission denied","403","approval rejected", "unclassified failure"]) {
+    const g=setup();g.s=[new Error(err)];
+    await assert.rejects(()=>g.port.write(route,undefined,agreed));
+    assert.equal(g.stdin.length,0);
+    assert.equal(g.shell.length,1);
+  }
+});

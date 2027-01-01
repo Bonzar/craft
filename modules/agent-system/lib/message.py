@@ -125,14 +125,53 @@ def preamble(target, out, *, eof):
         return
 
 
+def different_address(record, target):
+    """A complete top-level ID can disprove the address before the record ends.
+
+    This parser can only stop a retry. Admission still requires two valid events.
+    Skip strings and nested values rather than looking for text inside an error.
+    """
+    line = record.decode("utf8", errors="replace").lstrip()
+    if not line.startswith("{"):
+        return False
+    decoder = json.JSONDecoder()
+
+    def skip(pos):
+        while pos < len(line) and line[pos] in " \t\r\n":
+            pos += 1
+        return pos
+
+    pos = 1
+    try:
+        while pos < len(line):
+            key, pos = decoder.raw_decode(line, skip(pos))
+            pos = skip(pos)
+            if not isinstance(key, str) or line[pos:pos+1] != ":":
+                break
+            value, pos = decoder.raw_decode(line, skip(pos+1))
+            if (key == "thread_id" and isinstance(value, str) and ID.fullmatch(value)
+                    and value.lower() != target.lower()):
+                return True
+            pos = skip(pos)
+            if line[pos:pos+1] != ",":
+                break
+            pos += 1
+    except (ValueError, RecursionError):
+        pass
+    return False
+
+
 def outcome(target, out, err, code, *, eof=True):
     start = preamble(target, out, eof=eof)
     if start:
         return start
+    if any(different_address(line, target) for line in out.split(b"\n", 2)[:2]):
+        return "wrong-target"
     diagnostic = "\n".join([err.decode("utf8", errors="replace"), *error_events(out)])
     errors = re.sub(r"\bretry[- ]after[ \t]*:?[ \t]*\d+\b", "", diagnostic, flags=re.I)
     if re.search(r"denied|forbidden|unauthori[sz]ed|not authorized|not logged in|"
                  r"authentication failed|host key verification failed|host identification has changed|"
+                 r"operation not permitted|access refused|approval rejected|\b(?:EPERM|EACCES)\b|"
                  r"\b40[13]\b", errors, re.I):
         return "denied"
     if "unexpected argument '--cloud'" in diagnostic:
@@ -140,8 +179,8 @@ def outcome(target, out, err, code, *, eof=True):
     wait = retry_minimum(diagnostic)
     if re.search(r"\bremote thread already has an active turn\b", diagnostic, re.I):
         status = "busy"
-    elif code == 255 and re.search(r"connection (reset|closed|timed out|refused)|"
-                                   r"broken pipe|network is unreachable|temporary failure", diagnostic, re.I):
+    elif re.search(r"connection (?:was )?(?:reset|closed|timed out|refused)|\bECONNREFUSED\b|"
+                   r"broken pipe|network is unreachable|temporary failure", diagnostic, re.I):
         status = "disconnected"
     elif wait or re.search(r"\b(?:429|50[234]|rate limit|temporarily unavailable)\b", diagnostic, re.I):
         status = "unknown"
