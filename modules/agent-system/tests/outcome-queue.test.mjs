@@ -78,9 +78,29 @@ test("punctuation and a leading Craft date preserve the same later request",asyn
     assert.equal(c.sent.length,0);
   }
 });
+test("emphasis of the date, author, or whole line never changes the source identity",async()=>{
+  for(const status of ["Закрыта","Отменена","Ждём"])for(const inInbox of [true,false]){
+    const s=fixture(),c=client(s);s.job.properties.status=status;
+    if(inInbox){s.project.content=[];s.answer.content.push(s.request)}
+    const day="[2 января](date://2027-01-02)",name="Тест через Дота";
+    const styles=[day,"**"+day+"**","[**2 января**](date://2027-01-02)"];
+    for(const prefix of styles)for(const author of [name,"**"+name+"**","**Тест** через Дота"]){
+      const line=prefix+" · "+author+" · Пришлите итог.";
+      for(const heading of [line,"**"+line+"**"]){
+        s.request.markdown=heading;
+        const entries=await c.pending();assert.equal(entries.length,1,heading);
+        const [a]=entries;assert.equal(a.kind,"outcome",heading);
+        assert.equal(a.request,s.request.id);assert.equal(a.card,s.job.id);
+        assert.equal((await a.attempt(approve)).kind,"preview");
+      }
+    }
+    assert.equal(c.sent.length,0);
+  }
+});
 test("uncertain attribution only allows inspection and dates cannot turn quotes into requests",async()=>{
   const s=fixture(),c=client(s);
   for(const label of ["[Дата](date://wrong) · Тест через Дота","Пожелание от Теста/коллеги",
+      "**[Дата](date://wrong)** · Тест через Дота","**Письмо сотрудника** · Тест через Дота",
       "[Сегодня](https://example.test/) · Тест через Дота","**Пожелание от Теста.тест**"]){
     s.request.markdown=label;
     const entries=await c.pending();assert.equal(entries.length,1,label);
@@ -92,6 +112,18 @@ test("uncertain attribution only allows inspection and dates cannot turn quotes 
     assert.deepEqual(await c.pending(),[]);
   }
   assert.equal(c.sent.length,0);
+});
+test("an ambiguous or changed source cannot trigger an owner message",async()=>{
+  for(const style of [{listStyle:"bullet"},{indentationLevel:1}]){
+    const s=fixture(),c=client(s);
+    s.request.markdown="**[Сегодня](date://2027-01-02)** · Тест через Дота";
+    const [before]=await c.pending();Object.assign(s.request,style);
+    const [after]=await c.pending();
+    assert.equal(after.request,before.request);assert.equal(after.kind,"check");
+    assert.equal(after.attempt,undefined);
+    assert.equal((await before.attempt(approve,"attempt")).kind,"changed");
+    assert.equal(c.sent.length,0);
+  }
 });
 test("a populated answer is not proof of delivery and a proven handoff stops the next pass",async()=>{
   const s=fixture();s.job.properties.source=link(9);s.answer.properties.from="Пользователь";

@@ -19,11 +19,13 @@
   const hint=new RegExp("(?:^|[^\\p{L}\\p{N}_-])(?:"+who+"|"+by+")(?=$|[^\\p{L}\\p{N}_-])","iu");
   const date=/^\[[^\]\r\n]+\]\(date:\/\/\d{4}-\d{2}-\d{2}\) *(?:[·—–:,-] *)?/u;
   function direct(b) {
-    if(b.type!=="text" || b.listStyle || b.indentationLevel || typeof b.markdown!=="string")return false;
-    const line=b.markdown.split(/[\r\n]/,1)[0].trim().replace(/\s+/gu," ").replace(date,"");
-    const header=line.startsWith("**")?line.slice(2).split("**",1)[0].replace(date,""):line;
+    if(b.type!=="text" || typeof b.markdown!=="string")return false;
+    // Emphasis is presentational. A separately bold date can be the first
+    // span, with the actual byline outside it. Read the entire first line.
+    const line=b.markdown.split(/[\r\n]/,1)[0].replace(/\*\*/gu,"").trim().replace(/\s+/gu," ");
+    const header=line.replace(date,"");
     if(/^(?:>|~|["«]|\\>|#)/.test(header))return false;
-    if(attribution.test(header))return "direct";
+    if(!b.listStyle && !b.indentationLevel && attribution.test(header))return "direct";
     // A plausible byline in an unfamiliar format warrants review only.
     return hint.test(header)?"check":false;
   }
