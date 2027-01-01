@@ -194,28 +194,38 @@
       if (denied(e) || !transient(String(e))) throw terminalError(e);
       return interrupted("unknown",minimum(e));
     }
+    const failure=signal=>{
+      if (["denied","wrong-target","stopped","unsupported"].includes(signal)) return {kind:signal};
+      const halt=/^stopped (dns|transport|timeout|conflict|quota|target|server|request|start|handshake|resume|command|local)$/.exec(signal);
+      if(halt)return {kind:halt[1]};
+      const status=/^(busy|disconnected|unknown)(?: ([1-9]\d*))?$/.exec(signal);
+      if (!status) return {kind:"invalid"};
+      return interrupted(status[1],Number(status[2]??0));
+    };
     const prompt="Сообщение в рабочий чат: ";
     const cancel=async()=>{
       try {await tools.write_stdin({session_id:t.session_id,chars:"\u0003",yield_time_ms:1000});}
       catch(error) {throw terminalError(error);}
     };
+    let received;
     for (;;) {
       check(typeof t?.output==="string" && (t.session_id!=null || Number.isInteger(t.exit_code)),
         "command not admitted");
       output+=t.output;
       const signal=output.trim();
+      // The helper prints one line. A complete failure is authoritative even
+      // if the terminal disappears while we collect the exit status.
+      if (sent && /(?:^|[\r\n])denied(?:$|[\r\n])/.test(signal) &&
+          (received || t.session_id==null || signal!=="denied")) return {kind:"denied"};
+      if (received) return signal===received ? failure(received) : {kind:"invalid"};
       if (sent && signal==="accepted" && (t.exit_code===0 || t.session_id!=null))
         return t.session_id==null ? {kind:"accepted"} : {kind:"accepted",session:t.session_id};
       if (t.session_id==null) {
         if (!sent && denied(signal))return {kind:"denied"};
         if (!sent || t.exit_code!==1) return {kind:"invalid"};
-        if (["denied","wrong-target","stopped","unsupported"].includes(signal)) return {kind:signal};
-        const halt=/^stopped (dns|transport|timeout|conflict|quota|target|server|request|start|handshake|resume|command|local)$/.exec(signal);
-        if(halt)return {kind:halt[1]};
-        const status=/^(busy|disconnected|unknown)(?: ([1-9]\d*))?$/.exec(signal);
-        if (!status) return {kind:"invalid"};
-        return interrupted(status[1],Number(status[2]??0));
+        return failure(signal);
       }
+      if (sent && signal && /[\r\n]$/.test(output) && failure(signal).kind!=="invalid") received=signal;
       let chars="";
       if (!sent && output.trimStart()===prompt) {
         let current;
@@ -235,6 +245,12 @@
       } catch (error) {
         if (!sent || denied(error)) throw terminalError(error);
         retryFloor=Math.max(retryFloor,minimum(error));
+        const lost=()=>{
+          if (received) return failure(received);
+          if (signal==="denied" || signal==="wrong-target" || signal==="unsupported" ||
+              /^stopped(?: |$)/.test(signal)) return failure(signal);
+          return interrupted();
+        };
         // The input may have arrived. Read the original terminal once without
         // repeating it. If the handle was lost, the caller rechecks the case
         // after backoff before even asking for another terminal.
@@ -242,9 +258,10 @@
           t=await tools.write_stdin({session_id,chars:"",yield_time_ms:10000,max_output_tokens:100});
         } catch (probe) {
           if (denied(probe)) throw terminalError(probe);
-          return interrupted("unknown",minimum(probe));
+          retryFloor=Math.max(retryFloor,minimum(probe));
+          return lost();
         }
-        if (!t || (!t.output?.trim() && t.session_id==null && !output.trim())) return interrupted();
+        if (!t || (!t.output?.trim() && t.session_id==null && !output.trim())) return lost();
       }
     }
   }

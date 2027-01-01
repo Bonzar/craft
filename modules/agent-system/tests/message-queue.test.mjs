@@ -41,7 +41,14 @@ function fixture(self) {
       return {session_id:f.calls.length,output:"Сообщение в рабочий чат: "};
     },
     write_stdin:async o=>{
-      f.writes++;if(f.onInput)f.onInput(o);
+      f.writes++;
+      if(f.steps?.length) {
+        if(o.chars)f.inputs.push(JSON.parse(o.chars));
+        const step=f.steps.shift();
+        if(step instanceof Error)throw step;
+        return {session_id:o.session_id,output:step};
+      }
+      if(f.onInput)f.onInput(o);
       if(o.chars==="\u0003")return {exit_code:1,output:""};
       const payload=JSON.parse(o.chars);f.inputs.push(payload);
       const result=f.replies.shift()??"accepted";
@@ -441,6 +448,48 @@ function gate(){
   const wait=new Promise(resolve=>{open=resolve;});
   return {open,wait};
 }
+
+test("a received stop survives loss of the terminal before exit",async()=>{
+  for(const method of ["ask","say"])for(const reason of [
+    "denied","wrong-target","stopped","stopped quota","unsupported"
+  ]) for(const cut of [0,1,reason.length]) {
+    const f=mixed(),signal=reason+"\r\n";
+    f.steps=[signal.slice(0,cut),signal.slice(cut),Error("connection reset"),Error("session not found")];
+    const result=await f[method]();
+    assert.deepEqual(result,{kind:"stopped",detail:reason.split(" ").at(-1)});
+    assert.equal(f.inputs.length,1);
+    assert.equal(f.calls.length,1);
+    assert.deepEqual(f.delays,[]);
+  }
+});
+
+test("a late refusal never inherits a retry from an earlier signal",async()=>{
+  for(const method of ["say","ask"])for(const steps of [
+    ["busy 17\n","denied\n"],["denied\n","busy\n"],
+    ["denied",Error("connection reset"),Error("lost")],
+    ["unknown\ndenied\n",Error("lost"),Error("lost")]
+  ]) {
+    const f=mixed();f.steps=steps;
+    const result=await f[method]();
+    assert.deepEqual(result,{kind:"stopped",detail:"denied"});
+    assert.equal(f.calls.length,1);
+    assert.equal(f.inputs.length,1);
+    assert.deepEqual(f.delays,[]);
+  }
+});
+
+test("a lost exit after a temporary reply keeps the longest known delay",async()=>{
+  for(const method of ["ask","say"])for(const [wire,after] of [[35,12],[9,38]]) {
+    const f=mixed();
+    f.steps=["busy "+wire+"\n",Error("connection reset, Retry-After: "+after),Error("lost")];
+    const result=await f[method]();
+    assert.equal(result.kind,"submitted");
+    assert.deepEqual(f.delays,[Math.max(wire,after)]);
+    assert.equal(f.inputs.length,2);
+    assert.deepEqual(f.inputs[0],f.inputs[1]);
+    assert.equal(f.notices.length,1);
+  }
+});
 
 test("terminal and read exceptions never echo a private tool diagnostic",async()=>{
   const secret="SENTINEL-PRIVATE";
