@@ -754,7 +754,10 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
             if returned:
                 remember_return(db, card, owner)
             return "busy"
-        first_attempt = prior[0] if prior and not returned else now
+        # A return is a new reservation even when it reuses an older row.
+        # Only a real retry may keep a prior clock after a Cloud refusal.
+        retry = prior is not None and not returned
+        first_attempt = prior[0] if retry else now
         if returned:
             # The older client also uses this timestamp for its delay gate.
             db.execute("UPDATE handover SET sent=? WHERE recipient=? AND card=? AND source=?",
@@ -773,7 +776,7 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
             else:
                 db.execute("INSERT OR REPLACE INTO notice_target VALUES(?,?,?,?)",
                            (card, target, owner, revision))
-        return "deliver", first_attempt, prior is not None, receipt_key
+        return "deliver", first_attempt, retry, receipt_key
 
 
 def finish(db, key, first_attempt, result):

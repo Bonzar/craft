@@ -651,6 +651,32 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.call(at=3399, **notice), "unavailable")
         self.assertEqual(self.call(at=3400, **notice), "ready")
 
+    def refused_return(self, op, delay, sender=None):
+        route, notice = self.returned_review()
+        stale = self.ticket(KEY, **route)
+        refusal = delivery.NotSubmitted("busy")
+        self.assertEqual(self.call(op, at=2100, snapshot=stale, error=refusal,
+                                   sender=sender, **route), "busy yield" if sender else "busy")
+        self.assertEqual(self.call(op, at=2101, snapshot=stale, **route), "unavailable")
+        start = 2100 + delay
+        self.assertEqual(self.call(at=start, **notice), "unavailable")
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call(op, at=start, snapshot=self.ticket(KEY, **route),
+                      error=delivery.SubmissionUncertain(), **route)
+        # A definite refusal *after* this attempt must preserve its clock.
+        self.assertEqual(self.call(op, at=start + 15, snapshot=self.ticket(KEY, **route),
+                                   error=delivery.NotSubmitted("busy"), **route), "busy")
+        self.assertEqual(self.call(at=start + 599, **notice), "unavailable")
+        self.assertEqual(self.call(at=start + 600, **notice), "ready")
+        self.assertEqual(self.call("send", at=start + 600, **notice), "deliver")
+        self.assertEqual(self.call("send", at=start + 601, **notice), "recorded")
+
+    def test_cloud_busy_before_first_return_does_not_consume_delay(self):
+        self.refused_return("send", 60)
+
+    def test_cloud_busy_yield_longer_than_delay_does_not_warn_immediately(self):
+        self.refused_return("write", 615, sender=uid(9))
+
     def test_contended_route_cannot_forget_the_return_or_warn_early(self):
         from unittest.mock import patch
         route, notice = self.returned_review()
