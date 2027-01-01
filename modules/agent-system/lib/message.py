@@ -27,6 +27,19 @@ def parse(raw):
 def format_message(fields):
     if not isinstance(fields, dict):
         raise ValueError("invalid message")
+    if "notice" in fields:
+        if (set(fields) != {"thread", "space", "source", "author", "notice"} or
+                any(not isinstance(fields[k], str) or not ID.fullmatch(fields[k])
+                    for k in ("thread", "space", "source"))):
+            raise ValueError("invalid notice")
+        name, kind = fields["author"], fields["notice"]
+        if (not isinstance(name, str) or not 1 <= len(name) <= 48 or not name[0].isalpha()
+                or not all(c.isalnum() or c == "-" for c in name)
+                or kind not in ("consult", "clarify")):
+            raise ValueError("invalid notice")
+        label = "Вопрос о готовности" if kind == "consult" else "Уточнение"
+        link = "craftdocs://open?spaceId=" + fields["space"] + "&blockId=" + fields["source"]
+        return f"{name} · [{label}]({link})"
     ids = set(fields) - {"text"}
     if ("text" not in fields or ids not in ({"thread"}, {"thread", "space", "card", "source"}) or
             any(not isinstance(fields[k], str) or not ID.fullmatch(fields[k]) for k in ids)):
