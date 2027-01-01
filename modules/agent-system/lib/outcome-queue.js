@@ -12,13 +12,20 @@
   const roles=new Set([customer,customer+" через Дота","Пользователь","Инвестор"]);
   // A heading is a search hint, never a sender credential. The caller
   // verifies the actual originating request, version, rights and delivery.
-  const attribution=new RegExp("^(?:"+customer+"(?: через Дота)?|Пользователь|Инвестор)(?=$|[ ·,:—])|(?:^| )от "+from+"(?=$|[ ·,:—])","iu");
+  const who="(?:"+customer+"(?: через Дота)?|Пользователь|Инвестор)";
+  const by="от "+from;
+  const boundary="(?=$|[ ·,:—–]|[.!?;…](?=$| ))";
+  const attribution=new RegExp("(?:^"+who+"|(?:^| )"+by+")"+boundary,"iu");
+  const hint=new RegExp("(?:^|[^\\p{L}\\p{N}_-])(?:"+who+"|"+by+")(?=$|[^\\p{L}\\p{N}_-])","iu");
+  const date=/^\[[^\]\r\n]+\]\(date:\/\/\d{4}-\d{2}-\d{2}\) *(?:[·—–:,-] *)?/u;
   function direct(b) {
     if(b.type!=="text" || b.listStyle || b.indentationLevel || typeof b.markdown!=="string")return false;
-    const line=b.markdown.split(/[\r\n]/,1)[0].trim();
-    if(/^(?:>|~|["«]|\\>|#)/.test(line))return false;
-    const header=line.startsWith("**")?line.slice(2).split("**",1)[0]:line;
-    return attribution.test(header);
+    const line=b.markdown.split(/[\r\n]/,1)[0].trim().replace(/\s+/gu," ").replace(date,"");
+    const header=line.startsWith("**")?line.slice(2).split("**",1)[0].replace(date,""):line;
+    if(/^(?:>|~|["«]|\\>|#)/.test(header))return false;
+    if(attribution.test(header))return "direct";
+    // A plausible byline in an unfamiliar format warrants review only.
+    return hint.test(header)?"check":false;
   }
   function rows(block,key) {
     check(block?.id===key && block.type==="collection" && Array.isArray(block.items) &&
@@ -60,7 +67,7 @@
         seen.add(request.id);
         const material=p.result==null?card:link(p.result);
         const item={card,request:request.id,employee,material};
-        if(!id(request.id)||!id(employee)||!id(material)||employee===card||
+        if(direct(request)==="check"||!id(request.id)||!id(employee)||!id(material)||employee===card||
            (p.project!=null&&!project) || sources.filter(t=>t.id===request.id).length>1 ||
            (p.result!=null&&material===card)) {
           entries.push({...item,kind:"check"});continue;

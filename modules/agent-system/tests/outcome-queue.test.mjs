@@ -60,6 +60,39 @@ test("a later direct request survives a director's answered case and a paused pr
   assert.equal(sent[0].card,s.job.id);assert.equal(sent[0].source,s.result.id);
   assert.doesNotMatch(sent[0].text,/сырые|v7|План на день|Теста|Внутренний материал/);
 });
+test("punctuation and a leading Craft date preserve the same later request",async()=>{
+  for(const status of ["Закрыта","Отменена","Ждём"])for(const inInbox of [true,false]){
+    const s=fixture();s.job.properties.status=status;
+    if(inInbox){s.project.content=[];s.answer.content.push(s.request)}
+    const c=client(s);
+    for(const label of ["**Пожелание от Теста**","**Пожелание от Теста.** Данные",
+        "[1 января](date://2027-01-01) · **Тест через Дота** · Данные",
+        "[Сегодня](date://2027-01-01) Тест через Дота. Данные",
+        "**[1 января](date://2027-01-01) — Тест через Дота.**",
+        "**Пожелание от\u00a0Теста!**","Инвестор…"]){
+      s.request.markdown=label;
+      const entries=await c.pending();assert.equal(entries.length,1,label);
+      const [a]=entries;assert.equal(a.kind,"outcome",label);assert.equal(a.request,s.request.id);
+      assert.equal((await a.attempt(approve)).kind,"preview");
+    }
+    assert.equal(c.sent.length,0);
+  }
+});
+test("uncertain attribution only allows inspection and dates cannot turn quotes into requests",async()=>{
+  const s=fixture(),c=client(s);
+  for(const label of ["[Дата](date://wrong) · Тест через Дота","Пожелание от Теста/коллеги",
+      "[Сегодня](https://example.test/) · Тест через Дота","**Пожелание от Теста.тест**"]){
+    s.request.markdown=label;
+    const entries=await c.pending();assert.equal(entries.length,1,label);
+    assert.equal(entries[0].kind,"check",label);assert.equal(entries[0].request,s.request.id);
+    assert.equal(entries[0].attempt,undefined);
+  }
+  for(const label of ["> Тест через Дота","~Тест через Дота~","«Тест через Дота»","Тестирование"]){
+    s.request.markdown="[Дата](date://2027-01-01) · "+label;
+    assert.deepEqual(await c.pending(),[]);
+  }
+  assert.equal(c.sent.length,0);
+});
 test("a populated answer is not proof of delivery and a proven handoff stops the next pass",async()=>{
   const s=fixture();s.job.properties.source=link(9);s.answer.properties.from="Пользователь";
   s.answer.properties.work=link(5);
