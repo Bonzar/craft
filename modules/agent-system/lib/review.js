@@ -125,22 +125,23 @@
       v.revision===first.revision && same(v.route,first.route);
     const proof={question:request.question,route:first.route,context:first.context};
     const validTicket=t=>typeof t==="string" && /^\d+\.[a-f0-9]{64}$/.test(t);
-    let wait=5,repeat=false,stale,reconciled=false;
+    let wait=5,repeat=false,stale,reconciled=false,history;
     for (;;) {
       const route={...first.route,repeat};
-      const status=await io.status(route);
+      const status=await io.status(route,history);
       let outcome=status;
       if (status.kind==="ready") {
         if (!validTicket(status.snapshot)) return state("unconfirmed","snapshot");
         if (stale===status.snapshot) return state("stopped","unavailable");
         // Sending is the only effect after a fresh card and directory check.
         if (!unchanged(await inspect(request))) return state("changed","before-send");
-        outcome=await io.write({...route,snapshot:status.snapshot,question:request.question});
+        outcome=await io.write({...route,snapshot:status.snapshot,question:request.question},history);
       }
       if (outcome.kind==="deliver") {
         admitted.set(request.task,proof);
         return state("submitted");
       }
+      const attempt=outcome.kind;
       if (outcome.kind==="recorded") {
         // A recorded T/C/S can predate this assignment or refer to a
         // discussion. Only reuse our own exact, successful submission.
@@ -180,8 +181,11 @@
       } else if (!["busy","busy yield","started","uncertain","unknown","not_sent","disconnected"].includes(outcome.kind)) {
         return state("stopped",outcome.kind);
       }
-      await io.delay(wait);
+      const required=wait;
+      const elapsed=await io.delay(required);
       wait=Math.min(60,wait*2);
+      if (elapsed!==undefined && (!Number.isSafeInteger(elapsed) || elapsed<required*1000))
+        return state("unconfirmed","delay");
       const fresh=await inspect(request);
       if (!unchanged(fresh)) return state("changed","before-retry");
       if (outcome.kind==="unavailable") continue;
@@ -195,6 +199,10 @@
         return state("stopped",signal.kind);
       if (signal.kind==="disconnected") continue;
       stale=undefined;
+      // Each explanation belongs to this invocation only. No card text or
+      // caller-supplied override is an authority for a retry.
+      history={attempt,journal:signal.kind};
+      if (elapsed!==undefined) Object.assign(history,{required,elapsed});
       repeat=true;
     }
   };

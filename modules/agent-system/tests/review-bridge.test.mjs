@@ -143,6 +143,68 @@ test("no question after an early stop and no equivocal success",async()=>{
   }
 });
 
+test("approval distinguishes the failed action, journal result and risk of duplicate input",async()=>{
+  for(const journal of ["uncertain","accepted"]) {
+    const f=setup(),retry={...route,repeat:true};
+    const facts={attempt:"uncertain",journal};
+    f.s=[session(addr),end("ready "+snapshot),session(addr),session(line),end("busy")];
+    await f.port.status(retry,facts);
+    await f.port.write({...retry,snapshot,question},facts);
+    assert.equal(f.shell.length,2);
+    for (const req of f.shell) {
+      assert.equal(req.sandbox_permissions,"require_escalated");
+      assert.ok(req.justification.includes("исход uncertain"));
+      assert.ok(req.justification.includes("журнал "+journal));
+      assert.ok(req.justification.includes("повтор"));
+      if (journal==="accepted") assert.ok(req.justification.includes("без привязки к версии"));
+    }
+    assert.match(f.shell[0].justification,/без открытия чата и отправки/);
+    assert.match(f.shell[1].justification,/дубликат/);
+    assert.match(f.shell[1].justification,/одно заключение/);
+    assert.match(f.shell[1].justification,/сверены/);
+    assert.ok(!f.stdin.some(t=>t.chars.includes(journal)));
+  }
+});
+
+test("no unsupported approval claims, refusal or raw error text becomes a retry",async()=>{
+  for (const extra of [{attempt:"busy",journal:"denied"},{attempt:"denied",journal:"ready"},
+    {attempt:"arbitrary text",journal:"recorded"},{attempt:{},journal:"ready"}]) {
+    const f=setup();
+    await assert.rejects(()=>f.port.write({...route,repeat:true,question,snapshot},extra));
+    assert.equal(f.shell.length,0);
+  }
+});
+
+test("a new client checks the earlier outcome before starting the same review again",async()=>{
+  for(const previous of ["ready","uncertain","unknown","not_sent","accepted","started","denied","paused"]) {
+    const f=setup();
+    f.s=[session(addr),end("ready "+snapshot),session(addr),end(previous)];
+    const out=await f.port.status(route);
+    assert.equal(out.kind,previous==="accepted"?"unknown":previous);
+    if (previous!=="ready") assert.equal(out.snapshot,undefined);
+    if(previous==="ready") assert.equal(out.snapshot,snapshot);
+    assert.equal(f.shell.length,2);
+    assert.ok(f.shell.every(x=>x.cmd.endsWith("status'")));
+    assert.ok(f.stdin[1].chars.endsWith("--outcome\n"));
+  }
+});
+
+test("the measured wait is for approval only, never part of the user's message",async()=>{
+  const f=setup();
+  f.s=[session(addr),session(line),end("busy")];
+  const metadata={attempt:"uncertain",journal:"uncertain",required:5,elapsed:5021};
+  const pending={...route,repeat:true,question,snapshot};
+  assert.equal((await f.port.write(pending,metadata)).kind,"busy");
+  assert.match(f.shell[0].justification,/5021 мс при минимуме 5 с/);
+  assert.equal(f.stdin[1].chars,question+"\n");
+  assert.ok(f.stdin.every(s=>!s.chars.includes("5021")));
+  for(const elapsed of [-1,4999,undefined,"5000",Infinity]) {
+    const g=setup();
+    await assert.rejects(()=>g.port.write(pending,{...metadata,elapsed}),/short delay/);
+    assert.equal(g.shell.length,0);
+  }
+});
+
 test("automatic review refusal is surfaced, no second attempt or alternative command",async()=>{
   for(const steps of [[],[session(addr)],[session(addr),session(line)]]){
     const f=setup();f.s=[...steps,new Error("auto review denied")];

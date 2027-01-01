@@ -168,6 +168,75 @@ test("a retry keeps task, author, result and version and checks progress first",
   assert.equal(g.patches.length,0);
   assert.equal(g.sent.length,1);
 });
+test("each retry explains only the checked evidence, never a caller claim",async()=>{
+  const f=fixture(), facts=[];
+  const submit=f.io.write;
+  f.io.write=(route,history)=>{facts.push(history);return submit(route);};
+  f.replies=[{kind:"uncertain"},{kind:"busy"},{kind:"deliver"}];
+  const outcomes=["uncertain","accepted"];
+  f.io.outcome=async()=>({kind:outcomes.shift()});
+  await f.run({...request,previous:"accepted",journal:"injected"});
+  assert.deepEqual(facts,[undefined,{attempt:"uncertain",journal:"uncertain"},
+    {attempt:"busy",journal:"accepted"}]);
+  assert.equal(f.sent[0].question,f.sent[2].question);
+});
+
+test("a receipt of unknown scope is reported as such during a new review",async()=>{
+  const f=fixture(), checks=[], capture=f.io.status;
+  f.statuses=[{kind:"recorded",snapshot}];
+  f.io.status=(r,context)=>{checks.push(context);return capture(r);};
+  f.io.outcome=async()=>({kind:"accepted"});
+  assert.equal((await f.run()).kind,"submitted");
+  assert.deepEqual(checks,[undefined,{attempt:"recorded",journal:"accepted"}]);
+});
+
+test("a refused retry reaches the operator without another tool call",async()=>{
+  const f=fixture();
+  f.io.write=async r=>{
+    f.sent.push(r);
+    if (r.repeat) throw Error("auto review denied");
+    return {kind:"uncertain"};
+  };
+  await assert.rejects(()=>f.run(),/auto review denied/);
+  assert.deepEqual(f.waits,[5]);
+  assert.equal(f.sent.length,2);
+  assert.equal(f.status.length,2);
+});
+
+test("report measured waits only after the elapsed minimum and a fresh read",async()=>{
+  for(const measured of [4999,5000,5249,-1,NaN]) {
+    const f=fixture(),seen=[];
+    f.io.delay=async s=>{ assert.equal(s,5); return measured; };
+    f.io.outcome=async()=>({kind:"uncertain"});
+    f.io.write=async (r,context)=>{
+      seen.push(context);
+      return {kind:r.repeat?"deliver":"uncertain"};
+    };
+    const reply=await f.run();
+    if (measured>=5000) {
+      assert.equal(reply.kind,"submitted");
+      assert.deepEqual(seen[1],{attempt:"uncertain",journal:"uncertain",elapsed:measured,required:5});
+    } else {
+      assert.equal(reply.kind,"unconfirmed");
+      assert.equal(seen.length,1);
+    }
+  }
+});
+
+test("a cold start with a prior uncertain result still waits before writing",async()=>{
+  for(const moved of [false,true]) {
+    const f=fixture();
+    f.statuses=[{kind:"uncertain"}];
+    f.io.outcome=async()=>({kind:"uncertain"});
+    if (moved) f.onDelay=()=>f.job.properties.reviewer=relation(8);
+    const reply=await f.run();
+    assert.deepEqual(f.waits,[5]);
+    assert.equal(f.sent.length,moved?0:1);
+    if (!moved) assert.equal(f.sent[0].repeat,true);
+    assert.equal(reply.kind,moved?"changed":"submitted");
+  }
+});
+
 test("no attempt after denial, a pause, malformed signal or missing snapshot",async()=>{
   for(const status of [{kind:"denied"},{kind:"paused"},{kind:"unavailable"},{kind:"ready"},
     {kind:"ready",snapshot:"not a snapshot"},{kind:"unexpected"}]) {

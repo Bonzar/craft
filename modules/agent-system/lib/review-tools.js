@@ -6,7 +6,17 @@
   const snapshot=/^\d+\.[a-f0-9]{64}$/;
   const check=(ok,what="unexpected tool response")=>{if (!ok) throw Error(what);};
   const ids=(...values)=>check(values.every(v=>typeof v==="string" && uuid.test(v)),"invalid id");
-  const pause=delay??(s=>new Promise(resolve=>setTimeout(resolve,s*1000)));
+  async function pause(s) {
+    const start=Date.now();
+    if (delay) await delay(s);
+    else {
+      const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+      await sleep(s*1000);
+      const left=s*1000-(Date.now()-start);
+      if (left>0 && left<=s*1000) await sleep(left);
+    }
+    return Date.now()-start;
+  }
   const plain=(s,n)=>check(typeof s==="string" && s.trim()===s && s.length>0 && s.length<=n &&
     !/[\p{C}\p{Zl}\p{Zp}'\\;]|:\/\/|^[-@]/u.test(s),"invalid text");
   function message(s) {
@@ -139,7 +149,32 @@
     return match?{kind:match[1],snapshot:match[2]}:{kind:"invalid"};
   }
 
-  async function call(mode,r) {
+  function retryContext(repeat,history,write) {
+    if (!repeat) {
+      check(history===undefined);
+      return "";
+    }
+    let facts="";
+    if (history!==undefined) {
+      const {attempt,journal,elapsed,required}=history;
+      check(["busy","busy yield","recorded","started","disconnected","unknown","uncertain",
+             "not_sent"].includes(attempt) &&
+            ["ready","accepted","unknown","uncertain","started","not_sent"].includes(journal),
+            "invalid retry evidence");
+      facts="Предыдущий исход "+attempt+", журнал "+journal+
+        (journal==="accepted"?" без привязки к версии. ":". ");
+      if (elapsed!==undefined || required!==undefined) {
+        check([5,10,20,40,60].includes(required) &&
+              Number.isSafeInteger(elapsed) && elapsed>=required*1000,"short delay");
+        facts+="Ожидание "+elapsed+" мс при минимуме "+required+" с. ";
+      }
+    }
+    return "Запрошен повтор того же сообщения. "+facts+
+      (write?(history?"Назначение, версия и отсутствие заключения сверены повторно. ":"")+
+        "Возможны дубликат сообщения и дополнительный ход. Нужны одна проверка и одно заключение. ":"");
+  }
+
+  async function call(mode,r,history) {
     const {target,card,source,owner,sender,revision,repeat}=r;
     ids(target,card,source,owner,sender);
     check(card!==source && sender!==target && owner!==target && typeof repeat==="boolean" &&
@@ -165,7 +200,7 @@
       "Разрешить чтение одной записи журнала связи без открытия чата и отправки?";
     const context=" На проверке. Карточка "+card+", материал "+source+", отметка "+revision+
       ". От "+sender+" к "+target+", владелец "+owner+". "+
-      (repeat?"Актуальная просьба после задержки, повтор при отсутствии результата. ":"")+
+      retryContext(repeat,history,write)+
       (write?"Вопрос по этой версии «"+r.question+"». ":"")+
       "Без чтения истории, смены прав и внешних действий.";
     let step=await tools.exec_command({cmd:commands[command],workdir:repo,tty:true,
@@ -194,8 +229,21 @@
         yield_time_ms:chars?5000:10000,max_output_tokens:360});
     }
   }
-  async function write(r) {
-    const result=await call("write",r);
+  async function status(r,history) {
+    const result=await call("status",r,history);
+    // A fresh process cannot infer from "ready" whether an earlier writer
+    // lost confirmation. Read the existing receipt first. No second store.
+    if (r.repeat || result.kind!=="ready") return result;
+    const prior=await call("outcome",r);
+    if (prior.kind==="ready") return result;
+    // Only the server can issue a recorded ticket. A later, unscoped
+    // acceptance may belong to an older revision or a discussion.
+    if (prior.kind==="accepted") return {kind:"unknown"};
+    return prior;
+  }
+
+  async function write(r,history) {
+    const result=await call("write",r,history);
     if (result.kind!=="deliver") return result;
     // During a rollout the previous client can also print deliver on
     // a clean exit with no turn. Only its exact accepted outcome proves
@@ -204,6 +252,6 @@
     if (actual.kind==="accepted") return result;
     return actual.kind==="ready"?{kind:"uncertain"}:actual;
   }
-  return {read,status:r=>call("status",r),outcome:r=>call("outcome",r),
+  return {read,status,outcome:r=>call("outcome",r),
     observe:r=>call("observe",r),write,delay:pause};
 })
