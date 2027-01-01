@@ -1,6 +1,7 @@
 """A review interruption must not create a second assignment."""
 
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -74,6 +75,21 @@ class ReviewNoticeTests(unittest.TestCase):
         # A decision on the result still has its own independent route.
         self.assertEqual(checked_action(CFG, self.path, "status", (target, self.card, self.link),
                                 5000, interactive=False, execute=None), "ready")
+
+    def test_legacy_code_zero_allows_retry_without_sending_a_retroactive_alert(self):
+        self.assertEqual(self.handoff(execute=accepted), "deliver")
+        with sqlite3.connect(self.path / "handover.sqlite") as db:
+            db.execute("UPDATE delivery_outcome SET result='success'")
+        db.close()
+        self.assertEqual(self.handoff(op="status", at=1650), "ready")
+        self.assertEqual(self.notice("send", at=1650), "unavailable")
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.handoff(execute=lambda *_: None, at=1651)
+        self.assertEqual(self.notice("send", at=1652), "deliver")
+        self.assertEqual(self.notice("send", at=1653), "recorded")
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.handoff(execute=accepted, at=1654), "deliver")
+        self.assertEqual(self.notice("send", at=1655), "unavailable")
 
     def test_a_busy_successful_or_still_running_review_stays_quiet(self):
         self.assertEqual(self.handoff(execute=busy), "busy")

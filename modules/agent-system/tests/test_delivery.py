@@ -657,6 +657,7 @@ sys.exit(1)
         self.assertEqual(run(self.path, "send", execute=lambda *_: "accepted"), "deliver")
         with sqlite3.connect(self.path / "handover.sqlite") as db:
             db.execute("UPDATE delivery_outcome SET result='success'")
+        db.close()
         self.assertEqual(action(CFG, self.path, "status", KEY, 1800,
                                 interactive=False, execute=None, outcome=True), "uncertain")
         self.assertEqual(run(self.path, "status"), "ready")
