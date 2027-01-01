@@ -47,10 +47,23 @@ class Direct(unittest.TestCase):
                 message.send(dict(request,profile=profile),profile)
             command.assert_not_called()
 
-    def run_cli(self, out="", err="", code=0, fields=None, *, flood=True):
+    def test_remote_codex_name_is_explicit_and_never_guessed_after_failure(self):
+        named = (*profile[:2], "codex")
+        self.assertEqual(self.run_cli(start+turn, cli_profile=named), "accepted")
+        for code in (126, 127):
+            self.assertEqual(self.run_cli(code=code, cli_profile=named), "stopped command")
+            self.assertEqual(self.run_cli(start, code=code, cli_profile=named), "unknown")
+        self.assertEqual(self.run_cli(err="codex: command not found", code=127), "stopped command")
+        with patch.object(message.subprocess, "Popen") as process:
+            for cli in ("./codex", "bin/codex", "Codex", "codex ", "codex\n", "other", ""):
+                with self.assertRaises(ValueError):
+                    message.send(request, (*profile[:2], cli))
+            process.assert_not_called()
+
+    def run_cli(self, out="", err="", code=0, fields=None, *, flood=True, cli_profile=profile):
         actual = subprocess.Popen
         def fake(argv, **kw):
-            self.assertEqual(argv, ["ssh", "-T", "-F", *profile, "exec",
+            self.assertEqual(argv, ["ssh", "-T", "-F", *cli_profile, "exec",
                                     "--skip-git-repo-check", "resume", "--cloud",
                                     "--json", uid(1), "-"])
             self.assertEqual(kw, dict(stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE))
@@ -66,8 +79,9 @@ class Direct(unittest.TestCase):
             return actual([sys.executable,"-IBc",program], **kw)
         capture = io.StringIO()
         with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
-            with patch.object(message.subprocess, "Popen", fake), contextlib.redirect_stdout(capture):
-                result = message.send(fields or request, profile)
+            with patch.object(message.subprocess, "Popen", side_effect=fake) as process, contextlib.redirect_stdout(capture):
+                result = message.send(fields or request, cli_profile)
+            process.assert_called_once()
             self.assertEqual(list(Path(directory).iterdir()), [])
         self.assertEqual(capture.getvalue(), "accepted\n" if result=="accepted" else "")
         return result

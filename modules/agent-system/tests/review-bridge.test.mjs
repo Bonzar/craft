@@ -259,6 +259,21 @@ test("connection settings come only from a trusted, separately validated executi
   assert.ok(!g.stdin[0].chars.includes("example-host"));
 });
 
+test("the verified remote command name works without embedding a machine-specific path",async()=>{
+  for(const name of ["codex","Codex","codex ","./codex","tools/codex","codex\n","other"]) {
+    const f=setup("/test/craft",["/example/client.conf","example-host",name]);
+    f.s=[session(addr),end("accepted")];
+    if(name==="codex") {
+      const result=await f.port.write(route,undefined,agreed);
+      assert.equal(result.kind,"accepted");
+      assert.deepEqual(f.shell.map(t=>t.cmd),["python3 -IB modules/agent-system/lib/message.py /example/client.conf example-host codex"]);
+    } else {
+      await assert.rejects(()=>f.port.write(route,undefined,agreed),/profile/);
+      assert.equal(f.shell.length,0);
+    }
+  }
+});
+
 test("a lost terminal retains the longest server minimum from either response",async()=>{
   const failed=msg=>new Error(msg);
   for(const [input,tail,expected] of [

@@ -223,7 +223,7 @@ def outcome(target, out, err, code, *, eof=True):
                            r"\b(?:(?:request|socket) (?:timeout|timed out)|ETIMEDOUT)\b",
                            diagnostic, re.I):
         status = "unknown"
-    elif code != 0 and diagnostic.strip():
+    elif (code != 0 and diagnostic.strip()) or (code in (126, 127) and not out):
         return stop_reason(errors, code)
     else:
         status = "unknown"
@@ -275,7 +275,7 @@ def checked_profile(args):
         return (re.fullmatch(r"(?:/[A-Za-z0-9._-]+)+", value) and
                 not any(part in (".", "..") for part in value.split("/")))
     if (not path(config) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", alias)
-            or not path(cli) or not cli.endswith("/codex")):
+            or not (cli == "codex" or (path(cli) and cli.endswith("/codex")))):
         raise ValueError("invalid profile")
     return config, alias, cli
 
