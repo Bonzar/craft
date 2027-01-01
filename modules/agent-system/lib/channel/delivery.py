@@ -407,23 +407,24 @@ def note_assignment(db, card, worker, review_source, revision, owner, *, observe
                    (card, review_source, worker, revision))
 
 
-def fence_busy_notice(db, key, review_source, owner, revision, continued):
-    """Revoke a stale return address even when another launch holds the card.
+def fence_busy_route(db, key, review_source, owner, revision, continued):
+    """Invalidate unsent drafts even when another launch holds the card.
 
     Do not assign the next worker, reserve a message, or interrupt that
-    launch. An edit to the same review can carry the original clock forward.
+    launch. Every checked intent supersedes previous snapshots, including
+    when there is no review, reservation, or optional return address.
     """
     worker, card, source = key
     current = db.execute("""SELECT source, worker, owner, revision
         FROM review_target WHERE card=? AND owner IS NOT NULL""", (card,)).fetchone()
     if current:
         same = current[:2] == (review_source, worker)
-        if same and current[3] == revision and owner in (None, current[2]):
-            return
-        if same and continued and current[2] == owner:
+        unchanged = same and current[3] == revision and owner in (None, current[2])
+        if same and continued and current[2] == owner and not unchanged:
             note_assignment(db, card, worker, review_source, revision, owner,
                             observe=False, source=source, continued_review=True)
-        else:
+            return  # The edit also advanced the assignment epoch.
+        if not unchanged:
             db.execute("UPDATE review_target SET owner=NULL, uncertain=0 WHERE card=?", (card,))
     else:
         existing = db.execute("SELECT worker, owner, revision FROM notice_target WHERE card=?",
@@ -431,6 +432,7 @@ def fence_busy_notice(db, key, review_source, owner, revision, continued):
         if existing and (source != card or worker != existing[0] or
                          (owner is not None and existing[1:] != (owner, revision))):
             db.execute("DELETE FROM notice_target WHERE card=?", (card,))
+    advance_epoch(db, card)
 
 
 def bound_link(db, key):
@@ -626,8 +628,8 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
         continuing = bool(confirming and prior and repeat)
         if op in {"send", "observe"} and (not recorded or confirming):
             if protect and not protect(exclusive=assigning or (material and bool(prior))):
-                if assigning and fresh and (assign or confirming):
-                    fence_busy_notice(db, key, review_source, owner, revision, continuing)
+                if fresh and (assign or confirming):
+                    fence_busy_route(db, key, review_source, owner, revision, continuing)
                 return "busy"
         if confirming and fresh and (recorded or op == "observe"):
             note_assignment(db, card, target, review_source, revision, owner, observe=True)

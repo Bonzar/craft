@@ -223,6 +223,44 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.call(key=key, outcome=True), "uncertain")
         self.assertEqual(len(self.sent), 1)
 
+    def test_checked_route_fences_drafts_even_if_another_message_holds_the_case(self):
+        from contextlib import ExitStack
+        from itertools import product
+        for i, (op, change_op, bound, mode) in enumerate(product(
+                ("write", "send"), ("write", "send"), ("none", "owner", "quiet"),
+                ("assign", "review", "initial"))):
+            worker, before, after = uid(5), uid(6), uid(7)
+            card, material, report = uid(5100+i), uid(5200+i), uid(5300+i)
+            if bound != "none":
+                link = worker, card, material
+                opts = dict(review=True, revision=REV)
+                opts.update(dict(owner=before) if bound == "owner" else dict(no_notice=True))
+                with self.assertRaises(delivery.SubmissionUncertain):
+                    self.call("send", link, 1000, snapshot=self.ticket(link, **opts),
+                              error=delivery.SubmissionUncertain(), **opts)
+            old = before, card, card if mode == "initial" else report
+            new = after, card, old[2]
+            route = (dict(review=True, no_notice=True, revision=NEW_REV)
+                     if mode == "review" else dict(assign=True))
+            draft = self.ticket(old, **route)
+            def change():
+                with ExitStack() as guard:
+                    self.assertTrue(delivery.claim_route(guard, self.state, card, exclusive=False))
+                    fresh = self.ticket(new, **route)
+                    self.assertEqual(self.call(change_op, new, 1100, snapshot=fresh, **route),
+                                     "busy")
+                    self.assertEqual(self.call(key=new, outcome=True), "ready")
+                return self.note
+            def fail(*_):
+                self.fail("a draft for the previous owner reached admission")
+            if op == "send":
+                change()
+            self.assertEqual(action(CFG, self.state, op, old, 1101, interactive=True, execute=fail,
+                                    read_note=change, snapshot=draft, **route), "unavailable")
+            self.assertEqual(self.call(key=old, outcome=True), "ready")
+            self.assertEqual(self.call(change_op, new, 1110, snapshot=self.ticket(new, **route),
+                                       **route), "deliver")
+
     def test_checked_change_while_case_is_locked_fences_incoming_notices(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event
@@ -757,9 +795,12 @@ if result.read_text() == 'done':
                                       snapshot=self.ticket(old, **before), **before)
                 try:
                     self.assertTrue(held.wait(8))
-                    token = self.ticket(new, **after)
                     for op in ("send","write"):
+                        token = self.ticket(new, **after)
                         self.assertEqual(self.call(op, new, snapshot=token, **after), "busy")
+                        # A checked change invalidates even its own stale
+                        # snapshot. Both transports must re-read the card.
+                        self.assertEqual(self.call(op, new, snapshot=token, **after), "unavailable")
                     self.assertEqual(self.call(key=new, outcome=True), "ready")
                     self.assertEqual(self.call("send", (b,uid(930+i),uid(930+i))), "deliver")
                 finally:
