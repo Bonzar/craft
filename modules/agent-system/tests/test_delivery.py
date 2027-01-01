@@ -592,6 +592,44 @@ print('{{"type":"turn.started"}}', file=sys.stderr)
 sys.exit(1)
 """)
         self.assertIn("Неясно", screen)
+        self.assertIn("Чат открыт, начало хода неизвестно", screen)
+
+    def test_client_with_no_json_events_cannot_claim_an_open_chat(self):
+        screen = self.failed_client_screen(
+            "sys.stdin.read()\nprint('private failure', file=sys.stderr)\nsys.exit(1)\n")
+        self.assertIn("Клиент не сообщил об открытии чата", screen)
+
+    def test_busy_with_other_diagnostics_is_a_hint_only_and_still_allows_retries(self):
+        screen = self.failed_client_screen("""
+sys.stdin.read()
+sys.stderr.write('private' * 20000 + '\\nError: remote thread already has ')
+sys.stderr.flush()
+sys.stderr.write('an active turn\\n')
+sys.exit(1)
+""")
+        self.assertIn("Возможно, чат занят", screen)
+        self.assertIn("свои назначения", screen)
+
+    def test_busy_hint_requires_a_separate_final_line_and_no_stdout(self):
+        busy = "Error: remote thread already has an active turn\n"
+        header = '{"type":"thread.started","thread_id":"' + KEY[0] + '"}\n'
+        for out, err, rc, kind in [
+                ("", "private\n" + busy, 1, "active"),
+                ("", "private" + busy, 1, "quiet"),
+                ("", "private\n" + busy + "\n", 1, "quiet"),
+                ("", busy + "private\n", 1, "quiet"),
+                ("", "private\n" + busy, 2, "quiet"),
+                ("private", busy, 1, "unknown"),
+                (header, "private\n" + busy, 1, "opened"),
+                (header.replace(KEY[0], uid(6)), "", 1, "unknown"),
+                (header[:-1], "", 1, "unknown")]:
+            with self.subTest(out=out, err=err, rc=rc):
+                self.fake_cli(f"sys.stdin.read()\nsys.stdout.write({out!r})\n"
+                              f"sys.stderr.write({err!r})\nsys.exit({rc})\n")
+                with self.assertRaises(delivery.SubmissionUncertain) as problem:
+                    delivery.submit(KEY[0], "message")
+                self.assertEqual(problem.exception.phase, kind)
+                self.assertNotIn("private", str(problem.exception))
 
     def test_two_chats_can_reply_before_the_first_turn_finishes(self):
         """The second worker needs the first caller to return before it can reply."""
@@ -797,6 +835,30 @@ else:
         self.assertEqual(status(1650), "recorded 600")
         self.assertEqual(status(1049), "recorded")
         self.assertEqual(run(self.path, "status", now=1650), "recorded")
+
+    def test_elapsed_for_a_return_does_not_inherit_the_first_job_or_authorize_a_notice(self):
+        worker, card, _ = KEY
+        first, owner = (worker, card, card), uid(11)
+        def age(key):
+            return action(CFG, self.path, "status", key, 3500, interactive=False,
+                          execute=None, elapsed=True)
+        self.assertEqual(action(CFG, self.path, "send", first, 1000, interactive=True,
+                                execute=lambda *_: None, owner=owner, revision=REV), "deliver")
+        self.assertEqual(run(self.path, "send", KEY, 1500), "deliver")  # discussion
+        def ambiguous(*_):
+            raise delivery.SubmissionUncertain()
+        for tick in (3200, 3300):
+            status = action(CFG, self.path, "status", KEY, tick, interactive=False,
+                            execute=None, assign=True)
+            self.assertTrue(status.startswith("ready "))
+            with self.assertRaises(delivery.SubmissionUncertain):
+                action(CFG, self.path, "send", KEY, tick, interactive=True, execute=ambiguous,
+                       assign=True, snapshot=status.split()[1])
+        self.assertEqual(age(first), "recorded 2500")
+        self.assertEqual(age(KEY), "recorded 300")
+        self.assertEqual(action(CFG, self.path, "status", (owner, card, card), 4500,
+                                interactive=False, execute=None, pending_for=worker,
+                                revision=REV), "unavailable")
 
     def test_one_notice_to_the_owner_without_resending_or_claiming_the_assignment(self):
         worker, card, _ = KEY
