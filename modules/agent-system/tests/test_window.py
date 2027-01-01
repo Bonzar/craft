@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from window_example import Board, T, delivery, item, reading, replay, uid
+from window_example import Board, T, delivery, item, reading, replay, uid, weekly
 from lib.channel import window_budget as budget
 from lib.channel.window_runner import Hold, Proof
 
@@ -67,6 +67,25 @@ class TestPlan(unittest.TestCase):
                 self.assertLessEqual(p.budget[i], cap)
                 if p.duration < min(horizon):
                     self.assertLessEqual(cost[i], p.budget[i])
+
+    def test_weekly_formula_against_direct_integer_reference(self):
+        for available, horizon, unused, cost in product(
+                (0, 1, 100, 4700, 4800, 10000), (239, 240, 600, 26400, 28200, 604800),
+                (0, 6, 100, 5000), (1, 4, 100)):
+            with self.subTest(a=available, h=horizon, u=unused, c=cost):
+                if available < cost or horizon < 240:
+                    with self.assertRaises(Hold):
+                        budget.plan((available,), (horizon,), (unused,), (cost,), 240, 600)
+                    continue
+                # Enumerate admissible checkpoints, without reusing the solver.
+                u = min(unused, available)
+                for end in range(600, horizon + 600, 600):
+                    width = min(end, horizon)
+                    cap = u + (available-u) * width // horizon
+                    if cap >= cost:
+                        break
+                self.assertEqual(budget.plan((available,), (horizon,), (unused,), (cost,), 240, 600),
+                                 (width, (u,), (cap,)))
 
 
 class TestWindow(unittest.TestCase):
@@ -438,7 +457,9 @@ class TestWindow(unittest.TestCase):
         self.assertFalse(self.rows())
         self.assertFalse(self.board.get(job.card)["starts"])
 
-    def race(self, pairs, frame=None, prior=0):
+    def race(self, pairs, frame=None, prior=0, prior_starts=None):
+        if prior_starts is None:
+            prior_starts = prior
         ctx = mp.get_context("spawn")
         barrier, queue = ctx.Barrier(len(pairs)), ctx.Queue()
         children = [ctx.Process(target=contender, args=(self.board.path, job.card, route,
@@ -460,7 +481,7 @@ class TestWindow(unittest.TestCase):
         self.assertEqual(results.count("started"), 1, results)
         self.assertEqual(len(self.rows()), prior+1)
         self.assertEqual(sum(len(self.board.get(card)["starts"])
-                             for card in {j.card for j, _ in pairs}), prior+1)
+                             for card in {j.card for j, _ in pairs}), prior_starts+1)
         return results
 
     def test_three_routes_one_last_slot(self):
@@ -548,13 +569,16 @@ class TestWindow(unittest.TestCase):
     def test_missing_counters_need_independent_current_permission(self):
         self.event()
         self.step()
-        for signal in (None, budget.PermissionOnly(False), budget.PermissionOnly(1)):
-            self.assertIn(self.runner.signal("send", signal)[0].status,
-                          ("permission-unknown", "blocked"))
+        for signal, expected in ((None, "permission-unknown"),
+                                 (budget.PermissionOnly(False), "blocked"),
+                                 (budget.PermissionOnly(1), "full-required")):
+            self.assertEqual(self.runner.signal("send", signal)[0].status, expected)
         self.assertFalse(self.rows())
         self.board.time = T+30
         self.assertEqual(self.runner.signal("scheduled", budget.PermissionOnly(True))[0].status,
-                         "started")
+                         "full-required")
+        self.assertFalse(self.rows())
+        self.assertEqual(self.status(T+31), ["started"])
 
     def test_permission_lost_before_effect(self):
         job = self.step()
@@ -888,7 +912,7 @@ class TestWindow(unittest.TestCase):
         # A previous copy overwrote only the meter. Never infer recovery.
         with self.runner.transaction() as db:
             frame = asdict(reading(T+451))
-            del frame["event"], frame["replaces"]
+            del frame["event"], frame["replaces"], frame["limits"]
             state["meter"] = frame
             budget.save(db, state)
         self.board.time = T+451
@@ -914,6 +938,295 @@ class TestWindow(unittest.TestCase):
         self.board.time = T+840
         self.board.finish(self.board.current(job.card))
         self.assertEqual(self.board.get(job.card)["result"], 24)
+
+    def test_corrected_window_is_durable_before_the_next_attempt(self):
+        # 2 changes x 3 instants x 2 queue states x 3 routes, after a restart.
+        for move, when, empty, route in product((False, True), (240, 600, 601),
+                                                (False, True), ("write", "send", "scheduled")):
+            with self.subTest(move=move, at=when, empty=empty, route=route), \
+                    tempfile.TemporaryDirectory() as root:
+                b = Board(root)
+                first = item()
+                b.add(first)
+                event = dict(verified=(False, True), event=("", "E"))
+                initial = reading(announced=(0, T+1200), **event)
+                first_grant = b.runner().signal(route, initial)[0].grant
+                self.assertEqual((first_grant.end, first_grant.budget), (T+600, (300, 2400)))
+                b.time = T+240
+                b.finish(first)
+                b = Board(root, T+when)
+                if not empty:
+                    for n in (1, 2, 3):
+                        b.add(item(n))
+                at = T+27000 if move else 0
+                amend = reading(b.time, remaining=(4850, 5900), announced=(0, at),
+                                replaces=(0, T+1200), **event)
+                results = b.runner().signal(route, amend)
+                if empty or when < 600:
+                    self.assertEqual([x.status for x in results], [] if empty else ["window"]*3)
+                    with b.runner().transaction() as db:
+                        state = budget.read(db)
+                        self.assertEqual(state["cycle"], 1)
+                        self.assertEqual(state["window"]["budget"], [300, 106 if move else 100])
+                        self.assertEqual(state["window"]["horizon"][1], 27000 if move else 28800)
+                        self.assertEqual(db.execute("SELECT COUNT(*) FROM budget_step").fetchone(),
+                                         (1,))
+                    self.assertFalse(any(d.grant for d in b.runner().signal("send", amend)))
+                    b = Board(root, T+max(when, 600))
+                    if empty:
+                        for n in (1, 2, 3):
+                            b.add(item(n))
+                    if when < 600:
+                        amend = reading(b.time, remaining=(4850, 5900))
+                    results = b.runner().signal(route, amend)
+                self.assertEqual([d.status for d in results], ["started", "window", "window"])
+                grant = results[0].grant
+                self.assertEqual(grant.slots, 1)
+                self.assertEqual(grant.budget[1], 112 if move else 100)
+                # Re-read the same amendment after re-opening SQLite.
+                again = Board(root, b.time)
+                self.assertFalse(any(d.grant for d in again.runner().signal("write", amend)))
+                with again.runner().transaction() as db:
+                    state = budget.read(db)
+                    self.assertEqual(state["cycle"], 2)
+                    self.assertEqual(state["window"]["carry"], [150, 6 if move else 0])
+                    self.assertEqual(db.execute("SELECT COUNT(*),SUM(long) FROM budget_step")
+                                     .fetchone(), (2, 200))
+                self.assertEqual(sum(len(b.get(item(n).card)["starts"]) for n in range(4)), 2)
+
+    def test_corrected_carry_uses_settled_cost_not_its_reservation(self):
+        job = self.step()
+        self.event(announced=(0, T+1200), verified=(False, True))
+        self.board.time = T+240
+        self.board.finish(job, (150, 80))
+        # The meter already includes the actual 80. The old gross budget
+        # after cancellation is 100; only 20 is available for carry.
+        self.assertEqual(self.event(T+600, replaces=(0, T+1200), verified=(False, True),
+                                    remaining=(4850, 5920)), [])
+        self.step(1)
+        self.runner = self.board.runner()
+        result = self.event(T+601, remaining=(4850, 5920))
+        self.assertEqual(result[0].status, "started")
+        self.assertEqual(self.state()["window"]["carry"], [150, 20])
+
+    def test_shorter_horizon_never_mints_credit_for_an_expired_window(self):
+        job = self.step()
+        self.event(announced=(0, T+27000), verified=(False, True))
+        self.board.time = T+240
+        self.board.finish(job)
+        self.event(T+600, remaining=(4850, 5900), announced=(0, T+1200),
+                   replaces=(0, T+27000), verified=(False, True))
+        self.assertEqual(self.state()["window"]["budget"][1], 106)
+        self.step(1)
+        self.assertEqual(self.status(T+601, remaining=(4850, 5900)), ["started"])
+        self.assertEqual(self.state()["window"]["carry"][1], 6)
+
+    def test_denial_fences_partial_signals_and_old_positive_snapshot(self):
+        for frame, cost in ((reading, (150, 100)), (weekly, (100,))):
+            for full in (False, True):
+                with self.subTest(frame=frame.__name__, full=full), \
+                        tempfile.TemporaryDirectory() as root:
+                    b = Board(root)
+                    b.runner().signal("scheduled", frame())
+                    b.add(item(cost=cost))
+                    b.time = T+10
+                    no = frame(b.time, allowed=False) if full else budget.PermissionOnly(False)
+                    self.assertEqual(b.runner().signal("write", no)[0].status, "blocked")
+                    for k, partial in enumerate((budget.PermissionOnly(True), None,
+                                                  frame(T+9), frame(T+10),
+                                                  budget.PermissionOnly(True)), start=11):
+                        b = Board(root, T+k)
+                        self.assertIsNone(b.runner().signal("send", partial)[0].grant)
+                        with b.runner().transaction() as db:
+                            self.assertEqual(budget.read(db)["denied_at"], T+10)
+                            self.assertIsNone(db.execute("SELECT 1 FROM budget_step").fetchone())
+                    b = Board(root, T+120)
+                    self.assertIsNone(b.runner().signal("write", frame(T+16))[0].grant)
+                    self.assertIsNone(b.runner().signal("send", budget.PermissionOnly(True))
+                                      [0].grant)
+                    self.assertEqual(b.runner().signal("scheduled", frame(b.time))[0].status,
+                                     "started")
+                    self.assertEqual(len(b.get(item().card)["starts"]), 1)
+
+    def test_denial_during_reservation_needs_new_reading_after_restart(self):
+        job = self.step()
+        old = delivery.launch
+
+        def revoke(*args):
+            with self.runner.transaction() as db:
+                budget.observe(db, self.board.time, budget.PermissionOnly(False))
+            return old(*args)
+        with patch.object(delivery, "launch", revoke):
+            self.assertEqual(self.status(route="write"), ["full-required"])
+        self.runner = self.board.runner()
+        self.assertEqual(self.runner.signal("send", budget.PermissionOnly(True))[0].status,
+                         "full-required")
+        self.assertFalse(self.rows())
+        self.assertFalse(self.board.get(job.card)["starts"])
+        self.assertEqual(self.status(T+1), ["started"])
+
+    def test_fresh_permission_does_not_unfreeze_an_exhausted_limit(self):
+        self.step()
+        self.assertEqual(self.status(remaining=(5000, 0)), ["exhausted"])
+        self.runner.signal("write", budget.PermissionOnly(False))
+        self.assertEqual(self.status(T+1, recovered=(True, False)), ["exhausted"])
+        self.assertEqual(self.runner.signal("send", budget.PermissionOnly(True))[0].status,
+                         "exhausted")
+        self.assertFalse(self.rows())
+        self.assertEqual(self.status(T+2, recovered=(False, True)), ["started"])
+
+    def test_missing_one_counter_does_not_reclassify_an_account(self):
+        self.event()
+        self.step(cost=(100,))
+        self.assertEqual(self.status(T+1, remaining=(5900,)), ["invalid"])
+        self.board.time = T+2
+        self.assertEqual(self.runner.signal("scheduled", weekly(T+2))[0].status,
+                         "limits-changed")
+        self.assertEqual(self.state()["limits"], list(budget.DUAL))
+        self.assertEqual(self.status(T+3), ["invalid-step"])
+        self.assertFalse(self.rows())
+
+    def test_unknown_scope_rejects_even_complete_values(self):
+        self.step()
+        for k, limits in enumerate((None, (), ("weekly", "short"), ("other",),
+                                    ("weekly", "weekly"))):
+            self.assertEqual(self.status(T+k, limits=limits), ["limits-unknown"])
+        self.assertFalse(self.rows())
+        self.assertEqual(self.status(T+5), ["started"])
+        self.assertEqual(self.status(T+6, limits=None), ["limits-unknown"])
+        self.assertEqual(self.runner.signal("send", budget.PermissionOnly(True))[0].status,
+                         "limits-unknown")
+
+    def test_confirmed_weekly_only_uses_the_next_internal_window(self):
+        for missed in (False, True):
+            rows = replay(missed, one_limit=True)
+            self.assertEqual(rows[0]["budget"], (100,))
+            self.assertEqual(rows[2]["t"], 1200 if missed else 600)
+            self.assertEqual((rows[-1]["value"], rows[-1]["starts"]), (24, 2))
+        # Seven days remain. Four hundredths of a point fit in ten minutes.
+        job = item(cost=(4,))
+        self.board.add(job, more=True, reuse=True)
+        for t, route, remaining, want in ((0, "send", 6000, "started"),
+                                           (240, "scheduled", 5996, "window"),
+                                           (600, "write", 5996, "started")):
+            b = Board(self.board.path, T+t)
+            if t == 240:
+                b.finish(job)
+            frame = weekly(b.time, remaining=(remaining,), resets=(T+604800,))
+            result = b.runner().signal(route, frame)[0]
+            self.assertEqual(result.status, want)
+            if result.grant:
+                self.assertEqual(result.grant.budget, (4,))
+        b.time += 240
+        b.finish(b.current(job.card))
+        self.assertEqual(b.get(job.card)["result"], 24)
+        self.assertEqual(self.state()["limits"], ["weekly"])
+        self.assertEqual(self.rows("SELECT short,long FROM budget_step"), [(None, 4)]*2)
+
+    def test_weekly_zero_and_permission_only_fallback(self):
+        self.step(cost=(100,))
+        self.runner.signal("scheduled", weekly(remaining=(0,)))
+        self.board.time = T+1
+        self.assertEqual(self.runner.signal("write", weekly(T+1))[0].status, "exhausted")
+        self.assertEqual(self.runner.signal("send", budget.PermissionOnly(True))[0].status,
+                         "exhausted")
+        self.board.time = T+2
+        self.assertEqual(self.runner.signal("write", weekly(T+2, recovered=(True,)))[0].status,
+                         "started")
+        self.assertEqual(self.state()["frozen"], [False])
+
+    def test_weekly_fallback_needs_fresh_permission_and_bounded_cost(self):
+        self.assertFalse(self.runner.signal("scheduled", weekly()))
+        self.step(cost=(100,))
+        self.board.time = T+15
+        self.assertIsNone(self.runner.signal("write", None)[0].grant)
+        ok = self.runner.signal("write", budget.PermissionOnly(True))[0]
+        self.assertEqual(ok.status, "started")
+        self.assertEqual(ok.grant.budget, (199,))
+        self.board.time = T+91
+        self.assertEqual(self.runner.signal("send", budget.PermissionOnly(True))[0].status,
+                         "stale")
+
+    def test_weekly_reset_amendment_has_no_placeholder_counter(self):
+        self.assertFalse(self.runner.signal("scheduled", weekly(announced=(T+300,),
+                                                               verified=(True,), event=("W",))))
+        self.step(cost=(100,))
+        self.board.time = T+100
+        self.assertEqual(self.runner.signal("write", weekly(T+100))[0].status, "checkpoint")
+        moved = weekly(T+101, announced=(T+900,), replaces=(T+300,),
+                       verified=(True,), event=("W",))
+        self.board.time = T+101
+        self.assertEqual(self.runner.signal("send", moved)[0].status, "started")
+        self.assertEqual(self.state()["pending"], [{"at": T+900, "event": "W"}])
+
+    def test_three_routes_one_weekly_slot(self):
+        pairs = [(self.step(i, cost=(100,)), route)
+                 for i, route in enumerate(("send", "write", "scheduled"))]
+        self.assertEqual(self.race(pairs, weekly()).count("window"), 2)
+        self.assertEqual(self.rows("SELECT short,long FROM budget_step"), [(None, 100)])
+
+    def test_bad_first_frame_cannot_erase_a_measured_zero(self):
+        self.step(cost=(100,))
+        invalid = weekly(remaining=(0,), through=(T+1,))
+        self.assertEqual(self.runner.signal("send", invalid)[0].status, "invalid")
+        self.board.time = T+1
+        self.assertEqual(self.board.runner().signal("write", weekly(T+1))[0].status,
+                         "exhausted")
+        self.board.time = T+2
+        recovered = weekly(T+2, recovered=(True,))
+        self.assertEqual(self.board.runner().signal("scheduled", recovered)[0].status, "started")
+
+    def test_full_snapshot_after_denial_reprices_both_limits(self):
+        self.event()
+        self.step()
+        self.board.time = T+1
+        self.runner.signal("write", budget.PermissionOnly(False))
+        # Neither the cached prior balance nor a newly positive permission
+        # can fund the job when either new lower bound is below its cost.
+        self.assertEqual(self.status(T+2, remaining=(1549, 6000)), ["insufficient"])
+        self.assertEqual(self.status(T+3, remaining=(5000, 1299)), ["insufficient"])
+        self.assertFalse(self.rows())
+        self.assertEqual(self.status(T+4), ["started"])
+
+    def test_legacy_read_needs_trusted_layout_before_reuse(self):
+        self.event()
+        with self.runner.transaction() as db:
+            state = budget.read(db)
+            del state["limits"]
+            budget.save(db, state)
+        self.step()
+        gate = self.board.runner()
+        self.assertEqual(gate.signal("write", budget.PermissionOnly(True))[0].status,
+                         "limits-unknown")
+        self.board.time = T+1
+        self.assertEqual(gate.signal("send", reading(T+1))[0].status, "started")
+
+    def test_correction_survives_no_seat_and_another_signal(self):
+        job = self.step()
+        self.event(announced=(0, T+1200), verified=(False, True))
+        self.board.time = T+240
+        self.board.finish(job)
+        self.step(1)
+        self.runner = self.board.runner(seats=0)
+        self.assertEqual(self.status(T+600, remaining=(4850, 5900), replaces=(0, T+1200),
+                                     verified=(False, True)), ["no-seat"])
+        self.assertEqual(self.state()["window"]["budget"], [300, 100])
+        self.runner = self.board.runner()
+        self.assertEqual(self.status(T+601, remaining=(4850, 5900)), ["started"])
+        self.assertEqual(self.state()["window"]["carry"], [150, 0])
+
+    def test_racing_amendment_on_boundary_does_not_duplicate_a_debit(self):
+        job = self.step()
+        self.event(announced=(0, T+1200), verified=(False, True))
+        self.board.time = T+240
+        self.board.finish(job)
+        pairs = [(self.step(i+1), route)
+                 for i, route in enumerate(("send", "write", "scheduled"))]
+        frame = reading(T+600, remaining=(4850, 5900), verified=(False, True),
+                        replaces=(0, T+1200))
+        self.assertEqual(self.race(pairs, frame, prior=1, prior_starts=0).count("window"), 2)
+        self.assertEqual(self.state()["window"]["budget"], [450, 100])
+        self.assertEqual(self.rows("SELECT SUM(long) FROM budget_step"), [(200,)])
 
 
 if __name__ == "__main__":

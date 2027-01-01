@@ -12,7 +12,7 @@ from uuid import UUID
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from lib.channel import delivery
-from lib.channel.window_budget import Meter
+from lib.channel.window_budget import DUAL, WEEKLY, Meter
 from lib.channel.window_runner import Proof, Runner, Step
 
 T = 1_000_000
@@ -29,7 +29,14 @@ DIRECTORY = dict(space=uid(1), guide=uid(2), board=uid(3), contacts=uid(4),
 def reading(at=T, **changes):
     base = Meter(at, (5000, 6000), (T+7200, T+28800), (at, at),
                  (100, 100), (200, 200), (100, 50), 120, 90,
-                 (600, 500), (300, 300), allowed=True)
+                 (600, 500), (300, 300), allowed=True, limits=DUAL)
+    return replace(base, **changes)
+
+
+def weekly(at=T, **changes):
+    """Confirmed weekly-only account; one value per input, including cost."""
+    base = Meter(at, (6000,), (T+28800,), (at,), (100,), (200,), (50,), 120, 90,
+                 (500,), (300,), allowed=True, limits=WEEKLY)
     return replace(base, **changes)
 
 
@@ -138,18 +145,17 @@ class Board:
                 data["more"] = False
 
 
-def replay(missed=False, emit=None):
+def replay(missed=False, emit=None, *, one_limit=False):
     """No loop over empty time. Only input events can admit the saved Next."""
     with tempfile.TemporaryDirectory() as path:
         board = Board(path)
-        first = item()
+        first = item(cost=(100,)) if one_limit else item()
         board.add(first, more=True, reuse=True)
         delay = 1200 if missed else 600
-        events = [(0, "write", (5000, 6000)), (240, "send", (4850, 5900)),
-                  (delay, "scheduled", (4850, 5900)),
-                  (delay, "write", (4850, 5900)), (delay+240, "send", (4700, 5800))]
+        events = [(0, "write", 0), (240, "send", 1), (delay, "scheduled", 1),
+                  (delay, "write", 1), (delay+240, "send", 2)]
         rows = []
-        for elapsed, origin, left in events:
+        for elapsed, origin, completed in events:
             # Restart the adapter. Nothing in RAM identifies the following step.
             board = Board(path, T+elapsed)
             prior = board.get(first.card)
@@ -157,10 +163,14 @@ def replay(missed=False, emit=None):
                 task = unpack(prior["active"])
                 if prior["starts"][-1][-1] + task.seconds <= board.time:
                     board.finish(task)
-            result = board.runner().signal(origin, reading(board.time, remaining=left))
+            remaining = 6000 - completed * 100
+            frame = (weekly(board.time, remaining=(remaining,)) if one_limit else
+                     reading(board.time, remaining=(5000 - completed * 150, remaining)))
+            result = board.runner().signal(origin, frame)
             d = result[0] if result else None
             record = board.get(first.card)
-            row = dict(t=elapsed, path=origin, state=d.status if d else "empty",
+            row = dict(t=elapsed, path=origin, limits=frame.limits,
+                       state=d.status if d else "empty",
                        next=(record["next"] or {}).get("step"), value=record["result"],
                        starts=len(record["starts"]),
                        budget=d.grant.budget if d and d.grant else None)
@@ -169,8 +179,8 @@ def replay(missed=False, emit=None):
                 emit(json.dumps(row, sort_keys=True))
         assert [x["state"] for x in rows] == ["started", "window", "started",
                                                "unknown", "empty"]
-        assert rows[0]["budget"] == (300, 100)
-        assert missed or rows[2]["budget"] == (450, 100)
+        assert rows[0]["budget"] == ((100,) if one_limit else (300, 100))
+        assert missed or rows[2]["budget"] == ((100,) if one_limit else (450, 100))
         assert [(a[0], a[2], a[3]) for a in record["starts"]] == [
             ("sum", first.chat, T), ("double", first.chat, T+delay)]
         assert record["result"] == 24 and record["next"] is None
@@ -181,3 +191,4 @@ def replay(missed=False, emit=None):
 if __name__ == "__main__":
     for skip in (False, True):
         replay(skip, print)
+        replay(skip, print, one_limit=True)

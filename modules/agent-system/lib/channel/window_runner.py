@@ -104,17 +104,17 @@ class Runner:
 
     def _reconcile(self, db, now):
         """Only explicit matching evidence can replace an outstanding charge."""
-        pending = db.execute("""SELECT card,version,step,worker,chat,revision,source,reserved
+        pending = db.execute("""SELECT card,version,step,worker,chat,revision,source,reserved,short
             FROM budget_step WHERE settled IS NULL""").fetchall()
         for row in pending:
             proof = self.board.fact(row[:3])
             if (isinstance(proof, Proof) and proof.task.key == row[:3]
                     and proof.task.route == row[3:7] and budget._nat(proof.finished)
                     and row[7] <= proof.finished <= now
-                    and budget._pair(proof.actual, budget.UNIT)):
+                    and budget._vector(proof.actual, 1 if row[8] is None else 2, budget.UNIT)):
                 db.execute("""UPDATE budget_step SET settled=?,short=?,long=?
                     WHERE card=? AND version=? AND step=? AND settled IS NULL""",
-                           (proof.finished, *proof.actual, *row[:3]))
+                           (proof.finished, *budget.columns(proof.actual), *row[:3]))
 
     def _check(self, job):
         if self.board.current(job.card) != job:
@@ -147,11 +147,13 @@ class Runner:
             if ref != job.source and ref != "window:" + job.source + ":" + json.dumps(old_key[1:]):
                 continue
             proof = self.board.fact(old_key)
+            actual = budget.amounts(short, long)
             if not (isinstance(proof, Proof) and proof.task.key == old_key and
                     proof.task.route == (worker, worker_chat, revision, job.source) and
                     proof.origin in ("send", "write") and proof.finished == finished and
                     budget._nat(proof.submitted) and reserved <= proof.submitted <= finished and
-                    budget._pair(proof.actual, budget.UNIT) and tuple(proof.actual) == (short, long)):
+                    budget._vector(proof.actual, len(actual), budget.UNIT) and
+                    tuple(proof.actual) == actual):
                 continue
             # The fake checkpoint carries the exact key of the durable attempt.
             # A delayed launch need not be in the same second as its reservation.
@@ -238,8 +240,8 @@ class Runner:
                     # Exclude only the charge that is about to be consumed.
                     other = tuple(x-y for x, y in zip(outstanding, job.cost))
                     net = m.usable(now, other)
-                    if any(net[i] < job.cost[i] or used[i] > w["budget"][i]
-                           or now + job.seconds > w["end"] for i in budget.BOTH):
+                    if now + job.seconds > w["end"] or any(
+                            net[i] < job.cost[i] or used[i] > w["budget"][i] for i in m.axes):
                         raise Hold("meter-changed")
                     # Serialize the *local* conditional accept with suspension.
                     # Never hold this transaction for remote work or completion.
@@ -286,10 +288,13 @@ class Runner:
             raise ValueError("unknown source of signal")
         try:
             with self.transaction() as db:
-                self._active(budget.read(db))
+                state = budget.read(db)
+                self._active(state)
                 now = self.now()
+                # A confirmed debit replaces the estimate before repricing.
+                if budget._nat(now) and now >= state["last"]:
+                    self._reconcile(db, now)
                 error = budget.observe(db, now, sample)
-                self._reconcile(db, now)
             if error:
                 return [Decision(None, error)]
             jobs = sorted(self.board.open(), key=lambda j: j.priority)
