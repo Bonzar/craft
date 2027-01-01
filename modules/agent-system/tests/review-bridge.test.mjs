@@ -205,6 +205,46 @@ test("the measured wait is for approval only, never part of the user's message",
   }
 });
 
+test("a silent close is retryable only after the journal read reached the prompt",async()=>{
+  for (const [steps,kind] of [
+    [[end("",255)],"invalid"],
+    [[session(addr),end("",255)],"disconnected"],
+    [[session(addr),end("Connection reset by host",255)],"disconnected"],
+    [[session(addr),end("Permission denied (publickey).",255)],"denied"],
+    [[session(addr),end("unrecognized diagnostic",255)],"invalid"]
+  ]) {
+    const f=setup(); f.s=steps;
+    assert.equal((await f.port.outcome(route)).kind,kind);
+    assert.ok(f.shell.every(r=>r.cmd.endsWith("status'")));
+  }
+  const f=setup();f.s=[session(addr),end("",255)];
+  assert.equal((await f.port.write({...route,question,snapshot})).kind,"invalid");
+});
+
+test("a recovered journal and version appear only in the local approval details",async()=>{
+  const f=setup();
+  f.s=[session(addr),session(line),end("busy")];
+  const metadata={attempt:"started",journal:"started",required:10,elapsed:10012,
+    readFailures:1,readWait:20007};
+  const work={...route,repeat:true,version:"Чертёж 4",question,snapshot};
+  assert.equal((await f.port.write(work,metadata)).kind,"busy");
+  const explanation=f.shell[0].justification;
+  assert.ok(explanation.includes("Чертёж 4"));
+  assert.match(explanation,/started, журнал started/);
+  assert.match(explanation,/10012 мс при минимуме 10 с/);
+  assert.match(explanation,/Обрывов чтения журнала 1.*20007 мс/);
+  assert.ok(f.stdin.every(s=>!/(Чертёж|10012|20007|started)/.test(s.chars)));
+  assert.equal(f.stdin[1].chars,question+"\n");
+  for(const bad of [{readFailures:0},{readWait:0},{readWait:-1},{readFailures:"2"}]) {
+    const g=setup();
+    await assert.rejects(()=>g.port.write(work,{...metadata,...bad}),/invalid read retry/);
+    assert.equal(g.shell.length,0);
+  }
+  const g=setup();
+  await assert.rejects(()=>g.port.write({...work,version:"a\nb"},metadata),/invalid text/);
+  assert.equal(g.shell.length,0);
+});
+
 test("automatic review refusal is surfaced, no second attempt or alternative command",async()=>{
   for(const steps of [[],[session(addr)],[session(addr),session(line)]]){
     const f=setup();f.s=[...steps,new Error("auto review denied")];

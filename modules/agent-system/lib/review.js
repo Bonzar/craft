@@ -91,7 +91,7 @@
           relation(r.reviewer)===self && relation(r.assignee)===peer.employee) ||
          (r.status==="Назначена" && relation(r.assignee)===self && relation(r.owner)===peer.employee));
     })?.id;
-    return {kind:mirrored?"assigned":"waiting",context,revision,reciprocal,
+    return {kind:mirrored?"assigned":"waiting",context,revision,reciprocal,version,
       route:{card:task,source:result,target:peer.thread,sender:worker.thread,owner:owner.thread,revision}};
   }
 
@@ -135,7 +135,8 @@
         if (stale===status.snapshot) return state("stopped","unavailable");
         // Sending is the only effect after a fresh card and directory check.
         if (!unchanged(await inspect(request))) return state("changed","before-send");
-        outcome=await io.write({...route,snapshot:status.snapshot,question:request.question},history);
+        outcome=await io.write({...route,snapshot:status.snapshot,version:first.version,
+          question:request.question},history);
       }
       if (outcome.kind==="deliver") {
         admitted.set(request.task,proof);
@@ -194,15 +195,29 @@
       // A denied attempt must stop even when the connection broke.
       // An unscoped accepted value cannot prove this review started.
       if (status.kind==="disconnected") continue;
-      const signal=await io.outcome(route);
-      if (!["unknown","ready","started","uncertain","not_sent","accepted","disconnected"].includes(signal.kind))
+      // A disconnected journal is a failed read, not permission for another
+      // write. Preserve this attempt and its actual delay while retrying only
+      // the read. A late response, reassignment or denial ends this request.
+      let readFailures=0,readWait=0;
+      let signal=await io.outcome(route);
+      while (signal.kind==="disconnected") {
+        const extra=await io.delay(wait);
+        if (extra!==undefined && (!Number.isSafeInteger(extra) || extra<wait*1000))
+          return state("unconfirmed","delay");
+        readFailures++;
+        readWait=extra===undefined || readWait===undefined ? undefined : readWait+extra;
+        wait=Math.min(60,wait*2);
+        if (!unchanged(await inspect(request))) return state("changed","before-retry");
+        signal=await io.outcome(route);
+      }
+      if (!["unknown","ready","started","uncertain","not_sent","accepted"].includes(signal.kind))
         return state("stopped",signal.kind);
-      if (signal.kind==="disconnected") continue;
       stale=undefined;
       // Each explanation belongs to this invocation only. No card text or
       // caller-supplied override is an authority for a retry.
       history={attempt,journal:signal.kind};
       if (elapsed!==undefined) Object.assign(history,{required,elapsed});
+      if (readFailures) Object.assign(history,{readFailures,readWait});
       repeat=true;
     }
   };

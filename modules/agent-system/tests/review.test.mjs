@@ -64,7 +64,7 @@ test("one published result, verified reverse link and a single handover", async(
   assert.equal(f.patches.length,0);
   assert.equal(f.sent.length,1);
   assert.deepEqual(f.sent[0], {target:id(24),sender:id(23),owner:id(23),card:id(5),source:id(6),
-    revision:stamp,snapshot,question:request.question,repeat:false});
+    revision:stamp,snapshot,version,question:request.question,repeat:false});
   assert.equal(f.log.length,2);
   assert.equal(f.status.length,1);
   assert.equal(JSON.stringify(reply).includes(id(24)),false);
@@ -179,6 +179,43 @@ test("each retry explains only the checked evidence, never a caller claim",async
   assert.deepEqual(facts,[undefined,{attempt:"uncertain",journal:"uncertain"},
     {attempt:"busy",journal:"accepted"}]);
   assert.equal(f.sent[0].question,f.sent[2].question);
+});
+
+test("a lost journal read never reuses the previous attempt or its shorter wait",async()=>{
+  for (const recovery of ["started","denied","changed"]) {
+    const f=fixture(), facts=[], calls=[];
+    f.replies=[{kind:"uncertain"},{kind:"started"},{kind:"deliver"}];
+    const submit=f.io.write;
+    f.io.write=(route,history)=>{facts.push(history);calls.push("write");return submit(route);};
+    f.io.delay=async s=>{f.waits.push(s);return s*1000+4;};
+    const signals=["uncertain","disconnected",recovery];
+    f.io.outcome=async()=>{
+      const kind=signals.shift();
+      calls.push(kind);
+      if(kind==="changed") f.job.properties.review=link(7,"Ответ");
+      return {kind:kind==="changed"?"started":kind};
+    };
+    const result=await f.run();
+    assert.deepEqual(calls.slice(0,5),["write","uncertain","write","disconnected",recovery]);
+    assert.deepEqual(f.waits,[5,10,20]);
+    assert.equal(result.kind,recovery==="started"?"submitted":recovery==="denied"?"stopped":"changed");
+    if (recovery==="started") {
+      assert.deepEqual(facts[2],{attempt:"started",journal:"started",required:10,elapsed:10004,
+        readFailures:1,readWait:20004});
+      assert.equal(f.sent[2].version,version);
+    } else assert.equal(f.sent.length,2);
+    assert.equal(f.patches.length,0);
+  }
+});
+
+test("a new verdict while the journal is offline ends a retry without a send",async()=>{
+  const f=fixture(), facts=[];
+  f.replies=[{kind:"started"}];
+  f.io.outcome=async()=>{facts.push("read");return {kind:"disconnected"};};
+  f.onDelay=()=>{if(f.waits.length===2) f.job.properties.review=link(7,"Ответ");};
+  assert.equal((await f.run()).kind,"changed");
+  assert.deepEqual(facts,["read"]);
+  assert.equal(f.sent.length,1);
 });
 
 test("a receipt of unknown scope is reported as such during a new review",async()=>{

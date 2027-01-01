@@ -125,11 +125,13 @@
     write:"ssh -tt -F ../.craft-ssh/config craft-vm '~/.local/bin/company-handover write'"
   };
   const address="Адреса и параметры: ", prompt="Сообщение коллеге без ссылок: ";
-  function report(mode,output,code,sent) {
+  function report(mode,output,code,phase) {
+    const sent=phase===2;
+    const readSent=mode==="outcome" && phase===1;
     const s=output.replace(/\r/g,"").trim().replace(/(?:^|\n)Connection to [\w.:-]+ closed\.$/,"").trim();
     if (code===255) {
       const broken=/^(?:Connection to [\w.:-]+ (?:closed by remote host|timed out)|Connection (?:reset|closed) by [\w.:-]+(?: port \d+)?|client_loop: send disconnect: Broken pipe|ssh: connect to host [\w.:-]+ port \d+: (?:Connection timed out|Connection refused|Network is unreachable))\.?$/;
-      if ((!s && sent) || broken.test(s)) return {kind:"disconnected"};
+      if ((!s && (sent || readSent)) || broken.test(s)) return {kind:"disconnected"};
       return {kind:denied(s)?"denied":"invalid"};
     }
     if (code===1 && sent && /^Неясно, дошло ли сообщение\.[^\n]*$/.test(s)) return {kind:"uncertain"};
@@ -168,6 +170,14 @@
               Number.isSafeInteger(elapsed) && elapsed>=required*1000,"short delay");
         facts+="Ожидание "+elapsed+" мс при минимуме "+required+" с. ";
       }
+      const {readFailures,readWait}=history;
+      if (readFailures!==undefined || readWait!==undefined) {
+        check(Number.isSafeInteger(readFailures) && readFailures>0 &&
+          (readWait===undefined || (Number.isSafeInteger(readWait) && readWait>=readFailures*5000)),
+          "invalid read retry");
+        facts+="Обрывов чтения журнала "+readFailures+". Запись получена повторно. ";
+        if (readWait!==undefined) facts+="Дополнительное ожидание "+readWait+" мс. ";
+      }
     }
     return "Запрошен повтор того же сообщения. "+facts+
       (write?(history?"Назначение, версия и отсутствие заключения сверены повторно. ":"")+
@@ -184,7 +194,10 @@
     if (write || observe) {
       check(typeof r.snapshot==="string" && snapshot.test(r.snapshot));
       if (observe) check(!repeat && r.question===undefined);
-      else message(r.question);
+      else {
+        message(r.question);
+        if (r.version!==undefined) plain(r.version,160);
+      }
     }
     check(typeof repo==="string" && /^\/(?:[\w-]+\/)*craft$/.test(repo),"expected a trusted work directory");
     const words=[target,card,source];
@@ -200,6 +213,7 @@
       "Разрешить чтение одной записи журнала связи без открытия чата и отправки?";
     const context=" На проверке. Карточка "+card+", материал "+source+", отметка "+revision+
       ". От "+sender+" к "+target+", владелец "+owner+". "+
+      (write && r.version!==undefined?"Значение Version в карточке "+JSON.stringify(r.version)+". ":"")+
       retryContext(repeat,history,write)+
       (write?"Вопрос по этой версии «"+r.question+"». ":"")+
       "Без чтения истории, смены прав и внешних действий.";
@@ -210,7 +224,7 @@
       check(typeof step?.output==="string" && (step.session_id!=null || Number.isInteger(step.exit_code)),
         "command not admitted");
       output+=step.output;
-      if (step.session_id==null) return report(mode,output,step.exit_code,phase===2);
+      if (step.session_id==null) return report(mode,output,step.exit_code,phase);
       if (observe && phase===1 && output.trimStart()===prompt) {
         await tools.write_stdin({session_id:step.session_id,chars:"\u0003",yield_time_ms:1000});
         return {kind:"invalid"};
