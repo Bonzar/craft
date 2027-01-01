@@ -593,6 +593,117 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.call("send", at=1601, **alert), "deliver")
         self.assertEqual(len(self.sent), 2)
 
+    def returned_review(self, owner=uid(9), first=None):
+        # A first reviews this exact document, then B replaces A. B's
+        # uncertain delivery earns a notice only until A takes it back.
+        a = dict(review=True, owner=uid(7), revision=REV)
+        b = dict(review=True, owner=uid(8), revision=NEW_REV)
+        other = (uid(6), *KEY[1:])
+        if first is None:
+            self.assertEqual(self.call("send", snapshot=self.ticket(KEY, **a), **a), "deliver")
+        else:
+            with self.assertRaises(delivery.SubmissionUncertain):
+                self.call("send", snapshot=self.ticket(KEY, **a), error=first, **a)
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("write", other, 1100, snapshot=self.ticket(other, **b),
+                      error=delivery.SubmissionUncertain(), **b)
+        old = dict(key=(uid(8), *KEY[1:]), pending_for=other[0], review=True, revision=NEW_REV)
+        self.assertEqual(self.call(at=1700, **old), "ready")
+        stamp = "2025-09-10T08:12:00.000+03:00"
+        new = dict(review=True, revision=stamp, **(dict(owner=owner) if owner else dict(no_notice=True)))
+        kind, mark = self.call(at=2000, **new).split()
+        self.assertEqual(kind, "recorded")
+        self.assertEqual(self.call("write", at=2000, snapshot=mark, recorded_only=True, **new),
+                         "recorded")
+        self.assertEqual(self.call(at=2001, **old), "unavailable")
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.call(at=2001, elapsed=True), "recorded 1001")
+        notice = dict(key=(uid(9), *KEY[1:]), pending_for=KEY[0], review=True, revision=stamp)
+        self.assertEqual(self.call(at=2001, **notice), "unavailable")
+        return dict(new, repeat=True), notice
+
+    def test_real_return_with_current_owner_has_its_own_notice_clock(self):
+        route, notice = self.returned_review()
+        for at, op in [(2100, "write"), (2520, "send")]:
+            with self.assertRaises(delivery.SubmissionUncertain):
+                self.call(op, at=at, snapshot=self.ticket(KEY, **route),
+                          error=delivery.SubmissionUncertain(), **route)
+        self.assertEqual(self.call(at=2699, **notice), "unavailable")
+        for who in (uid(7), uid(8)):
+            self.assertEqual(self.call(at=2700, **dict(notice, key=(who, *KEY[1:]))), "unavailable")
+        self.assertEqual(self.call(at=2700, **notice), "ready")
+        self.assertEqual(self.call("send", at=2700, **notice), "deliver")
+        self.assertEqual(self.call("send", at=2701, **notice), "recorded")
+        self.assertEqual(self.call("send", at=2702, snapshot=self.ticket(KEY, **route), **route),
+                         "deliver")
+        self.assertEqual(self.call(at=3302, **notice), "unavailable")
+
+    def test_local_busy_on_return_does_not_start_the_clock(self):
+        from unittest.mock import patch
+        route, notice = self.returned_review(first=delivery.SubmissionUncertain())
+        with patch.object(delivery, "claim_chat", return_value=False):
+            self.assertEqual(self.call("send", at=2100, snapshot=self.ticket(KEY, **route),
+                                       **route), "busy")
+        self.assertEqual(self.call(at=2700, **notice), "unavailable")
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("send", at=2800, snapshot=self.ticket(KEY, **route),
+                      error=delivery.SubmissionUncertain(), **route)
+        self.assertEqual(self.call(at=3399, **notice), "unavailable")
+        self.assertEqual(self.call(at=3400, **notice), "ready")
+
+    def test_contended_route_cannot_forget_the_return_or_warn_early(self):
+        from unittest.mock import patch
+        route, notice = self.returned_review()
+        with patch.object(delivery, "claim_route", return_value=False):
+            self.assertEqual(self.call("write", at=2120, snapshot=self.ticket(KEY, **route),
+                                       **route), "busy")
+        self.assertEqual(self.call(at=2850, **notice), "unavailable")
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("write", at=3000, snapshot=self.ticket(KEY, **route),
+                      error=delivery.SubmissionUncertain(), **route)
+        self.assertEqual(self.call(at=3599, **notice), "unavailable")
+        self.assertEqual(self.call(at=3600, **notice), "ready")
+
+    def test_return_must_match_the_observed_owner(self):
+        route, notice = self.returned_review()
+        route["owner"] = uid(10)
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("write", at=2100, snapshot=self.ticket(KEY, **route),
+                      error=delivery.SubmissionUncertain(), **route)
+        for owner in (uid(7), uid(8), uid(9), uid(10)):
+            other = dict(notice, key=(owner, *KEY[1:]))
+            self.assertEqual(self.call(at=3000, **other), "unavailable")
+
+    def test_accepted_return_does_not_warn_and_keeps_a_stale_draft_out(self):
+        route, notice = self.returned_review()
+        pending = self.ticket(KEY, **route)
+        self.assertEqual(self.call("write", at=2100, snapshot=pending, **route), "deliver")
+        self.assertEqual(self.call("send", at=2850, snapshot=pending, **route), "unavailable")
+        self.assertEqual(self.call(at=3500, **notice), "unavailable")
+        self.assertEqual(len(self.sent), 3)
+
+    def test_return_before_another_assignment_never_warns_the_previous_owner(self):
+        route, notice = self.returned_review()
+        pending = self.ticket(KEY, **route)
+        outsider = uid(11), *KEY[1:]
+        third = dict(review=True, owner=uid(12), revision=route["revision"])
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("send", outsider, 2100, snapshot=self.ticket(outsider, **third),
+                      error=delivery.SubmissionUncertain(), **third)
+        self.assertEqual(self.call("write", at=2120, snapshot=pending, **route), "unavailable")
+        self.assertEqual(self.call(at=2700, **notice), "unavailable")
+        self.assertEqual(self.call(at=2700, **dict(notice, key=(uid(12), *KEY[1:]),
+                                                  pending_for=uid(11))), "ready")
+
+    def test_unbound_return_cannot_warn_a_later_owner(self):
+        route, notice = self.returned_review(owner=None)
+        route.pop("no_notice")
+        route["owner"] = uid(9)
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("write", at=2100, snapshot=self.ticket(KEY, **route),
+                      error=delivery.SubmissionUncertain(), **route)
+        self.assertEqual(self.call(at=3000, **notice), "unavailable")
+
     def test_interrupted_review_survives_busy_and_still_reaches_its_owner(self):
         worker, card, source = KEY
         owner = uid(9)

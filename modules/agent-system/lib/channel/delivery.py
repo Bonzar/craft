@@ -405,8 +405,15 @@ def route_snapshot(epoch, key, revision, owner, recorded, repeat, *, mode="revie
 
 
 def advance_epoch(db, card):
+    db.execute("DELETE FROM review_return WHERE card=?", (card,))
     db.execute("""INSERT INTO assignment_epoch VALUES(?,1)
         ON CONFLICT(card) DO UPDATE SET epoch=epoch+1""", (card,))
+
+
+def remember_return(db, card, owner):
+    """The current review_target and epoch identify the exact return."""
+    db.execute("INSERT OR REPLACE INTO review_return VALUES(?,?,?)",
+               (card, assignment_epoch(db, card), owner))
 
 
 def note_assignment(db, card, worker, review_source, revision, owner, *, observe,
@@ -545,6 +552,11 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
         db.execute("""CREATE TABLE IF NOT EXISTS review_target(
             card TEXT PRIMARY KEY, source TEXT, worker TEXT, owner TEXT,
             revision TEXT, uncertain INTEGER NOT NULL) WITHOUT ROWID""")
+        # A verified A -> B -> A transfer reuses a receipt key. Observation
+        # alone never changes its clock or authorizes an alert. Keep one
+        # short-lived intent, tied to the confirmed assignment and its epoch.
+        db.execute("""CREATE TABLE IF NOT EXISTS review_return(
+            card TEXT PRIMARY KEY, epoch INTEGER NOT NULL, owner TEXT NOT NULL) WITHOUT ROWID""")
         db.execute("""CREATE TABLE IF NOT EXISTS retired_review(
             card TEXT, source TEXT, worker TEXT, revision TEXT,
             PRIMARY KEY(card,source,worker,revision)) WITHOUT ROWID""")
@@ -679,13 +691,29 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
         fresh = draft_epoch is None or assignment_epoch(db, card) == draft_epoch
         assigning = assign or card == source or confirming
         continuing = bool(confirming and prior and repeat)
+        # Only a fresh ticket for the exact return can use its new owner.
+        # A normal retry, an edit or an old unbound attempt cannot bind one.
+        returned = bool(confirming and prior and owner is not None and db.execute(
+            """SELECT 1 FROM review_return r JOIN review_target n USING(card)
+               WHERE r.card=? AND r.epoch=? AND r.owner=? AND n.owner IS NULL
+                 AND n.source=? AND n.worker=? AND n.revision=?""",
+            (card, epoch, owner, source, target, revision)).fetchone())
         if op in {"send", "observe"} and (not recorded or confirming):
             if protect and not protect(exclusive=assigning or (material and bool(prior))):
                 if fresh and (assign or confirming):
                     fence_busy_route(db, key, review_source, owner, revision, continuing)
+                    if returned:
+                        remember_return(db, card, owner)
                 return "busy"
         if confirming and fresh and (recorded or op == "observe"):
+            returning = owner is not None and prior and prior[1] is None and prior[5] == 0 and db.execute(
+                """SELECT 1 FROM review_target n WHERE n.card=? AND n.worker<>? AND n.revision<>?
+                   AND EXISTS(SELECT 1 FROM retired_review r WHERE r.card=n.card
+                              AND r.worker=? AND r.source=?)""",
+                (card, target, revision, target, source)).fetchone()
             note_assignment(db, card, target, review_source, revision, owner, observe=True)
+            if returning:
+                remember_return(db, card, owner)
         if recorded:
             return "recorded"
         if op == "status":
@@ -723,9 +751,15 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
         # Persist a confirmed routing change before testing chat occupancy.
         # A busy chat must not create an attempt or restore a stale owner.
         if claim is not None and not claim():
+            if returned:
+                remember_return(db, card, owner)
             return "busy"
-        first_attempt = prior[0] if prior else now
-        if not prior:
+        first_attempt = prior[0] if prior and not returned else now
+        if returned:
+            # The older client also uses this timestamp for its delay gate.
+            db.execute("UPDATE handover SET sent=? WHERE recipient=? AND card=? AND source=?",
+                       (now, *receipt_key))
+        elif not prior:
             db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (*receipt_key, now))
         # A new discussion can reuse a link from before this journal was
         # introduced. Never downgrade a known assignment into a discussion.
@@ -733,7 +767,7 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
         db.execute("INSERT OR REPLACE INTO delivery_outcome VALUES(?,?,?,?,?,?,?)",
                    (*receipt_key, first_attempt, "unknown", assignment_epoch(db, card),
                     int(is_discussion)))
-        if assigning and not prior and owner is not None:
+        if assigning and (not prior or returned) and owner is not None:
             if review_source is not None:
                 db.execute("UPDATE review_target SET owner=? WHERE card=?", (owner, card))
             else:
