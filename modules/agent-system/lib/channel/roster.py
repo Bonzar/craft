@@ -81,9 +81,8 @@ def onboard(active, joining, snapshot):
     return candidate
 
 
-def active_directory(path, base):
+def verified_directory(data, base):
     # Read the reviewed directory as data. Never execute the previous client.
-    data = Path(path).read_bytes()
     if hashlib.sha256(data).hexdigest() != base:
         raise ValueError("previous package mismatch")
     with zipfile.ZipFile(io.BytesIO(data)) as client:
@@ -92,16 +91,62 @@ def active_directory(path, base):
         return validate(json.loads(client.read("directory.json")))
 
 
+def reviewed(snapshot, active=None):
+    """Use an independently admitted binding for every direct recipient.
+
+    A list of all pages is not proof that every admission was supplied.
+    The transport must not infer a departure from a missing approval.
+    """
+    if not isinstance(snapshot, dict):
+        raise ValueError("expected a snapshot")
+    fields = dict(snapshot)
+    joining = fields.pop("joining", None)
+    change = fields.pop("change", None)
+    recipients = {b["employee"] for b in fields["bindings"]}
+    for person in fields["people"]:
+        p = person["properties"]
+        if (p.get("state") == "Работает" and p.get("availability") == "Принимает задачи"
+                and person["id"] not in recipients):
+            raise ValueError("missing admission for an available employee")
+    if active is not None and "joining" in snapshot and "change" not in snapshot:
+        return onboard(active, joining, fields)
+    candidate = directory(**fields)
+    if active is None:
+        if "joining" in snapshot or "change" in snapshot:
+            raise ValueError("an existing contact change needs a baseline")
+        return candidate
+    validate(active)
+    # Intent comes from the approved personnel change, not a diff of the
+    # generated package. Do not silently turn a rejected join into a transfer.
+    if ("joining" in snapshot or not isinstance(change, dict)
+            or set(change) - {"add", "remove", "set"}):
+        raise ValueError("missing or ambiguous contact decision")
+    added, removed, updates = (change.get("add", []), change.get("remove", []),
+                               change.get("set", {}))
+    if (not isinstance(added, list) or not isinstance(removed, list)
+            or not isinstance(updates, dict) or "channels" in updates):
+        raise ValueError("invalid contact decision")
+    old, new = set(active["channels"]), set(candidate["channels"])
+    edits = {k: v for k, v in candidate.items() if k != "channels" and active.get(k) != v}
+    if (not (edits or removed) or len(added) > len(removed)
+            or sorted(added) != sorted(new - old)
+            or sorted(removed) != sorted(old - new) or edits != updates
+            or active.keys() - candidate.keys()):
+        raise ValueError("contact decision does not match the directory")
+    return candidate
+
+
 def main(args):
-    if args and (len(args) != 3 or args[0] != "--join"):
-        sys.exit("Use roster.py [--join CURRENT_PACKAGE CURRENT_SHA256] < SNAPSHOT")
+    if args and (len(args) != 3 or args[0] not in ("--join", "--change")):
+        sys.exit("Use roster.py [--join|--change CURRENT_PACKAGE CURRENT_SHA256] < SNAPSHOT")
     try:
         snapshot = json.load(sys.stdin)
+        active = None
         if args:
-            active = active_directory(args[1], args[2])
-            result = onboard(active, snapshot.pop("joining"), snapshot)
-        else:
-            result = directory(**snapshot)
+            active = verified_directory(Path(args[1]).read_bytes(), args[2])
+            if (args[0] == "--join") != ("joining" in snapshot):
+                raise ValueError("contact operation mismatch")
+        result = reviewed(snapshot, active)
     except (KeyError, TypeError, AttributeError, ValueError, OSError, zipfile.BadZipFile):
         sys.exit("Check the complete snapshot, employee admission and current package")
     json.dump(result, sys.stdout, sort_keys=True)

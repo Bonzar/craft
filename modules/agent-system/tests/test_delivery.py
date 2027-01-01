@@ -18,8 +18,8 @@ import io
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "channel"))
 import delivery
 from delivery import action, validate
-from release import pack
-from roster import directory
+from release import contact_hash, pack
+from roster import directory, reviewed
 
 
 def uid(n):
@@ -124,6 +124,24 @@ class DirectoryTests(unittest.TestCase):
                     self.cards[2]["properties"], {field: value}), self.assertRaises(ValueError):
                 onboard(active, uid(32), candidate)
 
+    def test_full_cli_requires_a_grant_for_every_direct_recipient(self):
+        # Pagination being complete says nothing about an omitted admission.
+        source = Path(delivery.__file__).with_name("roster.py")
+        snapshot = dict(locations=self.locations, people=self.cards, bindings=self.grants,
+                        complete=True, intake_head=uid(30))
+        def attempt():
+            return subprocess.run([sys.executable, "-IB", str(source)],
+                                  input=json.dumps(snapshot), text=True,
+                                  capture_output=True, timeout=5)
+        missing = attempt()
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertNotIn(uid(32), missing.stderr)
+        self.assertEqual(missing.stdout, "")
+        self.cards[2]["properties"]["availability"] = "По согласованию"
+        ok = attempt()
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(json.loads(ok.stdout), self.build())
+
     def test_single_admission_cli_verifies_the_supplied_active_package(self):
         channel = Path(delivery.__file__).parent
         payload = dict(locations=self.locations, people=self.cards, complete=True,
@@ -152,6 +170,44 @@ class DirectoryTests(unittest.TestCase):
                 self.assertNotEqual(failure.returncode, 0)
                 self.assertEqual(failure.stdout, "")
                 self.assertNotIn(uid(32), failure.stderr)
+
+    def test_explicit_departure_or_replacement_preserves_unrelated_contacts(self):
+        active = self.build()
+        self.cards[1]["properties"]["state"] = "Завершил работу"
+        self.cards[2]["properties"]["availability"] = "По согласованию"
+        snapshot = dict(locations=self.locations, people=self.cards, bindings=self.grants[:1],
+                        complete=True, intake_head=uid(30))
+        change = {"remove": [uid(81)]}
+        for edit in ({}, {"change": {}}, {"change": {"remove": [uid(80)]}},
+                     {"change": change, "joining": None}, {"change": {"remove": [uid(81)] * 2}},
+                     {"change": {"set": {"channels": [uid(80)]}}}):
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                reviewed({**snapshot, **edit}, active)
+        self.assertEqual(reviewed({**snapshot, "change": change}, active)["channels"], [uid(80)])
+        # A replacement changes the set but not the number of addresses.
+        self.cards[2]["properties"]["availability"] = "Принимает задачи"
+        snapshot["bindings"].append(dict(employee=uid(32), channel=uid(82), admitted=True))
+        with self.assertRaises(ValueError):
+            reviewed({**snapshot, "change": change}, active)
+        change["add"] = [uid(82)]
+        self.assertEqual(reviewed({**snapshot, "change": change}, active)["channels"],
+                         [uid(80), uid(82)])
+        snapshot["intake_head"] = uid(32)
+        with self.assertRaises(ValueError):
+            reviewed({**snapshot, "change": change}, active)
+        change["set"] = {"intake": uid(82)}
+        self.assertEqual(reviewed({**snapshot, "change": change}, active)["intake"], uid(82))
+
+    def test_cannot_disguise_a_hire_as_a_change_of_intake(self):
+        active = self.build()
+        self.grants.append(dict(employee=uid(32), channel=uid(82), admitted=True))
+        source = dict(locations=self.locations, people=self.cards, bindings=self.grants,
+                      complete=True, intake_head=uid(32))
+        change = {"add": [uid(82)], "set": {"intake": uid(82)}}
+        for edit in ({"change": change}, {"joining": uid(32)},
+                     {"change": None, "joining": uid(32)}):
+            with self.assertRaises(ValueError):
+                reviewed({**source, **edit}, active)
 
     def test_craft_employee_ids_keep_their_case_without_expanding_chat_access(self):
         employee = uid(30).upper()
@@ -1379,10 +1435,12 @@ else:
             with patch("release.__file__", str(self.path / "release.py")):
                 return pack(config)
 
-        def install(payload, *, expected=None, succeeds=True):
+        def install(payload, *, expected=None, succeeds=True, contacts=None):
             digest = expected or hashlib.sha256(payload).hexdigest()
             previous = client.resolve().stem if client.is_symlink() else "none"
-            proc = subprocess.run([sys.executable, "-IB", str(release), "install", digest, previous],
+            change = ["--contacts", contact_hash(contacts)] if contacts else []
+            proc = subprocess.run([sys.executable, "-IB", str(release), "install", digest, previous,
+                                   *change],
                                   input=payload, capture_output=True, env=env, timeout=8)
             self.assertEqual(proc.returncode == 0, succeeds, proc.stderr)
             if succeeds:
@@ -1432,8 +1490,9 @@ else:
         invalid = subprocess.run([sys.executable, "-IB", str(client), "send", *KEY,
                                   "--elapsed"], env=env, capture_output=True, timeout=5)
         self.assertNotEqual(invalid.returncode, 0)
-        updated = build({**active, "contacts": uid(30)})
-        install(updated)
+        after = {**active, "contacts": uid(30)}
+        updated = build(after)
+        install(updated, contacts=after)
         self.assertEqual(status().stdout.strip(), "recorded")
         self.assertEqual(notice(REV).stdout.strip(), "ready")
         self.assertEqual(status(route).stdout.strip(), "ready")
@@ -1448,10 +1507,10 @@ else:
                           (hashlib.sha256(broken).hexdigest() + ".pyz")).exists())
         (self.path / "delivery.py").write_text(isolated)
         # Rebuild the earlier configuration with the current grants.
-        install(build(active))
+        install(build(active), contacts=active)
         self.assertEqual(status().stdout.strip(), "recorded")
         self.assertNotEqual(status(former).returncode, 0)
-        install(updated)
+        install(updated, contacts=after)
         self.assertEqual(status().stdout.strip(), "recorded")
 
 

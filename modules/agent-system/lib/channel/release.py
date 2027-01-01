@@ -31,22 +31,54 @@ def check_base(base):
         sys.exit("expected the verified current release or none for first install")
 
 
-def active_digest(current, root):
+def active_release(current, root):
     """Called under the activation lock. A broken link is not an empty install."""
     if not os.path.lexists(current):
-        return "none"
+        return "none", None
     if not current.is_symlink():
         sys.exit("unmanaged client exists")
     target = Path(os.readlink(current))
     if target.parent != root or target.is_symlink() or not target.is_file():
         sys.exit("cannot verify the active client")
-    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    data = target.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
     if target.name != digest + ".pyz":
         sys.exit("active package mismatch")
-    return digest
+    return digest, data
 
 
-def publish(payload, expected, base):
+def contact_hash(directory):
+    encoded = json.dumps(directory, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def parts(payload):
+    """Inspect the package as data. The old release is never executed."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            if sorted(archive.namelist()) != ["__main__.py", "directory.json"]:
+                raise ValueError
+            contacts = json.loads(archive.read("directory.json"))
+            return archive.read("__main__.py"), contact_hash(contacts)
+    except (ValueError, OSError, RuntimeError, zipfile.BadZipFile):
+        sys.exit("cannot verify release contents")
+
+
+def check_transition(previous, payload, contacts):
+    code, directory = parts(payload)
+    if previous is None:
+        if contacts is not None:
+            sys.exit("cannot update contacts on first install")
+        return
+    prior_code, prior_directory = parts(previous)
+    if contacts is None:
+        if directory != prior_directory:
+            sys.exit("code updates and rollbacks must preserve the active directory")
+    elif code != prior_code or contacts != directory or prior_directory == directory:
+        sys.exit("expected only the reviewed contact change")
+
+
+def publish(payload, expected, base, contacts=None):
     check_base(base)
     if not re.fullmatch("[a-f0-9]{64}", expected) or hashlib.sha256(payload).hexdigest() != expected:
         sys.exit("release mismatch")
@@ -71,9 +103,10 @@ def publish(payload, expected, base):
             fcntl.flock(fd, fcntl.LOCK_EX)
             # A concurrent change may have removed a recipient after packing.
             # Compare and switch under the same lock used to admit messages.
-            previous = active_digest(current, root)
+            previous, installed = active_release(current, root)
             if previous != base:
                 sys.exit("active release changed. Re-read the directory and rebuild")
+            check_transition(installed, payload, contacts)
             if dest.is_symlink():
                 sys.exit("unsafe target")
             if dest.exists():
@@ -87,22 +120,35 @@ def publish(payload, expected, base):
     print("installed", expected, "previous", previous)
 
 
-def deploy(file, config, expected, base):
+def deploy(file, config, expected, base, *, active=None, snapshot=None):
     check_base(base)
     payload = Path(file).read_bytes()
     if hashlib.sha256(payload).hexdigest() != expected:
         sys.exit("local package does not match tested release")
-    # The remote installer never writes the installer itself to the host.
+    options = []
+    if active is not None or snapshot is not None:
+        from roster import verified_directory, reviewed
+        if active is None or snapshot is None or base == "none":
+            sys.exit("expected current package and reviewed employee snapshot")
+        try:
+            current = Path(active).read_bytes()
+            before = verified_directory(current, base)
+            contacts = contact_hash(reviewed(json.loads(Path(snapshot).read_bytes()), before))
+            check_transition(current, payload, contacts)
+        except (KeyError, TypeError, AttributeError, ValueError, OSError, zipfile.BadZipFile):
+            sys.exit("cannot confirm the approved contact change")
+        options = ["--contacts", contacts]
+    # Only the fingerprint travels with a contact change, never the personnel data.
     installer = Path(__file__).read_text()
-    command = shlex.join(["python3", "-I", "-c", installer, "install", expected, base])
+    command = shlex.join(["python3", "-I", "-c", installer, "install", expected, base, *options])
     subprocess.run(["ssh", "-F", config, "craft-vm", command], input=payload, check=True)
 
 
 if __name__ == "__main__":
+    if sys.flags.isolated and sys.argv[1:2] in (["pack"], ["deploy"]):
+        # Remote install runs from stdin data and never imports local modules.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
     if len(sys.argv) == 4 and sys.argv[1] == "pack":
-        if sys.flags.isolated:
-            # Only local packing imports the sibling. Remote install runs via -c.
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
         data = pack(sys.argv[2])
         os.umask(0o077)
         with open(sys.argv[3], "xb") as out:
@@ -110,8 +156,13 @@ if __name__ == "__main__":
         print(hashlib.sha256(data).hexdigest())
     elif len(sys.argv) == 4 and sys.argv[1] == "install":
         publish(sys.stdin.buffer.read(1024 * 1024), sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 6 and sys.argv[1] == "install" and sys.argv[4] == "--contacts":
+        publish(sys.stdin.buffer.read(1024 * 1024), sys.argv[2], sys.argv[3], sys.argv[5])
     elif len(sys.argv) == 6 and sys.argv[1] == "deploy":
         deploy(*sys.argv[2:])
+    elif len(sys.argv) == 9 and sys.argv[1] == "deploy" and sys.argv[6] == "--contacts":
+        deploy(*sys.argv[2:6], active=sys.argv[7], snapshot=sys.argv[8])
     else:
         sys.exit("Use pack DIRECTORY FILE, deploy FILE SSH_CONFIG SHA256 CURRENT "
-                 "or install SHA256 CURRENT < FILE")
+                 "[--contacts CURRENT_PACKAGE SNAPSHOT], or install SHA256 CURRENT "
+                 "[--contacts REVIEWED_DIGEST] < FILE")
