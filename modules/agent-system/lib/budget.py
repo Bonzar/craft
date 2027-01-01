@@ -40,6 +40,10 @@ class Hold(Exception):
     """No further capacity is available for this request."""
 
 
+class InconsistentExhaustion(ValueError):
+    """The affected quota or chronological order cannot be established."""
+
+
 @dataclass(frozen=True)
 class Meter:
     measured: int                # original observation, NOT request/receipt time
@@ -230,6 +234,7 @@ class _Budget:
         self.meter = None
         self.pending = ()
         self.frozen = set()
+        self.zero_limits = None
         self.cycle = 0
         self.window = []
         self.history = []
@@ -294,9 +299,7 @@ class _Budget:
                 if pending[i] and pending[i] != incoming:
                     raise Hold("reset-change")
                 pending[i] = incoming
-            if m.remaining[i] == 0:
-                frozen.add(axis)
-            elif restored:
+            if restored:
                 frozen.discard(axis)
 
         self.pending, self.frozen, self.meter = pending, frozen, m
@@ -431,6 +434,30 @@ class _Budget:
                 all(net[i] >= d.cost[i] and used[self.cycle][i] <= w.budget
                     for i, w in enumerate(self.window)))
 
+    def _remember_zeros(self, meter):
+        """A missing neighbor cannot erase a known zero. Only _observe can clear it."""
+        raw = meter.get("limits")
+        limits = tuple(raw) if isinstance(raw, (tuple, list)) else ()
+        if self.frozen and limits and limits != self.zero_limits:
+            raise InconsistentExhaustion
+        values = meter.get("remaining")
+        if values is None:
+            return
+        if not isinstance(values, (tuple, list)):
+            raise InconsistentExhaustion
+        if any(x is not None and type(x) is not int for x in values):
+            raise InconsistentExhaustion
+        if 0 not in values:
+            return
+        measured = meter.get("measured")
+        if (limits not in (WEEKLY, DUAL) or len(values) != len(limits) or
+                any(x is not None and not 0 <= x <= UNIT for x in values) or
+                not _nat(measured) or measured > self.now or
+                (self.meter and (limits != self.meter.limits or measured < self.meter.measured))):
+            raise InconsistentExhaustion
+        self.zero_limits = limits
+        self.frozen.update(axis for axis, value in zip(limits, values) if value == 0)
+
     def _reading(self, meter, permission):
         self.missing.clear()
         if meter is not None and permission is not None:
@@ -448,15 +475,11 @@ class _Budget:
         else:
             if not isinstance(meter, dict):
                 raise ValueError("invalid meter")
+            self._remember_zeros(meter)
             if meter.get("allowed") is False:
                 self.denied_at = self.now
             self.missing.update(k for k in METER_KEYS if meter.get(k) is None)
             if self.missing:
-                axes = meter.get("limits")
-                if isinstance(axes, list) and tuple(axes) in (WEEKLY, DUAL):
-                    values = meter.get("remaining")
-                    if _vector(values, len(axes), UNIT):
-                        self.frozen.update(k for k, v in zip(axes, values) if v == 0)
                 # An incomplete counter is not a permission-only signal.
                 self.barrier = max(self.barrier, self.now)
                 if meter.get("limits") is None:
@@ -483,10 +506,6 @@ class _Budget:
                     self.barrier = max(self.barrier, raw.measured)
                 if self.meter:
                     self.barrier = max(self.barrier, self.meter.measured)
-                if (raw.known_limits() and _vector(raw.remaining, len(raw.limits), UNIT)
-                        and _nat(raw.measured)
-                        and (not self.meter or raw.measured >= self.meter.measured)):
-                    self.frozen.update(k for k, v in zip(raw.limits, raw.remaining) if v == 0)
                 raise
             self.barrier = -1
             if raw.allowed is not True:
@@ -628,6 +647,9 @@ def main():
         result = reports[-1] if reports else {
             "status": "missing", "unknown": missing or ["events"], "launch_authorized": False,
             "window_seconds": None, "parallel_limit": None, "budget": None, "left": None}
+    except InconsistentExhaustion:
+        print('{"status":"inconsistent-exhaustion","launch_authorized":false}', file=sys.stderr)
+        return 2
     except (TypeError, ValueError, RecursionError):
         print('{"status":"invalid-scenario","launch_authorized":false}', file=sys.stderr)
         return 2

@@ -587,6 +587,122 @@ class TestEstimate(unittest.TestCase):
         self.assertEqual(result[-1]["parallel_limit"], 1)
 
 
+class TestPartialExhaustion(unittest.TestCase):
+    @staticmethod
+    def point(now, remaining, recovery=(False, False), **kw):
+        f = frame(now, remaining=remaining, recovered=list(recovery))
+        f.update(kw)
+        return dict(now=now, meter=f, preview=True, requests=[ask(1, 60)])
+
+    def test_partial_zero_binds_just_its_own_quota_across_replays(self):
+        for axis, repeat, prefix, omit_lag, peer in product(range(2), repeat=5):
+            with self.subTest(axis=axis, repeat=repeat, prefix=prefix, omit_lag=omit_lag,
+                              peer=peer):
+                values = [None, None]
+                values[axis] = 0
+                neighbor = [False, False]
+                neighbor[1-axis] = bool(peer)
+                recovered = [False, False]
+                recovered[axis] = True
+                full = [5000, 6000]
+                partial = self.point(60, values)
+                if omit_lag:
+                    del partial["meter"]["lag"]
+                seq = [dict(now=0, meter=frame(0))]*prefix + [partial]*(1+repeat)
+                seq.extend([self.point(61, full, neighbor), self.point(62, full, recovered)])
+                out = run(seq)
+                for bad in out[prefix:-1]:
+                    self.assertIsNone(bad["budget"])
+                    self.assertIsNone(bad["parallel_limit"])
+                    self.assertEqual(bad["decisions"], [])
+                    self.assertIs(bad["launch_authorized"], False)
+                self.assertEqual(out[-2]["status"], "exhausted")
+                self.assertEqual(statuses(out[-1]), ["fits"])
+                self.assertEqual(out[-1]["parallel_limit"], 1)
+                self.assertEqual(run(json.loads(json.dumps(seq))), out)
+
+    def test_each_of_two_zeros_needs_its_own_recovery(self):
+        full = [5000, 6000]
+        for first, source in product((0, 1), ("both", "partial", "separate")):
+            own = [first == 0, first == 1]
+            other = list(reversed(own))
+            seq = [self.point(0, full)]
+            if source == "separate":
+                seq += [self.point(59, [0, None]), self.point(60, [None, 0])]
+            else:
+                seq.append(self.point(60, [0, 0]))
+                if source == "partial":
+                    del seq[-1]["meter"]["rate"]
+            seq.extend([self.point(61, full, own), self.point(62, full, own),
+                        self.point(63, full, other)])
+            out = run(seq)
+            self.assertEqual([x["status"] for x in out[-3:]],
+                             ["exhausted", "exhausted", "calculated"])
+            self.assertTrue(all(x["budget"] is None for x in out[1:-1]))
+            self.assertEqual(statuses(out[-1]), ["fits"])
+
+    def test_elapsed_time_old_reading_or_incomplete_positive_is_not_recovery(self):
+        full, right = [5000, 6000], [True, False]
+        seq = [self.point(0, full), self.point(60, [0, None]),
+               self.point(61, full, right, measured=60, through=[60, 60]),
+               dict(now=700, permission=True, preview=True, requests=[ask(1, 60)]),
+               self.point(701, [5000, None], right),
+               self.point(702, full, right, allowed=False),
+               self.point(703, full), self.point(704, full, right)]
+        out = run(seq)
+        for reading in out[1:-1]:
+            self.assertIsNone(reading["budget"])
+            self.assertEqual(reading["decisions"], [])
+        self.assertEqual(out[-2]["status"], "exhausted")
+        self.assertEqual(statuses(out[-1]), ["fits"])
+
+    def test_missing_is_not_zero_and_restoration_cannot_survive_a_new_zero(self):
+        full = [5000, 6000]
+        for partial in ([None, 6000], [5000, None], [None, None]):
+            out = run([self.point(60, partial), self.point(61, full)])
+            self.assertIsNone(out[0]["budget"])
+            self.assertEqual(statuses(out[1]), ["fits"])
+        seq = [self.point(1, [0, 0]), self.point(2, full, [True, False]),
+               self.point(3, [0, None]), self.point(4, full, [False, True]),
+               self.point(5, full, [True, False])]
+        self.assertEqual([x["parallel_limit"] for x in run(seq)], [None]*4 + [1])
+
+    def test_all_pairs_of_observations_against_independent_quota_flags(self):
+        # 9 x 9 balance pairs and three independent recovery masks, 5,184 traces.
+        masks = list(product((False, True), repeat=2))
+        values = list(product((None, 0, 5000), repeat=2))
+        for a, b, x, y, z in product(values, values, masks, masks, masks):
+            trace = [(a, x), (b, y), ((5000, 6000), z)]
+            result = run([self.point(t, list(q), mask)
+                          for t, (q, mask) in enumerate(trace, 1)])
+            blocked = [False, False]
+            for (q, mask), out in zip(trace, result):
+                for i in (0, 1):
+                    if q[i] == 0:
+                        blocked[i] = True
+                    elif None not in q and mask[i]:
+                        blocked[i] = False
+                suitable = None not in q and not any(blocked)
+                self.assertIs(out["launch_authorized"], False)
+                self.assertEqual(out["parallel_limit"], 1 if suitable else None, trace)
+                if not suitable:
+                    self.assertIsNone(out["budget"])
+                    self.assertEqual(out["decisions"], [])
+
+    def test_through_period_change_and_recovery_of_one_weekly_limit(self):
+        a = self.point(60, [0, None])
+        b = self.point(7200, [5000, 6000], resets=[14400, 28800])
+        c = self.point(7201, [5000, 6000], [True, False], resets=[14400, 28800])
+        self.assertEqual([x["parallel_limit"] for x in run([a, b, c])], [None, None, 1])
+        part = frame(60, single=True, remaining=[0])
+        del part["lag"]
+        trace = [dict(now=60, meter=part)]
+        for t, flag in ((61, False), (62, True)):
+            trace.append(dict(now=t, meter=frame(t, single=True, recovered=[flag]),
+                              requests=[ask(1, 60, True)], preview=True))
+        self.assertEqual([x["parallel_limit"] for x in run(trace)], [None, None, 1])
+
+
 class TestTerminal(unittest.TestCase):
     def invoke(self, contents):
         # Restrict the example to the interpreter and the single source file.
@@ -668,6 +784,22 @@ class TestTerminal(unittest.TestCase):
             self.assertIs(out["launch_authorized"], False)
             self.assertIsNone(out["budget"])
             self.assertIsNone(out["parallel_limit"])
+
+    def test_unattributable_zero_rejects_the_trace_without_partial_estimate(self):
+        for bad in (dict(limits=None), dict(limits=["weekly", "short"]),
+                    dict(remaining=[0]), dict(remaining=[0, None, 1000]),
+                    dict(remaining=[0, "missing"]), dict(remaining=[False, None]),
+                    dict(measured=None), dict(measured=90)):
+            frame60 = frame(60, remaining=[0, None])
+            frame60.update(bad)
+            data = dict(tick=600, seats=3, events=[
+                dict(now=0, meter=frame(0), requests=[ask(1)], preview=True),
+                dict(now=60, meter=frame60),
+                dict(now=61, meter=frame(61), requests=[ask(2)])])
+            result = self.invoke(json.dumps(data).encode())
+            self.assertEqual((result.returncode, result.stdout), (2, b""), bad)
+            self.assertEqual(json.loads(result.stderr),
+                             {"status": "inconsistent-exhaustion", "launch_authorized": False})
 
     def test_malformed_trace_returns_no_partial_decision(self):
         ok = json.loads(EXAMPLE.read_bytes())
