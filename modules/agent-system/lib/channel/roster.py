@@ -136,17 +136,29 @@ def reviewed(snapshot, active=None):
     return candidate
 
 
+def reviewed_change(snapshot, data, base):
+    """Bind the temporary approval to the activation seen before the review."""
+    from release import check_base
+    check_base(base)
+    if (base == "none" or base.endswith(".legacy") or not isinstance(snapshot, dict)
+            or snapshot.get("baseline") != base):
+        raise ValueError("stale or missing activation")
+    fields = dict(snapshot)
+    fields.pop("baseline")
+    return reviewed(fields, verified_directory(data, base.split(".")[0]))
+
+
 def main(args):
     if args and (len(args) != 3 or args[0] not in ("--join", "--change")):
-        sys.exit("Use roster.py [--join|--change CURRENT_PACKAGE CURRENT_SHA256] < SNAPSHOT")
+        sys.exit("Use roster.py [--join|--change CURRENT_PACKAGE CURRENT] < SNAPSHOT")
     try:
         snapshot = json.load(sys.stdin)
-        active = None
         if args:
-            active = verified_directory(Path(args[1]).read_bytes(), args[2])
             if (args[0] == "--join") != ("joining" in snapshot):
                 raise ValueError("contact operation mismatch")
-        result = reviewed(snapshot, active)
+            result = reviewed_change(snapshot, Path(args[1]).read_bytes(), args[2])
+        else:
+            result = reviewed(snapshot)
     except (KeyError, TypeError, AttributeError, ValueError, OSError, zipfile.BadZipFile):
         sys.exit("Check the complete snapshot, employee admission and current package")
     json.dump(result, sys.stdout, sort_keys=True)

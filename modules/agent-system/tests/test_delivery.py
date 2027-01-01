@@ -160,12 +160,17 @@ class DirectoryTests(unittest.TestCase):
                     cwd=tmp, input=json.dumps({**payload, **changes}), capture_output=True,
                     text=True, timeout=5)
 
-            result = attempt(sha, {})
+            token = sha + "." + "c" * 32
+            payload["baseline"] = token
+            result = attempt(token, {})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout),
                              {**self.build(), "channels": [uid(80), uid(81), uid(82)]})
-            for digest, edit in (("a" * 64, {}), (sha, {"joining": uid(31)}),
-                                 (sha, {"bindings": payload["bindings"][::2]})):
+            wrong = "a" * 64 + "." + "c" * 32
+            for digest, edit in ((wrong, {"baseline": wrong}), (sha, {"baseline": sha}),
+                                 (token, {"baseline": sha + ".legacy"}),
+                                 (token, {"joining": uid(31)}),
+                                 (token, {"bindings": payload["bindings"][::2]})):
                 failure = attempt(digest, edit)
                 self.assertNotEqual(failure.returncode, 0)
                 self.assertEqual(failure.stdout, "")
@@ -1437,7 +1442,8 @@ else:
 
         def install(payload, *, expected=None, succeeds=True, contacts=None):
             digest = expected or hashlib.sha256(payload).hexdigest()
-            previous = client.resolve().stem if client.is_symlink() else "none"
+            previous = subprocess.check_output([sys.executable, "-IB", str(release), "current"],
+                                               text=True, env=env, timeout=5).strip()
             change = ["--contacts", contact_hash(contacts)] if contacts else []
             proc = subprocess.run([sys.executable, "-IB", str(release), "install", digest, previous,
                                    *change],

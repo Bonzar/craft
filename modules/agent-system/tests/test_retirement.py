@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from test_delivery import CFG, KEY, NEW_REV, REV, delivery, pack, uid
-from release import contact_hash, deploy
+from release import contact_hash, deploy, remote
 
 
 class RetiringContact(unittest.TestCase):
@@ -46,7 +46,8 @@ class RetiringContact(unittest.TestCase):
             return pack(directory)
 
     def active(self):
-        return self.client.resolve().stem if self.client.is_symlink() else "none"
+        return subprocess.check_output([sys.executable, "-IB", str(self.release), "current"],
+                                       env=self.env, text=True, timeout=5).strip()
 
     def install(self, cfg, *, previous=None, succeeds=True, contacts=False):
         payload = self.package(cfg)
@@ -171,6 +172,106 @@ class RetiringContact(unittest.TestCase):
             self.assertEqual(self.client.read_bytes(), payloads[winner])
             self.assertEqual(len(list(self.former.parent.glob("*.pyz"))), 2)
 
+    def delayed_change(self, start, change, *, contacts=True, rollback=False):
+        # The operator already read the directory and sent the command.
+        # The upload finishes only after the exact same bytes return.
+        original = self.client.read_bytes()
+        script = self.home / "delivery.py"
+        code = script.read_bytes()
+        if rollback:
+            script.write_bytes(code + b"\n# rollback version\n")
+        payload = self.package(change)
+        cmd = [sys.executable, "-IB", str(self.release), "install",
+               hashlib.sha256(payload).hexdigest(), self.active()]
+        if contacts:
+            cmd.extend(["--contacts", contact_hash(change)])
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=self.env) as delayed:
+            try:
+                delayed.stdin.write(payload[:1])
+                delayed.stdin.flush()
+                self.install(change, contacts=contacts)
+                script.write_bytes(code)
+                self.install(start, contacts=contacts)
+                latest = self.active()
+                self.assertEqual(self.client.read_bytes(), original)
+                _, err = delayed.communicate(payload[1:], timeout=6)
+                self.assertNotEqual(delayed.returncode, 0, err)
+                self.assertIn(b"active release changed", err)
+                self.assertEqual(self.active(), latest)
+                self.assertEqual(self.client.read_bytes(), original)
+            finally:
+                if delayed.poll() is None:
+                    delayed.kill()
+        # A newly reviewed operation must still be possible.
+        fresh = self.active()
+        self.install(start)
+        self.assertNotEqual(self.active(), fresh)
+        self.assertEqual(self.client.read_bytes(), original)
+        self.assertEqual(len(list(self.former.parent.glob(".active-*"))), 1)
+
+    def test_delayed_departure_cannot_remove_a_readmitted_chat(self):
+        self.delayed_change(CFG, self.updated)
+        self.assertEqual(self.status().stdout.strip(), "ready")
+
+    def test_delayed_signup_cannot_revive_a_chat_after_its_departure(self):
+        self.install(self.updated, contacts=True)
+        self.delayed_change(self.updated, CFG)
+        self.assertNotEqual(self.status().returncode, 0)
+
+    def test_identical_reinstallation_invalidates_a_pending_command(self):
+        self.delayed_change(CFG, CFG, contacts=False)
+
+    def test_delayed_code_rollback_cannot_override_newer_decision(self):
+        self.delayed_change(CFG, CFG, contacts=False, rollback=True)
+
+    def test_legacy_activation_only_pins_the_existing_package(self):
+        # Model the old direct link in this disposable installation.
+        old = Path(os.readlink(self.client))
+        self.client.unlink()
+        self.client.symlink_to(self.former)
+        old.unlink()
+        first = self.active()
+        self.assertEqual(first, self.former.stem + ".legacy")
+        self.install(self.updated, contacts=True, succeeds=False)
+        self.install(CFG, previous=self.former.stem, succeeds=False)
+        self.assertEqual(self.active(), first)
+        self.install(CFG)
+        baseline = self.active()
+        self.assertRegex(baseline, r"^[0-9a-f]{64}\.[0-9a-f]{32}$")
+        self.assertEqual(self.client.resolve(), self.former)
+        self.install(CFG, previous=first, succeeds=False)
+        self.install(self.updated, contacts=True)
+        self.assertNotEqual(self.active(), baseline)
+        self.assertNotEqual(self.status().returncode, 0)
+
+    def test_inspect_returns_only_the_activation_without_updating_it(self):
+        earlier = self.active()
+        with patch("release.subprocess.run") as ssh:
+            remote("config path", "current")
+            self.assertEqual(ssh.call_args.kwargs, dict(input=b"", check=True))
+            command = ssh.call_args.args[0]
+        self.assertEqual(command[:-1], ["ssh", "-F", "config path", "craft-vm"])
+        out = subprocess.check_output(shlex.split(command[-1]), env=self.env,
+                                      text=True, timeout=5)
+        self.assertEqual(out, earlier + "\n")
+        self.assertEqual(self.active(), earlier)
+
+    def test_unknown_activation_does_not_fall_back_to_package_checksum(self):
+        expected = self.active()
+        digest = self.former.stem
+        for bad in (digest, digest + ".legacy", digest + "." + "a" * 32, "none"):
+            self.install(self.updated, previous=bad, contacts=True, succeeds=False)
+        self.assertEqual(self.active(), expected)
+        marker = Path(os.readlink(self.client))
+        marker.unlink()
+        self.install(self.updated, previous=expected, contacts=True, succeeds=False)
+        self.install(CFG, previous="none", succeeds=False)
+        self.client.unlink()
+        self.install(CFG, previous="none", succeeds=False)
+        self.assertFalse(os.path.lexists(self.client))
+        self.assertTrue(self.former.exists())
+
     def test_installer_requires_a_verified_starting_version(self):
         data = self.package(self.updated)
         cmd = [sys.executable, "-IB", str(self.release), "install",
@@ -203,7 +304,7 @@ class RetiringContact(unittest.TestCase):
         for expected in (0, 1):
             result = subprocess.run(cmd, input=data, capture_output=True, env=self.env, timeout=6)
             self.assertEqual(result.returncode, expected, result.stderr)
-            self.assertEqual(self.active(), digest)
+            self.assertEqual(self.active().split(".")[0], digest)
 
     def test_deploy_rechecks_the_hire_and_sends_no_employee_records(self):
         # Execute the actual inline installer with no network and a fake CLI.
@@ -218,7 +319,7 @@ class RetiringContact(unittest.TestCase):
         snapshot = self.home / "confirmation.json"
         approval = dict(
             locations={k: v for k, v in active.items() if k not in ("channels", "intake")},
-            intake_head=uid(105), complete=True, joining=uid(114),
+            intake_head=uid(105), complete=True, joining=uid(114), baseline=base,
             people=[dict(id=uid(i+100), type="collectionItem",
                          properties=dict(state="Работает", availability="Принимает задачи"),
                          content=[dict(markdown="[Написать в рабочий чат]"
@@ -230,7 +331,8 @@ class RetiringContact(unittest.TestCase):
             def submit(edits, sha=digest):
                 snapshot.write_text(json.dumps({**approval, **edits}))
                 deploy(package, "none", sha, base, active=old, snapshot=snapshot)
-            for edits in ({"joining": uid(105)}, {"complete": False},
+            for edits in ({"joining": uid(105)}, {"complete": False}, {"baseline": None},
+                          {"baseline": base.split(".")[0] + ".legacy"},
                           {"bindings": approval["bindings"][1:]}):
                 with self.assertRaises(SystemExit):
                     submit(edits)
@@ -258,7 +360,7 @@ class RetiringContact(unittest.TestCase):
         installed = subprocess.run(command, input=payload, env=self.env,
                                    capture_output=True, timeout=6)
         self.assertEqual(installed.returncode, 0, installed.stderr)
-        self.assertEqual(self.active(), digest)
+        self.assertEqual(self.active().split(".")[0], digest)
 
     def test_contact_change_cannot_also_switch_client_code(self):
         with (self.home / "delivery.py").open("a") as code:
