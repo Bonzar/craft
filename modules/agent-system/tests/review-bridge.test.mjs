@@ -254,6 +254,26 @@ test("automatic review refusal is surfaced, no second attempt or alternative com
   }
 });
 
+test("losing the read after deliver preserves the success signal and counts the first failure",async()=>{
+  const f=setup(),work={...route,question,snapshot};
+  f.s=[session(addr),session(line),end("deliver"),session(addr),end("",255)];
+  assert.deepEqual(await f.port.write(work),{kind:"disconnected",afterDeliver:true});
+  f.s=[session(addr),session(line),end("busy")];
+  const facts={attempt:"deliver",journal:"accepted",required:5,elapsed:5021,
+    readFailures:2,readWait:10019};
+  assert.equal((await f.port.write({...work,repeat:true},facts)).kind,"busy");
+  const reason=f.shell.at(-1).justification;
+  assert.match(reason,/deliver.*accepted.*без привязки/);
+  assert.match(reason,/первое чтение/i);
+  assert.match(reason,/5021 мс.*Обрывов чтения журнала 2.*10019 мс/);
+  assert.ok(f.stdin.every(t=>!t.chars.includes("deliver")));
+  for(const bad of [undefined,0,-1]) {
+    const g=setup();
+    await assert.rejects(()=>g.port.write({...work,repeat:true},{...facts,readFailures:bad}));
+    assert.equal(g.shell.length,0);
+  }
+});
+
 test("a zero CLI exit on a previous release does not prove admission",async()=>{
   for(const signal of ["success","ready","started","unknown","uncertain","accepted","denied"]){
     const f=setup();f.s=[session(addr),session(line),end("deliver"),session(addr),end(signal)];

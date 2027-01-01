@@ -159,21 +159,25 @@
     let facts="";
     if (history!==undefined) {
       const {attempt,journal,elapsed,required}=history;
-      check(["busy","busy yield","recorded","started","disconnected","unknown","uncertain",
+      check(["busy","busy yield","recorded","started","disconnected","unknown","uncertain","deliver",
              "not_sent"].includes(attempt) &&
             ["ready","accepted","unknown","uncertain","started","not_sent"].includes(journal),
             "invalid retry evidence");
       facts="Предыдущий исход "+attempt+", журнал "+journal+
         (journal==="accepted"?" без привязки к версии. ":". ");
+      const delivered=attempt==="deliver";
+      if (delivered) facts+="После отправки прервалось первое чтение журнала. "+
+        "Начало именно этой проверки не подтверждено. ";
       if (elapsed!==undefined || required!==undefined) {
         check([5,10,20,40,60].includes(required) &&
               Number.isSafeInteger(elapsed) && elapsed>=required*1000,"short delay");
         facts+="Ожидание "+elapsed+" мс при минимуме "+required+" с. ";
       }
       const {readFailures,readWait}=history;
-      if (readFailures!==undefined || readWait!==undefined) {
+      if (delivered || readFailures!==undefined || readWait!==undefined) {
         check(Number.isSafeInteger(readFailures) && readFailures>0 &&
-          (readWait===undefined || (Number.isSafeInteger(readWait) && readWait>=readFailures*5000)),
+          (readWait===undefined || (Number.isSafeInteger(readWait) && readWait>0 &&
+            readWait>=(readFailures-Number(delivered))*5000)),
           "invalid read retry");
         facts+="Обрывов чтения журнала "+readFailures+". Запись получена повторно. ";
         if (readWait!==undefined) facts+="Дополнительное ожидание "+readWait+" мс. ";
@@ -264,6 +268,7 @@
     // admission. The journal lookup never opens the destination chat.
     const actual=await call("outcome",{...r,repeat:false});
     if (actual.kind==="accepted") return result;
+    if (actual.kind==="disconnected") return {kind:"disconnected",afterDeliver:true};
     return actual.kind==="ready"?{kind:"uncertain"}:actual;
   }
   return {read,status,outcome:r=>call("outcome",r),

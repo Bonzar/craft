@@ -142,7 +142,9 @@
         admitted.set(request.task,proof);
         return state("submitted");
       }
-      const attempt=outcome.kind;
+      const lostReceipt=status.kind==="ready" && outcome.kind==="disconnected" &&
+        outcome.afterDeliver===true;
+      const attempt=lostReceipt?"deliver":outcome.kind;
       if (outcome.kind==="recorded") {
         // A recorded T/C/S can predate this assignment or refer to a
         // discussion. Only reuse our own exact, successful submission.
@@ -198,9 +200,29 @@
       // A disconnected journal is a failed read, not permission for another
       // write. Preserve this attempt and its actual delay while retrying only
       // the read. A late response, reassignment or denial ends this request.
-      let readFailures=0,readWait=0;
-      let signal=await io.outcome(route);
-      while (signal.kind==="disconnected") {
+      // After an explicit deliver, the first delay was already a read retry.
+      // Distinguish it from losing the connection during the write itself.
+      let readFailures=Number(lostReceipt),readWait=0,signal;
+      for (;;) {
+        signal=await io.outcome(route);
+        if (lostReceipt && signal.kind==="accepted") {
+          // One reservation advances this card's epoch exactly once. A
+          // later reservation, an old receipt or a discussion cannot prove
+          // this attempt. Never ask for --repeat to check an acceptance.
+          const mark=await io.status({...route,repeat:false});
+          if (mark.kind==="recorded") {
+            if (!validTicket(mark.snapshot)) return state("unconfirmed","snapshot");
+            const epoch=t=>BigInt(t.split(".")[0]);
+            if (epoch(mark.snapshot)===epoch(status.snapshot)+1n) {
+              if (!unchanged(await inspect(request))) return state("changed","after-deliver");
+              admitted.set(request.task,proof);
+              return state("submitted");
+            }
+          } else if (mark.kind==="disconnected") signal=mark;
+          else if (!["ready","busy","unknown","started","uncertain","not_sent"].includes(mark.kind))
+            return state("stopped",mark.kind);
+        }
+        if (signal.kind!=="disconnected") break;
         const extra=await io.delay(wait);
         if (extra!==undefined && (!Number.isSafeInteger(extra) || extra<wait*1000))
           return state("unconfirmed","delay");
@@ -208,7 +230,6 @@
         readWait=extra===undefined || readWait===undefined ? undefined : readWait+extra;
         wait=Math.min(60,wait*2);
         if (!unchanged(await inspect(request))) return state("changed","before-retry");
-        signal=await io.outcome(route);
       }
       if (!["unknown","ready","started","uncertain","not_sent","accepted"].includes(signal.kind))
         return state("stopped",signal.kind);
@@ -217,7 +238,10 @@
       // caller-supplied override is an authority for a retry.
       history={attempt,journal:signal.kind};
       if (elapsed!==undefined) Object.assign(history,{required,elapsed});
-      if (readFailures) Object.assign(history,{readFailures,readWait});
+      if (readFailures) {
+        history.readFailures=readFailures;
+        if (readWait!==0) history.readWait=readWait;
+      }
       repeat=true;
     }
   };

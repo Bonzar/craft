@@ -208,6 +208,61 @@ test("a lost journal read never reuses the previous attempt or its shorter wait"
   }
 });
 
+test("a lost read after deliver can confirm this reservation without another message",async()=>{
+  for (const replies of [["accepted"],["disconnected","accepted"],["disconnected","disconnected","accepted"]]) {
+    const f=fixture(),count=replies.length;
+    f.replies=[{kind:"disconnected",afterDeliver:true}];
+    f.statuses=[{kind:"ready",snapshot},{kind:"recorded",snapshot:"2."+"c".repeat(64)}];
+    f.io.outcome=async()=>({kind:replies.shift()});
+    const run=makeReview(f.io,scope);
+    assert.equal((await run(request,"submit")).kind,"submitted");
+    assert.deepEqual(f.waits,[5,10,20].slice(0,count));
+    assert.equal(f.sent.length,1);
+    assert.equal(f.status[1].repeat,false);
+    f.statuses.push({kind:"recorded",snapshot:"2."+"c".repeat(64)});
+    assert.equal((await run(request,"submit")).kind,"recorded");
+    assert.equal(f.sent.length,1);
+  }
+});
+
+test("late acceptance must be for this reservation and a still-current request",async()=>{
+  for (const why of ["old","newer","ready","denied","changed","journal","lookup"]) {
+    const f=fixture(),calls=[],facts=[],submit=f.io.write;
+    f.io.write=(r,h)=>{facts.push(h);return submit(r);};
+    f.replies=[{kind:"disconnected",afterDeliver:true},{kind:"deliver"}];
+    const ticket=n=>({kind:"recorded",snapshot:n+"."+"c".repeat(64)});
+    const mark={old:ticket(1),newer:ticket(3),ready:{kind:"ready",snapshot},denied:{kind:"denied"},
+      changed:ticket(2),journal:ticket(2),lookup:{kind:"disconnected"}}[why];
+    f.statuses=[{kind:"ready",snapshot},mark];
+    if (why==="lookup") f.statuses.push(ticket(2));
+    f.io.outcome=async()=>{
+      if(why==="changed") f.job.properties.review=link(7,"Ответ");
+      calls.push("read");
+      return {kind:why==="journal"?"denied":"accepted"};
+    };
+    const out=await f.run();
+    const retry=["old","newer","ready"].includes(why);
+    assert.equal(out.kind,why==="changed"?"changed":["denied","journal"].includes(why)?"stopped":"submitted");
+    assert.equal(f.sent.length,retry?2:1);
+    if(retry) assert.deepEqual(facts[1],{attempt:"deliver",journal:"accepted",readFailures:1});
+    if(why==="lookup") assert.deepEqual(f.waits,[5,10]);
+    if(why==="journal") assert.equal(f.status.length,1);
+  }
+});
+
+test("all interrupted reads after deliver are counted before a justified retry",async()=>{
+  const f=fixture(),facts=[],submit=f.io.write;
+  f.io.write=(r,h)=>{facts.push(h);return submit(r);};
+  f.io.delay=async s=>{f.waits.push(s);return s*1000+3;};
+  f.replies=[{kind:"disconnected",afterDeliver:true},{kind:"deliver"}];
+  const signals=["disconnected","disconnected","uncertain"];
+  f.io.outcome=async()=>({kind:signals.shift()});
+  assert.equal((await f.run()).kind,"submitted");
+  assert.deepEqual(f.waits,[5,10,20]);
+  assert.deepEqual(facts,[undefined,{attempt:"deliver",journal:"uncertain",required:5,elapsed:5003,
+    readFailures:3,readWait:30006}]);
+});
+
 test("a new verdict while the journal is offline ends a retry without a send",async()=>{
   const f=fixture(), facts=[];
   f.replies=[{kind:"started"}];
