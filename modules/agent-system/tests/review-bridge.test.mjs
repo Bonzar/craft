@@ -5,8 +5,7 @@ import {test} from "node:test";
 const factory=Function("return "+readFileSync(new URL("../lib/review-tools.js",import.meta.url),"utf8"))();
 const id=n=>"00000000-0000-0000-0000-"+n.toString(16).padStart(12,"0");
 const task=id(1),board=id(2),reviewer=id(3),staff=id(4),source=id(5);
-const version="Расчёт · v2",question="Посмотри эту задачу и дай обратную связь.";
-const patch={board,task,reviewer,version,expected:'2026-12-30T14:00:00.152Z',result:{blockId:source,title:version},next:question};
+const question="Посмотри эту задачу и дай обратную связь.";
 const route={target:id(10),card:task,source,owner:id(11),sender:id(12),
   revision:"2026-12-30T14:00:00.152Z",repeat:false};
 const snapshot="1."+"d".repeat(64);
@@ -17,10 +16,9 @@ const text=s=>({content:[{type:"text",text:s}]});
 const block=(n,more={})=>({id:id(n),type:"collectionItem",...more});
 const row=(b,nextCursor)=>JSON.stringify({data:[b],nextCursor});
 const reads=[{id:task,depth:-1,metadata:true},{id:staff,depth:2},{id:board,depth:1,metadata:true}];
-const saved=[{id:task,depth:0,metadata:true},{id:reviewer,depth:0}];
 
 function setup() {
-  const f={read:[],save:[],shell:[],stdin:[],r:[],w:[],s:[],wait:[]};
+  const f={read:[],save:[],shell:[],stdin:[],r:[],s:[],wait:[]};
   function take(q){
     if(!q.length)throw Error("unexpected tool call");
     const answer=q.shift();
@@ -29,7 +27,7 @@ function setup() {
   }
   f.port=factory({
     mcp__codex_apps__craft_craft_read(arg){f.read.push(arg.command);return take(f.r);},
-    mcp__codex_apps__craft_craft_write(arg){f.save.push(arg.command);return take(f.w);},
+    mcp__codex_apps__craft_craft_write(arg){f.save.push(arg.command);throw Error("unexpected mutation");},
     exec_command(arg){f.shell.push(arg);return take(f.s);},
     write_stdin(arg){f.stdin.push(arg);return take(f.s);}
   },{repo:"/test/craft",delay:async n=>f.wait.push(n)});
@@ -84,43 +82,8 @@ test("read throttling backs off, an explicit refusal is final",async()=>{
   assert.equal(g.read.length,1);
 });
 
-test("the native chain binds the edit to the original revision and preserves assignments",async()=>{
-  const f=setup();
-  f.w=[text(row(block(1))+"\n\nUpdated.")];
-  assert.equal(await f.port.save(patch),"ok");
-  assert.equal(f.save.length,1);
-  assert.equal(f.read.length+f.shell.length,0);
-  const [check,edit,...more]=f.save[0].split("; ");
-  assert.equal(check,"blocks get "+task+" --depth 0 --format json --fetchMetadata");
-  const idRef='@1.data[0].metadata.lastModifiedAt.replace("'+patch.expected+'","'+task+'")';
-  assert.equal(edit,"collections items-update --collection "+board+" --id "+idRef+
-    " --next '"+question+"' --status 'На проверке'");
-  assert.doesNotMatch(edit,/--owner|--assignee|--review|--closed|--result|--version|--allow-new-options/);
-  assert.equal(more.length,0);
-  const other="2026-12-30T14:00:01.152Z";
-  assert.equal(other.replace(patch.expected,task),other);
-  assert.equal(patch.expected.replace(patch.expected,task),task);
-});
-
-test("never repeat a write after a lost response or reuse pre-edit data as confirmation",async()=>{
-  for(const [problem,kind] of [[new Error("network timeout"),"unknown"],
-    [{...text("Item not found"),isError:true},"unknown"],[text(row(block(1))),"ok"]]){
-    const f=setup();f.w=[problem]; f.r=[text(row(block(1))+"\n\n"+row(block(3)))];
-    assert.equal(await f.port.save(patch),kind);
-    assert.deepEqual(await f.port.read(saved),[block(1),block(3)]);
-    assert.equal(f.save.length,1);assert.equal(f.read.length,1);
-  }
-  const g=setup();g.w=[{...text("403 Forbidden"),isError:true}];
-  assert.equal(await g.port.save(patch),"denied");
-  assert.equal(g.save.length,1);assert.equal(g.read.length,0);
-});
-
 test("malformed addresses and content cannot reach either tool",async()=>{
   const f=setup();
-  for(const bad of [{...patch,expected:"yesterday"},{...patch,expected:undefined},
-    {...patch,expected:'x").append("x'},{...patch,reviewer:"--help"},{...patch,next:"x; another"},
-    {...patch,version:"x' --name"},{...patch,result:{title:"текст' --name",blockId:source}},
-    {...patch,next:"@1.block"}]) await assert.rejects(()=>f.port.save(bad));
   await assert.rejects(()=>f.port.read([{id:task,depth:"1; bad"}]));
   for(const bad of [{...route,target:"--help"},{...route,owner:route.target},
     {...route,sender:route.target},{...route,revision:"now --repeat"}])
@@ -232,4 +195,32 @@ test("a transport exit can be retried but a refusal or an unknown error cannot",
     assert.equal((await f.port.write({...route,question,snapshot})).kind,kind);
     assert.equal(f.stdin.length,2);
   }
+});
+
+test("only the bound recorded-only action can reconcile a return without posting",async()=>{
+  for (const signal of ["recorded","paused","busy","unavailable","deliver"]) {
+    const f=setup();
+    f.s=[session(addr),end(signal)];
+    const r=await f.port.observe({...route,snapshot});
+    assert.equal(r.kind,signal==="deliver"?"invalid":signal);
+    assert.equal(f.shell.length,1);
+    assert.ok(f.shell[0].cmd.endsWith(" write'"));
+    assert.match(f.shell[0].justification,/без отправки/);
+    assert.deepEqual(f.stdin.map(m=>m.chars),[[route.target,task,source,"--review",
+      "--owner",route.owner,"--revision",route.revision,"--sender",route.sender,
+      "--recorded-only","--snapshot",snapshot].join(" ")+"\n"]);
+  }
+  const g=setup();
+  for(const props of [{repeat:true},{snapshot:"x"},{question}])
+    await assert.rejects(()=>g.port.observe({...route,snapshot,...props}));
+  assert.equal(g.shell.length,0);
+  const h=setup();
+  h.s=[session(addr),session(line),end("aborted",1)];
+  assert.equal((await h.port.observe({...route,snapshot})).kind,"invalid");
+  assert.equal(h.stdin.at(-1).chars,"\u0003");
+});
+
+test("the bridge for a published result has no Craft editing operation",async()=>{
+  const f=setup();
+  assert.equal("save" in f.port,false);
 });

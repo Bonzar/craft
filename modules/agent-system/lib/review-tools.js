@@ -108,33 +108,6 @@
     return Promise.all(pages.map((page,i)=>complete(qs[i],page)));
   }
 
-  async function save({board,task,version,result,reviewer,next,expected}) {
-    ids(board,task,result?.blockId,reviewer);
-    check(new Set([board,task,result.blockId,reviewer]).size===4);
-    plain(result.title,160);
-    plain(version,160);
-    message(next);
-    check(typeof expected==="string" && stamp.test(expected) && Number.isFinite(Date.parse(expected)),
-      "invalid original revision");
-    // The connector has no atomic compare-and-set. Read the revision in
-    // the same chain. A mismatched timestamp cannot name any Craft row.
-    // The only fields this operation can write are Next and Status.
-    const read=query({id:task,depth:0,metadata:true});
-    const guarded='@1.data[0].metadata.lastModifiedAt.replace("'+expected+'","'+task+'")';
-    const edit="collections items-update --collection "+board+" --id "+guarded+
-      " --next '"+next+"' --status 'На проверке'";
-    let res;
-    try {res=await tools.mcp__codex_apps__craft_craft_write({command:read+"; "+edit});}
-    catch(e) {
-      if (denied(e.message) || !transient(e.message)) throw e;
-      return "unknown";
-    }
-    // The actual card and reverse relation are always read back together.
-    // Never replay a write after a lost response or parse a body as evidence.
-    if (res?.isError) return denied(responses(res).join(" "))?"denied":"unknown";
-    return "ok";
-  }
-
   // Only these two fixed commands may cross the shell. The separate
   // interactive inputs are validated again by the installed client.
   const commands={
@@ -159,6 +132,7 @@
     if (mode==="outcome")
       return {kind:["ready","accepted","started","unknown","uncertain","not_sent"].includes(s)?s:"invalid"};
     if (s==="busy" || s==="busy yield") return {kind:s};
+    if (mode==="observe") return {kind:s==="recorded"?"recorded":"invalid"};
     if (mode==="write")
       return {kind:s==="recorded" || (s==="deliver" && sent)?s:"invalid"};
     const match=s.match(/^(ready|recorded) (\d+\.[0-9a-f]{64})$/);
@@ -170,11 +144,12 @@
     ids(target,card,source,owner,sender);
     check(card!==source && sender!==target && owner!==target && typeof repeat==="boolean" &&
       typeof revision==="string" && stamp.test(revision) && Number.isFinite(Date.parse(revision)));
-    const write=mode==="write";
-    const command=write?"write":"status";
-    if (write) {
+    const write=mode==="write", observe=mode==="observe";
+    const command=write || observe?"write":"status";
+    if (write || observe) {
       check(typeof r.snapshot==="string" && snapshot.test(r.snapshot));
-      message(r.question);
+      if (observe) check(!repeat && r.question===undefined);
+      else message(r.question);
     }
     check(typeof repo==="string" && /^\/(?:[\w-]+\/)*craft$/.test(repo),"expected a trusted work directory");
     const words=[target,card,source];
@@ -182,9 +157,11 @@
     else {
       words.push("--review","--owner",owner,"--revision",revision,"--sender",sender);
       if (repeat) words.push("--repeat");
-      if (write) words.push("--snapshot",r.snapshot);
+      if (observe) words.push("--recorded-only");
+      if (write || observe) words.push("--snapshot",r.snapshot);
     }
-    const reason=write?"Разрешить один рабочий ход проверяющего по просьбе исполнителя?":
+    const reason=observe?"Сверить возврат к прежнему проверяющему без отправки сообщения и запуска чата?":
+      write?"Разрешить один рабочий ход проверяющего по просьбе исполнителя?":
       "Разрешить чтение одной записи журнала связи без открытия чата и отправки?";
     const context=" На проверке. Карточка "+card+", материал "+source+", отметка "+revision+
       ". От "+sender+" к "+target+", владелец "+owner+". "+
@@ -199,6 +176,10 @@
         "command not admitted");
       output+=step.output;
       if (step.session_id==null) return report(mode,output,step.exit_code,phase===2);
+      if (observe && phase===1 && output.trimStart()===prompt) {
+        await tools.write_stdin({session_id:step.session_id,chars:"\u0003",yield_time_ms:1000});
+        return {kind:"invalid"};
+      }
       const expect=phase===0?address:write && phase===1?prompt:null;
       let chars="";
       if (expect && output.trimStart()===expect) {
@@ -223,5 +204,6 @@
     if (actual.kind==="accepted") return result;
     return actual.kind==="ready"?{kind:"uncertain"}:actual;
   }
-  return {read,save,status:r=>call("status",r),outcome:r=>call("outcome",r),write,delay:pause};
+  return {read,status:r=>call("status",r),outcome:r=>call("outcome",r),
+    observe:r=>call("observe",r),write,delay:pause};
 })

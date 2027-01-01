@@ -21,20 +21,16 @@ function person(n, title) {
 }
 function fixture() {
   const job = {id: request.task, type:"collectionItem", title:"Посчитать время",
-    properties:{status:"В работе", owner:relation(3), assignee:relation(3), priority:"Обычный",
-      next:"Рассчитать", started:"2026-12-29",reviewer:relation(4),version,result:link(6,version)},
-    metadata: {lastModifiedAt:"2026-12-29T18:53:11Z"},
+    properties:{status:"На проверке", owner:relation(3), assignee:relation(3), priority:"Обычный",
+      next:request.question, started:"2026-12-29",reviewer:relation(4),version,result:link(6,version)},
+    metadata: {lastModifiedAt:stamp},
     content: [{id:id(9), type:"text", markdown:"Основание"}, {id:id(6), type:"page", markdown:version,
       content:[{id:id(7), type:"text", markdown:"Ответ — 12 часов."}]}]};
   const people = [person(3, "Автор"), person(4, "Проверяющий"), person(8, "Заказчик")];
   const staff = {id:scope.staff,type:"collection",items:people};
   const log = [];
   const f = {job,staff,people,log,patches:[],status:[],sent:[],waits:[]};
-  f.save = () => {
-    Object.assign(job.properties, {status:"На проверке", next:request.question});
-    job.metadata.lastModifiedAt=stamp;
-    people[1].properties.reviews=relation(5,job.title);
-  };
+  people[1].properties.reviews=relation(5,job.title);
   const io = f.io = {
     async read(queries) {
       log.push(queries.map(q=>q.id));
@@ -44,12 +40,7 @@ function fixture() {
       f.onRead?.(log.length,board);
       return structuredClone(queries.map(q=>[staff,job,board,...people].find(x=>x.id===q.id)));
     },
-    async save(update) {
-      f.patches.push(update);
-      if (!f.skip) f.save();
-      f.afterSave?.();
-      return f.saved ?? "ok";
-    },
+    async save(update) { f.patches.push(update); throw Error("unexpected mutation"); },
     async outcome() { return {kind:"ready"}; },
     async status(route) {
       f.status.push(route);
@@ -66,17 +57,15 @@ function fixture() {
   return f;
 }
 
-test("one assignment update, verified reverse link and a single handover", async()=>{
+test("one published result, verified reverse link and a single handover", async()=>{
   const f=fixture();
   const reply=await f.run();
   assert.equal(reply.kind,"submitted");
-  assert.equal(f.patches.length,1);
-  assert.deepEqual(f.patches[0],{board:id(1),task:id(5),reviewer:id(4),version,expected:"2026-12-29T18:53:11Z",
-    result:{blockId:id(6),title:version},next:request.question});
+  assert.equal(f.patches.length,0);
   assert.equal(f.sent.length,1);
   assert.deepEqual(f.sent[0], {target:id(24),sender:id(23),owner:id(23),card:id(5),source:id(6),
     revision:stamp,snapshot,question:request.question,repeat:false});
-  assert.equal(f.log.length,4);
+  assert.equal(f.log.length,2);
   assert.equal(f.status.length,1);
   assert.equal(JSON.stringify(reply).includes(id(24)),false);
   assert.equal(JSON.stringify(reply).includes(request.question),false);
@@ -129,17 +118,15 @@ test("the owner of a delegated decision comes from the task",async()=>{
   assert.equal(g.patches.length,0);
 });
 
-test("an update whose reply was lost is verified without repeating the write",async()=>{
-  for (const saved of [true,false]) {
+test("the default check does not publish an unfinished assignment",async()=>{
+  for(const field of ["result","version","reviewer"]) {
     const f=fixture();
-    f.skip=!saved; f.saved="unknown";
-    const r=await f.run();
-    assert.equal(f.patches.length,1);
-    assert.equal(f.sent.length,Number(saved));
-    assert.equal(r.kind==="submitted",saved);
+    delete f.job.properties[field];
+    assert.notEqual((await f.run()).kind,"submitted");
+    assert.deepEqual([f.patches,f.status,f.sent],[[],[],[]]);
   }
 });
-test("do not send if any saved field, link or other content fails verification",async()=>{
+test("do not send if the published task changes while requesting a route",async()=>{
   for (const change of [
     f=>f.job.properties.reviewer=relation(8),
     f=>f.job.properties.owner=relation(8),
@@ -152,8 +139,8 @@ test("do not send if any saved field, link or other content fails verification",
     f=>f.people[1].properties.reviews=relation(7),
     f=>f.job.metadata.lastModifiedAt="",
   ]) {
-    const f=fixture();f.afterSave=()=>change(f);await f.run();
-    assert.equal(f.patches.length,1);
+    const f=fixture();f.onStatus=()=>change(f);await f.run();
+    assert.equal(f.patches.length,0);
     assert.equal(f.sent.length,0,String(change));
   }
 });
@@ -171,11 +158,11 @@ test("the last live read sees a changed answer, reviewer or working address",asy
 test("a retry keeps task, author, result and version and checks progress first",async()=>{
   const f=fixture();f.replies=[{kind:"uncertain"},{kind:"uncertain"},{kind:"deliver"}];
   assert.equal((await f.run()).kind,"submitted");
-  assert.equal(f.patches.length,1);
+  assert.equal(f.patches.length,0);
   assert.deepEqual(f.waits,[5,10]);
   assert.deepEqual(f.sent.map(p=>p.repeat),[false,true,true]);
   assert.deepEqual(f.sent[1],{...f.sent[0],repeat:true});
-  const g=fixture();g.save();g.replies=[{kind:"uncertain"}];
+  const g=fixture();g.replies=[{kind:"uncertain"}];
   g.onDelay=()=>g.job.properties.review=link(7,"Ответ");
   assert.notEqual((await g.run()).kind,"submitted");
   assert.equal(g.patches.length,0);
@@ -184,49 +171,42 @@ test("a retry keeps task, author, result and version and checks progress first",
 test("no attempt after denial, a pause, malformed signal or missing snapshot",async()=>{
   for(const status of [{kind:"denied"},{kind:"paused"},{kind:"unavailable"},{kind:"ready"},
     {kind:"ready",snapshot:"not a snapshot"},{kind:"unexpected"}]) {
-    const f=fixture();f.save();f.statuses=[status];await f.run();
+    const f=fixture();f.statuses=[status];await f.run();
     assert.deepEqual([f.patches.length,f.sent.length,f.waits.length],[0,0,0]);
   }
 });
 
-test("check the saved fields cheaply, allowing for a delayed reverse relation",async()=>{
-  const f=fixture();
-  const depths=[];
-  const read=f.io.read;
-  f.io.read=async qs=>{
-    depths.push(qs.map(q=>q.depth));
-    const answer=await read(qs);
-    for (let i=0;i<qs.length;i++)if(qs[i].depth===0)delete answer[i].content;
-    return answer;
-  };
-  f.afterSave=()=>delete f.people[1].properties.reviews;
-  f.onDelay=()=>f.people[1].properties.reviews=relation(5);
-  const report=await f.run();
-  assert.equal(report.kind,"submitted");
-  assert.deepEqual(f.waits,[2]);
-  assert.deepEqual(depths,[[-1,2,1],[0],[0,0],[0,0],[-1,2,1]]);
-  assert.equal(f.patches.length,1);
-  assert.equal(f.sent.length,1);
+test("allow a delayed reverse link once without mutating either side",async()=>{
+  for(const delayed of [true,false]){
+    const f=fixture();
+    delete f.people[1].properties.reviews;
+    if(delayed) f.onDelay=()=>f.people[1].properties.reviews=relation(5);
+    const report=await f.run();
+    assert.equal(report.kind,delayed?"submitted":"unconfirmed");
+    assert.deepEqual(f.waits,[2]);
+    assert.equal(f.patches.length,0);
+    assert.equal(f.sent.length,Number(delayed));
+  }
 });
 test("a delayed reverse link alone cannot authorize a different approval",async()=>{
   const f=fixture();
-  f.afterSave=()=>delete f.people[1].properties.reviews;
+  delete f.people[1].properties.reviews;
   f.onDelay=()=>{
     f.people[1].properties.reviews=relation(5);
     f.job.properties.owner=relation(8);
   };
   assert.notEqual((await f.run()).kind,"submitted");
-  assert.equal(f.patches.length,1);
+  assert.equal(f.patches.length,0);
   assert.equal(f.sent.length,0);
 });
 test("only the exact result can be resumed and the first committed review wins",async()=>{
   for(const op of ["denied","paused","cancelled","unavailable"]) {
-    const f=fixture(); f.saved=op;
+    const f=fixture(); f.statuses=[{kind:op}];
     const report=await f.run();
     assert.equal(report.kind,"stopped");assert.equal(f.sent.length,0);
   }
   for (const fact of ["accepted","started","denied","unknown","uncertain"]) {
-    const f=fixture(); f.save();
+    const f=fixture();
     f.statuses=[{kind:"recorded",snapshot}];
     f.io.outcome=async()=>({kind:fact});
     const answer=await f.run();
@@ -238,9 +218,9 @@ test("only the exact result can be resumed and the first committed review wins",
   }
 });
 test("no message if an answer has arrived or conditions have changed",async()=>{
-  const f=fixture();f.save();f.job.properties.next="Проверить другое.";
-  assert.equal((await f.run()).kind,"changed");assert.equal(f.status.length,0);
-  const g=fixture();g.save();g.job.content.push({id:id(47),type:"text",markdown:"Принято"});
+  const f=fixture();f.onStatus=()=>f.job.properties.next="Проверить другое.";
+  assert.equal((await f.run()).kind,"changed");assert.equal(f.status.length,1);
+  const g=fixture();g.job.content.push({id:id(47),type:"text",markdown:"Принято"});
   assert.equal((await g.run()).kind,"changed");assert.equal(g.sent.length,0);
 });
 
@@ -263,7 +243,7 @@ test("an unavailable write can be retried only after a change of ticket",async()
     assert.equal(report.kind,updated?"submitted":"stopped");
     assert.deepEqual(f.waits,[5]);
     assert.equal(f.sent.length,updated?2:1);
-    assert.equal(f.patches.length,1);
+    assert.equal(f.patches.length,0);
     assert.deepEqual(f.status.map(r=>r.repeat),[false,false]);
   }
   const g=fixture();
@@ -285,7 +265,7 @@ test("the legacy journal can stop a retry for a refusal, never confirm a differe
     const done=signal==="denied";
     assert.equal(f.sent.length,done?1:2,signal);
     assert.equal(report.kind,done?"stopped":"submitted");
-    assert.equal(f.patches.length,1);
+    assert.equal(f.patches.length,0);
   }
 });
 
@@ -298,31 +278,31 @@ test("a busy destination is retried with a capped delay, except for a real recip
   const g=fixture();
   g.replies=[{kind:"busy yield"}];
   g.onRead=(i,board)=>{
-    if (i>3)board.items.push({id:id(101),type:"collectionItem",properties:{
+    if (i>2)board.items.push({id:id(101),type:"collectionItem",properties:{
       owner:relation(4),assignee:relation(4),reviewer:relation(3),
       status:"На проверке",result:link(63,"Отчёт")}});
   };
   const reply=await g.run();
   assert.deepEqual(reply,{kind:"pending",detail:id(101)});
   assert.equal(g.sent.length,1);
-  assert.equal(g.patches.length,1);
+  assert.equal(g.patches.length,0);
 });
 
 test("task, colleague and question suffice for a published result",async()=>{
   const {result,...short}=request;
-  for(const already of [true,false]) {
+  {
     const f=fixture();
-    if(already)f.save();
+
     const answer=await f.run(short);
     assert.equal(answer.kind,"submitted");
     assert.equal(f.sent[0].source,result);
-    assert.equal(f.patches.length,Number(!already));
+    assert.equal(f.patches.length,0);
   }
   const g=fixture();
   g.job.content.unshift({...g.job.content[1],id:id(11),markdown:"Иной расчёт"});
   assert.equal((await g.run(short)).kind,"submitted");
   assert.equal(g.sent[0].source, result);
-  assert.equal(g.patches.length,1);
+  assert.equal(g.patches.length,0);
   const k=fixture();
   k.job.content[1].id=k.job.id;
   assert.equal((await k.run(short)).kind,"changed");
@@ -365,14 +345,14 @@ test("preserve a named result link and its separate version, including a short w
       else {delete page.markdown;page.rawCode="1+1";}
     }
     f.job.properties.result=link(6,title);f.job.properties.version=version;
-    f.afterSave=()=>Object.assign(f.job.properties,{result:link(6,title),version});
+
     const result=await f.run();
     assert.equal(result.kind,"submitted");
-    assert.equal(f.patches[0].version,version);
-    assert.deepEqual(f.patches[0].result,{blockId:id(6),title});
+    assert.equal(f.job.properties.version,version);
+    assert.deepEqual(f.job.properties.result,link(6,title));
     assert.equal(f.sent.length,1);
   }
-  const g=fixture();g.save();
+  const g=fixture();
   g.onStatus=()=>g.job.properties.version="Иная";
   assert.notEqual((await g.run()).kind,"submitted");
   assert.equal(g.sent.length,0);
@@ -388,7 +368,7 @@ test("preserve a named result link and its separate version, including a short w
 // indistinguishable in an old journal. Neither proves this submission.
 test("a prior accepted discussion must not suppress a busy review", async()=>{
   const f=fixture();
-  f.save();
+
   f.replies=[{kind:"busy"}];
   f.io.outcome=async()=>({kind:"accepted"});
   const result=await f.run();
@@ -400,7 +380,7 @@ test("a prior accepted discussion must not suppress a busy review", async()=>{
 
 test("new revision with an old receipt must start the selected review",async()=>{
   const f=fixture();
-  f.save();
+
   f.statuses=[{kind:"recorded",snapshot}];
   f.io.outcome=async()=>({kind:"accepted"});
   f.job.metadata.lastModifiedAt="2026-12-30T21:00:00Z";
@@ -447,12 +427,12 @@ test("a filename, a version-like suffix or a lone appendix is not a declared res
   }
 });
 
-test("a transport disconnect without a refusal causes a fresh attempt, not a second edit",async()=>{
+test("a transport disconnect without a refusal causes a fresh attempt, without touching published fields",async()=>{
   const f=fixture();
   f.replies=[{kind:"disconnected"}];
   f.io.outcome=async()=>({kind:"accepted"});
   assert.equal((await f.run()).kind,"submitted");
-  assert.equal(f.patches.length,1);
+  assert.equal(f.patches.length,0);
   assert.equal(f.sent.length,2);
   assert.deepEqual(f.waits,[5]);
 });
@@ -472,7 +452,7 @@ test("only a confirmed launch of this exact request can be reused",async()=>{
     const receipt=await run(input,"submit");
     assert.equal(receipt.kind,change==="none"?"recorded":"submitted",change);
     assert.equal(f.sent.length,change==="none"?1:2,change);
-    assert.equal(f.patches.length,1);
+    assert.equal(f.patches.length,0);
   }
 });
 test("the final check also sees changes within a single timestamp",async()=>{
@@ -485,4 +465,88 @@ test("the final check also sees changes within a single timestamp",async()=>{
   };
   assert.equal((await f.run()).kind,"changed");
   assert.deepEqual([f.patches.length,f.sent.length],[0,0]);
+});
+
+test("a return to a prior reviewer retires the intermediate route before sending",async()=>{
+  const recorded={kind:"recorded",snapshot};
+  for(const result of ["recorded","changed","denied","paused","retired","busy"]) {
+    const f=fixture();
+
+    f.io.outcome=async()=>({kind:"accepted"});
+    f.statuses=[recorded,recorded,recorded];
+    let observed=0;
+    f.io.observe=async r=>{
+      assert.equal(r.repeat,false);
+      assert.equal(r.snapshot,snapshot);
+      assert.equal(r.question,undefined);
+      assert.equal(r.revision,stamp);
+      assert.equal(f.sent.length,0);
+      observed++;
+      if(result==="changed") f.job.properties.reviewer=relation(8);
+      if(result==="retired") f.statuses.push(recorded);
+      if(result==="busy" && observed===1) {
+        f.statuses.push(recorded,recorded);
+        return {kind:"busy"};
+      }
+      return {kind:["denied","paused"].includes(result)?result:"recorded"};
+    };
+    const reply=await f.run();
+    const success=["recorded","busy"].includes(result);
+    assert.equal(observed,result==="busy"?2:1,result);
+    assert.equal(reply.kind==="submitted",success,result);
+    assert.equal(f.sent.length,Number(success));
+    if(success)assert.equal(f.sent[0].repeat,true);
+    assert.equal(f.patches.length,0);
+  }
+});
+
+test("a stale or unconfirmed return must not change the messenger's assignment",async()=>{
+  for(const cause of ["withdrawn","missing","refused","failed"]) {
+    const f=fixture();
+    const mark={kind:"recorded",snapshot};
+    f.statuses=[mark,mark,cause==="missing"?{kind:"recorded"}:mark];
+    f.onStatus=()=>{
+      if(cause==="withdrawn"&&f.status.length===3) f.job.properties.review=link(8,"Уже есть");
+    };
+    f.io.outcome=async()=>({kind:cause==="refused"?"denied":"accepted"});
+    if(cause==="failed")f.io.observe=async()=>{throw Error("auto review denied");};
+    if(cause==="failed")await assert.rejects(()=>f.run(),/auto review denied/);
+    else assert.notEqual((await f.run()).kind,"submitted");
+    assert.equal(f.sent.length,0);
+  }
+});
+
+// Two independent publications are multiplexed through the same module.
+test("interleaved confirmed requests A B A keep both receipts",async()=>{
+  const a=fixture(),b=fixture();
+
+  b.job.id=id(55);
+  b.job.content.at(-1).id=id(66);
+  b.job.properties.result=link(66,version);
+  b.people[1].properties.reviews=relation(55,b.job.title);
+  let peer=a;
+  const io={};
+  for (const key of ["read","write","observe","status","delay","outcome"])
+    io[key]=(...args)=>peer.io[key](...args);
+  const run=makeReview(io,scope);
+  assert.equal((await run(request,"submit")).kind,"submitted");
+  peer=b;
+  assert.equal((await run({...request,task:id(55),result:id(66)},"submit")).kind,"submitted");
+  peer=a;
+  a.statuses=[{kind:"recorded",snapshot}];
+  assert.equal((await run(request,"submit")).kind,"recorded");
+  assert.equal(a.sent.length,1);assert.equal(b.sent.length,1);
+});
+
+test("transport cannot overwrite a concurrent question or promote a work in progress",async()=>{
+  const f=fixture();
+  f.job.properties.status="В работе";
+  f.io.save=async()=>{throw Error("must never mutate Craft")};
+  assert.notEqual((await f.run()).kind,"submitted");
+  assert.equal(f.sent.length,0);
+  const g=fixture();
+  g.onStatus=()=>{g.job.properties.next="Другой вопрос";g.job.properties.reviewer=relation(8)};
+  assert.notEqual((await g.run()).kind,"submitted");
+  assert.equal(g.sent.length,0);
+  assert.equal(g.job.properties.next,"Другой вопрос");
 });

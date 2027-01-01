@@ -22,8 +22,6 @@
   const unique = list => list?.length === 1 ? list[0] : undefined;
   const relation = value => unique(value?.relations)?.blockId;
   const state = (kind,detail) => detail ? {kind,detail} : {kind};
-  const updated = new Set(["status","result","version","reviewer","next"]);
-  const untouched = p => Object.fromEntries(Object.entries(p).filter(([k])=>!updated.has(k)));
 
   function identify(people, key) {
     if (typeof key !== "string" || !key.trim()) return;
@@ -56,7 +54,7 @@
         !Number.isFinite(Date.parse(revision)) || index.view!==queue ||
         (queue===undefined && row.metadata?.lastModifiedAt!==revision) ||
         row.title!==job.title || !same(row.properties,p)) return state("changed","board");
-    if (p.review || !["В работе","На проверке"].includes(p.status)) return state("moved");
+    if (p.review || p.status!=="На проверке") return state("moved");
     const people=team.items;
     const worker=identify(people,self), owner=identify(people,relation(p.owner));
     const peer=identify(people,reviewer);
@@ -79,15 +77,11 @@
     const written=(page.type==="text" && page.markdown?.trim()) ||
       (page.type==="code" && page.rawCode?.trim());
     if (!named && !written) return state("changed","material");
-    const active=p.status==="На проверке";
-    if (active) {
-      const back=people.find(p=>p.id===peer.employee).properties.reviews?.relations;
-      if (p.version!==version || !p.result || !p.reviewer || p.next!==question ||
-          !Array.isArray(back) || back.filter(b=>b.blockId===task).length!==1)
-        return state("changed","review");
-    }
-    // The opaque timestamp protects the route but is not proof of authorship.
-    const context={worker,peer,owner,other:untouched(p),title:job.title,content:job.content};
+    // Publication belongs to the case. The transport never writes
+    // a question, changes an assignment or reopens a completed task.
+    const back=people.find(p=>p.id===peer.employee).properties.reviews?.relations;
+    const mirrored=Array.isArray(back) && back.filter(b=>b.blockId===task).length===1;
+    const context={worker,peer,owner,properties:p,title:job.title,content:job.content};
     // The tie-breaker is meaningful only when the peer actually has a
     // request assigned to us. A busy client alone does not prove that.
     const reciprocal=index.items.find(b=>{
@@ -97,37 +91,13 @@
           relation(r.reviewer)===self && relation(r.assignee)===peer.employee) ||
          (r.status==="Назначена" && relation(r.assignee)===self && relation(r.owner)===peer.employee));
     })?.id;
-    return {kind:active?"assigned":"available",context,revision,reciprocal,original:p,
-      patch:{board,task,reviewer:peer.employee,version,result:{title,blockId:result},next:question},
+    return {kind:mirrored?"assigned":"waiting",context,revision,reciprocal,
       route:{card:task,source:result,target:peer.thread,sender:worker.thread,owner:owner.thread,revision}};
   }
 
-  async function savedRevision(first) {
-    const p=first.patch;
-    for (let pass=0; pass<2; pass++) {
-      // No body, archive, chat history or entire roster on a successful save.
-      const [job,person]=await io.read([
-        {id:p.task,depth:0,metadata:true}, {id:p.reviewer,depth:0}
-      ]);
-      const row=job?.properties, revision=job?.metadata?.lastModifiedAt;
-      if (!row || job.id!==p.task || job.type!=="collectionItem" ||
-          person?.id!==p.reviewer || person.type!=="collectionItem" ||
-          person.properties?.state!=="Работает" || person.properties.availability!=="Принимает задачи" ||
-          row.status!=="На проверке" || row.version!==p.version || row.next!==p.next ||
-          row.result?.reference?.blockId!==p.result.blockId || row.result.title!==p.result.title ||
-          relation(row.reviewer)!==p.reviewer ||
-          !same(untouched(row),first.context.other) || !stamp.test(revision) ||
-          !Number.isFinite(Date.parse(revision))) return;
-      const links=person.properties.reviews?.relations;
-      if (Array.isArray(links) && links.filter(b=>b.blockId===p.task).length===1) return revision;
-      // Reverse relations can lag. Never post another update to repair them.
-      if (!pass) await io.delay(2);
-    }
-  }
-
-  // Only this invocation context can link its own confirmed launch to
-  // the precise request. A global receipt lacks the review revision.
-  let admitted;
+  // A general journal receipt lacks a revision and can also predate
+  // this request. Only retain admissions from this instance, by case.
+  const admitted=new Map();
   return async function review(input,mode="preview") {
     if (!["submit","preview"].includes(mode) || !input ||
         ![board,staff,self,input.task].every(valid) ||
@@ -135,55 +105,73 @@
         (input.result!==undefined && !valid(input.result)) ||
         (queue!==undefined && !valid(queue)) ||
         !message(input.question) || !plain(input.reviewer,160)) return state("invalid");
-    const first=await inspect(input);
+    const request={...input};
+    let first=await inspect(request);
+    // Craft mirrors a new reviewer into their queue asynchronously.
+    // Re-read once without writing a second copy of the assignment.
+    if (first.kind==="waiting") {
+      if (mode==="preview") return state("unconfirmed","queue");
+      const previous=first;
+      await io.delay(2);
+      first=await inspect(request);
+      if (first.kind==="waiting") return state("unconfirmed","queue");
+      if (first.kind!=="assigned" || !same(previous.context,first.context) ||
+          previous.revision!==first.revision) return state("changed","queue");
+    }
     if (!first.context) return first;
     if (mode==="preview") return state("preview",first.kind);
 
-    let current=first;
-    if (first.kind==="available") {
-      // Re-read before even trying the transition. The connector also
-      // binds the target of the edit to the original modification stamp.
-      // Never write a reviewer or material, even in the remaining race.
-      const [live]=await io.read([{id:first.patch.task,depth:0,metadata:true}]);
-      if (live?.id!==first.patch.task || live.type!=="collectionItem" ||
-          live.metadata?.lastModifiedAt!==first.revision || live.title!==first.context.title ||
-          !same(live.properties,first.original)) return state("changed","before-save");
-      const saved=await io.save({...first.patch,expected:first.revision});
-      if (saved==="changed") return state("changed","before-save");
-      if (saved!=="ok" && saved!=="unknown") return state("stopped",saved);
-      // Never apply the update twice, including after a lost response.
-      const revision=await savedRevision(first);
-      if (!revision) return state("unconfirmed","save");
-      current={revision,route:{...first.route,revision}};
-    }
     const unchanged=v=>v.kind==="assigned" && same(v.context,first.context) &&
-      same(v.patch,first.patch) && v.revision===current.revision;
-    // A cached acknowledgement is valid only for this exact author,
-    // material, content, task revision, recipient, owner and question.
-    const proof={patch:first.patch,route:current.route,context:first.context};
-    let wait=5,repeat=false,stale;
+      v.revision===first.revision && same(v.route,first.route);
+    const proof={question:request.question,route:first.route,context:first.context};
+    const validTicket=t=>typeof t==="string" && /^\d+\.[a-f0-9]{64}$/.test(t);
+    let wait=5,repeat=false,stale,reconciled=false;
     for (;;) {
-      const route={...current.route,repeat};
+      const route={...first.route,repeat};
       const status=await io.status(route);
       let outcome=status;
       if (status.kind==="ready") {
-        if (!/^\d+\.[a-f0-9]{64}$/.test(status.snapshot)) return state("unconfirmed","snapshot");
+        if (!validTicket(status.snapshot)) return state("unconfirmed","snapshot");
         if (stale===status.snapshot) return state("stopped","unavailable");
         // Sending is the only effect after a fresh card and directory check.
-        if (!unchanged(await inspect(input))) return state("changed","before-send");
-        outcome=await io.write({...route,snapshot:status.snapshot,question:input.question});
+        if (!unchanged(await inspect(request))) return state("changed","before-send");
+        outcome=await io.write({...route,snapshot:status.snapshot,question:request.question});
       }
       if (outcome.kind==="deliver") {
-        admitted=proof;
+        admitted.set(request.task,proof);
         return state("submitted");
       }
       if (outcome.kind==="recorded") {
         // A recorded T/C/S can predate this assignment or refer to a
         // discussion. Only reuse our own exact, successful submission.
-        if (same(admitted,proof) &&
-            unchanged(await inspect(input))) return state("recorded");
-        if (repeat && status.kind==="recorded") return state("unconfirmed","assignment");
+        if (same(admitted.get(request.task),proof) &&
+            unchanged(await inspect(request))) return state("recorded");
         outcome={kind:"unknown"};
+        if (repeat && status.kind==="recorded") {
+          // Even with --repeat a historical reviewer can still be behind a
+          // different current route. Reconcile only the freshly verified
+          // return. A recorded-only observation never submits a message.
+          if (reconciled) return state("unconfirmed","assignment");
+          const back={...route,repeat:false};
+          const mark=await io.status(back);
+          if (mark.kind==="recorded") {
+            if (!validTicket(mark.snapshot)) return state("unconfirmed","snapshot");
+            if (!unchanged(await inspect(request))) return state("changed","before-return");
+            const signal=await io.outcome(back);
+            if (!["unknown","ready","started","uncertain","not_sent","accepted"].includes(signal.kind)) {
+              if (signal.kind!=="disconnected") return state("stopped",signal.kind);
+              outcome=signal;
+            } else {
+              if (!unchanged(await inspect(request))) return state("changed","before-return");
+              outcome=await io.observe({...back,snapshot:mark.snapshot});
+              if (outcome.kind==="recorded") {
+                reconciled=true;
+                if (!unchanged(await inspect(request))) return state("changed","after-return");
+                continue;
+              }
+            }
+          } else if (mark.kind!=="ready") outcome=mark;
+        }
       }
       if (status.kind==="ready" && outcome.kind==="unavailable") {
         // Compare tickets with *identical* flags. Changing --repeat would
@@ -194,7 +182,7 @@
       }
       await io.delay(wait);
       wait=Math.min(60,wait*2);
-      const fresh=await inspect(input);
+      const fresh=await inspect(request);
       if (!unchanged(fresh)) return state("changed","before-retry");
       if (outcome.kind==="unavailable") continue;
       if (outcome.kind==="busy yield" && fresh.reciprocal)
