@@ -13,7 +13,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_delivery import CFG, CLI_ACCEPTS, KEY, NEW_REV, REV, capture, delivery, pack
+from test_delivery import CLI_ACCEPTS, capture
+
+from test_delivery import CFG, KEY, NEW_REV, REV, delivery, pack
 
 
 class RetiringContact(unittest.TestCase):
