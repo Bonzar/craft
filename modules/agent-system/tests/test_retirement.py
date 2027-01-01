@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_delivery import CFG, KEY, NEW_REV, REV, delivery, pack
+from test_delivery import CFG, CLI_ACCEPTS, KEY, NEW_REV, REV, capture, delivery, pack
 
 
 class RetiringContact(unittest.TestCase):
@@ -27,7 +27,7 @@ class RetiringContact(unittest.TestCase):
         self.started = self.home / "launched"
         fake = self.home / "test-cli"
         fake.write_text(f"#!{sys.executable} -I\nimport sys\nsys.stdin.read()\n"
-                        f"open({str(self.started)!r}, 'x').close()\n")
+                        f"open({str(self.started)!r}, 'x').close()\n" + CLI_ACCEPTS)
         fake.chmod(0o700)
         code = Path(delivery.__file__).read_text()
         local = code.replace('CODEX = "/usr/local/bin/codex"', f"CODEX = {str(fake)!r}")
@@ -151,7 +151,7 @@ class RetiringContact(unittest.TestCase):
             self.install(self.updated)
             result = delivery.action(self.updated, state, "send", (worker, card, card),
                                      1000, interactive=True, owner=owner, revision=NEW_REV,
-                                     execute=lambda target, _: calls.append(target))
+                                     execute=capture(calls, 0))
             self.assertEqual(result, "deliver")
         self.assertFalse(self.started.exists())
         self.assertEqual(calls, [worker])

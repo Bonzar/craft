@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from test_delivery import CFG, KEY, REV, NEW_REV, action, delivery, uid
+from test_delivery import CFG, KEY, REV, NEW_REV, accepted, action, capture, delivery, uid
 
 
 def failed(*_):
@@ -49,7 +49,7 @@ class ReviewNoticeTests(unittest.TestCase):
                revision=REV, execute=None):
         key = (owner or self.owner, card or self.card, link or self.link)
         return checked_action(CFG, self.path, op, key, at, interactive=True,
-                      execute=execute or (lambda *args: self.sent.append(args)),
+                      execute=execute or capture(self.sent),
                       review=True, pending_for=worker or self.worker, revision=revision)
 
     def test_only_on_an_uncertain_exit_and_for_this_version(self):
@@ -80,6 +80,7 @@ class ReviewNoticeTests(unittest.TestCase):
         self.assertEqual(self.notice("send"), "unavailable")
         def working(*_):
             self.assertEqual(self.notice("send", at=8000), "unavailable")
+            return "accepted"
         self.assertEqual(self.handoff(execute=working), "deliver")
         self.assertEqual(self.notice("send", at=9000), "unavailable")
         self.assertEqual(self.sent, [])
@@ -136,7 +137,7 @@ class ReviewNoticeTests(unittest.TestCase):
             self.handoff()
         self.assertEqual(self.notice(), "ready")
         self.assertEqual(checked_action(CFG, self.path, "send", (self.worker, self.card, self.card),
-                                1600, interactive=True, execute=lambda *_: None,
+                                1600, interactive=True, execute=accepted,
                                 owner=self.owner, revision=NEW_REV), "deliver")
         self.assertEqual(self.notice("send", at=2200), "unavailable")
         self.assertEqual(checked_action(CFG, self.path, "status", (self.owner, self.card, self.card),
@@ -192,12 +193,12 @@ class ReviewNoticeTests(unittest.TestCase):
         def compose():
             other = (uid(6), uid(73), self.link)
             self.assertEqual(checked_action(CFG, self.path, "send", other, 1050, interactive=True,
-                                    execute=lambda *_: None, review=True,
+                                    execute=accepted, review=True,
                                     owner=self.owner, revision=NEW_REV), "deliver")
             return "Проверь."
 
         self.assertEqual(checked_action(CFG, self.path, "write", KEY, 1060, interactive=True,
-                                execute=lambda *a: self.sent.append(a), read_note=compose,
+                                execute=capture(self.sent), read_note=compose,
                                 owner=self.owner, revision=REV, review=True), "deliver")
         self.assertEqual([dest for dest, _ in self.sent], [self.worker])
 
@@ -267,7 +268,7 @@ class ReviewNoticeTests(unittest.TestCase):
                                           at=1700), "ready")
             self.assertEqual(self.notice(at=1700, worker=who, revision=stamp), "unavailable")
         self.assertEqual(self.handoff(worker=b, revision=NEW_REV, at=1701,
-                                     execute=lambda *_: None), "deliver")
+                                     execute=accepted), "deliver")
 
     def test_busy_replacement_retires_an_already_ready_notice(self):
         from unittest.mock import patch
@@ -416,7 +417,7 @@ class ReviewNoticeTests(unittest.TestCase):
         for at in (1000, 1010, 1020):
             self.assertEqual(handoff(busy, at), "busy")
             self.assertEqual(self.handoff(op="status"), "ready")
-        self.assertEqual(handoff(lambda *_: None, 1030), "deliver")
+        self.assertEqual(handoff(accepted, 1030), "deliver")
         self.assertEqual(handoff(self.unexpected, 1040), "recorded")
         self.assertEqual(self.notice(at=1700), "unavailable")
 
@@ -521,7 +522,7 @@ class ReviewNoticeTests(unittest.TestCase):
                                 recorded_only=True, execute=self.unexpected,
                                 snapshot=mark, **opts), "unavailable")
         self.assertEqual(action(CFG, self.path, "send", KEY, 904, interactive=True,
-                                execute=lambda *_: None, snapshot=mark, **opts), "deliver")
+                                execute=accepted, snapshot=mark, **opts), "deliver")
         self.assertEqual(action(CFG, self.path, "send", KEY, 905, interactive=True,
                                 execute=self.unexpected, snapshot=mark, **opts), "unavailable")
 

@@ -142,8 +142,11 @@ def submit(target, body, *, started=None, accepted=None):
         raise NotSubmitted(refusal)
     if code and turn_started:
         raise StartedWithoutResult()
-    if code:
+    # A clean process exit alone says nothing about which turn ran. An
+    # interrupted event stream (even with code zero) must remain retryable.
+    if not turn_started:
         raise SubmissionUncertain("quiet" if phase == "active" and code != 1 else phase)
+    return "accepted"
 
 
 def dispatch(target, body, started):
@@ -197,8 +200,6 @@ def dispatch(target, body, started):
                 notify(PHASE_CODES.get(exc.phase, b"?"))
             except OSError:
                 notify(b"?")
-            else:
-                notify(b"O")
         finally:
             os._exit(0)
     os.close(signal_fd)
@@ -218,9 +219,8 @@ def dispatch(target, body, started):
         raise FileNotFoundError()
     if event == b"D":
         raise PermissionError()
-    if event != b"O":
-        phase = next((name for name, signal in PHASE_CODES.items() if signal == event), "unknown")
-        raise SubmissionUncertain(phase)
+    phase = next((name for name, signal in PHASE_CODES.items() if signal == event), "unknown")
+    raise SubmissionUncertain(phase)
 
 
 def revision_id(value):
@@ -473,7 +473,10 @@ def bound_link(db, key):
 
 
 def receipt_for(db, key):
-    return db.execute("""SELECT h.sent, h.taken, h.held, d.result, d.epoch, d.discussion
+    # Older clients used 'success' for exit zero even without turn.started.
+    # Keep the original clock and addresses, never upgrade this to admission.
+    return db.execute("""SELECT h.sent, h.taken, h.held,
+        CASE d.result WHEN 'success' THEN 'uncertain' ELSE d.result END, d.epoch, d.discussion
         FROM handover h
         LEFT JOIN delivery_outcome d ON d.recipient=h.recipient AND d.card=h.card
             AND d.source=h.source AND d.first_attempt=h.sent
@@ -578,7 +581,7 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
         if promote:
             prior = None
         recorded = prior and not repeat and (
-            prior[1] is not None or prior[3] in ("accepted", "success"))
+            prior[1] is not None or prior[3] == "accepted")
         retired = confirming and db.execute("""SELECT 1 FROM retired_review
                 WHERE card=? AND source=? AND worker=? AND revision=?""",
                 (card, source, target, revision)).fetchone()
@@ -874,6 +877,8 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
             try:
                 receipt = launch(routing, execute, target, body or message(
                     config, target, card, source, question=question))
+                if receipt != "accepted":
+                    raise SubmissionUncertain()
             except SubmissionUncertain as exc:
                 # A slow or successful review is not an outage. Only a known
                 # ambiguous exit can enable the owner's one-time check.
@@ -914,7 +919,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                 db.commit()
                 raise
             else:
-                finish(db, key, first_attempt, "accepted" if receipt == "accepted" else "success")
+                finish(db, key, first_attempt, "accepted")
                 if review and pending_for is None:
                     db.execute("""UPDATE review_target SET uncertain=0 WHERE card=?
                         AND source=? AND worker=? AND (revision=? OR owner=?)""",

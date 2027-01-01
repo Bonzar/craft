@@ -23,6 +23,7 @@ class RetryTests(unittest.TestCase):
             self.sent.append((target, body))
             if error:
                 raise error
+            return "accepted"
         return action(CFG, self.state, op, key, at, interactive=True, execute=post,
                       read_note=lambda: self.note, **kw)
 
@@ -36,7 +37,7 @@ class RetryTests(unittest.TestCase):
             self.assertEqual(self.call(), "ready")
             self.assertEqual(self.call(outcome=True), "uncertain" if i % 2 else "started")
         self.assertEqual(self.call("write", at=1100), "deliver")
-        self.assertEqual(self.call(outcome=True), "success")
+        self.assertEqual(self.call(outcome=True), "accepted")
         self.assertEqual(self.call(), "recorded")
         self.assertEqual(self.call("send"), "recorded")
         self.assertEqual(len(self.sent), 19)
@@ -52,7 +53,7 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.call(outcome=True), "unknown")
         self.assertEqual(self.call(elapsed=True), "recorded 300")
         self.assertEqual(self.call("send"), "deliver")
-        self.assertEqual(self.call(outcome=True), "success")
+        self.assertEqual(self.call(outcome=True), "accepted")
         with sqlite3.connect(self.state / "handover.sqlite") as db:
             self.assertEqual(db.execute("SELECT * FROM handover").fetchall(),
                              [(*KEY, 700, None, 0)])
@@ -83,7 +84,7 @@ class RetryTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertEqual(self.call("send", snapshot=first, **route), "unavailable")
         self.assertEqual(self.call("write", snapshot=second, **route), "deliver")
-        self.assertEqual(self.call(outcome=True), "success")
+        self.assertEqual(self.call(outcome=True), "accepted")
         self.assertEqual(self.call("send", (uid(8), *KEY[1:]), 2000,
                                    review=True, pending_for=KEY[0], revision=REV), "unavailable")
         self.assertEqual(len(self.sent), 2)
@@ -116,7 +117,7 @@ class RetryTests(unittest.TestCase):
                 self.assertEqual(self.sent[-1][0], peer)
                 self.assertIn("blockId=" + source, self.sent[-1][1])
                 self.assertEqual(self.call(key=material, **offer).split()[0], "recorded")
-                self.assertEqual(self.call(key=material, outcome=True), "success")
+                self.assertEqual(self.call(key=material, outcome=True), "accepted")
                 self.assertEqual(self.call("send", task, snapshot=stale, **options),
                                  "unavailable")
                 self.assertEqual(self.call(key=(peer, card, card), at=2011, pending_for=worker,
@@ -129,7 +130,7 @@ class RetryTests(unittest.TestCase):
         offer = dict(review=True, owner=owner, revision=NEW_REV)
         notice = dict(review=True, pending_for=worker, revision=NEW_REV)
         token = self.ticket(KEY, **offer)
-        self.assertEqual(self.call(key=KEY, outcome=True), "success")
+        self.assertEqual(self.call(key=KEY, outcome=True), "accepted")
         with self.assertRaises(delivery.SubmissionUncertain):
             self.call("send", KEY, 2000, snapshot=token, **offer,
                       error=delivery.SubmissionUncertain())
@@ -163,7 +164,7 @@ class RetryTests(unittest.TestCase):
             self.assertEqual(self.call("write", material, 1620, **opts,
                                        snapshot=self.ticket(material, **opts)), "deliver")
             self.assertEqual(self.call(key=material, **opts).split()[0], "recorded")
-            self.assertEqual(self.call(key=material, outcome=True), "success")
+            self.assertEqual(self.call(key=material, outcome=True), "accepted")
 
     def test_busy_first_request_does_not_look_delivered_on_rollback(self):
         from unittest.mock import patch
@@ -344,7 +345,7 @@ class RetryTests(unittest.TestCase):
                           error=delivery.SubmissionUncertain())
             self.assertEqual(self.call(op, key, 1100, snapshot=self.ticket(key)), "deliver")
             self.assertEqual(self.call(key=key, outcome=True), "uncertain")
-            self.assertEqual(self.call(key=key, outcome=True, discussion=True), "success")
+            self.assertEqual(self.call(key=key, outcome=True, discussion=True), "accepted")
             self.assertEqual(self.call(key=key), "recorded")
             ticket = self.ticket(key, **review)
             with patch.object(delivery, "claim_chat", return_value=False):
@@ -353,7 +354,7 @@ class RetryTests(unittest.TestCase):
                                        pending_for=worker, revision=REV), "ready")
             self.assertEqual(self.call("write", key, 1610, **review,
                                        snapshot=self.ticket(key, **review)), "deliver")
-            self.assertEqual(self.call(key=key, outcome=True), "success")
+            self.assertEqual(self.call(key=key, outcome=True), "accepted")
             self.assertEqual(self.call(key=(uid(7), card, source), at=1611, review=True,
                                        pending_for=worker, revision=REV), "unavailable")
 
@@ -397,10 +398,10 @@ class RetryTests(unittest.TestCase):
             self.call("send", snapshot=self.ticket(KEY, **route),
                       error=delivery.SubmissionUncertain(), **route)
         self.assertEqual(self.call("write", snapshot=self.ticket(KEY)), "deliver")
-        self.assertEqual(self.call(outcome=True, discussion=True), "success")
+        self.assertEqual(self.call(outcome=True, discussion=True), "accepted")
         self.assertEqual(self.call(outcome=True), "uncertain")
         self.assertEqual(self.call("send", snapshot=self.ticket(KEY, **route), **route), "deliver")
-        self.assertEqual(self.call(outcome=True), "success")
+        self.assertEqual(self.call(outcome=True), "accepted")
         self.assertEqual(self.call("send", question=True), "unavailable")
         for opts in ({}, dict(assign=True), dict(outcome=True, question=True)):
             with self.assertRaises(ValueError):
@@ -414,13 +415,13 @@ class RetryTests(unittest.TestCase):
                              "busy")
         self.assertEqual(self.call("send", at=1050, snapshot=self.ticket(KEY)), "deliver")
         self.assertEqual(self.call(outcome=True), "ready")
-        self.assertEqual(self.call(outcome=True, discussion=True), "success")
+        self.assertEqual(self.call(outcome=True, discussion=True), "accepted")
         with self.assertRaises(delivery.SubmissionUncertain):
             self.call("send", at=1100, snapshot=self.ticket(KEY, **review), **review,
                       error=delivery.SubmissionUncertain())
         self.assertEqual(self.call(at=1699, elapsed=True), "recorded 599")
         self.assertEqual(self.call(outcome=True), "uncertain")
-        self.assertEqual(self.call(outcome=True, discussion=True), "success")
+        self.assertEqual(self.call(outcome=True, discussion=True), "accepted")
 
     def test_new_discussion_on_a_legacy_link_still_allows_a_decision(self):
         self.call()
@@ -442,7 +443,7 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.call("send", new, assign=True,
                                    snapshot=self.ticket(new, assign=True)), "deliver")
         self.assertEqual(self.call("send", KEY, assign=True, snapshot=token), "unavailable")
-        self.assertEqual(self.call(key=KEY, outcome=True), "success")
+        self.assertEqual(self.call(key=KEY, outcome=True), "accepted")
         self.assertEqual(len(self.sent), 2)
 
     def test_busy_on_first_decision_does_not_turn_discussion_into_delivery(self):
@@ -902,11 +903,11 @@ if result.read_text() == 'done':
                                     read_note=change, execute=self.fail), "unavailable")
             self.assertEqual(self.call("send", old), "unavailable")
             self.assertEqual(self.call("send", old, repeat=True), "unavailable")
-            self.assertEqual(self.call(key=new, outcome=True), "success")
+            self.assertEqual(self.call(key=new, outcome=True), "accepted")
             # An advisory message that is still relevant needs a new
             # status and Craft re-read. It cannot reassign the work.
             self.assertEqual(self.call("write", old, snapshot=self.ticket(old)), "deliver")
-            self.assertEqual(self.call(key=new, outcome=True), "success")
+            self.assertEqual(self.call(key=new, outcome=True), "accepted")
 
     def test_crossed_calls_have_opposite_busy_advice_and_both_can_continue(self):
         a, b = uid(5), uid(6)
