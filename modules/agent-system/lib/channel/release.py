@@ -145,7 +145,12 @@ def publish(payload, expected, base, contacts=None):
         link = Path(tmp) / "client"
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            # A switch waiting behind a call or another install could run
+            # after the operator's checked window, even on the same base.
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                sys.exit("delivery or installation busy. Skip this window and recheck before retrying")
             # A concurrent change may have removed a recipient after packing.
             # Compare and switch under the same lock used to admit messages.
             previous, installed = active_release(current, root)
