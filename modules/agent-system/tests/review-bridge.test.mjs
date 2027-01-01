@@ -6,7 +6,7 @@ const factory=Function("return "+readFileSync(new URL("../lib/review-tools.js",i
 const id=n=>"00000000-0000-0000-0000-"+n.toString(16).padStart(12,"0");
 const task=id(1),board=id(2),reviewer=id(3),staff=id(4),source=id(5);
 const version="Расчёт · v2",question="Посмотри эту задачу и дай обратную связь.";
-const patch={board,task,reviewer,version,result:{blockId:source,title:version},next:question};
+const patch={board,task,reviewer,version,expected:'2026-12-30T14:00:00.152Z',result:{blockId:source,title:version},next:question};
 const route={target:id(10),card:task,source,owner:id(11),sender:id(12),
   revision:"2026-12-30T14:00:00.152Z",repeat:false};
 const snapshot="1."+"d".repeat(64);
@@ -84,27 +84,29 @@ test("read throttling backs off, an explicit refusal is final",async()=>{
   assert.equal(g.read.length,1);
 });
 
-test("one edit and two chained confirmations never leak data to a shell",async()=>{
+test("the native chain binds the edit to the original revision and preserves assignments",async()=>{
   const f=setup();
-  f.w=[text("Updated.\n\n"+row(block(1))+"\n\n"+row(block(3)))];
+  f.w=[text(row(block(1))+"\n\nUpdated.")];
   assert.equal(await f.port.save(patch),"ok");
-  assert.deepEqual(await f.port.read(saved),[block(1),block(3)]);
   assert.equal(f.save.length,1);
   assert.equal(f.read.length+f.shell.length,0);
-  const [edit,...checks]=f.save[0].split("; ");
-  assert.ok(edit.startsWith("collections items-update --collection "+board+" --id "+task+" "));
-  for(const value of ["--reviewer "+reviewer,"--next '"+question+"'",
-    "--version '"+version+"'","--status 'На проверке'","--result '"+JSON.stringify({title:version,blockId:source})+"'"])
-    assert.ok(edit.includes(value),value);
-  assert.doesNotMatch(edit,/--owner|--assignee|--review\s|--closed|--allow-new-options/);
-  assert.equal(checks.length,2);
-  assert.ok(checks.every(q=>q.startsWith("blocks get ")&&q.includes("--depth 0")));
+  const [check,edit,...more]=f.save[0].split("; ");
+  assert.equal(check,"blocks get "+task+" --depth 0 --format json --fetchMetadata");
+  const idRef='@1.data[0].metadata.lastModifiedAt.replace("'+patch.expected+'","'+task+'")';
+  assert.equal(edit,"collections items-update --collection "+board+" --id "+idRef+
+    " --next '"+question+"' --status 'На проверке'");
+  assert.doesNotMatch(edit,/--owner|--assignee|--review|--closed|--result|--version|--allow-new-options/);
+  assert.equal(more.length,0);
+  const other="2026-12-30T14:00:01.152Z";
+  assert.equal(other.replace(patch.expected,task),other);
+  assert.equal(patch.expected.replace(patch.expected,task),task);
 });
 
-test("never repeat a write after a lost response or cache unrelated rows",async()=>{
-  for(const problem of [new Error("network timeout"),text("Updated."),text(row(block(2))+"\n\n"+row(block(1)))]){
+test("never repeat a write after a lost response or reuse pre-edit data as confirmation",async()=>{
+  for(const [problem,kind] of [[new Error("network timeout"),"unknown"],
+    [{...text("Item not found"),isError:true},"unknown"],[text(row(block(1))),"ok"]]){
     const f=setup();f.w=[problem]; f.r=[text(row(block(1))+"\n\n"+row(block(3)))];
-    assert.equal(await f.port.save(patch),"unknown");
+    assert.equal(await f.port.save(patch),kind);
     assert.deepEqual(await f.port.read(saved),[block(1),block(3)]);
     assert.equal(f.save.length,1);assert.equal(f.read.length,1);
   }
@@ -115,7 +117,8 @@ test("never repeat a write after a lost response or cache unrelated rows",async(
 
 test("malformed addresses and content cannot reach either tool",async()=>{
   const f=setup();
-  for(const bad of [{...patch,reviewer:"--help"},{...patch,next:"x; another"},
+  for(const bad of [{...patch,expected:"yesterday"},{...patch,expected:undefined},
+    {...patch,expected:'x").append("x'},{...patch,reviewer:"--help"},{...patch,next:"x; another"},
     {...patch,version:"x' --name"},{...patch,result:{title:"текст' --name",blockId:source}},
     {...patch,next:"@1.block"}]) await assert.rejects(()=>f.port.save(bad));
   await assert.rejects(()=>f.port.read([{id:task,depth:"1; bad"}]));
@@ -216,5 +219,17 @@ test("the active view returns typed rows, without loading closed work",async()=>
     const g=setup(); g.r=[response];
     await assert.rejects(()=>g.port.read(q));
     assert.equal(g.save.length+g.shell.length,0);
+  }
+});
+
+test("a transport exit can be retried but a refusal or an unknown error cannot",async()=>{
+  for(const [failure,kind] of [["Connection to host closed by remote host.","disconnected"],
+    ["","disconnected"],["client_loop: send disconnect: Broken pipe","disconnected"],
+    ["Permission denied (publickey).","denied"],["Host key verification failed.","invalid"],
+    ["broken command","invalid"]]) {
+    const f=setup();
+    f.s=[session(addr),session(line),end(failure,255)];
+    assert.equal((await f.port.write({...route,question,snapshot})).kind,kind);
+    assert.equal(f.stdin.length,2);
   }
 });

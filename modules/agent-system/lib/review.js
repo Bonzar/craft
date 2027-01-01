@@ -63,28 +63,22 @@
     if (!worker || !owner || !peer || relation(p.assignee)!==self ||
         peer.employee===owner.employee || peer.employee===self ||
         (decisionBy!==undefined && identify(people,decisionBy)?.employee!==owner.employee) ||
-        (p.reviewer && relation(p.reviewer)!==peer.employee)) return state("unavailable","roles");
+        relation(p.reviewer)!==peer.employee) return state("unavailable","roles");
 
-    // Never infer the version from free text. One standalone, named result
-    // at the end also prevents a repeat after an unlinked reply was posted.
-    const selected=input.result ?? p.result?.reference?.blockId;
-    const result=selected ?? unique(job.content?.filter(b=>b.type==="page"))?.id;
-    if (!valid(result) || [task,board,staff,self].includes(result)) return state("changed","material");
+    // An attachment or a free-form name can be a draft. Only the
+    // published link and version can identify a reviewable result.
+    const result=p.result?.reference?.blockId;
+    const title=p.result?.title,version=p.version;
+    if (!valid(result) || [task,board,staff,self].includes(result) ||
+        !plain(title,160) || (input.result!==undefined && input.result!==result))
+      return state("changed","material");
+    if (!plain(version,160)) return state("changed","version");
     const page=unique(job.content?.filter(b=>b.id===result));
     if (!page || job.content.at(-1)!==page) return state("changed","material");
     const named=page.type==="page" && page.content?.length && plain(page.markdown,160);
     const written=(page.type==="text" && page.markdown?.trim()) ||
       (page.type==="code" && page.rawCode?.trim());
-    const registered=p.result?.reference?.blockId===result && plain(p.result.title,160) &&
-      plain(p.version,160);
-    if (!named && !(registered && written)) return state("changed","material");
-    if (selected===undefined && !/(?:^|\s)v\d+(?:\.\d+)*$/i.test(page.markdown))
-      return state("changed","material");
-    if (!registered && (p.result || (p.version && p.version!==page.markdown)))
-      return state("changed","version");
-    // A link caption is not necessarily the version. Keep both as supplied.
-    const version=registered?p.version:page.markdown;
-    const title=registered?p.result.title:version;
+    if (!named && !written) return state("changed","material");
     const active=p.status==="На проверке";
     if (active) {
       const back=people.find(p=>p.id===peer.employee).properties.reviews?.relations;
@@ -103,7 +97,7 @@
           relation(r.reviewer)===self && relation(r.assignee)===peer.employee) ||
          (r.status==="Назначена" && relation(r.assignee)===self && relation(r.owner)===peer.employee));
     })?.id;
-    return {kind:active?"assigned":"available",context,revision,reciprocal,
+    return {kind:active?"assigned":"available",context,revision,reciprocal,original:p,
       patch:{board,task,reviewer:peer.employee,version,result:{title,blockId:result},next:question},
       route:{card:task,source:result,target:peer.thread,sender:worker.thread,owner:owner.thread,revision}};
   }
@@ -131,6 +125,9 @@
     }
   }
 
+  // Only this invocation context can link its own confirmed launch to
+  // the precise request. A global receipt lacks the review revision.
+  let admitted;
   return async function review(input,mode="preview") {
     if (!["submit","preview"].includes(mode) || !input ||
         ![board,staff,self,input.task].every(valid) ||
@@ -144,7 +141,15 @@
 
     let current=first;
     if (first.kind==="available") {
-      const saved=await io.save(first.patch);
+      // Re-read before even trying the transition. The connector also
+      // binds the target of the edit to the original modification stamp.
+      // Never write a reviewer or material, even in the remaining race.
+      const [live]=await io.read([{id:first.patch.task,depth:0,metadata:true}]);
+      if (live?.id!==first.patch.task || live.type!=="collectionItem" ||
+          live.metadata?.lastModifiedAt!==first.revision || live.title!==first.context.title ||
+          !same(live.properties,first.original)) return state("changed","before-save");
+      const saved=await io.save({...first.patch,expected:first.revision});
+      if (saved==="changed") return state("changed","before-save");
       if (saved!=="ok" && saved!=="unknown") return state("stopped",saved);
       // Never apply the update twice, including after a lost response.
       const revision=await savedRevision(first);
@@ -153,6 +158,9 @@
     }
     const unchanged=v=>v.kind==="assigned" && same(v.context,first.context) &&
       same(v.patch,first.patch) && v.revision===current.revision;
+    // A cached acknowledgement is valid only for this exact author,
+    // material, content, task revision, recipient, owner and question.
+    const proof={patch:first.patch,route:current.route,context:first.context};
     let wait=5,repeat=false,stale;
     for (;;) {
       const route={...current.route,repeat};
@@ -165,20 +173,23 @@
         if (!unchanged(await inspect(input))) return state("changed","before-send");
         outcome=await io.write({...route,snapshot:status.snapshot,question:input.question});
       }
-      if (outcome.kind==="deliver") return state("submitted");
-      const recorded=outcome.kind==="recorded";
-      if (recorded) {
-        outcome=await io.outcome(route);
-        if (outcome.kind==="accepted") return state("recorded");
-        if (outcome.kind==="ready") outcome={kind:"unknown"};
-        if (repeat && status.kind==="recorded" && outcome.kind!=="denied")
-          return state("unconfirmed","assignment");
+      if (outcome.kind==="deliver") {
+        admitted=proof;
+        return state("submitted");
+      }
+      if (outcome.kind==="recorded") {
+        // A recorded T/C/S can predate this assignment or refer to a
+        // discussion. Only reuse our own exact, successful submission.
+        if (same(admitted,proof) &&
+            unchanged(await inspect(input))) return state("recorded");
+        if (repeat && status.kind==="recorded") return state("unconfirmed","assignment");
+        outcome={kind:"unknown"};
       }
       if (status.kind==="ready" && outcome.kind==="unavailable") {
         // Compare tickets with *identical* flags. Changing --repeat would
         // itself change the ticket without proving the route had moved.
         stale=status.snapshot;
-      } else if (!["busy","busy yield","started","uncertain","unknown","not_sent"].includes(outcome.kind)) {
+      } else if (!["busy","busy yield","started","uncertain","unknown","not_sent","disconnected"].includes(outcome.kind)) {
         return state("stopped",outcome.kind);
       }
       await io.delay(wait);
@@ -188,12 +199,13 @@
       if (outcome.kind==="unavailable") continue;
       if (outcome.kind==="busy yield" && fresh.reciprocal)
         return state("pending",fresh.reciprocal);
-      // A concurrent turn may already have started. Check just this
-      // handover, never the recipient's conversation.
+      // A denied attempt must stop even when the connection broke.
+      // An unscoped accepted value cannot prove this review started.
+      if (status.kind==="disconnected") continue;
       const signal=await io.outcome(route);
-      if (signal.kind==="accepted") return state("recorded");
-      if (!["unknown","ready","started","uncertain","not_sent"].includes(signal.kind))
+      if (!["unknown","ready","started","uncertain","not_sent","accepted","disconnected"].includes(signal.kind))
         return state("stopped",signal.kind);
+      if (signal.kind==="disconnected") continue;
       stale=undefined;
       repeat=true;
     }

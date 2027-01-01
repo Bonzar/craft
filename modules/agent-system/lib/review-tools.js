@@ -102,44 +102,37 @@
     }
     return block;
   }
-  let confirmation;
   async function read(qs) {
     check(Array.isArray(qs) && qs.length>0 && qs.length<=3);
-    const cached=confirmation;
-    confirmation=undefined;
-    if (cached && cached.key===qs.map(q=>query(q)).join("; ")) return cached.blocks;
     const pages=await batch(qs);
     return Promise.all(pages.map((page,i)=>complete(qs[i],page)));
   }
 
-  async function save({board,task,version,result,reviewer,next}) {
+  async function save({board,task,version,result,reviewer,next,expected}) {
     ids(board,task,result?.blockId,reviewer);
     check(new Set([board,task,result.blockId,reviewer]).size===4);
     plain(result.title,160);
     plain(version,160);
     message(next);
-    // The native three-command batch mutates one item once, then reads
-    // both ends of the relation. A failed read is never a second edit.
-    const link=JSON.stringify({title:result.title,blockId:result.blockId});
-    const edit="collections items-update --collection "+board+" --id "+task+
-      " --reviewer "+reviewer+" --version '"+version+"' --result '"+link+
-      "' --next '"+next+"' --status 'На проверке'";
-    const qs=[{id:task,depth:0,metadata:true},{id:reviewer,depth:0}];
-    const key=qs.map(q=>query(q)).join("; ");
-    confirmation=undefined;
+    check(typeof expected==="string" && stamp.test(expected) && Number.isFinite(Date.parse(expected)),
+      "invalid original revision");
+    // The connector has no atomic compare-and-set. Read the revision in
+    // the same chain. A mismatched timestamp cannot name any Craft row.
+    // The only fields this operation can write are Next and Status.
+    const read=query({id:task,depth:0,metadata:true});
+    const guarded='@1.data[0].metadata.lastModifiedAt.replace("'+expected+'","'+task+'")';
+    const edit="collections items-update --collection "+board+" --id "+guarded+
+      " --next '"+next+"' --status 'На проверке'";
     let res;
-    try {res=await tools.mcp__codex_apps__craft_craft_write({command:edit+"; "+key});}
+    try {res=await tools.mcp__codex_apps__craft_craft_write({command:read+"; "+edit});}
     catch(e) {
       if (denied(e.message) || !transient(e.message)) throw e;
       return "unknown";
     }
+    // The actual card and reverse relation are always read back together.
+    // Never replay a write after a lost response or parse a body as evidence.
     if (res?.isError) return denied(responses(res).join(" "))?"denied":"unknown";
-    try {
-      const pages=parse(qs,responses(res).slice(-2));
-      if (pages.some(p=>p.cursor!=null)) return "unknown";
-      confirmation={key,blocks:pages.map(p=>p.block)};
-      return "ok";
-    } catch {return "unknown";}
+    return "ok";
   }
 
   // Only these two fixed commands may cross the shell. The separate
@@ -150,7 +143,12 @@
   };
   const address="Адреса и параметры: ", prompt="Сообщение коллеге без ссылок: ";
   function report(mode,output,code,sent) {
-    const s=output.replace(/\r/g,"").trim().replace(/\nConnection to [^\n]+ closed\.$/,"").trim();
+    const s=output.replace(/\r/g,"").trim().replace(/(?:^|\n)Connection to [\w.:-]+ closed\.$/,"").trim();
+    if (code===255) {
+      const broken=/^(?:Connection to [\w.:-]+ (?:closed by remote host|timed out)|Connection (?:reset|closed) by [\w.:-]+(?: port \d+)?|client_loop: send disconnect: Broken pipe|ssh: connect to host [\w.:-]+ port \d+: (?:Connection timed out|Connection refused|Network is unreachable))\.?$/;
+      if ((!s && sent) || broken.test(s)) return {kind:"disconnected"};
+      return {kind:denied(s)?"denied":"invalid"};
+    }
     if (code===1 && sent && /^Неясно, дошло ли сообщение\.[^\n]*$/.test(s)) return {kind:"uncertain"};
     if (code===1 && sent && /^Рабочий чат начал обрабатывать сообщение\.[^\n]*$/.test(s))
       return {kind:"started"};
