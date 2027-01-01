@@ -1,0 +1,11 @@
+{
+  "tick": 600,
+  "seats": 3,
+  "events": [
+    {"now":0,"meter":{"measured":0,"limits":["weekly"],"remaining":[6000],"resets":[28800],"through":[0],"error":[100],"external":[200],"rate":[50],"lag":120,"max_age":90,"interactive":[500],"personal":[300],"allowed":true,"verified":[true],"announced":[3000],"event":["A"]},"requests":[{"step":1,"cost":[100],"seconds":240}]},
+    {"now":600,"meter":{"measured":600,"limits":["weekly"],"remaining":[5900],"resets":[28800],"through":[600],"error":[100],"external":[200],"rate":[50],"lag":120,"max_age":90,"interactive":[500],"personal":[300],"allowed":true},"requests":[{"step":2,"cost":[100],"seconds":240}],"facts":[{"ticket":1,"step":1,"state":"settled","finished":240,"actual":[100]}]},
+    {"now":1200,"meter":{"measured":1200,"limits":["weekly"],"remaining":[5800],"resets":[28800],"through":[1200],"error":[100],"external":[200],"rate":[50],"lag":120,"max_age":90,"interactive":[500],"personal":[300],"allowed":true},"requests":[{"step":3,"cost":[100],"seconds":240}],"facts":[{"ticket":2,"step":2,"state":"settled","finished":840,"actual":[100]}]},
+    {"now":1800,"meter":{"measured":1800,"limits":["weekly"],"remaining":[5700],"resets":[28800],"through":[1800],"error":[100],"external":[200],"rate":[50],"lag":120,"max_age":90,"interactive":[500],"personal":[300],"allowed":true},"requests":[{"step":4,"cost":[100],"seconds":240}],"facts":[{"ticket":3,"step":3,"state":"settled","finished":1440,"actual":[100]}]},
+    {"now":1801,"meter":{"measured":1801,"limits":["weekly"],"remaining":[5700],"resets":[28800],"through":[1801],"error":[100],"external":[200],"rate":[50],"lag":120,"max_age":90,"interactive":[500],"personal":[300],"allowed":true,"verified":[true],"announced":[0],"event":["A"],"replaces":[3000]},"facts":[{"ticket":4,"step":4,"state":"refused"}],"requests":[{"step":4,"cost":[100],"seconds":240},{"step":5,"cost":[100],"seconds":240},{"step":6,"cost":[100],"seconds":240}]}
+  ]
+}

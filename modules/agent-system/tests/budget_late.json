@@ -1,0 +1,13 @@
+{
+  "tick": 600,
+  "seats": 3,
+  "events": [
+    {"now":0,"meter":{"measured":0,"limits":["weekly"],"remaining":[6000],"resets":[28800],"through":[0],"error":[100],"external":[200],"rate":[50],"lag":120,"max_age":90,"interactive":[500],"personal":[300],"allowed":true,"announced":[3000],"replaces":[0],"event":["A"],"verified":[true]},"requests":[{"step":1,"cost":[100],"seconds":240}]},
+    {"now":600,"meter":{"measured":600,"limits":["weekly"],"remaining":[6000],"resets":[28800],"through":[600],"error":[100],"external":[200],"rate":[50],"lag":120,"max_age":90,"interactive":[500],"personal":[300],"allowed":true},"facts":[{"ticket":1,"step":1,"state":"unknown"}],"requests":[{"step":2,"cost":[80],"seconds":240}]},
+    {"now":840,"meter":{"measured":840,"limits":["weekly"],"remaining":[5920],"resets":[28800],"through":[840],"error":[100],"external":[200],"rate":[50],"lag":120,"max_age":90,"interactive":[500],"personal":[300],"allowed":true},"facts":[{"ticket":2,"step":2,"state":"settled","finished":840,"actual":[80]}]},
+    {"now":1200,"meter":{"measured":1200,"limits":["weekly"],"remaining":[5920],"resets":[28800],"through":[1200],"error":[100],"external":[200],"rate":[50],"lag":120,"max_age":90,"interactive":[500],"personal":[300],"allowed":true},"requests":[{"step":3,"cost":[115],"seconds":240}]},
+    {"now":1201,"meter":{"measured":1201,"limits":["weekly"],"remaining":[5920],"resets":[28800],"through":[1200],"error":[100],"external":[200],"rate":[50],"lag":120,"max_age":90,"interactive":[500],"personal":[300],"allowed":true,"announced":[0],"replaces":[3000],"event":["A"],"verified":[true]},"facts":[{"ticket":3,"step":3,"state":"refused"}]},
+    {"now":1202,"permission":true,"preview":true,"requests":[{"step":4,"cost":[115],"seconds":240}]},
+    {"now":1203,"facts":[{"ticket":1,"step":1,"state":"settled","finished":1203,"actual":[200]}],"preview":true,"requests":[{"step":4,"cost":[115],"seconds":240},{"step":5,"cost":[114],"seconds":240}],"meter":{"measured":1203,"limits":["weekly"],"remaining":[5920],"resets":[28800],"through":[1200],"error":[100],"external":[200],"rate":[50],"lag":120,"max_age":90,"interactive":[500],"personal":[300],"allowed":true}}
+  ]
+}
