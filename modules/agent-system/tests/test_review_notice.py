@@ -370,6 +370,15 @@ class ReviewNoticeTests(unittest.TestCase):
         self.assertEqual(observe(b, later, recorded_only=True, can_launch=lambda: False),
                          "unavailable")
         self.assertEqual(self.notice(at=1701, revision=NEW_REV), "ready")
+
+        def paused_while_waiting():
+            (self.path / "paused").touch()
+            return True
+
+        self.assertEqual(observe(b, later, recorded_only=True, can_launch=paused_while_waiting),
+                         "paused")
+        (self.path / "paused").unlink()
+        self.assertEqual(self.notice(at=1701, revision=NEW_REV), "ready")
         self.assertEqual(observe(b, later, recorded_only=True), "recorded")
         self.assertEqual(self.notice(at=1701, revision=NEW_REV), "unavailable")
         self.assertEqual(self.notice(at=2400, worker=b, revision=later), "unavailable")

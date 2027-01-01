@@ -547,6 +547,52 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(state, "ready")
         return token
 
+    def test_pause_while_waiting_for_the_release_lock_preserves_the_request(self):
+        marker = self.state / "paused"
+
+        def admit():
+            # An operator paused and inspected the unchanged installation
+            # while the sender waited for its shared lock.
+            marker.touch()
+            return True
+
+        for op in ("write", "send"):
+            for route in (dict(assign=True), dict(review=True, owner=uid(7), revision=REV)):
+                with self.subTest(op=op, route=route):
+                    key = (KEY[0], uid(9130 + len(self.sent)), KEY[2])
+                    before = self.ticket(key, **route)
+                    count = len(self.sent)
+                    try:
+                        result = self.call(op, key, can_launch=admit, snapshot=before, **route)
+                        self.assertEqual(result, "paused")
+                        self.assertEqual(len(self.sent), count)
+                        self.assertEqual(self.ticket(key, **route), before)
+                    finally:
+                        marker.unlink(missing_ok=True)
+                    self.assertEqual(self.call(op, key, snapshot=self.ticket(key, **route),
+                                               **route), "deliver")
+                    self.assertEqual(len(self.sent), count + 1)
+
+    def test_pause_at_admission_does_not_consume_the_owners_warning(self):
+        route = dict(review=True, revision=REV, owner=uid(7))
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("write", snapshot=self.ticket(KEY, **route), **route,
+                      error=delivery.SubmissionUncertain())
+        alert = dict(key=(uid(7), *KEY[1:]), review=True, pending_for=KEY[0], revision=REV)
+        marker = self.state / "paused"
+
+        def admit():
+            marker.touch()
+            return True
+
+        self.assertEqual(self.call(at=1599, **alert), "unavailable")
+        self.assertEqual(self.call("send", at=1600, can_launch=admit, **alert), "paused")
+        self.assertEqual(len(self.sent), 1)
+        marker.unlink()
+        self.assertEqual(self.call(at=1601, **alert), "ready")
+        self.assertEqual(self.call("send", at=1601, **alert), "deliver")
+        self.assertEqual(len(self.sent), 2)
+
     def test_interrupted_review_survives_busy_and_still_reaches_its_owner(self):
         worker, card, source = KEY
         owner = uid(9)
