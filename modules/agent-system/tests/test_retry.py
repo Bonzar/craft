@@ -88,6 +88,96 @@ class RetryTests(unittest.TestCase):
                                    review=True, pending_for=KEY[0], revision=REV), "unavailable")
         self.assertEqual(len(self.sent), 2)
 
+    def test_discussion_is_not_an_assignment_or_an_independent_review(self):
+        from itertools import product
+        cases = product(("write", "send"), ("write", "send"), (False, True),
+                        ("assign", "review"))
+        for i, (first, second, interrupted, purpose) in enumerate(cases):
+            with self.subTest(first=first, second=second, failed=interrupted, purpose=purpose):
+                worker, peer, card, source = uid(6), uid(5), uid(1400+i), uid(1500+i)
+                task, material = (worker, card, card), (peer, card, source)
+                options = dict(assign=True, owner=peer, revision=REV)
+                stale = self.ticket(task, **options)
+                self.assertEqual(self.call("send", task, snapshot=stale, **options), "deliver")
+                if interrupted:
+                    with self.assertRaises(delivery.SubmissionUncertain):
+                        self.call(first, material, 1010, error=delivery.SubmissionUncertain())
+                else:
+                    self.assertEqual(self.call(first, material, 1010), "deliver")
+                offer = (dict(assign=True) if purpose == "assign" else
+                         dict(review=True, owner=uid(8), revision=NEW_REV))
+                if second == "write":
+                    offer["sender"] = worker
+                ticket = self.ticket(material, **offer)
+                before = len(self.sent)
+                self.assertEqual(self.call(second, material, 2010, snapshot=ticket, **offer),
+                                 "deliver")
+                self.assertEqual(len(self.sent), before + 1)
+                self.assertEqual(self.sent[-1][0], peer)
+                self.assertIn("blockId=" + source, self.sent[-1][1])
+                self.assertEqual(self.call(key=material, **offer).split()[0], "recorded")
+                self.assertEqual(self.call(key=material, outcome=True), "success")
+                self.assertEqual(self.call("send", task, snapshot=stale, **options),
+                                 "unavailable")
+                self.assertEqual(self.call(key=(peer, card, card), at=2011, pending_for=worker,
+                                           revision=REV), "unavailable")
+
+    def test_review_after_discussion_has_its_own_start_and_notice(self):
+        worker, card, source = KEY
+        owner = uid(7)
+        self.assertEqual(self.call("write", KEY, 1000), "deliver")
+        offer = dict(review=True, owner=owner, revision=NEW_REV)
+        notice = dict(review=True, pending_for=worker, revision=NEW_REV)
+        token = self.ticket(KEY, **offer)
+        self.assertEqual(self.call(key=KEY, outcome=True), "success")
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("send", KEY, 2000, snapshot=token, **offer,
+                      error=delivery.SubmissionUncertain())
+        self.assertEqual(self.call(key=KEY, outcome=True), "uncertain")
+        self.assertEqual(self.call(key=(owner, card, source), at=2599, **notice), "unavailable")
+        self.assertEqual(self.call(key=(owner, card, source), at=2600, **notice), "ready")
+        retry = self.ticket(KEY, **offer)
+        self.assertEqual(self.call("write", KEY, 2601, snapshot=retry, **offer), "deliver")
+        self.assertEqual(self.call(key=(owner, card, source), at=2602, **notice), "unavailable")
+
+    def test_new_discussion_on_a_legacy_link_still_allows_a_decision(self):
+        self.call()
+        with sqlite3.connect(self.state / "handover.sqlite") as db:
+            db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (*KEY, 700))
+        self.assertEqual(self.call("write"), "deliver")
+        token = self.ticket(KEY, assign=True)
+        self.assertEqual(self.call("send", at=1020, assign=True, snapshot=token), "deliver")
+        self.assertEqual(len(self.sent), 2)
+        with sqlite3.connect(self.state / "handover.sqlite") as db:
+            self.assertEqual(db.execute("SELECT * FROM handover").fetchall(),
+                             [(*KEY, 1020, None, 0)])
+
+    def test_stale_decision_after_discussion_cannot_replace_a_new_worker(self):
+        peer, card, source = KEY
+        self.assertEqual(self.call("send"), "deliver")
+        token = self.ticket(KEY, assign=True)
+        new = uid(6), card, uid(86)
+        self.assertEqual(self.call("send", new, assign=True,
+                                   snapshot=self.ticket(new, assign=True)), "deliver")
+        self.assertEqual(self.call("send", KEY, assign=True, snapshot=token), "unavailable")
+        self.assertEqual(self.call(key=KEY, outcome=True), "success")
+        self.assertEqual(len(self.sent), 2)
+
+    def test_busy_on_first_decision_does_not_turn_discussion_into_delivery(self):
+        from unittest.mock import patch
+        self.assertEqual(self.call("write"), "deliver")
+        assignment = dict(assign=True)
+        token = self.ticket(KEY, **assignment)
+        with patch.object(delivery, "claim_chat", return_value=False):
+            self.assertEqual(self.call("send", KEY, snapshot=token, **assignment), "busy")
+        self.assertEqual(self.call(key=KEY, outcome=True), "success")
+        self.assertEqual(self.call("write", KEY, snapshot=self.ticket(KEY, **assignment),
+                                   **assignment), "deliver")
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.call("send", KEY, snapshot=self.ticket(KEY, repeat=True,
+                                   **assignment), repeat=True, **assignment), "deliver")
+        self.assertEqual(len(self.sent), 3)
+
     def test_reassignment_between_attempts_stops_the_old_review(self):
         route = dict(owner=uid(8), review=True, revision=REV)
         token = self.call(**route).split()[1]
@@ -433,6 +523,40 @@ if result.read_text() == 'done':
                                        **after), "deliver")
             self.assertEqual(self.call(key=old, outcome=True), "accepted")
 
+    def test_edited_review_keeps_original_warning_until_delivery(self):
+        from itertools import product
+        cases = product(("write", "send"), ("write", "send"),
+                        (delivery.NotSubmitted, delivery.SubmissionUncertain,
+                         delivery.StartedWithoutResult))
+        for i, (first, second, error) in enumerate(cases):
+            with self.subTest(first=first, second=second, error=error):
+                worker, owner, card, source = uid(5), uid(7), uid(1700+i), uid(2000+i)
+                task, notice = (worker, card, source), (owner, card, source)
+                route = dict(review=True, owner=owner, revision=REV)
+                warning = dict(review=True, pending_for=worker, revision=NEW_REV)
+                with self.assertRaises(delivery.SubmissionUncertain):
+                    self.call(first, task, snapshot=self.ticket(task, **route),
+                              error=delivery.SubmissionUncertain(), **route)
+                edited = dict(route, revision=NEW_REV, repeat=True)
+                ticket = self.ticket(task, **edited)
+                def resend():
+                    return self.call(second, task, 1020, snapshot=ticket, error=error("busy"),
+                                     **edited)
+                if error is delivery.NotSubmitted:
+                    self.assertEqual(resend(), "busy")
+                else:
+                    with self.assertRaises(error):
+                        resend()
+                self.assertEqual(self.call(key=notice, at=1599, **warning), "unavailable")
+                self.assertEqual(self.call(key=notice, at=1600, **dict(warning, revision=REV)),
+                                 "unavailable")
+                self.assertEqual(self.call(key=notice, at=1600, **warning), "ready")
+                self.assertEqual(self.call("send", notice, 1610, **warning), "deliver")
+                self.assertEqual(self.call("send", notice, 1620, **warning), "recorded")
+                self.assertEqual(self.call("send", task, 1630, **edited,
+                                           snapshot=self.ticket(task, **edited)), "deliver")
+                self.assertEqual(self.call(key=notice, at=1640, **warning), "unavailable")
+
     def test_fresh_stamp_for_same_material_retries_without_fake_reassignment(self):
         for i, op in enumerate(("send", "write")):
             key = KEY[0], uid(950+i), KEY[2]
@@ -447,6 +571,31 @@ if result.read_text() == 'done':
             self.assertEqual(self.call(op,key,snapshot=stale, **original),"unavailable")
             self.assertEqual(self.call(key=(uid(8),*key[1:]), at=1700, review=True,
                                        pending_for=key[0], revision=REV), "unavailable")
+
+    def test_edited_review_does_not_move_or_create_a_warning(self):
+        for i, change in enumerate(("worker", "owner", "result", "missing", "unknown")):
+            with self.subTest(change=change):
+                worker, owner, card, source = uid(5), uid(7), uid(2300+i), uid(2400+i)
+                prior = worker, card, source
+                before = dict(review=True, revision=REV)
+                before.update(dict(no_notice=True) if change == "missing" else dict(owner=owner))
+                with self.assertRaises(delivery.SubmissionUncertain):
+                    self.call("send", prior, snapshot=self.ticket(prior, **before),
+                              error=delivery.SubmissionUncertain(), **before)
+                new = (uid(6) if change == "worker" else worker, card,
+                       uid(2420+i) if change == "result" else source)
+                now_owner = uid(8) if change == "owner" else owner
+                after = dict(review=True, revision=NEW_REV, repeat=True)
+                after.update(dict(no_notice=True) if change == "unknown" else dict(owner=now_owner))
+                token = self.ticket(new, **after)
+                self.assertEqual(self.call("write", new, 1020, snapshot=token,
+                                           error=delivery.NotSubmitted("busy"), **after), "busy")
+                self.assertEqual(self.call(key=(owner, card, source), at=1700, pending_for=worker,
+                                           revision=REV, review=True), "unavailable")
+                for contact in (owner, now_owner):
+                    self.assertEqual(self.call(key=(contact, card, new[2]), at=1700,
+                                               pending_for=new[0], revision=NEW_REV, review=True),
+                                     "unavailable")
 
     def test_delayed_material_retry_cannot_overtake_a_new_recipient(self):
         for i, mode in enumerate(("owner", "assignment", "review")):

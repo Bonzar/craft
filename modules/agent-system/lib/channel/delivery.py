@@ -360,7 +360,7 @@ def advance_epoch(db, card):
 
 
 def note_assignment(db, card, worker, review_source, revision, owner, *, observe,
-                    source=None):
+                    source=None, continued_review=False):
     """Separate confirmed routing from reservations, under BEGIN IMMEDIATE."""
     current = db.execute("""SELECT source, worker, revision, owner
         FROM review_target WHERE card=?""", (card,)).fetchone()
@@ -374,6 +374,13 @@ def note_assignment(db, card, worker, review_source, revision, owner, *, observe
         db.execute("INSERT OR IGNORE INTO retired_review VALUES(?,?,?,?)",
                    (card, *current[:3]))
     advance_epoch(db, card)
+    if (continued_review and current and owner is not None and
+            current[:2] == (review_source, worker) and current[3] == owner):
+        # A confirmed edit changes the fence, not the start of the review.
+        # Keep the original, verified owner and uncertainty even on a busy
+        # launch. Never carry that evidence to another person or result.
+        db.execute("UPDATE review_target SET revision=? WHERE card=?", (revision, card))
+        return
     # A return is a new assignment with its own decision link, even when
     # there is no optional notice owner. Unlabelled material cannot assign.
     if review_source is None:
@@ -415,6 +422,7 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
         # readable on rollback and store only the latest result, never the body.
         db.execute("""CREATE TABLE IF NOT EXISTS delivery_outcome(
             recipient TEXT, card TEXT, source TEXT, first_attempt INTEGER, result TEXT, epoch INTEGER,
+            discussion INTEGER NOT NULL,
             PRIMARY KEY(recipient,card,source)) WITHOUT ROWID""")
         # Keep at most one optional return address for a card. No extra Craft
         # fields or changes to the old journal format are needed for rollback.
@@ -453,7 +461,8 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
             if (not attempt or type(attempt[0]) is not int or attempt[0] <= 0
                     or now - attempt[0] < NOTICE_DELAY):
                 return "unavailable"
-        prior = db.execute("""SELECT h.sent, h.taken, h.held, d.result, d.epoch FROM handover h
+        prior = db.execute("""SELECT h.sent, h.taken, h.held, d.result, d.epoch, d.discussion
+            FROM handover h
             LEFT JOIN delivery_outcome d ON d.recipient=h.recipient AND d.card=h.card
                 AND d.source=h.source AND d.first_attempt=h.sent
             WHERE h.recipient=? AND h.card=? AND h.source=?""", key).fetchone()
@@ -467,9 +476,16 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
         # still match, that slot can be reused after a failure or a crash.
         if prior and (prior[2] or (prior[3] == "denied" and not repeat)):
             return "unavailable"
+        confirming = review_source is not None and pending_for is None
+        # Asking for a decision or review is new work even if the recipient
+        # already discussed the same link. Only an explicitly identified
+        # discussion may be promoted. Keep all the normal fencing checks.
+        # A read, stale draft or busy peer cannot consume the old receipt.
+        promote = prior and prior[5] and prior[1] is None and (assign or confirming)
+        if promote:
+            prior = None
         recorded = prior and not repeat and (
             prior[1] is not None or prior[3] in ("accepted", "success"))
-        confirming = review_source is not None and pending_for is None
         retired = confirming and db.execute("""SELECT 1 FROM retired_review
                 WHERE card=? AND source=? AND worker=? AND revision=?""",
                 (card, source, target, revision)).fetchone()
@@ -509,7 +525,8 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
             recorded = bool(retired) or current is not None and (
                 current[:2] != (source, target)
                 or (current[2] != revision and not repeat)
-                or (owner is not None and current[3] is not None and current[3] != owner))
+                or (current[2] == revision and owner is not None and
+                    current[3] is not None and current[3] != owner))
         if prior and not recorded and op == "status" and claim and not claim():
             return "busy"
         if confirming:
@@ -570,7 +587,7 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
             return "busy"
         if assigning:
             note_assignment(db, card, target, review_source, revision, owner, observe=False,
-                            source=source)
+                            source=source, continued_review=bool(confirming and prior and repeat))
         elif material and not prior:
             # Legacy clients delivered a return as a normal material link.
             # It can invalidate the old read, never choose the new assignee.
@@ -580,10 +597,16 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
         if not prior and claim is not None and not claim():
             return "busy"
         first_attempt = prior[0] if prior else now
-        if not prior:
+        if promote:
+            db.execute("""UPDATE handover SET sent=?
+                WHERE recipient=? AND card=? AND source=?""", (now, *key))
+        elif not prior:
             db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (*key, now))
-        db.execute("INSERT OR REPLACE INTO delivery_outcome VALUES(?,?,?,?,?,?)",
-                   (*key, first_attempt, "unknown", assignment_epoch(db, card)))
+        # A new discussion can reuse a link from before this journal was
+        # introduced. Never downgrade a known assignment into a discussion.
+        discussion = material and (not prior or prior[5] in (None, 1))
+        db.execute("INSERT OR REPLACE INTO delivery_outcome VALUES(?,?,?,?,?,?,?)",
+                   (*key, first_attempt, "unknown", assignment_epoch(db, card), int(discussion)))
         if assigning and not prior and owner is not None:
             if review_source is not None:
                 db.execute("UPDATE review_target SET owner=? WHERE card=?", (owner, card))
