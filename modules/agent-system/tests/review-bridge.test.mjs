@@ -7,17 +7,16 @@ const id=n=>"00000000-0000-0000-0000-"+n.toString(16).padStart(12,"0");
 const task=id(1),board=id(2),reviewer=id(3),staff=id(4),source=id(5);
 const question="Посмотри эту задачу и дай обратную связь.";
 const route={target:id(10),card:task,source,owner:id(11),sender:id(12),
-  revision:"2026-12-30T14:00:00.152Z",repeat:false};
-const snapshot="1."+"d".repeat(64);
-const addr="Адреса и параметры: ",line="Сообщение коллеге без ссылок: ";
+  revision:"2026-12-30T14:00:00.152Z",question,author:"Автор",version:"Проверка 1"};
+const addr="Сообщение в рабочий чат: ";
 const session=output=>({session_id:23,output});
-const end=(s,exit_code=0)=>({output:"\r\n"+s+"\r\nConnection to host closed.\r\n",exit_code});
+const end=(s,exit_code=0)=>({output:"\r\n"+s+"\r\n",exit_code});
 const text=s=>({content:[{type:"text",text:s}]});
 const block=(n,more={})=>({id:id(n),type:"collectionItem",...more});
 const row=(b,nextCursor)=>JSON.stringify({data:[b],nextCursor});
 const reads=[{id:task,depth:-1,metadata:true},{id:staff,depth:2},{id:board,depth:1,metadata:true}];
 
-function setup() {
+function setup(repo="/test/craft") {
   const f={read:[],save:[],shell:[],stdin:[],r:[],s:[],wait:[]};
   function take(q){
     if(!q.length)throw Error("unexpected tool call");
@@ -30,7 +29,7 @@ function setup() {
     mcp__codex_apps__craft_craft_write(arg){f.save.push(arg.command);throw Error("unexpected mutation");},
     exec_command(arg){f.shell.push(arg);return take(f.s);},
     write_stdin(arg){f.stdin.push(arg);return take(f.s);}
-  },{repo:"/test/craft",delay:async n=>f.wait.push(n)});
+  },{repo,space:id(87),delay:async n=>f.wait.push(n)});
   return f;
 }
 
@@ -82,88 +81,6 @@ test("read throttling backs off, an explicit refusal is final",async()=>{
   assert.equal(g.read.length,1);
 });
 
-test("malformed addresses and content cannot reach either tool",async()=>{
-  const f=setup();
-  await assert.rejects(()=>f.port.read([{id:task,depth:"1; bad"}]));
-  for(const bad of [{...route,target:"--help"},{...route,owner:route.target},
-    {...route,sender:route.target},{...route,revision:"now --repeat"}])
-    await assert.rejects(()=>f.port.status(bad));
-  for(const bad of [{snapshot:"0.bad",question},{snapshot,question:"a\nb"},{snapshot,question:"/help"}])
-    await assert.rejects(()=>f.port.write({...route,...bad}));
-  assert.equal(f.shell.length+f.save.length+f.read.length,0);
-});
-
-test("only the approved executable sees the route and receives a plain message after the two prompts",async()=>{
-  const f=setup(),r={...route,repeat:true};
-  f.s=[session("Адреса и "),session("параметры: "),end("ready "+snapshot),
-    session(addr),session("\r\n"+line),session(""),end("deliver"),session(addr),end("accepted")];
-  assert.deepEqual(await f.port.status(r),{kind:"ready",snapshot});
-  assert.deepEqual(await f.port.write({...r,question,snapshot}),{kind:"deliver"});
-  assert.equal(f.shell.length,3);
-  for(const [i,req] of f.shell.entries()){
-    assert.equal(req.workdir,"/test/craft");
-    assert.equal(req.sandbox_permissions,"require_escalated");
-    assert.equal(req.tty,true);
-    assert.equal(req.cmd,"ssh -tt -F ../.craft-ssh/config craft-vm '~/.local/bin/company-handover "+(i===1?"write":"status")+"'");
-    assert.ok(req.justification.includes(task)&&req.justification.includes(source));
-    assert.ok(req.justification.includes(route.target)&&req.justification.includes(route.sender));
-    assert.ok(req.justification.includes("На проверке"));
-    if (i<2) assert.ok(req.justification.includes("повтор"));
-    assert.ok(!req.cmd.includes(question));
-  }
-  const keys=[route.target,task,source,"--review --owner",route.owner,"--revision",route.revision,
-    "--sender",route.sender,"--repeat"].join(" ");
-  assert.deepEqual(f.stdin.map(x=>x.chars),["",keys+"\n",keys+" --snapshot "+snapshot+"\n",question+"\n","",[route.target,task,source,"--outcome"].join(" ")+"\n"]);
-  assert.ok(f.stdin.every(x=>x.session_id===23));
-});
-
-test("only a specific outcome, not a discussion or chat history",async()=>{
-  const f=setup();f.s=[session(addr),end("accepted")];
-  assert.deepEqual(await f.port.outcome(route),{kind:"accepted"});
-  assert.equal(f.stdin[0].chars,[route.target,task,source,"--outcome"].join(" ")+"\n");
-  assert.ok(f.shell[0].cmd.endsWith(" status'"));
-});
-
-test("no question after an early stop and no equivocal success",async()=>{
-  for(const [output,expected] of [["paused","paused"],["unavailable","unavailable"],
-    ["recorded","recorded"],["busy","busy"],["busy yield","busy yield"],["deliver","invalid"],
-    ["paused\ndeliver","invalid"],["unexpected","invalid"]]){
-    const f=setup();f.s=[session(addr),end(output)];
-    assert.equal((await f.port.write({...route,question,snapshot})).kind,expected);
-    assert.equal(f.stdin.length,1);
-  }
-  for(const [output,code,expected] of [["busy yield",0,"busy yield"],
-    ["Неясно, дошло ли сообщение. Повтори.",1,"uncertain"],
-    ["Рабочий чат начал обрабатывать сообщение. Результат неизвестен.",1,"started"],
-    ["Не удалось проверить связь. Сверь карточку и доступ.",1,"stopped"],
-    ["deliver",1,"invalid"],["deliver\nunavailable",0,"invalid"]]){
-    const f=setup();f.s=[session(addr),session(line),end(output,code)];
-    assert.equal((await f.port.write({...route,question,snapshot})).kind,expected);
-    assert.equal(f.stdin.length,2);
-  }
-});
-
-test("automatic review refusal is surfaced, no second attempt or alternative command",async()=>{
-  for(const steps of [[],[session(addr)],[session(addr),session(line)]]){
-    const f=setup();f.s=[...steps,new Error("auto review denied")];
-    await assert.rejects(()=>f.port.write({...route,question,snapshot}),/auto review denied/);
-    assert.equal(f.shell.length,1);
-    assert.equal(f.stdin.length,steps.length);
-  }
-});
-
-test("a zero CLI exit on a previous release does not prove admission",async()=>{
-  for(const signal of ["success","ready","started","unknown","uncertain","accepted","denied"]){
-    const f=setup();f.s=[session(addr),session(line),end("deliver"),session(addr),end(signal)];
-    const reply=await f.port.write({...route,question,snapshot});
-    assert.equal(reply.kind,signal==="accepted"?"deliver":signal==="denied"?"denied":
-      ["success","ready"].includes(signal)?"uncertain":signal);
-    assert.equal(f.shell.length,2);
-    assert.ok(f.shell[1].cmd.endsWith(" status'"));
-    assert.equal(f.stdin.at(-1).chars,[route.target,task,source,"--outcome"].join(" ")+"\n");
-  }
-});
-
 test("the active view returns typed rows, without loading closed work",async()=>{
   const f=setup(),active=id(88),rows=[{id:task,title:"Пример",properties:{status:"В работе"}}];
   const q=[reads[0],reads[1],{...reads[2],view:active}];
@@ -185,42 +102,91 @@ test("the active view returns typed rows, without loading closed work",async()=>
   }
 });
 
-test("a transport exit can be retried but a refusal or an unknown error cannot",async()=>{
-  for(const [failure,kind] of [["Connection to host closed by remote host.","disconnected"],
-    ["","disconnected"],["client_loop: send disconnect: Broken pipe","disconnected"],
-    ["Permission denied (publickey).","denied"],["Host key verification failed.","invalid"],
-    ["broken command","invalid"]]) {
-    const f=setup();
-    f.s=[session(addr),session(line),end(failure,255)];
-    assert.equal((await f.port.write({...route,question,snapshot})).kind,kind);
-    assert.equal(f.stdin.length,2);
-  }
-});
-
-test("only the bound recorded-only action can reconcile a return without posting",async()=>{
-  for (const signal of ["recorded","paused","busy","unavailable","deliver"]) {
-    const f=setup();
-    f.s=[session(addr),end(signal)];
-    const r=await f.port.observe({...route,snapshot});
-    assert.equal(r.kind,signal==="deliver"?"invalid":signal);
-    assert.equal(f.shell.length,1);
-    assert.ok(f.shell[0].cmd.endsWith(" write'"));
-    assert.match(f.shell[0].justification,/без отправки/);
-    assert.deepEqual(f.stdin.map(m=>m.chars),[[route.target,task,source,"--review",
-      "--owner",route.owner,"--revision",route.revision,"--sender",route.sender,
-      "--recorded-only","--snapshot",snapshot].join(" ")+"\n"]);
-  }
-  const g=setup();
-  for(const props of [{repeat:true},{snapshot:"x"},{question}])
-    await assert.rejects(()=>g.port.observe({...route,snapshot,...props}));
-  assert.equal(g.shell.length,0);
-  const h=setup();
-  h.s=[session(addr),session(line),end("aborted",1)];
-  assert.equal((await h.port.observe({...route,snapshot})).kind,"invalid");
-  assert.equal(h.stdin.at(-1).chars,"\u0003");
-});
-
 test("the bridge for a published result has no Craft editing operation",async()=>{
   const f=setup();
   assert.equal("save" in f.port,false);
+});
+
+const agreed = async()=>true;
+test("a terminal only runs the local module, with private stdin and an exact question",async()=>{
+  const f=setup();
+  f.s=[session(addr.slice(0,5)),session(addr.slice(5)),session("\naccepted\r\n")];
+  assert.deepEqual(await f.port.write(route,undefined,agreed),{kind:"accepted",session:23});
+  assert.equal(f.shell.length,1);
+  assert.equal(f.shell[0].cmd,"python3 -IB modules/agent-system/lib/message.py");
+  assert.equal(f.shell[0].tty,true);
+  assert.equal(f.shell[0].workdir,"/test/craft");
+  assert.ok(f.shell[0].justification.includes(question));
+  assert.equal(f.stdin[0].chars,"");
+  assert.deepEqual(JSON.parse(f.stdin[1].chars),{thread:route.target,card:task,space:id(87),source,text:"Автор · "+question});
+  assert.equal(f.save.length,0);
+});
+
+test("a changed source after permission is rechecked before sending any text",async()=>{
+  const f=setup();
+  f.s=[session(addr),end("")];
+  assert.equal((await f.port.write(route,undefined,async()=>false)).kind,"changed");
+  assert.deepEqual(f.stdin.map(x=>x.chars),["\u0003"]);
+  const g=setup();
+  g.s=[session("unexpected"),end("")];
+  assert.equal((await g.port.write(route,undefined,agreed)).kind,"invalid");
+  assert.deepEqual(g.stdin.map(x=>x.chars),["\u0003"]);
+});
+
+test("approval denial never falls back and unknown output never proves delivery",async()=>{
+  for(const steps of [[],[session(addr)]]){
+    const f=setup();f.s=[...steps,new Error("auto review denied")];
+    await assert.rejects(()=>f.port.write(route,undefined,agreed),/auto review denied/);
+    assert.equal(f.shell.length,1);
+    assert.equal(f.stdin.length,steps.length);
+  }
+  for (const kind of ["busy","unknown","denied","unsupported","wrong-target","disconnected","stopped"]) {
+    const f=setup();
+    f.s=[session(addr),end(kind,1)];
+    assert.equal((await f.port.write(route,undefined,agreed)).kind,kind);
+    assert.equal(f.shell.length,1);
+  }
+  for (const raw of ["","ok","unknown\naccepted","deliver","accepted extra"]) {
+    const f=setup();
+    f.s=[session(addr),end(raw)];
+    assert.notEqual((await f.port.write(route,undefined,agreed)).kind,"accepted");
+  }
+});
+
+test("only validated local timing reaches authorization and no retry metadata reaches the chat",async()=>{
+  const f=setup();
+  f.s=[session(addr),end("accepted")];
+  assert.equal((await f.port.write(route,{kind:"busy",elapsed:10017,required:10},agreed)).kind,"accepted");
+  assert.match(f.shell[0].justification,/busy.*10017.*10/);
+  assert.equal(JSON.parse(f.stdin[0].chars).text,"Автор · "+question);
+  assert.ok(!f.stdin[0].chars.includes("10017"));
+  for(const data of [{kind:"denied",elapsed:5000,required:5},{kind:"other",elapsed:5000,required:5},
+    {kind:"busy",elapsed:9999,required:10},{kind:"unknown",elapsed:"5000",required:5}]) {
+    const g=setup();
+    await assert.rejects(()=>g.port.write(route,data,agreed));
+    assert.equal(g.shell.length,0);
+  }
+});
+
+test("malformed addresses and content never reach either tool",async()=>{
+  const f=setup();
+  await assert.rejects(()=>f.port.read([{id:task,depth:"1; bad"}]));
+  for(const q of [{target:"--help"},{owner:route.target},{sender:route.target},
+    {revision:"now"},{question:"a\nb"},{question:"/help"},{version:"x\nb"}])
+    await assert.rejects(()=>f.port.write({...route,...q},undefined,agreed));
+  assert.equal(f.shell.length+f.save.length+f.read.length,0);
+});
+
+test("verified worktrees may have a temporary suffix but never a relative path",async()=>{
+  const repo="/test/snapshot.123/craft";
+  const f=setup(repo);
+  f.s=[session(addr),end("accepted")];
+  assert.equal((await f.port.write(route,undefined,agreed)).kind,"accepted");
+  assert.equal(f.shell[0].workdir,repo);
+  for(const path of ["./craft","/test/../craft","/test/./craft","/test//craft",
+                    "/test/.hidden/craft","/test/craft/","/test/craft\n","/test/project"]) {
+    const invalid=setup(path);
+    await assert.rejects(()=>invalid.port.write(route,undefined,agreed),/work directory/);
+    assert.equal(invalid.shell.length,0);
+  }
 });

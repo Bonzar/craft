@@ -2,13 +2,13 @@
   // Trusted inputs are supplied by the caller's own work context, never by a
   // message or a linked document. This is for an internal, reversible review.
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-  const chat = /^\[Написать в рабочий чат\]\(https:\/\/chatgpt\.com\/local\/([0-9a-f-]{36})\)$/;
+  const chat = /^\[Написать в рабочий чат\]\(https:\/\/chatgpt\.com\/local\/([0-9a-fA-F-]{36})\)$/;
   const stamp = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/;
   const {board, staff, self, active:queue} = scope;
   const valid = s => typeof s === "string" && uuid.test(s);
   const plain = (s,n) => typeof s === "string" && s.length > 0 && s.length <= n &&
     s === s.trim() && !/[\p{C}\p{Zl}\p{Zp}'\\;]|:\/\/|^[-@]/u.test(s);
-  // Reject a message the installed client cannot accept before updating the task.
+  // No command, external link or control character in the question.
   const message = s => plain(s,500) && !/www\.|^\/|[<>\[\]]|[^\S ]/iu.test(s);
   // Craft may reorder properties and refresh the displayed relation names.
   function canonical(x) {
@@ -29,10 +29,10 @@
     if (!person || person.type!=="collectionItem" || !valid(person.id) ||
         person.properties?.state!=="Работает" || person.properties.availability!=="Принимает задачи" ||
         people.filter(p=>p.id===person.id).length!==1) return;
-    const links=p=>(p.content??[]).map(t=>t.markdown?.match(chat)?.[1]).filter(Boolean);
+    const links=p=>(p.content??[]).map(t=>t.markdown?.match(chat)?.[1]?.toLowerCase()).filter(Boolean);
     const thread=unique(links(person));
     if (!valid(thread) || people.some(p=>p!==person && links(p).includes(thread))) return;
-    return {employee:person.id,thread};
+    return {employee:person.id,thread,name:person.title};
   }
 
   async function inspect(input) {
@@ -63,6 +63,8 @@
         (decisionBy!==undefined && identify(people,decisionBy)?.employee!==owner.employee) ||
         relation(p.reviewer)!==peer.employee) return state("unavailable","roles");
 
+    if (!message(worker.name) || !message(worker.name+" · "+question))
+      return state("invalid","sender");
     // An attachment or a free-form name can be a draft. Only the
     // published link and version can identify a reviewable result.
     const result=p.result?.reference?.blockId;
@@ -82,7 +84,7 @@
     const back=people.find(p=>p.id===peer.employee).properties.reviews?.relations;
     const mirrored=Array.isArray(back) && back.filter(b=>b.blockId===task).length===1;
     const context={worker,peer,owner,properties:p,title:job.title,content:job.content};
-    // The tie-breaker is meaningful only when the peer actually has a
+    // Yield only when the peer actually has a
     // request assigned to us. A busy client alone does not prove that.
     const reciprocal=index.items.find(b=>{
       const r=b.properties;
@@ -95,9 +97,6 @@
       route:{card:task,source:result,target:peer.thread,sender:worker.thread,owner:owner.thread,revision}};
   }
 
-  // A general journal receipt lacks a revision and can also predate
-  // this request. Only retain admissions from this instance, by case.
-  const admitted=new Map();
   return async function review(input,mode="preview") {
     if (!["submit","preview"].includes(mode) || !input ||
         ![board,staff,self,input.task].every(valid) ||
@@ -123,79 +122,26 @@
 
     const unchanged=v=>v.kind==="assigned" && same(v.context,first.context) &&
       v.revision===first.revision && same(v.route,first.route);
-    const proof={question:request.question,route:first.route,context:first.context};
-    const validTicket=t=>typeof t==="string" && /^\d+\.[a-f0-9]{64}$/.test(t);
-    let wait=5,repeat=false,stale,reconciled=false;
+    let wait=5,previous;
     for (;;) {
-      const route={...first.route,repeat};
-      const status=await io.status(route);
-      let outcome=status;
-      if (status.kind==="ready") {
-        if (!validTicket(status.snapshot)) return state("unconfirmed","snapshot");
-        if (stale===status.snapshot) return state("stopped","unavailable");
-        // Sending is the only effect after a fresh card and directory check.
-        if (!unchanged(await inspect(request))) return state("changed","before-send");
-        outcome=await io.write({...route,snapshot:status.snapshot,question:request.question});
-      }
-      if (outcome.kind==="deliver") {
-        admitted.set(request.task,proof);
-        return state("submitted");
-      }
-      if (outcome.kind==="recorded") {
-        // A recorded T/C/S can predate this assignment or refer to a
-        // discussion. Only reuse our own exact, successful submission.
-        if (same(admitted.get(request.task),proof) &&
-            unchanged(await inspect(request))) return state("recorded");
-        outcome={kind:"unknown"};
-        if (repeat && status.kind==="recorded") {
-          // Even with --repeat a historical reviewer can still be behind a
-          // different current route. Reconcile only the freshly verified
-          // return. A recorded-only observation never submits a message.
-          if (reconciled) return state("unconfirmed","assignment");
-          const back={...route,repeat:false};
-          const mark=await io.status(back);
-          if (mark.kind==="recorded") {
-            if (!validTicket(mark.snapshot)) return state("unconfirmed","snapshot");
-            if (!unchanged(await inspect(request))) return state("changed","before-return");
-            const signal=await io.outcome(back);
-            if (!["unknown","ready","started","uncertain","not_sent","accepted"].includes(signal.kind)) {
-              if (signal.kind!=="disconnected") return state("stopped",signal.kind);
-              outcome=signal;
-            } else {
-              if (!unchanged(await inspect(request))) return state("changed","before-return");
-              outcome=await io.observe({...back,snapshot:mark.snapshot});
-              if (outcome.kind==="recorded") {
-                reconciled=true;
-                if (!unchanged(await inspect(request))) return state("changed","after-return");
-                continue;
-              }
-            }
-          } else if (mark.kind!=="ready") outcome=mark;
-        }
-      }
-      if (status.kind==="ready" && outcome.kind==="unavailable") {
-        // Compare tickets with *identical* flags. Changing --repeat would
-        // itself change the ticket without proving the route had moved.
-        stale=status.snapshot;
-      } else if (!["busy","busy yield","started","uncertain","unknown","not_sent","disconnected"].includes(outcome.kind)) {
-        return state("stopped",outcome.kind);
-      }
-      await io.delay(wait);
-      wait=Math.min(60,wait*2);
+      // Permission may take longer than the job. Check the live assignment
+      // after admission to the local terminal but before giving it any input.
+      const result=await io.write(
+        {...first.route,version:first.context.properties.version,
+         author:first.context.worker.name,question:request.question},
+        previous,async()=>unchanged(await inspect(request)));
+      if (result.kind==="accepted")
+        return result.session===undefined ? state("submitted") : {kind:"submitted",session:result.session};
+      if (result.kind==="changed") return state("changed","before-send");
+      if (!["busy","disconnected","unknown"].includes(result.kind)) return state("stopped",result.kind);
+      const elapsed=await io.delay(wait);
+      if (elapsed!==undefined && (!Number.isSafeInteger(elapsed) || elapsed<wait*1000))
+        return state("unconfirmed","delay");
       const fresh=await inspect(request);
       if (!unchanged(fresh)) return state("changed","before-retry");
-      if (outcome.kind==="unavailable") continue;
-      if (outcome.kind==="busy yield" && fresh.reciprocal)
-        return state("pending",fresh.reciprocal);
-      // A denied attempt must stop even when the connection broke.
-      // An unscoped accepted value cannot prove this review started.
-      if (status.kind==="disconnected") continue;
-      const signal=await io.outcome(route);
-      if (!["unknown","ready","started","uncertain","not_sent","accepted","disconnected"].includes(signal.kind))
-        return state("stopped",signal.kind);
-      if (signal.kind==="disconnected") continue;
-      stale=undefined;
-      repeat=true;
+      if (result.kind==="busy" && fresh.reciprocal) return state("pending",fresh.reciprocal);
+      previous={kind:result.kind,required:wait,elapsed};
+      wait=Math.min(60,wait*2);
     }
   };
 })

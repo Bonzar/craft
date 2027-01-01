@@ -232,138 +232,54 @@ check(handoff.goalAction === "continue" && handoff.notice.availableWork.join("|"
 check(handoff.responseDue === null && handoff.technical.userProof === userSource,
   "technical notice retains proof without inventing a deadline");
 
-// Check the published instructions, not a second implementation of the workflow.
-const skill = readFileSync(new URL("../modules/craft-task/skill/SKILL.md", import.meta.url), "utf8");
-const sections = skill.split(/^## Сверка делегированной работы на каждом синке\s*$/m);
-check(sections.length === 2, "one delegation section");
-const rules = sections[1].split(/^## /m)[0].replace(/\s+/g, " ");
-function ordered(...steps) {
-  let offset = 0;
-  for (const step of steps) {
-    const pos = rules.indexOf(step, offset);
-    if (pos < 0) return false;
-    offset = pos + step.length;
+// Exercise package boundaries without embedding deployment-specific text.
+// All behaviour tests above use the installed APIs. No test contacts a service.
+const root = new URL("../modules/", import.meta.url);
+const read = path => readFileSync(new URL(path, root), "utf8");
+const moduleFile = path => read("agent-system/" + path);
+const entry = moduleFile("skill/SKILL.md");
+const names = [...entry.matchAll(/\]\(references\/([a-z-]+)\.md\)/g)].map(m => m[1]);
+check(entry.startsWith("---\nname: agent-system\n") && /^description: .+/m.test(entry), "package metadata");
+check(names.length === 6 && new Set(names).size === names.length, "one link per reference");
+check(names[0] === "company", "stable first entry");
+const docs = Object.fromEntries(names.map(n => [n, moduleFile("skill/references/"+n+".md")]));
+for (const [n, text] of Object.entries(docs)) {
+  check(text.startsWith("# ") && text.includes("\n\n"), "empty guide: " + n);
+  for (const link of text.matchAll(/\]\(([a-z-]+)\.md\)/g)) {
+    check(names.includes(link[1]) && link[1] !== n, "unresolved local reference: " + n);
   }
-  return true;
 }
-check(ordered("До начала зависимой работы", "очередь ответственной команды",
-  "ожидаемый результат", "оба совпали", "в исходной карточке без дубля",
-  "Подтверди начало работы в проверенной карточке"), "valid link reuses one task");
-check(ordered("ссылки нет", "очередь или результат не совпали", "ссылку у постановщика",
-  "только независимое", "проверяет дубли", "после полной проверки подходящей карточки нет",
-  "создаёт одну", "снова сверь очередь и результат", "Подтверди начало работы"),
-  "missing or wrong link must be resolved before dependent work");
-check(ordered("Самостоятельную находку", "в своей очереди", "через её владельца",
-  "доказательства и независимое решение", "в той же карточке", "сохраняет незавершённое",
-  "следующее действие по очереди"), "one history and a next step");
-check(ordered("мотивацию роли", "задачи и сроки остаются в очереди",
-  "действующей карточки роли", "единый источник", "фактический эффект",
-  "независимое решение", "прежний учёт", "не начисляй", "Контрольные примеры не оплачиваются",
-  "Повторно результат не учитывай", "без подсказки"), "role discovery and credit safeguards");
-
-// Static contracts only. Actual routing needs independent role trials after import.
-const system = readFileSync(new URL("../modules/agent-system/skill/SKILL.md", import.meta.url), "utf8");
-const coordination = readFileSync(new URL("../modules/agent-system/skill/references/coordination.md", import.meta.url), "utf8");
-const roles = readFileSync(new URL("../modules/agent-system/skill/references/roles-escalation.md", import.meta.url), "utf8");
-const lifecycle = readFileSync(new URL("../modules/agent-system/skill/references/lifecycle-autonomy.md", import.meta.url), "utf8");
-const acceptance = readFileSync(new URL("../modules/agent-system/skill/references/acceptance-points.md", import.meta.url), "utf8");
-check(system.startsWith("---\nname: agent-system\n") && system.includes("Открой только его"), "single selective entry");
-check(system.includes("Обычная работа с карточкой или заметкой Craft"), "ordinary Craft excluded");
-const planning = readFileSync(new URL("../modules/agent-system/skill/references/planning.md", import.meta.url), "utf8");
-const refs = [...system.matchAll(/\]\(references\/([a-z-]+)\.md\)/g)].map(m => m[1]);
-const company = readFileSync(new URL("../modules/agent-system/skill/references/company.md", import.meta.url), "utf8");
-check(refs.length === 6 && new Set(refs).size === 6, "one company and five technical routes");
-check(refs[0] === "company" && system.indexOf("references/company.md") < system.indexOf("# Техническая поддержка"),
-  "company work is separate from technical support");
-check(company.includes("описания, требований и решений раздела") &&
-  company.includes("Заметки") && company.includes("не задают правил"), "project sections govern decisions");
-check(company.includes("рабочую ссылку") && company.includes("усилиям человека") &&
-  !/RRULE|company-handover|submitUserMessage|thread_id/.test(company), "colleagues see business language");
-check(company.includes("в сообщении или в поле карточки") &&
-  company.includes("из действующего проекта") && company.includes("из корзины") &&
-  company.includes("не ссылайся"), "new citations need a live source even when an old link opens");
-check(coordination.includes("из действующего проекта") &&
-  acceptance.includes("из действующего проекта"), "authors and reviewers check the same live source");
-check(lifecycle.includes("python3 -IB modules/agent-system/lib/capacity.py") &&
-  !lifecycle.includes("company-handover capacity"), "capacity stays in Cloud");
-for (const [name, body] of Object.entries({ company, planning, coordination, "roles-escalation": roles,
-  "lifecycle-autonomy": lifecycle, "acceptance-points": acceptance })) {
-  check(refs.includes(name) && body.startsWith("# "), "linked reference: " + name);
+for (const name of ["coordination", "roles-escalation", "acceptance-points"]) {
+  check(docs.planning.includes("](" + name + ".md)"), "linked reference: " + name);
 }
-check(roles.includes("непосредственного руководителя") && lifecycle.includes("ручная передача") &&
-  acceptance.includes("прежний учёт"), "role, autonomy and credit sources");
-const description = system.match(/^description: (.+)$/m)?.[1] ?? "";
-for (const trigger of ["назначения", "приёма поручения", "смене приоритета",
-  "молчании", "блоке", "эскалации"]) {
-  check(description.includes(trigger), "coordination trigger: " + trigger);
+for (const name of ["vm-changes", "craft-task"]) {
+  const doc=read(name + "/skill/SKILL.md");
+  check(doc.startsWith("---\n") && doc.includes("name: " + name) && entry.includes(name),
+    "referenced module: " + name);
 }
-function contract(label, ...parts) {
-  check(parts.every(part => coordination.includes(part)), label);
+const usage = moduleFile("README.md");
+for (const name of ["company", "coordination", "lifecycle-autonomy"]) {
+  const doc = docs[name];
+  check(doc.includes("modules/agent-system/README.md"), "module usage: " + name);
+  check(!/https?:|craftdocs:|block:\/\/|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/i.test(doc),
+    "no live identifiers in public references");
 }
-contract("top-down assignment", "очереди ответственной команды", "ожидаемый результат, приоритет и срок",
-  "Только руководителю направления", "Инженеров напрямую не назначает",
-  "Руководитель направления выбирает исполнителя", "сверяет результат");
-check(!skill.includes("Верхний руководитель назначает исполнителя") &&
-  skill.includes("Исполнителя выбирает руководитель направления"), "consistent authority");
-contract("work is visible in the original card", "в исходной карточке", "первое действие по делу",
-  "Дополнительного сообщения о приёме не требуется");
-contract("direct reply only for assigned work", "По уже назначенной зависимости",
-  "непосредственно запросившему", "Обязательных посредников и повторного согласования у руководителей нет",
-  "Новое назначение по этому пути не выдавай");
-contract("delivery status is distinct from starting a turn",
-  "status", "--outcome", "--discussion", "из журнала доставки", "не открывает чат",
-  "При отказе в проверке статуса", "сверь дело");
-contract("yield only on verified mutual work", "Если встречной просьбы нет, продолжай попытки",
-  "оба ждёте друг друга", "выполни встречную просьбу", "оба поручения", "повторном `busy yield`");
-check(company.includes("Перед паузой") && company.includes("по приоритету") &&
-  company.includes("Получив несколько копий, выполни работу один раз"),
-  "the recipient can progress other work without replaying actions");
-contract("preserve interrupted work", "До переключения", "остаток, владельца и шаг возобновления",
-  "Оставь её открытой", "вернись к очереди");
-contract("actual interruption", "При угрозе сроку", "руководитель направления",
-  "до подтверждённой передачи", "При позднем ответе");
-check(roles.includes("работа остановилась") && roles.includes("сотрудник уходит") &&
-  roles.includes("срок под угрозой") && roles.includes("берёт дело на себя"),
-  "the manager acts on a real need and can take responsibility directly");
-check(!/найти заместителя|условия подмены|организует подмену|подмену на том же уровне|согласуй подмену/i
-  .test([system, company, planning, roles, coordination].join("\n")), "no standing deputy requirement");
-contract("partial work", "Продолжай независимую работу", "не доказывает блокировку",
-  "используй vm-changes", "В рабочей карточке", "что мешает работе");
-contract("independent decision", "устойчивую прямую ссылку", "конкретной версии",
-  "Независимый проверяющий открывает ссылку", "недоказанную часть открытой");
-
-const silenceRoutes = system.split("\n").filter(line =>
-  line.startsWith("- ") && /молчани|квитанци|не отвечает|нет ответа/i.test(line));
-check(silenceRoutes.length === 1 && silenceRoutes[0].includes("молчание") &&
-  silenceRoutes[0].endsWith("(references/coordination.md)."), "one route for silence");
-check(!/\.md\b|открой.*справк/i.test(coordination), "silence needs no second reference");
-for (const doc of [company, system, planning, coordination, roles, lifecycle, acceptance]) {
-  check(!/квитанц|подтверди приём|повторяй только уведомление|10\s+минут|submitUserMessage/i.test(doc),
-    "no second retry policy or acknowledgement duty");
+for (const [name, script] of [["coordination", "message"], ["lifecycle-autonomy", "capacity"]]) {
+  const file = "agent-system/lib/" + script + ".py";
+  const command = "python3 -IB modules/" + file;
+  check(docs[name].includes(command) && usage.includes(command) &&
+    read(file).includes('__name__ == "__main__"'), "same runnable entry: " + script);
 }
-check(company.includes("Дот") && company.includes("только передаёт") &&
-  company.includes("автор") && company.includes("решение"), "the messenger cannot choose the answer");
-check(coordination.includes("сверь карточку") && !roles.includes("coordination.md"),
-  "resolve late replies at the source");
+const sender = moduleFile("lib/message.py");
+for (const flag of ["thread","text","space","card","source","accepted","busy","disconnected","unknown","denied"]) {
+  check(docs.coordination.includes("`" + flag + "`") && sender.includes('"'+flag+'"'), "documented field or signal: " + flag);
+}
+for (const body of [entry, ...Object.values(docs), usage, sender, moduleFile("lib/review.js"), moduleFile("lib/review-tools.js")]) {
+  check(!/company-handover|lib\/channel\/|--outcome|--discussion|--assign\b|--snapshot|--pending-for|--repeat\b|sqlite/i.test(body),
+    "no retired interface or delivery database");
+}
 
 // Finite synthetic trace only. No transport, clocks or live sessions.
-const vmGuide = readFileSync(new URL("../modules/vm-changes/skill/SKILL.md", import.meta.url), "utf8");
-const rpc = vmGuide.split("### Временный сбой RPC −32000")[1].split("## До изменения")[0];
-check(!/квитанц|подтверди приём|запроси подтверждение/i.test(vmGuide),
-  "transport instructions do not reintroduce acknowledgements");
-check(rpc.includes("для чтения и thread/start") && rpc.includes("до успешной отправки") &&
-  rpc.includes("сверь адресата, версию и состояние дела") &&
-  rpc.includes("Повтор сообщения не разрешает повторное выполнение действий"),
-  "retry work messages independently of provisioning and the underlying action");
-for (const doc of [rpc, coordination, company, skill]) {
-  check(!/не повторяй отправку/i.test(doc), "no blanket veto on retrying a work message");
-}
-for (const term of ["Лимита попыток нет", "тем же ключом идемпотентности", "Retry-After",
-  "без поиска результата", "только чат из успешного ответа", "не ставь на расписание"])
-  check(rpc.includes(term), term);
-check(system.includes("создания и замены Cloud-сессий") &&
-  system.includes("Создание и замена Cloud-сессий") && lifecycle.includes("vm-changes") &&
-  !lifecycle.includes("32000"), "one lifecycle route, transport stays in vm-changes");
 function trace(events, existing = false) {
   const request = Object.freeze({ method: "thread/start", config: selection.id, key: opaque() });
   const calls = [], pauses = [], assigned = [];
@@ -396,20 +312,3 @@ for (const event of [{ denied: true, code: -32000 }, { cancelled: true }, { obso
   const stopped = trace([event, { result: input }]);
   check(stopped.calls.length <= 1 && !stopped.assigned.length, "stop without assignment");
 }
-
-check(description.includes("планирования системных работ") &&
-  system.includes("[Планирование](references/planning.md)"), "planning trigger and route");
-for (const target of ["coordination", "roles-escalation", "acceptance-points"])
-  check(planning.includes("](" + target + ".md)"), "planning delegates to " + target);
-function planContract(label, ...terms) {
-  check(terms.every(term => planning.includes(term)), label);
-}
-planContract("simple correction keeps original history", "Начни с пользы", "доказательство",
-  "приоритет, исполнителя, артефакт и его версию", "способ проверки", "Если зависимостей нет",
-  "в одной карточке без подзадач", "при следующем рабочем шаге", "сохрани историю");
-planContract("critical path first without serializing ready work", "своего исполнителя, артефакт и проверку",
-  "критический путь", "Первой распредели", "независимые ветки запускай одновременно",
-  "продолжай независимую работу", "срок под угрозой", "руководителю", "До передачи");
-planContract("shared field has one writer", "до записи", "одного автора", "передаёт предложение",
-  "доказанном разделении областей", "одну итоговую версию", "каждое изменение сохранилось");
-planContract("bound expansion", "ограниченный пилот", "условие остановки", "позволит расширить");

@@ -2,11 +2,8 @@
 
 import copy
 import json
-from pathlib import Path
-import sqlite3
 import subprocess
 import sys
-import tempfile
 import unittest
 
 from test_replies import A, B, EDIT, LIB, display, request, row, snapshot
@@ -15,12 +12,9 @@ from test_replies import A, B, EDIT, LIB, display, request, row, snapshot
 READER = LIB / "replies.py"
 # Model only the upstream store. It owns the facts. The reader never opens it.
 INTERRUPT = """
-import json, os, sqlite3, sys
-db = sqlite3.connect(sys.argv[1])
-db.execute("PRAGMA synchronous=FULL")
-db.execute("CREATE TABLE view(data TEXT)")
-db.execute("INSERT INTO view VALUES (?)", (json.dumps(json.load(sys.stdin)),))
-db.commit()
+import json, os, sys
+# The upstream response has reached the caller before its reader crashes.
+print(json.dumps(json.load(sys.stdin)), flush=True)
 os._exit(73)
 """
 
@@ -40,16 +34,10 @@ class Recovery(unittest.TestCase):
         return out
 
     def interrupt(self, before):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "events"
-            worker = subprocess.run([sys.executable, "-IB", "-c", INTERRUPT, str(path)],
-                                    input=json.dumps(before), text=True, capture_output=True, timeout=5)
-            self.assertEqual(worker.returncode, 73)
-            db = sqlite3.connect(path)
-            try:
-                return json.loads(db.execute("SELECT data FROM view").fetchone()[0])
-            finally:
-                db.close()
+        worker = subprocess.run([sys.executable, "-IB", "-c", INTERRUPT],
+                                input=json.dumps(before), text=True, capture_output=True, timeout=5)
+        self.assertEqual(worker.returncode, 73)
+        return json.loads(worker.stdout)
 
     def setUp(self):
         self.first = snapshot(A, B, rows=[row(11, 101), row(12, 102)])
