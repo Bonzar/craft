@@ -116,6 +116,17 @@ test("a throttled read is repeated before admission and only one input is sent",
   assert.equal(f.inputs.length,1);
 });
 
+test("only known stop reasons can leave the terminal and none justify a retry",async()=>{
+  for (const reason of ["dns","transport","timeout","conflict","quota","target","server",
+      "request","start","handshake","resume","command","local"]) {
+    const f=fixture();f.replies=["stopped "+reason];
+    assert.deepEqual(await f.io.send(request,current,"submit"),{kind:"stopped",detail:reason});
+    assert.equal(f.calls.length,1);
+  }
+  const g=fixture();g.replies=["stopped /private-example/address"];
+  assert.deepEqual(await g.io.send(request,current,"submit"),{kind:"stopped",detail:"invalid"});
+});
+
 test("a denial or a wrong recipient is never retried",async()=>{
   for(const reason of ["wrong-target","denied","unsupported","stopped"]) {
     const f=fixture();f.replies=[reason];

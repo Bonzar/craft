@@ -198,6 +198,8 @@
         if (!sent && denied(signal))return {kind:"denied"};
         if (!sent || t.exit_code!==1) return {kind:"invalid"};
         if (["denied","wrong-target","stopped","unsupported"].includes(signal)) return {kind:signal};
+        const halt=/^stopped (dns|transport|timeout|conflict|quota|target|server|request|start|handshake|resume|command|local)$/.exec(signal);
+        if(halt)return {kind:halt[1]};
         const status=/^(busy|disconnected|unknown)(?: ([1-9]\d*))?$/.exec(signal);
         if (!status) return {kind:"invalid"};
         return interrupted(status[1],Number(status[2]??0));

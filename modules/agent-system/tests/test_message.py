@@ -91,6 +91,38 @@ class Direct(unittest.TestCase):
         self.assertEqual(self.run_cli("x"+start+turn),"unknown")
         self.assertEqual(self.run_cli(start.replace(uid(1),uid(8))+turn),"wrong-target")
 
+    def test_specific_temporary_errors_keep_the_retry_policy(self):
+        for message in ("HTTP 500 Internal Server Error", "HTTP/2 500", "request timed out",
+                        "request timeout", "socket timeout", "read ETIMEDOUT"):
+            self.assertEqual(self.run_cli("",message,1), "unknown")
+            self.assertEqual(self.run_cli("",message+"; permission denied",1), "denied")
+        self.assertEqual(self.run_cli("", "approval timed out",1), "stopped timeout")
+        self.assertEqual(self.run_cli("", "usage limit reached, budget 500",1), "stopped quota")
+        self.assertEqual(self.run_cli("", "unclassified 500 retries",1), "stopped")
+        self.assertEqual(self.run_cli("", "HTTP 500\nRetry-After: 65",1), "unknown 65")
+
+    def test_stops_use_a_finite_reason_without_echoing_user_or_transport_data(self):
+        for error, code, reason in [
+            ("ssh: Could not resolve hostname example.invalid", 255, "dns"),
+            ("client ended", 255, "transport"),
+            ("Error: deadline exceeded", 1, "timeout"),
+            ("HTTP 409 Conflict", 1, "conflict"),
+            ("Error: account usage limit reached", 1, "quota"),
+            ("Error: target thread was not found", 1, "target"),
+            ("Error: internal server error", 1, "server"),
+            ("Error: invalid params -32602", 1, "request"),
+            ("Error: turn submission failed", 1, "start"),
+            ("Error: websocket handshake failed", 1, "handshake"),
+            ("Error: failed to resume thread", 1, "resume"),
+            ("Error: remote helper not present", 127, "command"),
+        ]:
+            with self.subTest(reason=reason):
+                self.assertEqual(self.run_cli("",error + " /private-example/user\n",code), "stopped " + reason)
+        self.assertEqual(self.run_cli("", "HTTP 409 Conflict and access denied", 1), "denied")
+        self.assertEqual(self.run_cli("", "HTTP 409 Conflict\nRetry-After: 45", 1), "unknown 45")
+        self.assertEqual(self.run_cli("", "no details to display", 1), "stopped")
+        self.assertEqual(self.run_cli('{"type":"error","message":"thread was not found"}\n',"",1), "stopped target")
+
     def test_temporary_errors_are_distinct_from_denied_or_incompatible(self):
         for diag,code,expected in [
             ("Error: remote thread already has an active turn\n",1,"busy"),
