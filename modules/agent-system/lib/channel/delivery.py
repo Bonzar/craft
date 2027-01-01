@@ -853,8 +853,14 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                     op = "send"
             # Check after composing but before a stale draft can overwrite
             # the new assignee's pending reminder or reserve an attempt.
-            if op in {"send", "observe"} and can_launch is not None and not can_launch():
-                return "unavailable"
+            if op in {"send", "observe"}:
+                if can_launch is not None and not can_launch():
+                    return "unavailable"
+                # A pause may have started while we waited for the shared
+                # release lock. Recheck under it before reserving an attempt
+                # or changing a review's owner, even on an unchanged install.
+                if (state / "paused").exists():
+                    return "paused"
             # Capture the time after composing the note, just before launch.
             now = now() if callable(now) else now
             result = apply(db, op, key, now, elapsed=elapsed, outcome=outcome, repeat=repeat,
