@@ -3,6 +3,7 @@
 Inputs are supplied by the caller. No I/O in the calculator, no jobs are executed.
 The optional command line reads one JSON scenario from stdin and prints its estimates.
 """
+import json
 from copy import deepcopy
 from dataclasses import MISSING, dataclass, fields, replace
 from decimal import Decimal, ROUND_CEILING
@@ -152,7 +153,7 @@ def _unknown(why, missing=()):
         "permission-unknown": "allowed", "blocked": "fresh-allowed-meter",
         "full-required": "fresh-allowed-meter", "invalid": "valid-meter",
         "missing": "meter", "stale": "fresh-meter", "out-of-order": "newer-meter",
-        "watermark": "through", "period": "confirmed-period",
+        "watermark": "through", "period": "confirmed-period", "replayed": "newer-meter",
         "reset-change": "confirmed-event", "reset-unverified": "recovered",
         "exhausted": "recovered",
     }
@@ -235,6 +236,7 @@ class _Budget:
         self.pending = ()
         self.frozen = set()
         self.zero_limits = None
+        self.observed = set()
         self.cycle = 0
         self.window = []
         self.history = []
@@ -475,13 +477,24 @@ class _Budget:
         else:
             if not isinstance(meter, dict):
                 raise ValueError("invalid meter")
+            # Receipt time determines age, never the date of a known observation.
+            stamp = meter.get("measured")
+            dated = _nat(stamp) and stamp <= self.now
+            boundary = stamp if dated else self.now
+            if dated:
+                # Match the entire input, not just its timestamp. A known older
+                # duplicate cannot undo a later recovery, denial or fresh zero.
+                sample = json.dumps(meter, sort_keys=True, allow_nan=False)
+                if self.meter and stamp < self.meter.measured and sample in self.observed:
+                    raise Hold("replayed")
+                self.observed.add(sample)
             self._remember_zeros(meter)
             if meter.get("allowed") is False:
-                self.denied_at = self.now
+                self.denied_at = max(self.denied_at, boundary)
             self.missing.update(k for k in METER_KEYS if meter.get(k) is None)
             if self.missing:
                 # An incomplete counter is not a permission-only signal.
-                self.barrier = max(self.barrier, self.now)
+                self.barrier = max(self.barrier, boundary)
                 if meter.get("limits") is None:
                     self.missing.add("limits")
                 if meter.get("allowed") is None:
@@ -502,8 +515,7 @@ class _Budget:
                 self._observe(raw)
             except Hold:
                 # A conflict fences the old reading, even after a restart.
-                if _nat(raw.measured) and raw.measured <= self.now:
-                    self.barrier = max(self.barrier, raw.measured)
+                self.barrier = max(self.barrier, boundary)
                 if self.meter:
                     self.barrier = max(self.barrier, self.meter.measured)
                 raise
@@ -631,7 +643,6 @@ def _missing_inputs(data):
 
 
 def main():
-    import json
     import sys
 
     def unique(pairs):

@@ -703,6 +703,152 @@ class TestPartialExhaustion(unittest.TestCase):
         self.assertEqual([x["parallel_limit"] for x in run(trace)], [None, None, 1])
 
 
+class TestRedelivery(unittest.TestCase):
+    @staticmethod
+    def trace(axis, missing="lag", repeats=(70,), stamp=65, received=72,
+              proof="own", denied=False, first=60):
+        zeros = [None, None]
+        zeros[axis] = 0
+        bad = frame(60, remaining=zeros, allowed=not denied)
+        if missing:
+            del bad[missing]
+        ok = [False, False]
+        if proof != "neither":
+            ok[axis if proof == "own" else 1-axis] = True
+        events = [dict(now=0, meter=frame(0))]
+        for t in (first, *repeats):
+            events.append(dict(now=t, meter=dict(bad)))
+        for t, f in ((received, frame(stamp, recovered=ok)), (received+1, frame(received+1))):
+            events.append(dict(now=t, meter=f, requests=[ask(1, 60)], preview=True))
+        return events
+
+    def test_receive_time_never_moves_a_known_sample(self):
+        for axis, key, repeats, denied in product(
+                (0, 1), (None, "lag", "max_age", "through", "resets", "error", "external",
+                         "rate", "personal", "interactive"), ((), (70,), (65, 70, 71)),
+                (True, False)):
+            with self.subTest(axis=axis, key=key, repeats=repeats, denied=denied):
+                seq = self.trace(axis, key, repeats, denied=denied)
+                out = run(seq)
+                self.assertEqual([statuses(x) for x in out[-2:]], [["fits"], ["fits"]])
+                self.assertEqual([x["parallel_limit"] for x in out[-2:]], [1, 1])
+                self.assertTrue(all(x["budget"] is None for x in out[1:-2]))
+                self.assertTrue(all(x["launch_authorized"] is False for x in out))
+                self.assertEqual(out[-2:], run(self.trace(axis, key, (), denied=denied))[-2:])
+        for axis in (0, 1):
+            # Even a delayed first copy carries its original measurement time.
+            a = run(self.trace(axis, repeats=(), first=70))
+            self.assertEqual(a[-2:], run(self.trace(axis))[-2:])
+
+    def test_own_measurement_must_be_newer_and_fresh(self):
+        for axis, stamp, proof in product((0, 1), (59, 60, 61, 65, 71),
+                                           ("own", "neither", "neighbor")):
+            out = run(self.trace(axis, stamp=stamp, proof=proof))
+            expected = 1 if stamp > 60 and proof == "own" else None
+            self.assertEqual([x["parallel_limit"] for x in out[-2:]], [expected]*2)
+        for axis, age in product((0, 1), (90, 91)):
+            out = run(self.trace(axis, received=65+age))
+            self.assertEqual(out[-2]["parallel_limit"], 1 if age == 90 else None)
+            self.assertEqual(out[-1]["parallel_limit"], 1 if age == 90 else None)
+
+    def test_older_replay_never_relaxes_a_newer_boundary(self):
+        for axis in (0, 1):
+            seq = self.trace(axis)
+            recent = frame(68)
+            del recent["external"]
+            seq.insert(2, dict(now=69, meter=recent))
+            first = run(seq)
+            self.assertEqual(first[-2]["status"], "out-of-order")
+            self.assertEqual(first[-1]["status"], "exhausted")
+            seq[-2]["meter"]["measured"] = 69
+            self.assertEqual(statuses(run(seq)[-2]), ["fits"])
+
+    def test_explicit_permission_denial_and_undated_sample_keep_their_own_time(self):
+        for stop in (dict(permission=False), dict(meter={"allowed": False})):
+            seq = [dict(now=0, meter=frame(0)),
+                   dict(now=70, **stop),
+                   dict(now=71, meter=frame(60, allowed=False)),
+                   dict(now=72, meter=frame(65), preview=True, requests=[ask(1)]),
+                   dict(now=73, meter=frame(71), preview=True, requests=[ask(1)])]
+            out = run(seq)
+            self.assertIsNone(out[-2]["parallel_limit"])
+            self.assertEqual(statuses(out[-1]), ["fits"])
+
+    def test_exact_repeat_after_recovery_preserves_all_later_evidence(self):
+        for axis, denied, field in product((0, 1), (False, True), ("lag", "external", None)):
+            seq = self.trace(axis, missing=field, repeats=(), stamp=65, received=67,
+                             denied=denied)[:-1]
+            old = dict(reversed(list(seq[1]["meter"].items())))
+            repeats = [dict(now=t, meter=old, preview=True, requests=[ask(8, 60)])
+                       for t in (70, 71)]
+            query = dict(now=72, permission=True, requests=[ask(1, 60)], preview=True)
+            out = run(seq + repeats + [query])
+            for step in out[-3:-1]:
+                self.assertIsNone(step["budget"])
+                self.assertEqual(step["decisions"], [])
+            self.assertEqual(out[-1], run(seq + [query])[-1])
+            self.assertEqual(statuses(out[-1]), ["fits"])
+            latest = dict(old, measured=73, through=[73, 73])
+            fresh_zero = dict(now=73, meter=latest)
+            later = [dict(now=74, meter=frame(74), preview=True, requests=[ask(1, 60)]),
+                     dict(now=75, meter=frame(75, recovered=[axis == 0, axis == 1]),
+                          preview=True, requests=[ask(1, 60)])]
+            out = run(seq + repeats + [query, fresh_zero, dict(now=74, meter=old)] + later)
+            self.assertIsNone(out[-2]["parallel_limit"])
+            self.assertEqual(statuses(out[-1]), ["fits"])
+
+    def test_repeat_after_recovery_does_not_hide_a_contradiction_or_new_denial(self):
+        seq = self.trace(0, repeats=(), stamp=65, received=67)[:-1]
+        old = seq[1]["meter"]
+        contradictory = dict(old, remaining=[None, 0])
+        with self.assertRaises(ValueError):
+            run(seq + [dict(now=70, meter=contradictory)])
+        seq += [dict(now=68, permission=False), dict(now=70, meter=old),
+                dict(now=72, permission=True, requests=[ask(1, 60)], preview=True)]
+        self.assertEqual(run(seq)[-1]["status"], "full-required")
+
+    def test_missing_time_cannot_confirm_recovery(self):
+        seq = self.trace(0, repeats=())
+        del seq[-2]["meter"]["measured"]
+        out = run(seq)
+        self.assertEqual(out[-2]["unknown"], ["measured"])
+        self.assertEqual(out[-1]["status"], "exhausted")
+
+    def test_duplicates_between_the_two_recoveries_preserve_both_facts(self):
+        for first in (0, 1):
+            partials = [frame(60, remaining=[0, None]), frame(63, remaining=[None, 0])]
+            del partials[0]["lag"]
+            del partials[1]["through"]
+            seq = [dict(now=0, meter=frame(0)),
+                   dict(now=60, meter=partials[0]), dict(now=63, meter=partials[1]),
+                   dict(now=66, meter=frame(64, recovered=[first == 0, first == 1]))]
+            last = dict(now=72, meter=frame(65, recovered=[first == 1, first == 0]),
+                        preview=True, requests=[ask(1, 60)])
+            original = run(seq + [last])[-1]
+            self.assertEqual(statuses(original), ["fits"])
+            for index in ((0,), (1,), (1, 0), (0, 1)):
+                copies = [dict(now=70, meter=partials[k]) for k in index]
+                self.assertEqual(run(seq + copies + [last])[-1], original)
+
+    def test_full_zero_and_nonzero_partial_obey_the_same_time_rule(self):
+        for value in (0, 1500):
+            for missing in ("lag", "rate", "measured", None):
+                old = frame(60, remaining=[value, 6000])
+                if missing:
+                    del old[missing]
+                seq = [dict(now=60, meter=old), dict(now=70, meter=old),
+                       dict(now=72, meter=frame(65, recovered=[True, False]),
+                            preview=True, requests=[ask(1)])]
+                if value == 0 and missing == "measured":
+                    with self.assertRaises(ValueError):
+                        run(seq)
+                elif missing == "measured":
+                    self.assertIsNone(run(seq)[-1]["budget"])
+                else:
+                    self.assertEqual(run(seq)[-1], run(seq[::2])[-1])
+                    self.assertEqual(statuses(run(seq)[-1]), ["fits"])
+
+
 class TestTerminal(unittest.TestCase):
     def invoke(self, contents):
         # Restrict the example to the interpreter and the single source file.
