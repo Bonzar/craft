@@ -147,11 +147,14 @@ class DeliveryTests(unittest.TestCase):
         self.path = Path(d.name)
 
     def test_racing_real_processes(self):
+        attempts = [(self.path, "send")] * 40
         with mp.get_context("spawn").Pool(8) as pool:
-            offered = pool.starmap(run, [(self.path, "send")] * 40)
-        self.assertEqual(offered.count("deliver"), 1)
-        self.assertEqual(offered.count("recorded"), 39)
-        self.assertEqual(run(self.path, "send"), "recorded")
+            offered = pool.starmap(run, attempts)
+            # Peers can arrive while the one launch is still being admitted.
+            self.assertEqual(offered.count("deliver"), 1, offered)
+            self.assertLessEqual(set(offered), {"deliver", "busy", "recorded"})
+            # After admission even a peer that saw busy must find the receipt.
+            self.assertEqual(pool.starmap(run, attempts), ["recorded"] * len(attempts))
 
     def test_other_work_waits_for_one_chat_not_the_whole_company(self):
         context = mp.get_context("spawn")
@@ -177,6 +180,7 @@ class DeliveryTests(unittest.TestCase):
                 first.kill()
                 first.join()
         self.assertEqual(first.exitcode, 0)
+        self.assertEqual(run(self.path, "send", execute=self.fail), "recorded")
         self.assertEqual(run(self.path, "send", second), "deliver")
         self.assertEqual(run(self.path, "send", second), "recorded")
 
