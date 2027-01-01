@@ -42,11 +42,12 @@
     }
     return cmd;
   }
+  const emptyView="No matching items in the remaining rows.";
   function responses(res) {
     check(Array.isArray(res?.content));
     return res.content.flatMap(b=>{
       check(b.type==="text" && typeof b.text==="string");
-      return b.text.trim().split(/\n+(?=\{"data":|Collection: )/);
+      return b.text.trim().split(/\n+(?=\{"data":|Collection: |No matching items in the remaining rows\.(?:\n|$))/);
     });
   }
   const retryHeader=()=>/\bretry[- ]after(?:[ \t]*:[ \t]*|[ \t]+)([A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT|\d+(?:\.\d+)?)/gi;
@@ -71,6 +72,9 @@
     return parts.map((s,i)=>{
       const q=queries[i];
       if (q.view!==undefined) {
+        // Craft omits the collection header for a successful empty view.
+        // This exact reply can never prove a positive assignment.
+        if(s===emptyView)return {block:{id:q.id,type:"collection",view:q.view,items:[]}};
         // This output mode contains a JSON array below the collection header.
         // A partial page or an unexpected header cannot prove membership.
         const m=s.match(/^Collection: [^\r\n]* <([^>]+)>\nItems: (\d+)\nFormat: markdown\n\n(\[[\s\S]*\])$/);
@@ -106,7 +110,7 @@
         res={isError:true,content:[{type:"text",text}]};
       }
       const parts=responses(res);
-      const errors=parts.filter(p=>!p.startsWith("{") && !p.startsWith("Collection: "));
+      const errors=parts.filter(p=>!p.startsWith("{") && !p.startsWith("Collection: ") && p!==emptyView);
       if (!res.isError && !errors.length) return parse(qs,parts);
       if (errors.some(denied)) throw Error("read denied");
       check(errors.length && errors.every(transient),"read failed");
@@ -306,12 +310,15 @@
   }
 
   async function send(input,current,mode="preview") {
-    check(input && typeof current==="function" && ["preview","submit"].includes(mode));
+    check(input && typeof current==="function" && ["preview","submit","attempt"].includes(mode));
     const {staff,employee,author,text,card,source,notice}=input;
     ids(staff,employee);
     check(staff!==employee);
     if(self!==undefined) {ids(self); check(![staff,employee].includes(self));}
     const linked=card!==undefined || source!==undefined;
+    // Only a caller with a recoverable source can yield to a future pass.
+    // A retry result is not a receipt and does not persist a message.
+    check(mode!=="attempt" || linked,"missing retry source");
     if (linked) {
       ids(space,card,source);
       check(![staff,employee].includes(card) && ![staff,employee].includes(source));
@@ -421,6 +428,7 @@
         if (!["busy","disconnected","unknown"].includes(result.kind))
           return {kind:"stopped",detail:result.kind};
         const retryAfter=result.retryAfter??0,required=Math.max(wait,retryAfter);
+        if(mode==="attempt")return {kind:"retry",detail:result.kind,retryAfter:required};
         if(result.kind==="busy" && typeof port.onBusy==="function") {
           try {await port.onBusy(card);}
           catch(error) {
