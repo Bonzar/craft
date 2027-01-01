@@ -126,8 +126,39 @@ test("no inferred assignments from the log, mentions, detached work or quoted te
 });
 test("a possible result never causes another automatic delivery",async()=>{
   const data=snapshot();data.root.content[1].content.push(custom(17,"[Outcome](block://"+source+")"));
-  const {pending}=processFor(data);
-  assert.deepEqual(await pending(),[{kind:"check",employee,card,source}]);
+  const {pending,f}=processFor(data);
+  const [{attempt,...entry}]=await pending();
+  assert.deepEqual(entry,{kind:"check",employee,card,source,references:[id(17)]});
+  assert.deepEqual(await attempt(eligible,"attempt"),{kind:"changed"});
+  assert.deepEqual(await attempt(()=>({open:false,checked:[id(17)]}),"attempt"),{kind:"changed"});
+  assert.equal(f.starts,0);
+});
+test("a missed delivery and an unrelated reference are not a permanent veto",async()=>{
+  const data=snapshot(),body=data.root.content[1].content;
+  body.push(custom(17,"[Not received](block://"+source+")"),custom(18,"[Mention](block://"+source+")"));
+  const {pending,f}=processFor(data),[entry]=await pending();
+  for(const checked of [[],[id(17)],[id(18),id(18)],[id(17),id(19)]]) {
+    const result=await entry.attempt(()=>({open:true,checked}),"attempt");
+    assert.deepEqual(result,{kind:"changed"});
+  }
+  assert.equal(f.starts,0);
+  assert.deepEqual(await entry.attempt((job,person,point,refs)=>{
+    assert.equal(job.id,card);assert.equal(person.id,employee);assert.equal(point,source);
+    assert.deepEqual(refs,[id(17),id(18)]);
+    return {open:true,checked:[id(18),id(17)]};
+  },"attempt"),{kind:"submitted"});
+  assert.equal(f.sent.length,1);
+  assert.ok(!JSON.stringify(f.sent).includes("Not received"));
+});
+test("a reviewed reference that becomes a result during authorization cancels input",async()=>{
+  const data=snapshot(),body=data.root.content[1].content;
+  body.push(custom(17,"[Mention](block://"+source+")"));
+  const {pending,f}=processFor(data,{onPrompt:()=>{
+    body.at(-1).markdown="[Completed](block://"+source+")";
+  }});
+  const [entry]=await pending();
+  assert.deepEqual(await entry.attempt(()=>({open:true,checked:[id(17)]}),"attempt"),{kind:"changed"});
+  assert.equal(f.starts,1);assert.equal(f.sent.length,0);
 });
 test("no unlinked, unauthorized or forged submission",async()=>{
   const {pending,io,f}=processFor(snapshot(),{response:()=>"denied"});

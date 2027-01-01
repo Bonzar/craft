@@ -41,18 +41,21 @@
       if(!match || !id(match[2]))continue;
       const [,name,employee]=match;
       const ref="](block://"+b.id+")";
-      // A reference may be a result, cancellation or correction, including
-      // one written before the author managed to tick the checkbox.
-      const linked=body.some(x=>x.id!==b.id && x.markdown?.includes(ref));
-      result.push({employee,name,source:b.id,card:job.id,linked,
+      // A delivery failure can reference the very request that needs a
+      // retry. A link alone neither resolves the work nor permits a send.
+      const links=body.filter(x=>x.id!==b.id && x.markdown?.includes(ref));
+      result.push({employee,name,source:b.id,card:job.id,links:links.map(x=>x.id),
         stamp:JSON.stringify([stage.id,stage.markdown,job.markdown,job.metadata?.lastModifiedAt,
-          b.markdown,b.metadata?.lastModifiedAt])});
+          b.markdown,b.metadata?.lastModifiedAt,links.map(x=>[x.id,x.markdown,x.metadata?.lastModifiedAt])])});
     }
     return result;
   }
   // Each call discovers work afresh. A trusted caller must inspect the
-  // scope, source and outcome in current(job, person, source), even for
-  // repeated attempts. The sender's message is never reconstructed from
+  // scope, source and outcome in current(job, person, source, references).
+  // For a referenced request, return {open:true, checked:[...ids]} only
+  // after inspecting each reference in the current job. Otherwise return
+  // false. A simple true works only for an unreferenced request.
+  // The sender's message is never reconstructed from
   // free-form document text. Only a fixed label and verified links travel.
   async function pending() {
     const [root]=await io.read([{id:project,depth:2,metadata:true}]);
@@ -62,9 +65,8 @@
     });
   }
   function prepare(stage,job,req) {
-    const {card,source,employee,linked}=req;
+    const {card,source,employee,links}=req;
     const item={card,source,employee};
-    if(linked)return {...item,kind:"check"};
     async function attempt(current,mode="preview") {
       check(typeof current==="function" && ["preview","attempt","submit"].includes(mode));
       return io.send({staff,employee,card,source,author:"Доставка поручений",text:"Поручение по проекту"},
@@ -75,11 +77,16 @@
           if(!live || live.stage.id!==stage.id || live.job.markdown!==job.markdown ||
              live.job.metadata?.lastModifiedAt!==job.metadata?.lastModifiedAt)return false;
           const now=requests(live.stage,fresh).find(x=>x.source===source);
-          return !!now && !now.linked && now.stamp===req.stamp &&
-            await current(fresh,person,source)===true;
+          if(!now || now.stamp!==req.stamp)return false;
+          const decision=await current(fresh,person,source,[...links]);
+          if(!links.length)return decision===true;
+          const checked=decision?.checked;
+          return decision?.open===true && Array.isArray(checked) &&
+            checked.length===links.length && links.every(x=>checked.includes(x));
         },mode);
     }
-    return {...item,kind:"assigned",attempt};
+    return links.length ? {...item,kind:"check",references:[...links],attempt} :
+      {...item,kind:"assigned",attempt};
   }
   return pending;
 })
