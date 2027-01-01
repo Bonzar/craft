@@ -690,6 +690,36 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.call(at=3599, **notice), "unavailable")
         self.assertEqual(self.call(at=3600, **notice), "ready")
 
+    def edited_return(self, lock, op, observe=False):
+        from unittest.mock import patch
+        route, notice = self.returned_review()
+        old = self.ticket(KEY, **route)
+        with patch.object(delivery, lock, return_value=False):
+            self.assertEqual(self.call(op, at=2100, snapshot=old, **route), "busy")
+        route["revision"] = notice["revision"] = "2025-09-10T08:13:00.000+03:00"
+        self.assertEqual(self.call(op, at=2160, snapshot=old, **route), "unavailable")
+        if observe:
+            current = dict(route, repeat=False)
+            kind, seen = self.call(at=2161, **current).split()
+            self.assertEqual(kind, "recorded")
+            self.assertEqual(self.call("write", at=2162, snapshot=seen,
+                                       recorded_only=True, **current), "recorded")
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call(op, at=2170, snapshot=self.ticket(KEY, **route),
+                      error=delivery.SubmissionUncertain(), **route)
+        self.assertEqual(self.call(at=2769, **notice), "unavailable")
+        self.assertEqual(self.call(at=2770, **notice), "ready")
+        self.assertEqual(len(self.sent), 3)
+
+    def test_edited_return_after_chat_lock_starts_at_first_possible_write(self):
+        self.edited_return("claim_chat", "write")
+
+    def test_edited_return_after_route_lock_starts_at_first_possible_send(self):
+        self.edited_return("claim_route", "send")
+
+    def test_observing_new_stamp_after_local_busy_keeps_verified_return(self):
+        self.edited_return("claim_chat", "write", observe=True)
+
     def test_return_must_match_the_observed_owner(self):
         route, notice = self.returned_review()
         route["owner"] = uid(10)
@@ -884,7 +914,7 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.call("write", assign=True, snapshot=token), "deliver")
         self.assertEqual(len(self.sent), 1)
 
-    def test_restarted_recipient_checks_the_result_even_if_the_receipt_was_lost(self):
+    def test_restarted_result_store_recognizes_work_without_prompt_instructions(self):
         # Model the actual destination separately from both the relay and
         # Craft's result pointer. New receiver process for each delivery.
         # Nothing can be deduplicated by an in-memory "seen" set.
@@ -904,10 +934,8 @@ if result.read_text() == 'done':
     pointer.write_text(result.name)
 """
         def process(body, stop="no"):
-            self.assertIn("проверь сам результат", body)
-            self.assertIn("даже если запись о нём пропала", body)
-            self.assertIn("При сомнении сначала выясни исход", body)
-            source, case, _ = re.findall(r"&blockId=([a-f0-9-]+)", body)
+            self.assertNotRegex(body.casefold(), "проверь сам результат|повтор|запись|при сомнении")
+            source, case = re.findall(r"&blockId=([a-f0-9-]+)", body)
             return subprocess.run([sys.executable, "-IB", "-c", recipient,
                                    str(dest), case, source, stop], timeout=5).returncode
         with TemporaryDirectory() as folder:

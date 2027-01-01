@@ -285,63 +285,33 @@ def all_contacts(config):
     return set(config["channels"]).union(config.get("consult", ()))
 
 
-def message(config, target, card, source, note=None, *, question=False, consult=False, clarify=False):
+def message(config, target, card, source, note=None, *, question=False, consult=False,
+            clarify=False, review=False):
     # Board and task can live in different Craft documents. Address the block
     # in its space, without assuming it belongs to the board's document.
     base = "craftdocs://open?spaceId=" + config["space"] + "&blockId="
     link = lambda label, ref: "[" + label + "](" + base + craft_id(ref) + ")"
-    if consult or clarify:
-        purpose = ('Это уточнение по уже принятому делу. Проверь, что оба участника ведут это дело '
-                   'и что работа, срок и полномочия остались прежними. Новых согласий здесь не давай.'
-                   if clarify else
-                   'Вопрос о готовности вправе задать только твой нынешний руководитель. '
-                   'Сверь обе карточки сотрудников, работу, срок и полномочия. Ответь только за себя.')
-        return (f'{link("Вопрос в исходном деле", source)}. {purpose} '
-                'Сверь адресата, подпись, версию и прежний результат. '
-                'При сомнении проверь авторство независимо по справочнику. '
-                'Если подтвердить условия нельзя, оставь вопрос открытым. '
-                'Ответ по существу оставь один раз в том же деле со ссылкой на вопрос. '
-                'Не начинай работу и не меняй назначения.')
-    # Answering a question does not, by itself, put work in anyone's queue.
-    commitment = "Если поручаешь работу коллеге, поставь её в его очередь и напиши ему. "
+    # Normal work messages carry the request and its destination. Admission,
+    # delivery state, retries and queue management belong to the caller.
+    if clarify:
+        return (f'Уточнение по {link("принятому делу", source)}. '
+                'Если ты участник, ответь в карточке в пределах согласованных условий.')
+    if consult:
+        return (f'Сможешь взять {link("дело", source)} на этих условиях? '
+                'Ответь руководителю в карточке. При сомнении проверь авторство запроса.')
     if question:
-        # A follow-up in an owned conversation is not a new assignment.
         return (f'В {link("обращении", card)} остался {link("вопрос", source)}. '
-                f'Сверь прежние ответы. {commitment}Здесь свяжи ответ с вопросом.')
-    # A hand-off should be possible without the recipient's earlier chat.
-    # One link gives both the workflow and the employee directory.
-    contact = (link("Как передать дело", config["workguide"]) if "workguide" in config
-               else link("Контакты", config["contacts"]))
+                'Там же свяжи ответ с вопросом.')
     if card == config.get("staff"):
         if note is not None or target != config["hr"]:
             raise ValueError("only personnel intake may use this channel")
-        return (f'В {link("«Сотрудниках»", card)} новая {link("карточка", source)}. '
-                'Сверь действующее оформление и сам рабочий чат. Повторно его не открывай. '
-                'Проверь основание для найма и запас по лимитам. '
-                f'{link("Приём на работу", config["workguide"])}')
+        return (f'Проверь основание и лимит найма по {link("карточке", source)} '
+                f'в {link("«Сотрудниках»", card)}. Укажи решение в карточке.')
     if card == config.get("inbox"):
         if note is not None:
             raise ValueError("the original request stays in the inbox")
         return (f'Во {link("«Входящих»", card)} открой {link("обращение", source)}. '
-                'Сверь сделанное, укажи ответственного в его карточке. '
-                f'{commitment}Итог оставь здесь, дай ссылку на задачу, если она есть. '
-                + contact)
-    # The sender cannot see a reply typed only in the recipient's session.
-    # Link the place for the outcome, including on later revisions, without
-    # forwarding a private response or asking for a separate receipt.
-    # Identical links can also mean "continue". Only the assignee can
-    # establish whether this is new work. The owner may have heard the
-    # conclusion from someone else even if this sender never sent it.
-    destination = f'Итог или причину задержки оставь в {link("рабочей карточке", card)}.'
-    # Keep the colleague's question and its links separate from the guide.
-    guidance = (
-        'Сверь назначение и версию. Перед действием проверь сам результат по этому делу и версии, '
-        'даже если запись о нём пропала. Готовое не повторяй. При сомнении сначала выясни исход. '
-        'Если ты исполнитель и дело ещё не начато, отметь начало. '
-        'Если нужно решение владельца, сразу передай ему новый вывод '
-        'со ссылкой и поясни, что это меняет. '
-        'Перед паузой проверь свои назначения в «К действию». '
-        'Продолжи ближайшее доступное дело по приоритету.')
+                'Ответ оставь в его карточке. Если работа продолжается, добавь ссылку на задачу.')
     if note is not None:
         # A colleague writes their own question in the terminal. The shell never
         # parses it. Links come only from the checked workspace coordinates.
@@ -349,14 +319,17 @@ def message(config, target, card, source, note=None, *, question=False, consult=
                 not note.isprintable() or note.lstrip().startswith(("-", "/")) or
                 re.search(r"://|www\.|[<>\[\]]", note, re.I)):
             raise ValueError("expected a short plain-text message without links")
-        request = note.strip() + " "
+        request = note.strip()
         if card != source:
-            request += link("Материал", source) + " "
+            request += f' {link("Материал", source)}.'
+    elif review:
+        request = f'Проверь {link("результат", source)}.'
     elif card != source:
-        request = f'Посмотри {link("материал", source)}. '
+        request = f'Посмотри {link("материал", source)}.'
     else:
-        request = ""
-    return f'{request}{destination}\n\n{contact} · {guidance}'
+        request = "Выполни поручение."
+    result = "Заключение" if review else "Итог"
+    return f'{request} {result} оставь в {link("рабочей карточке", card)}.'
 
 
 def claim_chat(resources, state, target):
@@ -691,13 +664,15 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
         fresh = draft_epoch is None or assignment_epoch(db, card) == draft_epoch
         assigning = assign or card == source or confirming
         continuing = bool(confirming and prior and repeat)
-        # Only a fresh ticket for the exact return can use its new owner.
-        # A normal retry, an edit or an old unbound attempt cannot bind one.
+        # A pending return is bound to this epoch, owner, worker and material.
+        # A fresh snapshot already checks the edit stamp and rejects retired
+        # revisions. Retrying or observing an edit before the first possible
+        # launch must not lose the pending return or start its clock.
         returned = bool(confirming and prior and owner is not None and db.execute(
             """SELECT 1 FROM review_return r JOIN review_target n USING(card)
                WHERE r.card=? AND r.epoch=? AND r.owner=? AND n.owner IS NULL
-                 AND n.source=? AND n.worker=? AND n.revision=?""",
-            (card, epoch, owner, source, target, revision)).fetchone())
+                 AND n.source=? AND n.worker=?""",
+            (card, epoch, owner, source, target)).fetchone())
         if op in {"send", "observe"} and (not recorded or confirming):
             if protect and not protect(exclusive=assigning or (material and bool(prior))):
                 if fresh and (assign or confirming):
@@ -712,7 +687,7 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
                               AND r.worker=? AND r.source=?)""",
                 (card, target, revision, target, source)).fetchone()
             note_assignment(db, card, target, review_source, revision, owner, observe=True)
-            if returning:
+            if returning or returned:
                 remember_return(db, card, owner)
         if recorded:
             return "recorded"
@@ -932,7 +907,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                     op = "observe"
                 else:
                     # No transaction is open while the sender is writing.
-                    body = message(config, target, card, source, read_note())
+                    body = message(config, target, card, source, read_note(), review=review)
                     if (state / "paused").exists():
                         return "paused"
                     op = "send"
@@ -964,7 +939,8 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
             # The reservation is durable before invoking the interactive client.
             try:
                 receipt = launch(routing, execute, target, body or message(
-                    config, target, card, source, question=question, consult=consult, clarify=clarify))
+                    config, target, card, source, question=question, consult=consult,
+                    clarify=clarify, review=review))
                 if receipt != "accepted":
                     raise SubmissionUncertain()
             except SubmissionUncertain as exc:
@@ -1109,19 +1085,14 @@ if __name__ == "__main__":
     try:
         main()
     except StartedWithoutResult:
-        sys.exit("Рабочий чат начал обрабатывать сообщение. Результат неизвестен. "
-                 "Сверь карточку. Если дело не сдвинулось, повтори сообщение до успеха.")
+        sys.exit("Рабочий чат начал обрабатывать сообщение. Результат неизвестен.")
     except SubmissionUncertain as exc:
         hint = {
             "quiet": "Клиент не сообщил об открытии чата. ",
             "active": "Возможно, чат занят. ",
             "opened": "Чат открыт, начало хода неизвестно. ",
         }.get(exc.phase, "")
-        sys.exit("Неясно, дошло ли сообщение. " + hint + "Проверь свои назначения в «К действию». "
-                 "Если коллега ждёт твоего шага, сделай его. "
-                 "Сверь карточку и повтори сообщение до успеха с паузами, пока просьба актуальна. "
-                 "При задержке попроси помощи у руководителя.")
+        sys.exit(("Неясно, дошло ли сообщение. " + hint).rstrip())
     except (EOFError, PermissionError, ValueError, TypeError, KeyError, sqlite3.Error, OSError,
             zipfile.BadZipFile, getpass.GetPassWarning):
-        sys.exit("Не удалось проверить связь. Сверь карточку и доступ. При временном сбое "
-                 "повтори отправку. Отказ в доступе передай ответственному.")
+        sys.exit("Не удалось проверить связь. Отказ в доступе передай ответственному.")

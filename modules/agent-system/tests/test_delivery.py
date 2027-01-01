@@ -475,7 +475,9 @@ print("private output", flush=True)
                                 "--json", KEY[0], "-"])
         self.assertTrue(body.startswith(note + " "))
         self.assertIn("craftdocs://", body)
-        for private in (note, CFG["space"], KEY[1], KEY[2], CFG["contacts"]):
+        self.assertNotIn(CFG["contacts"], body)
+        self.assertNotIn(CFG["contacts"], " ".join(args))
+        for private in (note, CFG["space"], KEY[1], KEY[2]):
             self.assertIn(private, body)
             self.assertNotIn(private, " ".join(args))
         self.assertEqual(run(self.path, "status"), "recorded")
@@ -629,8 +631,8 @@ sys.exit(1)
             finally:
                 if proc.poll() is None:
                     proc.kill()
-        for phrase in (("deliver",) if admitted else ("повтори сообщение до успеха", "карточк")):
-            self.assertIn(phrase, screen)
+        self.assertIn("deliver" if admitted else "Неясно, дошло ли сообщение.", screen)
+        self.assertNotRegex(screen, "повтори сообщение|Сверь карточку|К действию|помощи у руководителя")
         for hidden in (*KEY, "private", "blocked", "receipt", "квитанц", "подтверди"):
             self.assertNotIn(hidden, screen)
         check = subprocess.run([*args, "status"], input=" ".join(KEY), text=True,
@@ -641,11 +643,10 @@ sys.exit(1)
         self.assertEqual(check.stdout.strip(), "accepted" if admitted else "uncertain")
         return screen
 
-    def test_failed_submission_gives_a_human_next_step_and_does_not_ask_for_a_receipt(self):
+    def test_failed_submission_reports_transport_state_without_instructions(self):
         screen = self.failed_client_screen(
             "print(sys.stdin.read())\nprint('private failure')\nsys.exit(1)\n")
-        self.assertIn("помощ", screen)
-        self.assertIn("Неясно", screen)
+        self.assertEqual(screen.strip(), "Неясно, дошло ли сообщение.")
 
     def test_retry_across_installed_processes_keeps_one_task_and_private_prompts(self):
         self.failed_client_screen("sys.stdin.read()\nsys.exit(1)\n")
@@ -688,7 +689,12 @@ sys.exit(1)
     def test_packed_assignment_and_return_share_the_version_fence_across_processes(self):
         directory = self.path / "directory.json"
         directory.write_text(json.dumps(CFG))
-        self.fake_cli("assert sys.stdin.read().count('blockId=') >= 2\n" + CLI_ACCEPTS)
+        self.fake_cli(f"""
+body = sys.stdin.read()
+assert body.count('blockId={KEY[1]}') == 1
+assert body.count('blockId=') == (1 if sys.argv[-2] == {KEY[0]!r} else 2)
+assert 'Готовое не повторяй' not in body and 'Итог оставь' in body
+""" + CLI_ACCEPTS)
         (self.path / "delivery.py").write_text(Path(delivery.__file__).read_text().replace(
             'CODEX = "/usr/local/bin/codex"', f"CODEX = {delivery.CODEX!r}"))
         client = self.activate_fixture(directory)
@@ -807,7 +813,7 @@ sys.stderr.write('an active turn\\n')
 sys.exit(1)
 """)
         self.assertIn("Возможно, чат занят", screen)
-        self.assertIn("свои назначения", screen)
+        self.assertEqual(screen.strip(), "Неясно, дошло ли сообщение. Возможно, чат занят.")
 
     def test_busy_hint_requires_a_separate_final_line_and_no_stdout(self):
         busy = "Error: remote thread already has an active turn\n"
@@ -967,7 +973,9 @@ else:
         self.assertEqual(call(6), "recorded")
         self.assertEqual(len(sent), 1)
         self.assertEqual(sent[0][0], uid(6))
-        for ref in (87, 86, 91):
+        self.assertNotIn(uid(91), sent[0][-1])
+        self.assertIn("лимит", sent[0][-1])
+        for ref in (87, 86):
             self.assertEqual(sent[0][-1].count(uid(ref)), 1)
         for term in ("--env", "resume", "создай", uid(6), config["guide"]):
             self.assertNotIn(term, sent[0][-1])
@@ -1226,7 +1234,7 @@ else:
         self.assertEqual(len(notes), 2)
         for i, note in enumerate(notes):
             for token in ("Входящих", "открой", "обращение", "в его карточке",
-                          uid(62 + i), desk["inbox"], desk["contacts"]):
+                          uid(62 + i), desk["inbox"]):
                 self.assertIn(token, note)
             for token in (desk["intake"], desk["guide"], "минут", "распис", "recorded",
                           "рядом", "новое сообщение", "подтверди получение"):
@@ -1281,7 +1289,8 @@ else:
         args, = calls
         self.assertEqual(args[-2], KEY[0])
         self.assertTrue(args[-1].startswith(note + " "))
-        for ref in [KEY[1], KEY[2], CFG["contacts"]]:
+        self.assertNotIn(CFG["contacts"], args[-1])
+        for ref in KEY[1:]:
             self.assertEqual(args[-1].count(ref), 1)
         self.assertNotIn("Передаю тебе", args[-1])
         self.assertEqual(run(self.path, "send"), "recorded")
@@ -1354,8 +1363,8 @@ else:
         self.assertNotIn("новый результат", initial)
         self.assertIn("[материал]", body)
         for notice in (initial, body):
-            self.assertEqual(notice.count(CFG["contacts"]), 1)
-            self.assertIn("[Контакты]", notice)
+            self.assertNotIn(CFG["contacts"], notice)
+            self.assertNotIn("[Контакты]", notice)
             self.assertNotIn("сразу напиши", notice)
             for item in (KEY[0], CFG["guide"], "take", "компан", "смен", "распис",
                          "минут", "подтверди", "клиент", "blocked", "goal", "дежур",
@@ -1384,14 +1393,12 @@ else:
             self.assertEqual(notice.count(card), 1)
             self.assertEqual(notice.count(source), 1)
             self.assertIn("оставь", notice.casefold())
-            # Saving a result alone left a decision waiting in the reviewer's
-            # chat. Direct and backup requests must describe the same next step.
-            self.assertIn("Если ты исполнитель и дело ещё не начато, отметь начало", notice)
-            self.assertIn("Если нужно решение владельца, сразу передай ему новый вывод", notice)
-            self.assertIn("со ссылкой и поясни, что это меняет", notice)
+            self.assertNotIn("Если ты исполнитель", notice)
+            self.assertNotIn("Если нужно решение владельца", notice)
+            self.assertNotIn("сверь назначение", notice.casefold())
             self.assertNotRegex(notice.casefold(), r"квитанц|подтверди|отправляли|получил|дошло ли")
-            self.assertIn("причину задержки", notice)
-            self.assertEqual(notice.count(desk["workguide"]), 1)
+            self.assertNotIn("причину задержки", notice)
+            self.assertNotIn(desk["workguide"], notice)
             self.assertNotIn("отчитайся", notice.casefold())
             self.assertNotIn("получение", notice.casefold())
             self.assertNotIn("личном чате", notice.casefold())
@@ -1405,29 +1412,47 @@ else:
                     fallback = delivery.message(CFG, KEY[0], KEY[1], source)
                     self.assertTrue(human.startswith(note + " "))
                     for msg in (human, fallback):
-                        question, guidance = msg.split("\n\n")
-                        self.assertNotIn("отметь начало", question)
-                        self.assertNotIn("сразу пришли", question)
-                        self.assertNotIn("Возьми задачу в работу", msg)
-                        self.assertNotIn("Отметь начало работы", msg)
-                        self.assertEqual(guidance.count("Если ты исполнитель"), 1)
-                        self.assertIn("ещё не начато, отметь начало", guidance)
-                        self.assertEqual(guidance.count("Если нужно решение владельца"), 1)
-                        self.assertEqual(guidance.count("сразу передай ему новый вывод"), 1)
-                        self.assertNotRegex(guidance.casefold(), "получил|подтверди|доставк")
-                    self.assertEqual(human.split("\n\n")[1], fallback.split("\n\n")[1])
+                        self.assertNotIn("\n", msg)
+                        self.assertNotIn("отметь начало", msg)
+                        self.assertNotIn("Возьми задачу", msg)
+                        self.assertNotRegex(msg.casefold(), "получил|подтверди|доставк")
+                        self.assertEqual(msg.count("craftdocs://"), 1 if source == KEY[1] else 2)
 
-    def test_employee_checks_their_own_queue_before_waiting_on_a_colleague(self):
+    def test_sender_and_backup_end_the_note_at_the_requested_result(self):
         for source in (KEY[1], KEY[2]):
             for note in (None, "Проверь материал.", "🟢" * 500):
                 with self.subTest(source=source, note_length=len(note or "")):
                     body = delivery.message(CFG, KEY[0], KEY[1], source, note)
-                    self.assertEqual(body.count("проверь свои назначения в «К действию»"), 1)
-                    self.assertIn("по приоритету", body)
+                    base = f'craftdocs://open?spaceId={CFG["space"]}&blockId='
+                    lead = note + " " if note else ""
+                    if source != KEY[1]:
+                        ref = f'({base}{source})'
+                        lead += f"[Материал]{ref}. " if note else f"Посмотри [материал]{ref}. "
+                    elif not note:
+                        lead = "Выполни поручение. "
+                    expected = lead + f'Итог оставь в [рабочей карточке]({base}{KEY[1]}).'
+                    self.assertEqual(body, expected)
                     self.assertLessEqual(len(body.encode("utf-8")), 4096)
         desk = dict(CFG, inbox=uid(61), intake=KEY[0], workguide=uid(62))
         self.assertNotIn("К действию", delivery.message(desk, KEY[0], desk["inbox"], KEY[2]))
         self.assertNotIn("К действию", delivery.message(desk, *KEY, question=True))
+
+    def test_actual_direct_and_backup_review_request_only_the_verdict(self):
+        for index, op in enumerate(("write", "send")):
+            key = KEY[0], uid(110 + index), KEY[2]
+            sent = []
+            options = dict(review=True, revision=REV, owner=uid(7), interactive=True)
+            kind, ticket = action(CFG, self.path, "status", key, 1000,
+                                  execute=None, **options).split()
+            self.assertEqual(kind, "ready")
+            ask = "Нужны ли правки?"
+            self.assertEqual(action(CFG, self.path, op, key, 1001, snapshot=ticket,
+                                    read_note=lambda: ask, execute=capture(sent, 1),
+                                    **options), "deliver")
+            base = f'craftdocs://open?spaceId={CFG["space"]}&blockId='
+            lead = ask + " [Материал]" if op == "write" else "Проверь [результат]"
+            self.assertEqual(sent, [f'{lead}({base}{key[2]}). '
+                                    f'Заключение оставь в [рабочей карточке]({base}{key[1]}).'])
 
     def test_inbox_question_needs_two_links_and_no_new_assignment(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62))
@@ -1475,21 +1500,16 @@ else:
                        question=True, read_note=lambda: "Проверь.", **extra)
         self.assertEqual(run(self.path, "status"), "ready")
 
-    def test_commitment_to_a_colleagues_work_belongs_before_the_reply(self):
+    def test_intake_does_not_forward_internal_routing_rules(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62),
                     staff=uid(63), hr=uid(7))
-        new = delivery.message(desk, desk["intake"], desk["inbox"], uid(70))
-        follow_up = delivery.message(desk, *KEY, question=True)
-        for body, reply, limit in ((new, "Итог", 40), (follow_up, "свяжи ответ", 29)):
-            with self.subTest(notice=body):
-                # A question alone should never start a new assignment or a receipt.
-                self.assertIn("Если поручаешь работу коллеге", body)
-                self.assertLess(body.index("в его очередь"), body.index(reply))
-                self.assertLess(body.index("напиши ему"), body.index(reply))
-                self.assertLessEqual(len(body.split()), limit)
-        for other in (delivery.message(desk, *KEY),
-                      delivery.message(desk, desk["hr"], desk["staff"], uid(70))):
-            self.assertNotIn("поручаешь", other)
+        for body in (delivery.message(desk, desk["intake"], desk["inbox"], uid(70)),
+                     delivery.message(desk, *KEY, question=True),
+                     delivery.message(desk, desk["hr"], desk["staff"], uid(70))):
+            self.assertNotRegex(body.casefold(), "поручаешь|повтор|сверь сделанное|сверь прежние")
+            self.assertEqual(body.count("craftdocs://"), 2)
+            self.assertNotIn(desk["workguide"], body)
+            self.assertLessEqual(len(body.split()), 24)
 
     def test_new_request_or_staff_record_does_not_ask_for_an_extra_message(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62),
@@ -1503,12 +1523,13 @@ else:
     def test_task_can_live_in_a_different_document_from_the_board(self):
         sent = []
         run(self.path, "send", execute=capture(sent, 1))
-        for ref in [KEY[1], KEY[2], CFG["contacts"]]:
+        self.assertNotIn(CFG["contacts"], sent[0])
+        for ref in KEY[1:]:
             self.assertIn(f'craftdocs://open?spaceId={CFG["space"]}&blockId={ref}', sent[0])
         self.assertNotIn("documentId", sent[0])
         self.assertNotIn("новый результат", sent[0])
 
-    def test_direct_and_reserve_share_one_employee_guide_without_private_instructions(self):
+    def test_direct_and_reserve_do_not_append_the_employee_guide(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62))
         sent = []
         def send(card, source):
@@ -1516,14 +1537,14 @@ else:
                           interactive=True, execute=capture(sent, 1))
         self.assertEqual(send(desk["inbox"], uid(63)), "deliver")
         self.assertIn("ссылку на задачу", sent[0])
-        self.assertIn(desk["workguide"], sent[0])
+        self.assertNotIn(desk["workguide"], sent[0])
         self.assertNotIn(desk["guide"], sent[0])
         self.assertEqual(send(*KEY[1:]), "deliver")
         self.assertEqual(action(desk, self.path, "write", (uid(5), uid(72), uid(73)), 1000,
                                 interactive=True, read_note=lambda: "Проверь версию.",
                                 execute=capture(sent, 1)), "deliver")
         for note in sent:
-            self.assertEqual(note.count(desk["workguide"]), 1)
+            self.assertNotIn(desk["workguide"], note)
             self.assertNotIn(desk["contacts"], note)
             self.assertNotIn(desk["guide"], note)
             self.assertNotIn(KEY[0], note)
@@ -1539,7 +1560,7 @@ else:
         changed = {**CFG, "contacts": uid(88)}
         action(changed, self.path, "send", KEY, 1050, interactive=True,
                execute=capture(sent, 1))
-        self.assertIn(changed["contacts"], sent[0])
+        self.assertNotIn(changed["contacts"], sent[0])
         self.assertNotIn(CFG["contacts"], sent[0])
         self.assertEqual(run(self.path, "status"), "recorded")
         with sqlite3.connect(self.path / "handover.sqlite") as db:
@@ -1559,7 +1580,11 @@ else:
         with zipfile.ZipFile(io.BytesIO(binary)) as archive:
             self.assertEqual(set(archive.namelist()), {"__main__.py", "directory.json"})
             self.assertEqual(json.loads(archive.read("directory.json")), CFG)
-            self.assertNotIn(b"account/rateLimits", archive.read("__main__.py"))
+            entry = archive.read("__main__.py")
+            self.assertEqual(entry, Path(delivery.__file__).read_bytes())
+            for outside in (b"account/rateLimits", b"window_budget", b"window_runner",
+                            b"mcp__codex_apps__craft", b"review-tools.js"):
+                self.assertNotIn(outside, entry)
 
     def test_client_accepts_only_handoff_actions(self):
         config = self.path / "config.json"
