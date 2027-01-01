@@ -18,6 +18,8 @@ from test_delivery import CFG, KEY, NEW_REV, REV, delivery, pack
 
 class RetiringContact(unittest.TestCase):
     def setUp(self):
+        from test_delivery import CLI_ACCEPTS
+
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name)
@@ -27,7 +29,7 @@ class RetiringContact(unittest.TestCase):
         self.started = self.home / "launched"
         fake = self.home / "test-cli"
         fake.write_text(f"#!{sys.executable} -I\nimport sys\nsys.stdin.read()\n"
-                        f"open({str(self.started)!r}, 'x').close()\n")
+                        f"open({str(self.started)!r}, 'x').close()\n" + CLI_ACCEPTS)
         fake.chmod(0o700)
         code = Path(delivery.__file__).read_text()
         local = code.replace('CODEX = "/usr/local/bin/codex"', f"CODEX = {str(fake)!r}")
@@ -143,6 +145,8 @@ class RetiringContact(unittest.TestCase):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_retired_draft_cannot_erase_the_new_owners_reminder(self):
+        from test_delivery import capture
+
         state = self.home / ".local/state/company-handover"
         former, card, _ = KEY
         worker, owner = self.updated["channels"][:2]
@@ -151,7 +155,7 @@ class RetiringContact(unittest.TestCase):
             self.install(self.updated)
             result = delivery.action(self.updated, state, "send", (worker, card, card),
                                      1000, interactive=True, owner=owner, revision=NEW_REV,
-                                     execute=lambda target, _: calls.append(target))
+                                     execute=capture(calls, 0))
             self.assertEqual(result, "deliver")
         self.assertFalse(self.started.exists())
         self.assertEqual(calls, [worker])

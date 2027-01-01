@@ -30,34 +30,56 @@ class NotSubmitted(Exception):
 class SubmissionUncertain(OSError):
     """Recheck the current assignment before retrying the same message."""
 
+    def __init__(self, phase="unknown"):
+        super().__init__()
+        self.phase = phase
+
 
 class StartedWithoutResult(SubmissionUncertain):
     """Cloud started this turn, but the client exited with an error."""
 
 
+BUSY_LINE = b"Error: remote thread already has an active turn\n"
+# Hints are not receipts. Never copy CLI output into an exception, the
+# progress pipe or the database. Missing or unrecognized bytes stay unknown.
+PHASE_CODES = {"quiet": b"Q", "active": b"H", "opened": b"T"}
+
+
 def launch_evidence(proc, target, refusals, accepted=None):
-    """Drain both pipes. Retain only the bounded CLI preamble and refusal prefix."""
+    """Drain both pipes. Inspect only the CLI preamble and a bounded stderr tail."""
     # Codex 0.180.0 exec/src/lib.rs::should_process_notification checks both
     # the thread and admitted turn IDs before emitting turn.started. Later
     # events may contain arbitrary conversation text.
-    start = (b'{"type":"thread.started","thread_id":"' + target.encode("ascii")
-             + b'"}\n{"type":"turn.started"}\n')
+    header = b'{"type":"thread.started","thread_id":"' + target.encode("ascii") + b'"}\n'
+    start = header + b'{"type":"turn.started"}\n'
     out, err = bytearray(), bytearray()
+    busy_tail = b"\n" + BUSY_LINE
+    err_limit = max(len(busy_tail), max(map(len, refusals)) + 1)
     with selectors.DefaultSelector() as streams:
-        streams.register(proc.stdout, selectors.EVENT_READ, (out, len(start)))
-        streams.register(proc.stderr, selectors.EVENT_READ, (err, max(map(len, refusals)) + 1))
+        streams.register(proc.stdout, selectors.EVENT_READ, out)
+        streams.register(proc.stderr, selectors.EVENT_READ, err)
         while streams.get_map():
             for key, _ in streams.select():
                 chunk = os.read(key.fd, 65536)
                 if not chunk:
                     streams.unregister(key.fd)
                     continue
-                prefix, limit = key.data
-                prefix.extend(chunk[:limit - len(prefix)])
+                if key.data is out:
+                    out.extend(chunk[:len(start) - len(out)])
+                elif not out:
+                    # A tail longer than every exact refusal cannot itself
+                    # become a refusal even after an arbitrarily long warning.
+                    err.extend(chunk[-err_limit:])
+                    del err[:-err_limit]
                 if accepted is not None and out == start:
                     accepted()
                     accepted = None
-    return out == start, refusals.get(bytes(err)) if not out else None
+    phase = "unknown"
+    if out.startswith(header):
+        phase = "opened"
+    elif not out:
+        phase = "active" if err.endswith(busy_tail) else "quiet"
+    return out == start, refusals.get(bytes(err)) if not out else None, phase
 
 
 def pin_activation(resources):
@@ -104,7 +126,7 @@ def submit(target, body, *, started=None, accepted=None):
     # In CLI 0.180.0 these exact errors precede thread.started and turn/start.
     # Only an exact stderr refusal with no stdout releases the reservation.
     refusals = {
-        b"Error: remote thread already has an active turn\n": "busy",
+        BUSY_LINE: "busy",
         b"Error: Not inside a trusted directory and --skip-git-repo-check was not specified.\n":
             "unavailable",
     }
@@ -114,14 +136,17 @@ def submit(target, body, *, started=None, accepted=None):
             proc.stdin.write(data)
         if started is not None:
             started(proc)
-        turn_started, refusal = launch_evidence(proc, target, refusals, accepted)
+        turn_started, refusal, phase = launch_evidence(proc, target, refusals, accepted)
         code = proc.wait()
     if code == 1 and refusal:
         raise NotSubmitted(refusal)
     if code and turn_started:
         raise StartedWithoutResult()
-    if code:
-        raise SubmissionUncertain()
+    # A clean process exit alone says nothing about which turn ran. An
+    # interrupted event stream (even with code zero) must remain retryable.
+    if not turn_started:
+        raise SubmissionUncertain("quiet" if phase == "active" and code != 1 else phase)
+    return "accepted"
 
 
 def dispatch(target, body, started):
@@ -171,10 +196,10 @@ def dispatch(target, body, started):
                 notify(b"F")
             except PermissionError:
                 notify(b"D")
+            except SubmissionUncertain as exc:
+                notify(PHASE_CODES.get(exc.phase, b"?"))
             except OSError:
                 notify(b"?")
-            else:
-                notify(b"O")
         finally:
             os._exit(0)
     os.close(signal_fd)
@@ -194,8 +219,8 @@ def dispatch(target, body, started):
         raise FileNotFoundError()
     if event == b"D":
         raise PermissionError()
-    if event != b"O":
-        raise SubmissionUncertain()
+    phase = next((name for name, signal in PHASE_CODES.items() if signal == event), "unknown")
+    raise SubmissionUncertain(phase)
 
 
 def revision_id(value):
@@ -291,7 +316,9 @@ def message(config, target, card, source, note=None, *, question=False):
         'даже если запись о нём пропала. Готовое не повторяй. При сомнении сначала выясни исход. '
         'Если ты исполнитель и дело ещё не начато, отметь начало. '
         'Если нужно решение владельца, сразу передай ему новый вывод '
-        'со ссылкой и поясни, что это меняет.')
+        'со ссылкой и поясни, что это меняет. '
+        'Перед паузой проверь свои назначения в «К действию». '
+        'Продолжи ближайшее доступное дело по приоритету.')
     if note is not None:
         # A colleague writes their own question in the terminal. The shell never
         # parses it. Links come only from the checked workspace coordinates.
@@ -446,7 +473,10 @@ def bound_link(db, key):
 
 
 def receipt_for(db, key):
-    return db.execute("""SELECT h.sent, h.taken, h.held, d.result, d.epoch, d.discussion
+    # Older clients used 'success' for exit zero even without turn.started.
+    # Keep the original clock and addresses, never upgrade this to admission.
+    return db.execute("""SELECT h.sent, h.taken, h.held,
+        CASE d.result WHEN 'success' THEN 'uncertain' ELSE d.result END, d.epoch, d.discussion
         FROM handover h
         LEFT JOIN delivery_outcome d ON d.recipient=h.recipient AND d.card=h.card
             AND d.source=h.source AND d.first_attempt=h.sent
@@ -551,7 +581,7 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
         if promote:
             prior = None
         recorded = prior and not repeat and (
-            prior[1] is not None or prior[3] in ("accepted", "success"))
+            prior[1] is not None or prior[3] == "accepted")
         retired = confirming and db.execute("""SELECT 1 FROM retired_review
                 WHERE card=? AND source=? AND worker=? AND revision=?""",
                 (card, source, target, revision)).fetchone()
@@ -847,6 +877,8 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
             try:
                 receipt = launch(routing, execute, target, body or message(
                     config, target, card, source, question=question))
+                if receipt != "accepted":
+                    raise SubmissionUncertain()
             except SubmissionUncertain as exc:
                 # A slow or successful review is not an outage. Only a known
                 # ambiguous exit can enable the owner's one-time check.
@@ -887,7 +919,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                 db.commit()
                 raise
             else:
-                finish(db, key, first_attempt, "accepted" if receipt == "accepted" else "success")
+                finish(db, key, first_attempt, "accepted")
                 if review and pending_for is None:
                     db.execute("""UPDATE review_target SET uncertain=0 WHERE card=?
                         AND source=? AND worker=? AND (revision=? OR owner=?)""",
@@ -984,9 +1016,16 @@ if __name__ == "__main__":
     except StartedWithoutResult:
         sys.exit("Рабочий чат начал обрабатывать сообщение. Результат неизвестен. "
                  "Сверь карточку. Если дело не сдвинулось, повтори сообщение до успеха.")
-    except SubmissionUncertain:
-        sys.exit("Неясно, дошло ли сообщение. Сверь карточку и повтори сообщение до успеха "
-                 "с паузами, пока просьба актуальна. При задержке попроси помощи у руководителя.")
+    except SubmissionUncertain as exc:
+        hint = {
+            "quiet": "Клиент не сообщил об открытии чата. ",
+            "active": "Возможно, чат занят. ",
+            "opened": "Чат открыт, начало хода неизвестно. ",
+        }.get(exc.phase, "")
+        sys.exit("Неясно, дошло ли сообщение. " + hint + "Проверь свои назначения в «К действию». "
+                 "Если коллега ждёт твоего шага, сделай его. "
+                 "Сверь карточку и повтори сообщение до успеха с паузами, пока просьба актуальна. "
+                 "При задержке попроси помощи у руководителя.")
     except (EOFError, PermissionError, ValueError, TypeError, KeyError, sqlite3.Error, OSError,
             zipfile.BadZipFile, getpass.GetPassWarning):
         sys.exit("Не удалось проверить связь. Сверь карточку и доступ. При временном сбое "

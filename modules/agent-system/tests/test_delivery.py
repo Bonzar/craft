@@ -33,7 +33,25 @@ REV = "2025-09-10T07:32:00.000+03:00"
 NEW_REV = "2025-09-10T07:52:00.000+03:00"
 
 
-def run(path, op, key=KEY, now=1000, execute=lambda *_: None):
+CLI_ACCEPTS = """
+print('{"type":"thread.started","thread_id":"' + sys.argv[-2] + '"}')
+print('{"type":"turn.started"}', flush=True)
+"""
+
+
+def accepted(*_):
+    return "accepted"
+
+
+def capture(calls, field=None):
+    def receive(target, body):
+        pair = target, body
+        calls.append(pair if field is None else pair[field])
+        return "accepted"
+    return receive
+
+
+def run(path, op, key=KEY, now=1000, execute=accepted):
     return action(CFG, Path(path), op, key, now, interactive=True, execute=execute)
 
 
@@ -42,6 +60,7 @@ def send_while_paused(path, started, release):
         started.set()
         if not release.wait(15):
             raise TimeoutError("test peer did not finish")
+        return "accepted"
     run(path, "send", execute=hold)
 
 
@@ -198,6 +217,7 @@ class DeliveryTests(unittest.TestCase):
                 calls.append((target, key[2]))
                 if onward:
                     onward()
+                return "accepted"
             return action(CFG, self.path, "write" if body else "send", key, 1000,
                           interactive=True, execute=accept, read_note=lambda: body)
 
@@ -232,6 +252,7 @@ class DeliveryTests(unittest.TestCase):
             state = action(CFG, self.path, "status", warning, 1601, interactive=False,
                            execute=None, pending_for=worker, revision=REV)
             self.assertEqual(state, "unavailable")
+            return "accepted"
         self.assertEqual(run(self.path, "send", execute=launch), "deliver")
         self.assertEqual(run(self.path, "send", assignment), "deliver")
 
@@ -264,16 +285,17 @@ class DeliveryTests(unittest.TestCase):
         owner, worker, card = KEY[0], uid(7), uid(81)
         first = worker, card, card
         self.assertEqual(action(CFG, self.path, "send", first, 1000, interactive=True,
-                                execute=lambda *_: None, owner=owner, revision=REV), "deliver")
+                                execute=accepted, owner=owner, revision=REV), "deliver")
 
         def notice():
             return action(CFG, self.path, "send", (owner, card, card), 1600,
-                          interactive=True, execute=lambda *_: None,
+                          interactive=True, execute=accepted,
                           pending_for=worker, revision=REV)
 
         def while_busy(*_):
             self.assertEqual(notice(), "busy")
             self.assertEqual(run(self.path, "status", first), "recorded")
+            return "accepted"
 
         self.assertEqual(run(self.path, "send", execute=while_busy), "deliver")
         self.assertEqual(notice(), "deliver")
@@ -325,6 +347,7 @@ import json
 from pathlib import Path
 body = sys.stdin.read()
 Path({str(output)!r}).write_text(json.dumps([sys.argv[1:], body]))
+{CLI_ACCEPTS}
 print("private output", flush=True)
 """)
         note = "Проверь расчёт после изменения ставки."
@@ -410,7 +433,8 @@ sys.exit(1)
         directory = self.path / "directory.json"
         directory.write_text(json.dumps(CFG))
         source = Path(delivery.__file__).read_text()
-        self.fake_cli("body = sys.stdin.read()\nprint(body)\nprint('private', file=sys.stderr)\n")
+        self.fake_cli("body = sys.stdin.read()\n" + CLI_ACCEPTS +
+                      "print(body)\nprint('private', file=sys.stderr)\n")
         (self.path / "delivery.py").write_text(source.replace(
             'CODEX = "/usr/local/bin/codex"', f"CODEX = {delivery.CODEX!r}"))
         client = self.activate_fixture(directory)
@@ -508,7 +532,7 @@ sys.exit(1)
 
     def test_retry_across_installed_processes_keeps_one_task_and_private_prompts(self):
         self.failed_client_screen("sys.stdin.read()\nsys.exit(1)\n")
-        self.fake_cli("assert sys.stdin.read().count('blockId=') >= 2\n")
+        self.fake_cli("assert sys.stdin.read().count('blockId=') >= 2\n" + CLI_ACCEPTS)
         argv = [sys.executable, "-IB", str(self.path / ".local/bin/company-handover")]
         env = {**os.environ, "HOME": str(self.path)}
         for suffix, wanted in [("", "deliver"), ("", "recorded"), (" --repeat", "deliver")]:
@@ -528,7 +552,7 @@ sys.exit(1)
                         proc.kill()
         check = subprocess.run([*argv, "status"], input=" ".join((*KEY, "--outcome")),
                                text=True, capture_output=True, check=True, env=env, timeout=5)
-        self.assertEqual(check.stdout.strip(), "success")
+        self.assertEqual(check.stdout.strip(), "accepted")
         with sqlite3.connect(self.path / ".local/state/company-handover/handover.sqlite") as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM handover").fetchone(), (1,))
 
@@ -547,7 +571,7 @@ sys.exit(1)
     def test_packed_assignment_and_return_share_the_version_fence_across_processes(self):
         directory = self.path / "directory.json"
         directory.write_text(json.dumps(CFG))
-        self.fake_cli("assert sys.stdin.read().count('blockId=') >= 2\n")
+        self.fake_cli("assert sys.stdin.read().count('blockId=') >= 2\n" + CLI_ACCEPTS)
         (self.path / "delivery.py").write_text(Path(delivery.__file__).read_text().replace(
             'CODEX = "/usr/local/bin/codex"', f"CODEX = {delivery.CODEX!r}"))
         client = self.activate_fixture(directory)
@@ -584,6 +608,64 @@ sys.exit(1)
         self.assertEqual(offer(old), "unavailable")
         self.assertEqual(offer(ready(after + " --repeat")), "deliver")
 
+    def test_zero_exit_without_turn_still_warns_the_owner_and_retries_same_review(self):
+        header = '{"type":"thread.started","thread_id":"' + KEY[0] + '"}\n'
+        turn = '{"type":"turn.started"}\n'
+        for i, out in enumerate(("", header, turn, header + turn[:-1], "private\n",
+                                 header.replace(KEY[0], uid(6)) + turn)):
+            with self.subTest(output=out):
+                card, link = uid(301+i), uid(401+i)
+                request = KEY[0], card, link
+                owner = uid(8)
+                def offer(op, when, **extra):
+                    return action(CFG, self.path, op, request, when, interactive=True,
+                                  execute=lambda t, b: delivery.dispatch(t, b, lambda: None),
+                                  review=True, owner=owner, revision=REV, **extra)
+                self.fake_cli(f"sys.stdin.read()\nsys.stdout.write({out!r})\nsys.exit(0)\n")
+                pending = offer("status", 1000)
+                with self.assertRaises(delivery.SubmissionUncertain):
+                    offer("send", 1000, snapshot=pending.split()[1])
+                self.assertEqual(action(CFG, self.path, "status", request, 1700, interactive=False,
+                                        execute=None, outcome=True), "uncertain")
+                self.assertEqual(action(CFG, self.path, "status", (owner, card, link), 1700,
+                                        interactive=False, execute=None, pending_for=KEY[0],
+                                        review=True, revision=REV), "ready")
+                again = offer("status", 1701)
+                self.assertTrue(again.startswith("ready "))
+                self.fake_cli(f"sys.stdin.read()\nsys.stdout.write({header + turn!r})\n")
+                self.assertEqual(offer("send", 1702, snapshot=again.split()[1]), "deliver")
+                self.assertTrue(offer("status", 1703).startswith("recorded "))
+                self.assertEqual(action(CFG, self.path, "status", request, 1703, interactive=False,
+                                        execute=None, outcome=True), "accepted")
+                self.assertEqual(action(CFG, self.path, "status", (owner, card, link), 1703,
+                                        interactive=False, execute=None, pending_for=KEY[0],
+                                        review=True, revision=REV), "unavailable")
+
+    def test_zero_exit_at_the_terminal_never_claims_success_for_a_missing_event(self):
+        screen = self.failed_client_screen("sys.stdin.read()\nsys.exit(0)\n")
+        self.assertIn("не сообщил об открытии", screen)
+
+    def test_only_an_explicit_admission_can_finish_a_submission(self):
+        for receipt in (None, False, True, "", "success", "private diagnostic"):
+            with self.subTest(receipt=receipt):
+                with self.assertRaises(delivery.SubmissionUncertain) as error:
+                    run(self.path, "send", execute=lambda *_: receipt)
+                self.assertNotIn("private", str(error.exception))
+                self.assertEqual(run(self.path, "status"), "ready")
+
+    def test_an_old_zero_exit_never_prevents_a_retry_or_restarts_the_clock(self):
+        self.assertEqual(run(self.path, "send", execute=lambda *_: "accepted"), "deliver")
+        with sqlite3.connect(self.path / "handover.sqlite") as db:
+            db.execute("UPDATE delivery_outcome SET result='success'")
+        db.close()
+        self.assertEqual(action(CFG, self.path, "status", KEY, 1800,
+                                interactive=False, execute=None, outcome=True), "uncertain")
+        self.assertEqual(run(self.path, "status"), "ready")
+        self.assertEqual(run(self.path, "send", now=1801,
+                             execute=lambda *_: "accepted"), "deliver")
+        self.assertEqual(action(CFG, self.path, "status", KEY, 1802,
+                                interactive=False, execute=None, elapsed=True), "recorded 802")
+
     def test_an_open_chat_without_the_matching_turn_is_not_admission(self):
         screen = self.failed_client_screen(f"""
 sys.stdin.read()
@@ -592,6 +674,44 @@ print('{{"type":"turn.started"}}', file=sys.stderr)
 sys.exit(1)
 """)
         self.assertIn("Неясно", screen)
+        self.assertIn("Чат открыт, начало хода неизвестно", screen)
+
+    def test_client_with_no_json_events_cannot_claim_an_open_chat(self):
+        screen = self.failed_client_screen(
+            "sys.stdin.read()\nprint('private failure', file=sys.stderr)\nsys.exit(1)\n")
+        self.assertIn("Клиент не сообщил об открытии чата", screen)
+
+    def test_busy_with_other_diagnostics_is_a_hint_only_and_still_allows_retries(self):
+        screen = self.failed_client_screen("""
+sys.stdin.read()
+sys.stderr.write('private' * 20000 + '\\nError: remote thread already has ')
+sys.stderr.flush()
+sys.stderr.write('an active turn\\n')
+sys.exit(1)
+""")
+        self.assertIn("Возможно, чат занят", screen)
+        self.assertIn("свои назначения", screen)
+
+    def test_busy_hint_requires_a_separate_final_line_and_no_stdout(self):
+        busy = "Error: remote thread already has an active turn\n"
+        header = '{"type":"thread.started","thread_id":"' + KEY[0] + '"}\n'
+        for out, err, rc, kind in [
+                ("", "private\n" + busy, 1, "active"),
+                ("", "private" + busy, 1, "quiet"),
+                ("", "private\n" + busy + "\n", 1, "quiet"),
+                ("", busy + "private\n", 1, "quiet"),
+                ("", "private\n" + busy, 2, "quiet"),
+                ("private", busy, 1, "unknown"),
+                (header, "private\n" + busy, 1, "opened"),
+                (header.replace(KEY[0], uid(6)), "", 1, "unknown"),
+                (header[:-1], "", 1, "unknown")]:
+            with self.subTest(out=out, err=err, rc=rc):
+                self.fake_cli(f"sys.stdin.read()\nsys.stdout.write({out!r})\n"
+                              f"sys.stderr.write({err!r})\nsys.exit({rc})\n")
+                with self.assertRaises(delivery.SubmissionUncertain) as problem:
+                    delivery.submit(KEY[0], "message")
+                self.assertEqual(problem.exception.phase, kind)
+                self.assertNotIn("private", str(problem.exception))
 
     def test_two_chats_can_reply_before_the_first_turn_finishes(self):
         """The second worker needs the first caller to return before it can reply."""
@@ -672,7 +792,7 @@ else:
         sent = []
         def send(target, card, source):
             return action(desk, self.path, "send", (target, card, source), 1000,
-                          interactive=True, execute=lambda target, body: sent.append((target, body)))
+                          interactive=True, execute=capture(sent))
         self.assertEqual(send(uid(5), desk["inbox"], row), "deliver")
         self.assertEqual(send(uid(5), desk["inbox"], row), "recorded")
         self.assertEqual(send(uid(6), row, detail), "deliver")
@@ -703,7 +823,7 @@ else:
         for tick in range(144):
             for question in (uid(90), uid(91)):
                 result = action(config, self.path, "send", (author, work, question), tick,
-                                interactive=True, execute=lambda target, body: sent.append((target, body)))
+                                interactive=True, execute=capture(sent))
                 self.assertEqual(result, "recorded" if tick else "deliver")
         self.assertEqual(len(sent), 2)
         for question, args in zip((uid(90), uid(91)), sent):
@@ -719,7 +839,7 @@ else:
         sent = []
         def call(recipient, card=uid(87), row=uid(86), op="send"):
             return action(config, self.path, op, (uid(recipient), card, row), 1000,
-                          interactive=True, execute=lambda target, body: sent.append((target, body)))
+                          interactive=True, execute=capture(sent))
         for target in (5, 7, 12):
             with self.assertRaises(ValueError):
                 call(target)
@@ -756,7 +876,7 @@ else:
             self.assertEqual(run(self.path, "status", other), "recorded")
         seen = []
         for t in (1600, 2200):
-            run(self.path, "send", now=t, execute=lambda *args: seen.append(args))
+            run(self.path, "send", now=t, execute=capture(seen))
         self.assertEqual(len(seen), 1)
 
     def test_real_launch_failure_differs_from_exit_after_start(self):
@@ -792,11 +912,35 @@ else:
                           execute=None, elapsed=True)
         self.assertEqual(status(1000), "ready")
         action(CFG, self.path, "write", KEY, lambda: clock[0], interactive=True,
-               execute=lambda *_: None, read_note=note)
+               execute=accepted, read_note=note)
         self.assertEqual(status(1649), "recorded 599")
         self.assertEqual(status(1650), "recorded 600")
         self.assertEqual(status(1049), "recorded")
         self.assertEqual(run(self.path, "status", now=1650), "recorded")
+
+    def test_elapsed_for_a_return_does_not_inherit_the_first_job_or_authorize_a_notice(self):
+        worker, card, _ = KEY
+        first, owner = (worker, card, card), uid(11)
+        def age(key):
+            return action(CFG, self.path, "status", key, 3500, interactive=False,
+                          execute=None, elapsed=True)
+        self.assertEqual(action(CFG, self.path, "send", first, 1000, interactive=True,
+                                execute=accepted, owner=owner, revision=REV), "deliver")
+        self.assertEqual(run(self.path, "send", KEY, 1500), "deliver")  # discussion
+        def ambiguous(*_):
+            raise delivery.SubmissionUncertain()
+        for tick in (3200, 3300):
+            status = action(CFG, self.path, "status", KEY, tick, interactive=False,
+                            execute=None, assign=True)
+            self.assertTrue(status.startswith("ready "))
+            with self.assertRaises(delivery.SubmissionUncertain):
+                action(CFG, self.path, "send", KEY, tick, interactive=True, execute=ambiguous,
+                       assign=True, snapshot=status.split()[1])
+        self.assertEqual(age(first), "recorded 2500")
+        self.assertEqual(age(KEY), "recorded 300")
+        self.assertEqual(action(CFG, self.path, "status", (owner, card, card), 4500,
+                                interactive=False, execute=None, pending_for=worker,
+                                revision=REV), "unavailable")
 
     def test_one_notice_to_the_owner_without_resending_or_claiming_the_assignment(self):
         worker, card, _ = KEY
@@ -805,11 +949,11 @@ else:
         out = []
         def direct(op, now):
             return action(CFG, self.path, op, (owner,card,card), now,
-                          interactive=True, execute=lambda target, body: out.append((target, body)),
+                          interactive=True, execute=capture(out),
                           pending_for=worker, revision=REV)
         self.assertEqual(direct("send", 900), "unavailable")
         self.assertEqual(action(CFG, self.path, "send", first, 1000, interactive=True,
-                                execute=lambda *_: None, owner=owner, revision=REV), "deliver")
+                                execute=accepted, owner=owner, revision=REV), "deliver")
         for tick in (999, 1000, 1599):
             self.assertEqual(direct("status", tick), "unavailable")
             self.assertEqual(direct("send", tick), "unavailable")
@@ -834,7 +978,7 @@ else:
         delivered = []
         def call(op, target, now, **kw):
             return action(CFG, self.path, op, (target, card, card), now,
-                          interactive=True, execute=lambda target, _: delivered.append(target),
+                          interactive=True, execute=capture(delivered, 0),
                           read_note=lambda: "Посмотри решение.", **kw)
         self.assertEqual(call("write", worker, 1000, owner=owner, revision=REV), "deliver")
         self.assertEqual(call("status", owner, 1600, pending_for=worker, revision=REV), "ready")
@@ -877,7 +1021,7 @@ else:
                    execute=missing, owner=owner, revision=REV)
         self.assertEqual(notice(), "unavailable")
         self.assertEqual(action(CFG, self.path, "send", first, 1050, interactive=True,
-                                execute=lambda *_: None, owner=owner, revision=REV), "deliver")
+                                execute=accepted, owner=owner, revision=REV), "deliver")
         self.assertEqual(notice(), "ready")
         with sqlite3.connect(self.path / "handover.sqlite") as db:
             db.execute("UPDATE handover SET sent=NULL")
@@ -922,7 +1066,7 @@ else:
             return action(CFG, self.path, "write" if note else "send",
                           (target, case, source), 1000, interactive=True,
                           read_note=lambda: note,
-                          execute=lambda target, body: sent.append((target, body)))
+                          execute=capture(sent))
 
         first, revised, initial_review, final_review = map(uid, range(110, 114))
         self.assertEqual(offer(reviewer, first, "Проверь первый вариант."), "deliver")
@@ -955,7 +1099,7 @@ else:
         def offer(source, op="send"):
             key = (desk["intake"], desk["inbox"], source)
             return action(desk, self.path, op, key, 1000, interactive=True,
-                          execute=lambda _, body: notes.append(body))
+                          execute=capture(notes, 1))
 
         self.assertEqual(offer(uid(62), "status"), "ready")
         self.assertEqual(offer(uid(62)), "deliver")
@@ -978,7 +1122,7 @@ else:
         case, detail = uid(62), uid(63)
         def offered(key):
             return action(desk, self.path, "send", key, 1000, interactive=True,
-                          execute=lambda target, body: notice.append((target, body)))
+                          execute=capture(notice))
         original = desk["intake"], desk["inbox"], case
         clarification = uid(6), case, detail
         self.assertEqual(offered(original), "deliver")
@@ -1015,7 +1159,7 @@ else:
         calls = []
         def write():
             return action(CFG, self.path, "write", KEY, 1000, interactive=True,
-                          read_note=lambda: note, execute=lambda target, body: calls.append((target, body)))
+                          read_note=lambda: note, execute=capture(calls))
         self.assertEqual(write(), "deliver")
         args, = calls
         self.assertEqual(args[-2], KEY[0])
@@ -1080,13 +1224,13 @@ else:
 
     def test_only_existing_contact_and_no_arbitrary_prompt(self):
         calls = []
-        run(self.path, "send", execute=lambda *args: calls.append(args))
+        run(self.path, "send", execute=capture(calls))
         target, body = calls.pop()
         self.assertEqual(target, KEY[0])
         for item in KEY[1:]:
             self.assertIn(item, body)
         first = KEY[:2] + (KEY[1],)
-        run(self.path, "send", first, execute=lambda *args: calls.append(args))
+        run(self.path, "send", first, execute=capture(calls))
         _, initial = calls.pop()
         self.assertEqual(initial.count(KEY[1]), 1)
         self.assertNotIn(KEY[2], initial)
@@ -1114,7 +1258,7 @@ else:
             def offer():
                 return action(desk, self.path, op, key, 1000, interactive=True,
                               read_note=lambda: "Сверь две оценки на вымышленных данных.",
-                              execute=lambda _, body: notices.append(body))
+                              execute=capture(notices, 1))
             self.assertEqual(offer(), "deliver")
             self.assertEqual(offer(), "recorded")
             notice = notices[-1]
@@ -1156,13 +1300,25 @@ else:
                         self.assertNotRegex(guidance.casefold(), "получил|подтверди|доставк")
                     self.assertEqual(human.split("\n\n")[1], fallback.split("\n\n")[1])
 
+    def test_employee_checks_their_own_queue_before_waiting_on_a_colleague(self):
+        for source in (KEY[1], KEY[2]):
+            for note in (None, "Проверь материал.", "🟢" * 500):
+                with self.subTest(source=source, note_length=len(note or "")):
+                    body = delivery.message(CFG, KEY[0], KEY[1], source, note)
+                    self.assertEqual(body.count("проверь свои назначения в «К действию»"), 1)
+                    self.assertIn("по приоритету", body)
+                    self.assertLessEqual(len(body.encode("utf-8")), 4096)
+        desk = dict(CFG, inbox=uid(61), intake=KEY[0], workguide=uid(62))
+        self.assertNotIn("К действию", delivery.message(desk, KEY[0], desk["inbox"], KEY[2]))
+        self.assertNotIn("К действию", delivery.message(desk, *KEY, question=True))
+
     def test_inbox_question_needs_two_links_and_no_new_assignment(self):
         desk = dict(CFG, inbox=uid(61), intake=uid(5), workguide=uid(62))
         calls = []
 
         def offer(op, key=KEY, **kwargs):
             return action(desk, self.path, op, key, 1000, interactive=True,
-                          execute=lambda *args: calls.append(args), **kwargs)
+                          execute=capture(calls), **kwargs)
 
         self.assertEqual(offer("status", question=True), "ready")
         self.assertEqual(offer("send", question=True), "deliver")
@@ -1229,7 +1385,7 @@ else:
 
     def test_task_can_live_in_a_different_document_from_the_board(self):
         sent = []
-        run(self.path, "send", execute=lambda _, body: sent.append(body))
+        run(self.path, "send", execute=capture(sent, 1))
         for ref in [KEY[1], KEY[2], CFG["contacts"]]:
             self.assertIn(f'craftdocs://open?spaceId={CFG["space"]}&blockId={ref}', sent[0])
         self.assertNotIn("documentId", sent[0])
@@ -1240,7 +1396,7 @@ else:
         sent = []
         def send(card, source):
             return action(desk, self.path, "send", (uid(5), card, source), 1000,
-                          interactive=True, execute=lambda _, body: sent.append(body))
+                          interactive=True, execute=capture(sent, 1))
         self.assertEqual(send(desk["inbox"], uid(63)), "deliver")
         self.assertIn("ссылку на задачу", sent[0])
         self.assertIn(desk["workguide"], sent[0])
@@ -1248,7 +1404,7 @@ else:
         self.assertEqual(send(*KEY[1:]), "deliver")
         self.assertEqual(action(desk, self.path, "write", (uid(5), uid(72), uid(73)), 1000,
                                 interactive=True, read_note=lambda: "Проверь версию.",
-                                execute=lambda _, body: sent.append(body)), "deliver")
+                                execute=capture(sent, 1)), "deliver")
         for note in sent:
             self.assertEqual(note.count(desk["workguide"]), 1)
             self.assertNotIn(desk["contacts"], note)
@@ -1265,7 +1421,7 @@ else:
         sent = []
         changed = {**CFG, "contacts": uid(88)}
         action(changed, self.path, "send", KEY, 1050, interactive=True,
-               execute=lambda _, body: sent.append(body))
+               execute=capture(sent, 1))
         self.assertIn(changed["contacts"], sent[0])
         self.assertNotIn(CFG["contacts"], sent[0])
         self.assertEqual(run(self.path, "status"), "recorded")
@@ -1348,7 +1504,7 @@ else:
         worker, card, _ = KEY
         owner = uid(10)
         self.assertEqual(action(CFG, state, "send", (worker, card, card), 1000,
-                                interactive=True, execute=lambda *_: None, owner=owner,
+                                interactive=True, execute=accepted, owner=owner,
                                 revision=REV), "deliver")
         def notice(stamp):
             return status([owner, card, card, "--pending-for", worker, "--revision", stamp])
