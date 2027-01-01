@@ -451,3 +451,40 @@ test("a denied request also stops mixed calls already waiting on that route",asy
     assert.equal(f.inputs.length,0);
   }
 });
+
+test("a transient rename cannot invert a pending name lookup and a later call to the same ID",async()=>{
+  for(const newer of ["message","review-id","review-name"]) {
+    const f=mixed(),resume=gate(),held=gate();
+    f.beforeRead=async()=>{f.beforeRead=null;held.open();await resume.wait;};
+    f.replies=["busy"];
+    const first=f.ask();
+    await held.wait;
+    f.roster.items[0].title="Renamed";
+    const next=newer==="message"?f.say():f.ask(newer==="review-id"?id(2):"Renamed","Later");
+    assert.equal((await next).kind,"submitted");
+    f.roster.items[0].title="Peer2";
+    resume.open();
+    assert.equal((await first).kind,"changed");
+    assert.equal(f.inputs.length,2);
+    assert.deepEqual(f.inputs[0],f.inputs[1]);
+    assert.ok(f.inputs.every(v=>v.thread===id(102)&&v.text!=="Peer3 · Review"));
+    // A freshly requested review can proceed after the conflict.
+    assert.equal((await f.ask()).kind,"submitted");
+    assert.equal(f.inputs.length,3);
+  }
+});
+
+test("a reservation by stable ID keeps its place even if the display name changes",async()=>{
+  const f=mixed(),resume=gate(),held=gate();
+  f.beforeRead=async()=>{f.beforeRead=null;held.open();await resume.wait;};
+  const first=f.ask(id(2));
+  await held.wait;
+  f.roster.items[0].title="Renamed";
+  const later=f.say();
+  await f.say(4);
+  await new Promise(resolve=>setImmediate(resolve));
+  resume.open();
+  assert.deepEqual((await Promise.all([first,later])).map(v=>v.kind),["submitted","submitted"]);
+  assert.deepEqual(f.inputs.map(x=>x.thread),[id(104),id(102),id(102)]);
+  assert.deepEqual(f.inputs.map(x=>x.text),["Peer3 · Message","Peer3 · Review","Peer3 · Message"]);
+});

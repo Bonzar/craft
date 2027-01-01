@@ -242,11 +242,20 @@
     // another call uses their ID. Match both until the name is resolved.
     const earlier=[...outgoing];
     let release,blocked=false;
-    const slot={key,done:new Promise(resolve=>{release=resolve;})};
+    const slot={key,passed:new Set(),done:new Promise(resolve=>{release=resolve;})};
     outgoing.add(slot);
     async function turn(employee,name) {
+      // An unresolved name may be a temporary alias of a colleague that a
+      // later call has already passed. Never reverse those two submissions.
+      if(slot.passed.has(employee))return "changed";
       slot.key=employee;
-      const prior=earlier.filter(x=>x.key===employee || x.key===name);
+      slot.passed.clear();
+      const prior=earlier.filter(x=>{
+        if(uuid.test(x.key))return x.key===employee;
+        if(x.key===name)return true;
+        x.passed.add(employee);
+        return false;
+      });
       earlier.length=0;
       if(!prior.length)return "ready";
       const refusals=await Promise.all(prior.map(x=>x.done));
@@ -361,7 +370,7 @@
       if(!await verify())return {kind:"changed"};
       const position=await turn(employee,recipient);
       if(position==="denied")return {kind:"stopped",detail:"denied"};
-      if(position==="waited" && !await verify())return {kind:"changed"};
+      if(position==="changed" || (position==="waited" && !await verify()))return {kind:"changed"};
       const body=limited?{thread:target,space,source,author:by,notice}:
         {thread:target,text:by+" · "+text,...(linked?{space,card,source}:{})};
       const reason="Передать рабочее сообщение через Codex CLI от "+by+

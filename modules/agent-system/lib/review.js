@@ -141,7 +141,7 @@
       const {employee,name}=first.context.peer;
       const position=await turn(employee,name);
       if(position==="denied")return state("stopped","denied");
-      if(position==="waited" && !unchanged(await inspect(request)))return state("changed","queue");
+      if(position==="changed" || (position==="waited" && !unchanged(await inspect(request))))return state("changed","queue");
     }
     let wait=5,previous;
     for (;;) {
