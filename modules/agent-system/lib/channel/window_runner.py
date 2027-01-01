@@ -104,8 +104,9 @@ class Runner:
 
     def _reconcile(self, db, now):
         """Only explicit matching evidence can replace an outstanding charge."""
-        pending = db.execute("""SELECT card,version,step,worker,chat,revision,source,reserved,short
-            FROM budget_step WHERE settled IS NULL""").fetchall()
+        pending = db.execute("""SELECT card,version,step,worker,chat,revision,source,
+            reserved,short,long,cycle FROM budget_step WHERE settled IS NULL""").fetchall()
+        changed = []
         for row in pending:
             proof = self.board.fact(row[:3])
             if (isinstance(proof, Proof) and proof.task.key == row[:3]
@@ -115,6 +116,11 @@ class Runner:
                 db.execute("""UPDATE budget_step SET settled=?,short=?,long=?
                     WHERE card=? AND version=? AND step=? AND settled IS NULL""",
                            (proof.finished, *budget.columns(proof.actual), *row[:3]))
+                estimate = budget.amounts(row[8], row[9])
+                if tuple(proof.actual) != estimate:
+                    delta = tuple(a-b for a, b in zip(proof.actual, estimate))
+                    changed.append(budget.DebitChange(row[10], proof.finished, delta))
+        budget.changed_debits(db, changed)
 
     def _check(self, job):
         if self.board.current(job.card) != job:
@@ -274,6 +280,7 @@ class Runner:
                 db.execute("""DELETE FROM budget_step WHERE card=? AND version=? AND step=?
                     AND worker=? AND chat=? AND revision=? AND source=? AND cycle=?
                     AND settled IS NULL""", (*job.key, *job.route, grant.cycle))
+                budget.changed_debits(db, [budget.DebitChange(grant.cycle)])
             return Decision(job, result)
         if result == "deliver":
             with self.transaction() as db:

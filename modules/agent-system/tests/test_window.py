@@ -1228,6 +1228,24 @@ class TestWindow(unittest.TestCase):
         self.assertEqual(self.state()["window"]["budget"], [450, 100])
         self.assertEqual(self.rows("SELECT SUM(long) FROM budget_step"), [(200,)])
 
+    def test_concurrent_amendment_after_busy_already_opened_the_window(self):
+        first = self.step()
+        self.event(announced=(0, T+1200), verified=(False, True))
+        self.board.time = T+240
+        self.board.finish(first)
+        pairs = [(self.step(i+1), route)
+                 for i, route in enumerate(("send", "write", "scheduled"))]
+        self.board.only = pairs[0][0].card
+        self.board.mode = "busy"
+        self.assertEqual(self.status(T+600, remaining=(4850, 5900)), ["busy"])
+        self.assertEqual(self.state()["window"]["carry"], [150, 2300])
+        frame = reading(T+601, remaining=(4850, 5900), verified=(False, True),
+                        replaces=(0, T+1200))
+        self.assertEqual(self.race(pairs, frame, prior=1, prior_starts=0).count("window"), 2)
+        self.assertEqual(self.state()["window"]["carry"], [150, 0])
+        self.assertEqual(self.state()["window"]["budget"], [450, 100])
+        self.assertEqual(self.rows("SELECT SUM(long) FROM budget_step"), [(200,)])
+
 
 if __name__ == "__main__":
     unittest.main()

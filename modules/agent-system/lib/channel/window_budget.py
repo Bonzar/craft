@@ -179,11 +179,33 @@ def init(db):
         revision TEXT NOT NULL, source TEXT NOT NULL, cycle INTEGER NOT NULL,
         reserved INTEGER NOT NULL, short INTEGER, long INTEGER NOT NULL,
         settled INTEGER, PRIMARY KEY(card,version,step)) WITHOUT ROWID""")
+    # Only numerical facts for closed windows in the current quota periods.
+    # Costs stay in budget_step, including late settlements and unknowns.
+    db.execute("""CREATE TABLE IF NOT EXISTS budget_basis(
+        axis INTEGER, cycle INTEGER, start INTEGER NOT NULL, width INTEGER NOT NULL,
+        deadline INTEGER NOT NULL, gross INTEGER NOT NULL, cap INTEGER NOT NULL,
+        through INTEGER NOT NULL, PRIMARY KEY(axis,cycle)) WITHOUT ROWID""")
+    db.execute("CREATE INDEX IF NOT EXISTS budget_by_cycle ON budget_step(cycle)")
     if not db.execute("SELECT 1 FROM budget_clock").fetchone():
         if db.execute("SELECT 1 FROM budget_step").fetchone():
             raise Hold("missing-clock")
         save(db, dict(last=-1, meter=None, limits=None, frozen=[], cycle=0,
                       window=None, suspended=False, generation=0, barrier=-1, reason="missing"))
+    st = read(db)
+    w = st["window"]
+    if w and "basis" not in w:
+        # Older journals lack the chain. Retain all debits, discard unproven
+        # carry. Invert the rounded cap to bound the original gross from below.
+        width = w["end"] - w["start"]
+        w["basis"] = []
+        w["through"] = [0] * len(w["horizon"])
+        for i, h in enumerate(w["horizon"]):
+            cap, u = w["budget"][i], w["carry"][i]
+            floor = min(cap, u) + _ceil(max(0, cap - u) * h, width) if width > 0 else 0
+            w["basis"].append(min(floor, UNIT))
+            w["carry"][i] = 0
+            w["budget"][i] = min(cap, w["basis"][i] * max(0, width) // h)
+        save(db, st)
 
 
 def read(db):
@@ -285,7 +307,8 @@ def _transition(st, sample, now):
         for i in sample.axes:
             if closed[i]:
                 w["end"] = min(w["end"], stamp)
-                w["carry"][i] = w["budget"][i] = 0
+                w["basis"][i] = w["carry"][i] = w["budget"][i] = 0
+    return closed
 
 
 def _record(db, st, sample, now):
@@ -320,9 +343,12 @@ def _record(db, st, sample, now):
     if same:
         return None
     try:
-        _transition(st, sample, now)
+        closed = _transition(st, sample, now)
     except Hold as exc:
         return str(exc)
+    for i in sample.axes:
+        if closed[i]:
+            db.execute("DELETE FROM budget_basis WHERE axis=?", (i,))
     st.update(limits=layout, meter=data, notice=notice, reason=None)
     st.pop("zero_before_meter", None)
     if _fresh_full(st, sample, now):
@@ -332,7 +358,14 @@ def _record(db, st, sample, now):
         w = st["window"]
         if w:
             m = effective(st)
-            if any(w["start"] + w["horizon"][i] != m.horizon(i) for i in m.axes):
+            changed = [i for i in m.axes if w["start"] + w["horizon"][i] != m.horizon(i)]
+            if changed:
+                for i in changed:
+                    # An earlier date cannot enlarge a closed allocation, even
+                    # after a second amendment or a late proof of actual cost.
+                    db.execute("UPDATE budget_basis SET deadline=? WHERE axis=? AND deadline<?",
+                               (m.horizon(i), i, m.horizon(i)))
+                    w["carry"][i] = _inherited(db, st, i)
                 outstanding, used, _ = _usage(db, m, st["cycle"])
                 resize(w, m, m.net(now, outstanding), used, closed=now >= w["end"])
     return None
@@ -410,15 +443,74 @@ def _usage(db, m, cycle):
     return row[:n], row[n:2*n], row[-1]
 
 
+def _limit(gross, carry, width, horizon):
+    u = min(carry, gross)
+    return u + (gross - u) * width // horizon
+
+
+def _inherited(db, st, i):
+    """Fold real predecessors in order, never add a pot for a missing tick."""
+    w = st["window"]
+    charge = "long" if st["limits"][i] == "weekly" else "short"
+    rows = db.execute(f"""SELECT b.cycle,b.gross,b.width,b.deadline-b.start,b.cap,
+                                 coalesce(sum(s.{charge}),0)
+        FROM budget_basis b LEFT JOIN budget_step s ON s.cycle=b.cycle
+        WHERE b.axis=? GROUP BY b.axis,b.cycle ORDER BY b.cycle""", (i,))
+    previous, carry = 0, 0
+    for cycle, gross, width, horizon, cap, spent in rows:
+        if cycle != previous + 1:
+            carry = 0
+        limit = min(cap, _limit(gross, carry, width, horizon))
+        carry = max(0, limit - spent)
+        previous = cycle
+    return min(w["basis"][i], carry) if previous == st["cycle"] - 1 else 0
+
+
+class DebitChange(NamedTuple):
+    cycle: int
+    finished: int = 0
+    excess: tuple = ()
+
+
+def changed_debits(db, changes):
+    """Reconcile previous periods once, after all proofs in this transaction."""
+    if not changes:
+        return
+    st = read(db)
+    prior = [d for d in changes if d.cycle < st["cycle"]]
+    if not prior:
+        return
+    w = st["window"]
+    # Later opening balances already excluded the estimate. Deduct only
+    # the excess, and only where the actual was not yet in the meter.
+    # A cheaper step changes its original charge but cannot mint a larger
+    # opening balance retrospectively. A refusal needs only the new sum.
+    for debit in prior:
+        for i, extra in enumerate(debit.excess):
+            if extra > 0:
+                db.execute("""UPDATE budget_basis SET gross=max(0,gross-?)
+                    WHERE axis=? AND cycle>? AND through<?""",
+                           (extra, i, debit.cycle, debit.finished))
+                if w["through"][i] < debit.finished:
+                    w["basis"][i] = max(0, w["basis"][i] - extra)
+    for i, h in enumerate(w["horizon"]):
+        u = _inherited(db, st, i)
+        cap = _limit(w["basis"][i], u, w["end"] - w["start"], h)
+        w["budget"][i] = min(w["budget"][i], cap)
+        w["carry"][i] = min(w["budget"][i], u)
+    save(db, st)
+
+
 def resize(w, m, available, used, *, closed=False):
     """Update the original gross caps, never roll the debit into a new grant."""
     w["end"] = min(w["end"], *(m.horizon(i) for i in m.axes))
 
     def cap(i):
-        gross = min(UNIT, available[i] + used[i])
-        u = min(gross, w["carry"][i])
+        gross = min(w["basis"][i], available[i] + used[i])
+        w["basis"][i] = gross
+        w["carry"][i] = min(gross, w["carry"][i])
         h = m.horizon(i) - w["start"]
-        limit = u + (gross - u) * (w["end"] - w["start"]) // h
+        limit = _limit(gross, w["carry"][i], w["end"] - w["start"], h)
         # A shorter confirmed horizon can reallocate the *open* window.
         # A correction on or after its end can only reduce the carry.
         shorter = h < w["horizon"][i]
@@ -474,9 +566,17 @@ def reserve(db, now, task, tick, seats, generation):
                       for i in axes)
         horizon = tuple(m.horizon(i) - now for i in axes)
         p = plan(available, horizon, carry, task.cost, task.seconds, tick)
+        if old:
+            for i in axes:
+                if old["basis"][i] and old["resets"][i] == m.resets[i]:
+                    db.execute("INSERT INTO budget_basis VALUES(?,?,?,?,?,?,?,?)",
+                               (i, st["cycle"], old["start"], old["end"] - old["start"],
+                                old["start"] + old["horizon"][i], old["basis"][i],
+                                old["budget"][i], old["through"][i]))
         st["cycle"] += 1
         st["window"] = w = dict(start=now, end=now + p.duration, resets=list(m.resets),
-                                horizon=horizon, carry=p.carry, budget=p.budget)
+                                horizon=horizon, basis=available, through=m.through,
+                                carry=p.carry, budget=p.budget)
         used = (0,) * len(axes)
     else:
         w = old
