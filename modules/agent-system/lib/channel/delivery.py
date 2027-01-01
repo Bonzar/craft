@@ -521,7 +521,7 @@ def separate_material(db, key):
 def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assign=False,
           owner=None, pending_for=None, revision=None, review_source=None,
           claim=None, protect=None, draft_epoch=None, snapshot=None, material=False,
-          discussion=False):
+          discussion=False, before_attempt=None, receipt_scope=None):
     """A draft snapshots its epoch. Only send can reserve a new attempt."""
     if op not in {"send", "status", "write", "observe"}:
         raise ValueError("unknown action")
@@ -580,6 +580,16 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
         # Keep the original UUID on the wire and for assignment snapshots.
         separate = material and linked and not elapsed and (not outcome or discussion)
         receipt_key = key
+        # The isolated budget adapter may distinguish a verified next step.
+        # Keep the actual material link, owner, routing epoch and guards.
+        if receipt_scope is not None:
+            if not (assign or (outcome and op == "status")) or (review_source or repeat):
+                raise ValueError("unexpected step scope")
+            if prior and not prior[2] and prior[3] != "denied":
+                suffix = receipt_scope(db, key, prior)
+                if suffix is not None:
+                    receipt_key = (target, card, "window:" + source + ":" + suffix)
+                    prior = receipt_for(db, receipt_key)
         if separate:
             if prior and (prior[2] or (prior[3] == "denied" and not repeat)) and not outcome:
                 return "unavailable"
@@ -724,7 +734,10 @@ def apply(db, op, key, now, *, elapsed=False, outcome=False, repeat=False, assig
         # A busy chat must not create an attempt or restore a stale owner.
         if claim is not None and not claim():
             return "busy"
+        # Optional isolated adapter. A refusal rolls back the whole attempt.
         first_attempt = prior[0] if prior else now
+        if before_attempt is not None:
+            before_attempt(db, receipt_key, first_attempt)
         if not prior:
             db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (*receipt_key, now))
         # A new discussion can reuse a link from before this journal was
@@ -761,7 +774,8 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
            elapsed=False, outcome=False, repeat=False, assign=False, pending_for=None, owner=None,
            revision=None, question=False,
            review=False, no_notice=False, recorded_only=False, snapshot=None,
-           can_launch=None, sender=None, discussion=False, consult=False, clarify=False):
+           can_launch=None, sender=None, discussion=False, consult=False, clarify=False,
+           before_attempt=None, receipt_scope=None):
     target, card, source = key
     if op not in {"status", "send", "write"}:
         raise ValueError("unknown action")
@@ -883,7 +897,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
             if op == "write":
                 initial = apply(db, "write", key, 0, review_source=source if review else None,
                                 revision=revision, owner=owner, snapshot=snapshot, repeat=repeat,
-                                assign=assign, material=material)
+                                assign=assign, material=material, receipt_scope=receipt_scope)
                 if isinstance(initial, str):
                     return initial
                 recorded, draft_epoch = initial
@@ -915,6 +929,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
                            owner=owner, pending_for=pending_for, revision=revision,
                            review_source=source if review else None, draft_epoch=draft_epoch,
                            snapshot=snapshot, assign=assign, material=material, discussion=discussion,
+                           before_attempt=before_attempt, receipt_scope=receipt_scope,
                            protect=lambda exclusive: claim_route(
                                routing, state, card, exclusive=exclusive),
                            claim=lambda: claim_chat(sending, state, target))
