@@ -223,6 +223,167 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.call(key=key, outcome=True), "uncertain")
         self.assertEqual(len(self.sent), 1)
 
+    def test_checked_change_while_case_is_locked_fences_incoming_notices(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from contextlib import ExitStack
+        from itertools import product
+        for i, (op, changed) in enumerate(product(("write", "send"),
+                                                ("owner", "worker", "stamp", "material"))):
+            worker, owner, card, source = uid(5), uid(7), uid(4150+i), uid(4180+i)
+            key, address = (worker, card, source), (owner, card, source)
+            first = dict(review=True, owner=owner, revision=REV)
+            with self.assertRaises(delivery.SubmissionUncertain):
+                self.call("send", key, snapshot=self.ticket(key, **first), **first,
+                          error=delivery.SubmissionUncertain())
+            warning = dict(review=True, pending_for=worker, revision=REV)
+            started, resume = Event(), Event()
+            def delay():
+                started.set()
+                return resume.wait(8)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(action, CFG, self.state, "send", address, 1600,
+                                      interactive=True, execute=lambda *_: self.fail("stale notice"),
+                                      can_launch=delay,
+                                      **warning)
+                try:
+                    self.assertTrue(started.wait(8))
+                    current = (uid(6) if changed == "worker" else worker, card,
+                               uid(4220+i) if changed == "material" else source)
+                    contact = uid(8) if changed == "owner" else owner
+                    params = dict(review=True, revision=NEW_REV, owner=contact, repeat=True)
+                    with ExitStack() as guards:
+                        self.assertTrue(delivery.claim_route(guards, self.state, card,
+                                                             exclusive=False))
+                        token = self.ticket(current, **params)
+                        self.assertEqual(self.call(op, current, 1602,
+                                                   snapshot=token, **params), "busy")
+                finally:
+                    resume.set()
+                self.assertEqual(pending.result(timeout=8), "unavailable")
+            self.assertEqual(self.call(key=address, at=1603, **warning), "unavailable")
+            self.assertEqual(self.call(key=(contact, card, current[2]), at=1603,
+                                       review=True, pending_for=current[0], revision=NEW_REV),
+                             "ready" if changed == "stamp" else "unavailable")
+            self.assertEqual(self.call(op, current, 1610, **params,
+                                       snapshot=self.ticket(current, **params)), "deliver")
+
+    def test_discussing_an_open_legacy_review_keeps_its_clock_on_rollback(self):
+        from unittest.mock import patch
+        worker, card, source = KEY
+        owner = uid(7)
+        self.call()
+        with sqlite3.connect(self.state / "handover.sqlite") as db:
+            db.execute("INSERT INTO handover VALUES(?,?,?,?,NULL,0)", (*KEY, 1000))
+            db.execute("INSERT INTO assignment_epoch VALUES(?,1)", (card,))
+            db.execute("INSERT INTO review_target VALUES(?,?,?,?,?,1)",
+                       (card, source, worker, owner, REV))
+        other = self.ticket(KEY)
+        self.assertEqual(self.call("write", at=1575, snapshot=other,
+                                   error=delivery.NotSubmitted("busy")), "busy")
+        updated = dict(review=True, owner=owner, revision=NEW_REV, repeat=True)
+        token = self.ticket(KEY, **updated)
+        with patch.object(delivery, "claim_chat", return_value=False):
+            self.assertEqual(self.call("send", at=1599, snapshot=token, **updated), "busy")
+        notice = dict(key=(owner, card, source), review=True,
+                      pending_for=worker, revision=NEW_REV)
+        self.assertEqual(self.call(at=1599, **notice), "unavailable")
+        self.assertEqual(self.call(at=1600, **notice), "ready")
+        self.assertEqual(self.call("send", at=1601, **notice), "deliver")
+        self.assertEqual(self.call("send", at=1602, **notice), "recorded")
+        with sqlite3.connect(self.state / "handover.sqlite") as db:
+            self.assertEqual(db.execute("SELECT sent FROM handover WHERE recipient=? AND "
+                                        "card=? AND source=?", KEY).fetchone(), (1000,))
+        self.assertEqual(self.call(outcome=True), "unknown")
+
+    def test_discussion_never_confirms_or_restarts_a_review(self):
+        from unittest.mock import patch
+        for i, op in enumerate(("send", "write")):
+            worker, card, source = key = uid(5), uid(4080+i), uid(4100+i)
+            review = dict(review=True, revision=REV, owner=uid(7))
+            with self.assertRaises(delivery.SubmissionUncertain):
+                self.call("send", key, snapshot=self.ticket(key, **review), **review,
+                          error=delivery.SubmissionUncertain())
+            self.assertEqual(self.call(op, key, 1100, snapshot=self.ticket(key)), "deliver")
+            self.assertEqual(self.call(key=key, outcome=True), "uncertain")
+            self.assertEqual(self.call(key=key, outcome=True, discussion=True), "success")
+            self.assertEqual(self.call(key=key), "recorded")
+            ticket = self.ticket(key, **review)
+            with patch.object(delivery, "claim_chat", return_value=False):
+                self.assertEqual(self.call(op, key, 1599, snapshot=ticket, **review), "busy")
+            self.assertEqual(self.call(key=(uid(7), card, source), at=1600, review=True,
+                                       pending_for=worker, revision=REV), "ready")
+            self.assertEqual(self.call("write", key, 1610, **review,
+                                       snapshot=self.ticket(key, **review)), "deliver")
+            self.assertEqual(self.call(key=key, outcome=True), "success")
+            self.assertEqual(self.call(key=(uid(7), card, source), at=1611, review=True,
+                                       pending_for=worker, revision=REV), "unavailable")
+
+    def test_continuous_review_follows_an_edit_during_admission(self):
+        from itertools import product
+        for i, (interrupted, change) in enumerate(product((True, False), (False, True))):
+            worker, card, source = key = uid(5), uid(4300+i), uid(4400+i)
+            owner = uid(7)
+            updated = dict(review=True, revision=NEW_REV, repeat=True,
+                           owner=uid(8) if change else owner)
+            opts = dict(review=True, revision=REV, owner=owner)
+            if not interrupted:
+                with self.assertRaises(delivery.SubmissionUncertain):
+                    self.call("send", key, 1000, snapshot=self.ticket(key, **opts),
+                              error=delivery.SubmissionUncertain(), **opts)
+            def before_admission(*_):
+                self.assertEqual(self.call("write", key, 1050, **updated,
+                                           snapshot=self.ticket(key, **updated)), "busy")
+                if interrupted:
+                    raise delivery.SubmissionUncertain()
+                return "accepted"
+            def start():
+                return action(CFG, self.state, "send", key, 1010, interactive=True,
+                              execute=before_admission, snapshot=self.ticket(key, **opts), **opts)
+            if interrupted:
+                with self.assertRaises(delivery.SubmissionUncertain):
+                    start()
+            else:
+                self.assertEqual(start(), "deliver")
+            self.assertEqual(self.call(key=key, outcome=True),
+                             "uncertain" if interrupted else "accepted")
+            for u in (owner, uid(8)):
+                self.assertEqual(self.call(key=(u, card, source), at=1611, review=True,
+                                           pending_for=worker, revision=NEW_REV),
+                                 "ready" if interrupted and not change and u == owner
+                                 else "unavailable")
+
+    def test_message_during_decision_never_consumes_the_decision(self):
+        route = dict(assign=True)
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("send", snapshot=self.ticket(KEY, **route),
+                      error=delivery.SubmissionUncertain(), **route)
+        self.assertEqual(self.call("write", snapshot=self.ticket(KEY)), "deliver")
+        self.assertEqual(self.call(outcome=True, discussion=True), "success")
+        self.assertEqual(self.call(outcome=True), "uncertain")
+        self.assertEqual(self.call("send", snapshot=self.ticket(KEY, **route), **route), "deliver")
+        self.assertEqual(self.call(outcome=True), "success")
+        self.assertEqual(self.call("send", question=True), "unavailable")
+        for opts in ({}, dict(assign=True), dict(outcome=True, question=True)):
+            with self.assertRaises(ValueError):
+                self.call(discussion=True, **opts)
+
+    def test_discussion_cannot_create_a_receipt_for_a_locally_busy_review(self):
+        from unittest.mock import patch
+        review = dict(review=True, revision=REV, owner=uid(7))
+        with patch.object(delivery, "claim_chat", return_value=False):
+            self.assertEqual(self.call("write", snapshot=self.ticket(KEY, **review), **review),
+                             "busy")
+        self.assertEqual(self.call("send", at=1050, snapshot=self.ticket(KEY)), "deliver")
+        self.assertEqual(self.call(outcome=True), "ready")
+        self.assertEqual(self.call(outcome=True, discussion=True), "success")
+        with self.assertRaises(delivery.SubmissionUncertain):
+            self.call("send", at=1100, snapshot=self.ticket(KEY, **review), **review,
+                      error=delivery.SubmissionUncertain())
+        self.assertEqual(self.call(at=1699, elapsed=True), "recorded 599")
+        self.assertEqual(self.call(outcome=True), "uncertain")
+        self.assertEqual(self.call(outcome=True, discussion=True), "success")
+
     def test_new_discussion_on_a_legacy_link_still_allows_a_decision(self):
         self.call()
         with sqlite3.connect(self.state / "handover.sqlite") as db:
