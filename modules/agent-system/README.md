@@ -16,6 +16,24 @@ python3 -IB modules/agent-system/lib/message.py "$CONFIG" "$HOST_ALIAS" "$CLI"
 
 При `busy`, `disconnected` или `unknown` возможен повтор после сверки адреса и актуальности запроса. Число после сигнала задаёт минимальную паузу в секундах. Например, `busy 35` означает ожидание не менее 35 секунд. После обрыва адресат может получить две копии. При любом другом отказе программа прекращает отправку.
 
+## Очередь обычных сообщений
+
+В одной сессии используй один экземпляр `io`. Перед запуском проверь получателя и основание для отправки. Функция `current` проверяет, актуальна ли просьба в свежем состоянии дела. Только явное `true` разрешает следующий шаг.
+
+```js
+const io = reviewTools(tools, {repo, space, profile})
+const input = {staff, employee, author, text, card, source}
+const current = (job, person) => job.properties.version === version &&
+  job.properties.status === status && person.properties.role === role
+const preview = await io.send(input, current)
+```
+
+`staff` и `employee` — идентификаторы справочника и получателя. Имя автора и параметры терминала поступают из доверенного контекста. Для разговора без дела опусти оба поля `card` и `source`. Тогда первый аргумент `current` будет `undefined`.
+
+`io.send(input, current, "submit")` возвращает Promise. Для одного получателя вызовы выполняются по порядку. Разным получателям можно передавать сообщения параллельно. После `busy`, `disconnected` или `unknown` запрос повторяется с паузами 5, 10, 20, 40 и далее 60 секунд с учётом большего `Retry-After`. Перед повтором сверяются получатель и источник. При `changed` заново оцени состояние дела. При `stopped` проверь причину остановки. После `submitted` дочитай оставшийся процесс по `session`, если он указан.
+
+Очередь существует только в памяти вызова. Дождись всех результатов. При потере сессии остаётся исходное дело. Старт хода не подтверждает выполнение просьбы.
+
 ## Проверка версии
 
 Фабрики `lib/review.js` и `lib/review-tools.js` принимают зависимости вызывающей сессии. По умолчанию выполняется только чтение.
@@ -84,4 +102,5 @@ node modules/agent-system/tests/notice.test.mjs
 node modules/agent-system/tests/review.test.mjs
 node modules/agent-system/tests/review-bridge.test.mjs
 node modules/agent-system/tests/work-queue.test.mjs
+node modules/agent-system/tests/message-queue.test.mjs
 ```
