@@ -74,7 +74,17 @@
       return state("changed","material");
     if (!plain(version,160)) return state("changed","version");
     const page=unique(job.content?.filter(b=>b.id===result));
-    if (!page || job.content.at(-1)!==page) return state("changed","material");
+    if (!page) return state("changed","material");
+    // Some editors insert a new result at the top. Never treat an edit to
+    // a prior answer as older just because it appears below the new link.
+    if (job.content.at(-1)!==page) {
+      const start=page.metadata?.createdAt;
+      if (!stamp.test(start) || !job.content.every(other=>{
+        if (other===page) return true;
+        const last=other.metadata?.lastModifiedAt;
+        return stamp.test(last) && Date.parse(last)<Date.parse(start);
+      })) return state("changed","material");
+    }
     const named=page.type==="page" && page.content?.length && plain(page.markdown,160);
     const written=(page.type==="text" && page.markdown?.trim()) ||
       (page.type==="code" && page.rawCode?.trim());
@@ -134,13 +144,18 @@
         return result.session===undefined ? state("submitted") : {kind:"submitted",session:result.session};
       if (result.kind==="changed") return state("changed","before-send");
       if (!["busy","disconnected","unknown"].includes(result.kind)) return state("stopped",result.kind);
-      const elapsed=await io.delay(wait);
-      if (elapsed!==undefined && (!Number.isSafeInteger(elapsed) || elapsed<wait*1000))
+      const retryAfter=result.retryAfter??0;
+      if (!Number.isSafeInteger(retryAfter) || retryAfter<0 || !Number.isSafeInteger(retryAfter*1000))
+        return state("unconfirmed","delay");
+      const required=Math.max(wait,retryAfter);
+      const elapsed=await io.delay(required);
+      if (elapsed!==undefined && (!Number.isSafeInteger(elapsed) || elapsed<required*1000))
         return state("unconfirmed","delay");
       const fresh=await inspect(request);
       if (!unchanged(fresh)) return state("changed","before-retry");
       if (result.kind==="busy" && fresh.reciprocal) return state("pending",fresh.reciprocal);
-      previous={kind:result.kind,required:wait,elapsed};
+      previous={kind:result.kind,required,elapsed};
+      if (retryAfter) Object.assign(previous,{backoff:wait,retryAfter});
       wait=Math.min(60,wait*2);
     }
   };

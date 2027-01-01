@@ -16,7 +16,7 @@ const block=(n,more={})=>({id:id(n),type:"collectionItem",...more});
 const row=(b,nextCursor)=>JSON.stringify({data:[b],nextCursor});
 const reads=[{id:task,depth:-1,metadata:true},{id:staff,depth:2},{id:board,depth:1,metadata:true}];
 
-function setup(repo="/test/craft") {
+function setup(repo="/test/craft",profile=["/example/client.conf","example-host","/example/bin/codex"]) {
   const f={read:[],save:[],shell:[],stdin:[],r:[],s:[],wait:[]};
   function take(q){
     if(!q.length)throw Error("unexpected tool call");
@@ -29,7 +29,7 @@ function setup(repo="/test/craft") {
     mcp__codex_apps__craft_craft_write(arg){f.save.push(arg.command);throw Error("unexpected mutation");},
     exec_command(arg){f.shell.push(arg);return take(f.s);},
     write_stdin(arg){f.stdin.push(arg);return take(f.s);}
-  },{repo,space:id(87),delay:async n=>f.wait.push(n)});
+  },{repo,profile,space:id(87),delay:async n=>f.wait.push(n)});
   return f;
 }
 
@@ -113,7 +113,7 @@ test("a terminal only runs the local module, with private stdin and an exact que
   f.s=[session(addr.slice(0,5)),session(addr.slice(5)),session("\naccepted\r\n")];
   assert.deepEqual(await f.port.write(route,undefined,agreed),{kind:"accepted",session:23});
   assert.equal(f.shell.length,1);
-  assert.equal(f.shell[0].cmd,"python3 -IB modules/agent-system/lib/message.py");
+  assert.equal(f.shell[0].cmd,"python3 -IB modules/agent-system/lib/message.py /example/client.conf example-host /example/bin/codex");
   assert.equal(f.shell[0].tty,true);
   assert.equal(f.shell[0].workdir,"/test/craft");
   assert.ok(f.shell[0].justification.includes(question));
@@ -189,4 +189,55 @@ test("verified worktrees may have a temporary suffix but never a relative path",
     await assert.rejects(()=>invalid.port.write(route,undefined,agreed),/work directory/);
     assert.equal(invalid.shell.length,0);
   }
+});
+
+test("the terminal cannot force an early retry or turn a refusal into a delay",async()=>{
+  for(const kind of ["busy","disconnected","unknown"]) {
+    const f=setup();
+    f.s=[session(addr),end(kind+" 35",1),session(addr),end("accepted")];
+    assert.deepEqual(await f.port.write(route,undefined,agreed),{kind,retryAfter:35});
+    await f.port.write(route,{kind,elapsed:35001,required:35,retryAfter:35,backoff:5},agreed);
+    assert.match(f.shell[1].justification,/35001.*35/);
+    assert.deepEqual(f.stdin[0].chars,f.stdin[1].chars);
+  }
+  for(const bad of ["denied 30","busy -1","busy 1.5","unknown 20\naccepted"]) {
+    const f=setup();f.s=[session(addr),end(bad,1)];
+    assert.equal((await f.port.write(route,undefined,agreed)).kind,"invalid");
+  }
+  for (const previous of [
+      {kind:"busy",elapsed:5000,required:5,retryAfter:35,backoff:5},
+      {kind:"busy",elapsed:34999,required:35,retryAfter:35,backoff:5},
+      {kind:"unknown",elapsed:30000,required:30},
+      {kind:"busy",elapsed:5000,required:5,retryAfter:5,backoff:10}]) {
+    const f=setup();await assert.rejects(()=>f.port.write(route,previous,agreed));
+    assert.equal(f.shell.length,0);
+  }
+});
+
+test("after a lost response only read that same terminal, never re-enter the text",async()=>{
+  for (const [tail,kind] of [[session("accepted\n"),"accepted"],[end("denied",1),"denied"],
+      [end("busy 81",1),"busy"],[new Error("session not found"),"unknown"],
+      [new Error("connection reset"),"unknown"]]) {
+    const f=setup();f.s=[session(addr),new Error("response lost"),tail];
+    const result=await f.port.write(route,undefined,agreed);
+    assert.equal(result.kind,kind);
+    if(kind==="busy")assert.equal(result.retryAfter,81);
+    assert.deepEqual(f.stdin.map(c=>c.session_id),[23,23]);
+    assert.equal(f.stdin[1].chars,"");
+    assert.equal(f.shell.length,1);
+  }
+});
+
+test("connection settings come only from a trusted, separately validated execution profile",async()=>{
+  for(const args of [null,[],["a","b","c"],["/a","-x","/bin/codex"],["/a","ok","/bin/codex\n"],
+      ["/a","host;cmd","/bin/codex"],["/a/../b","host","/bin/codex"],["/a","ok","/bin/other"]]) {
+    const f=setup("/test/craft",args);
+    await assert.rejects(()=>f.port.write(route,undefined,agreed),/profile/);
+    assert.equal(f.shell.length,0);
+  }
+  const g=setup();
+  g.s=[session(addr),end("accepted")];
+  await g.port.write({...route,profile:["/other","other","/other/codex"]},undefined,agreed);
+  assert.equal(g.shell[0].cmd,"python3 -IB modules/agent-system/lib/message.py /example/client.conf example-host /example/bin/codex");
+  assert.ok(!g.stdin[0].chars.includes("example-host"));
 });

@@ -62,7 +62,7 @@ function fixture(signals, mutate=()=>{}) {
       return {exit_code:signal==="accepted"?0:1,output:signal+"\n"};
     }
   };
-  const io=bridge(tools,{repo:"/test/craft",space:id(8),delay:s=>{logs.delays.push(s);elapsed+=s*1000;}});
+  const io=bridge(tools,{repo:"/test/craft",profile:["/example/client.conf","example-host","/example/bin/codex"],space:id(8),delay:s=>{logs.delays.push(s);elapsed+=s*1000;}});
   const run=async(mode="submit")=>{
     const realNow=Date.now;
     Date.now=()=>elapsed;
@@ -81,7 +81,7 @@ test("temporary failures repeat only the question and the same two links",async(
   assert.equal(logs.reads.length,14);
   for (const data of logs.sent) assert.deepEqual(data,{
     thread:id(26),card:id(5),source:id(7),space:id(8),text:"Автор · "+request.question});
-  assert.ok(logs.approvals.every(c=>c.cmd==="python3 -IB modules/agent-system/lib/message.py"));
+  assert.ok(logs.approvals.every(c=>c.cmd==="python3 -IB modules/agent-system/lib/message.py /example/client.conf example-host /example/bin/codex"));
 });
 
 test("a version change while obtaining permission cancels the empty terminal",async()=>{
@@ -99,4 +99,14 @@ test("a completed review during backoff or an explicit denial stops new sends",a
   assert.deepEqual(await g.run(),{kind:"stopped",detail:"denied"});
   assert.equal(g.logs.sent.length,1);
   assert.equal(g.logs.delays.length,0);
+});
+
+test("retry minima do not alter the exponential schedule, the payload or the approval evidence",async()=>{
+  const {run,logs}=fixture(["busy 35","disconnected 7","unknown 121","accepted"]);
+  assert.equal((await run()).kind,"submitted");
+  assert.deepEqual(logs.delays,[35,10,121]);
+  assert.equal(logs.reads.length,8);
+  assert.match(logs.approvals[1].justification,/35000.*35/);
+  assert.match(logs.approvals[3].justification,/121000.*121/);
+  assert.ok(logs.sent.every(data=>JSON.stringify(data)===JSON.stringify(logs.sent[0])));
 });

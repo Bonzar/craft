@@ -1,4 +1,6 @@
-(function reviewTools(tools,{repo,delay,space}={}) {
+(function reviewTools(tools,{repo,delay,space,profile}={}) {
+  // The trusted caller supplies the local profile, never a document or message.
+  const connection=Array.isArray(profile)?Array.from(profile):[];
   // Both capabilities come from the current session. The VM never gets
   // Craft credentials, a document body, or anyone's chat history.
   const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -130,18 +132,25 @@
     plain(version,160);
     check(typeof verify==="function" && typeof repo==="string" &&
       /^\/(?:[\w-][\w.-]*\/)*craft$/.test(repo),"expected a trusted work directory");
+    const absolute=path=>/^(?:\/[A-Za-z0-9._-]+)+$/.test(path) &&
+      !path.split("/").some(x=>x==="." || x==="..");
+    check(connection.length===3 && connection.every(arg=>typeof arg==="string") &&
+      absolute(connection[0]) && /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(connection[1]) &&
+      absolute(connection[2]) && connection[2].endsWith("/codex"),"invalid execution profile");
     let retry="";
     if (previous!==undefined) {
-      const {kind,required,elapsed}=previous;
-      check(["busy","disconnected","unknown"].includes(kind) && [5,10,20,40,60].includes(required)
-        && Number.isSafeInteger(elapsed) && elapsed>=required*1000,"invalid retry evidence");
+      const {kind,required,elapsed,backoff=required,retryAfter=0}=previous;
+      check(["busy","disconnected","unknown"].includes(kind) && [5,10,20,40,60].includes(backoff)
+        && Number.isSafeInteger(retryAfter) && retryAfter>=0 && required===Math.max(backoff,retryAfter)
+        && Number.isSafeInteger(required*1000) && Number.isSafeInteger(elapsed)
+        && elapsed>=required*1000,"invalid retry evidence");
       retry=" После "+kind+" прошло "+elapsed+" мс при минимуме "+required+
         " с. Условия перепроверены. Возможен повтор сообщения и дополнительный ход.";
     }
     const justification="Передать вопрос назначенному проверяющему через Codex CLI. От "+author+" ("+sender+") к "+target+", владелец "+owner+". На проверке. Дело "+card+", материал "+source+
       ", версия "+JSON.stringify(version)+", отметка "+revision+". Вопрос «"+question+"»."+retry+
       " Только существующий чат, без чтения истории, установки и изменения прав.";
-    let t=await tools.exec_command({cmd:"python3 -IB modules/agent-system/lib/message.py",
+    let t=await tools.exec_command({cmd:"python3 -IB modules/agent-system/lib/message.py "+connection.join(" "),
       workdir:repo,tty:true,sandbox_permissions:"require_escalated",justification,
       yield_time_ms:1300,max_output_tokens:130});
     const prompt="Сообщение в рабочий чат: ";
@@ -155,10 +164,13 @@
       if (sent && signal==="accepted" && (t.exit_code===0 || t.session_id!=null))
         return t.session_id==null ? {kind:"accepted"} : {kind:"accepted",session:t.session_id};
       if (t.session_id==null) {
-        if (!sent || t.exit_code!==1 ||
-            !["busy","unknown","disconnected","denied","wrong-target","stopped","unsupported"].includes(signal))
-          return {kind:"invalid"};
-        return {kind:signal};
+        if (!sent || t.exit_code!==1) return {kind:"invalid"};
+        if (["denied","wrong-target","stopped","unsupported"].includes(signal)) return {kind:signal};
+        const status=/^(busy|disconnected|unknown)(?: ([1-9]\d*))?$/.exec(signal);
+        if (!status) return {kind:"invalid"};
+        if (!status[2]) return {kind:status[1]};
+        const retryAfter=Number(status[2]);
+        return Number.isSafeInteger(retryAfter*1000) ? {kind:status[1],retryAfter} : {kind:"invalid"};
       }
       let chars="";
       if (!sent && output.trimStart()===prompt) {
@@ -172,8 +184,23 @@
         await cancel();
         return {kind:"invalid"};
       }
-      t=await tools.write_stdin({session_id:t.session_id,chars,
-        yield_time_ms:chars?5000:10000,max_output_tokens:100});
+      const session_id=t.session_id;
+      try {
+        t=await tools.write_stdin({session_id,chars,
+          yield_time_ms:chars?5000:10000,max_output_tokens:100});
+      } catch (error) {
+        if (!sent || denied(String(error))) throw error;
+        // The input may have arrived. Read the original terminal once without
+        // repeating it. If the handle was lost, the caller rechecks the case
+        // after backoff before even asking for another terminal.
+        try {
+          t=await tools.write_stdin({session_id,chars:"",yield_time_ms:10000,max_output_tokens:100});
+        } catch (probe) {
+          if (denied(String(probe))) throw probe;
+          return {kind:"unknown"};
+        }
+        if (!t || (!t.output && t.session_id==null)) return {kind:"unknown"};
+      }
     }
   }
   return {read,write,delay:pause};

@@ -449,7 +449,7 @@ test("the published task goes through the local terminal only, with a new check 
         }
         return {session_id:17,output:"accepted\n"};
       },
-    },{repo:"/test/craft",space:id(90)});
+    },{repo:"/test/craft",profile:["/example/client.conf","example-host","/example/bin/codex"],space:id(90)});
     f.io.write=port.write;
     f.io.delay=async n=>{
       if (variant==="added-review") f.job.properties.review=link(7,"Готово");
@@ -478,5 +478,31 @@ test("the published task goes through the local terminal only, with a new check 
     if(variant==="added-review") assert.equal(r.kind,"changed");
     else if(variant==="refusal") assert.equal(r.kind,"stopped");
     else assert.deepEqual(r,{kind:"submitted",session:17});
+  }
+});
+
+test("a published result can be first when earlier entries demonstrably predate it",async()=>{
+  const build=()=>{
+    const f=fixture();
+    const [older,current]=f.job.content;
+    const early="2026-12-30T16:00:00Z",later="2026-12-30T16:35:01Z";
+    older.metadata={createdAt:early,lastModifiedAt:early};
+    current.metadata={createdAt:stamp,lastModifiedAt:later};
+    f.job.content.reverse();
+    return f;
+  };
+  const f=build();
+  assert.equal((await f.run()).kind,"submitted");
+  for(const update of [
+    historic=>delete historic.metadata,
+    historic=>historic.metadata.lastModifiedAt=stamp,
+    historic=>historic.metadata.lastModifiedAt="2026-12-30T16:35:10Z",
+    historic=>historic.metadata.lastModifiedAt="not a date",
+    (historic,result)=>delete result.metadata.createdAt
+  ]) {
+    const g=build();
+    update(g.job.content[1],g.job.content[0]);
+    assert.equal((await g.run()).kind,"changed");
+    assert.equal(g.sent.length,0);
   }
 });

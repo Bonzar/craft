@@ -20,12 +20,26 @@ request = dict(thread=uid(1), space=uid(2), card=uid(3), source=uid(4),
 start = '{"type":"thread.started","thread_id":"' + uid(1) + '"}\n'
 turn = '{"type":"turn.started"}\n'
 
+profile = ("/example/client.conf", "example-host", "/example/bin/codex")
+
 class Direct(unittest.TestCase):
+    def test_profile_is_supplied_separately_and_cannot_contain_command_text(self):
+        with patch.object(message.subprocess, "Popen") as command:
+            for arg in [(), ("/a", "host"), ("/a","host","/a/codex","extra"),
+                        ("/a","host;other","/a/codex"), ("/a","-t","/a/codex"),
+                        ("../config","host","/a/codex"),("/a","host","/../codex"),
+                        ("/a","host","/a/other"),("/a","h","/a/codex;date"),
+                        ("/a","host","/a/codex\n")]:
+                with self.assertRaises(ValueError):
+                    message.send(request,arg)
+            with self.assertRaises(ValueError):
+                message.send(dict(request,profile=profile),profile)
+            command.assert_not_called()
+
     def run_cli(self, out="", err="", code=0, fields=None):
         actual = subprocess.Popen
         def fake(argv, **kw):
-            self.assertEqual(argv, ["ssh", "-T", "-F", "/workspace/.craft-ssh/config",
-                                    "craft-vm", "/usr/local/bin/codex", "exec",
+            self.assertEqual(argv, ["ssh", "-T", "-F", *profile, "exec",
                                     "--skip-git-repo-check", "resume", "--cloud",
                                     "--json", uid(1), "-"])
             self.assertEqual(kw, dict(stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE))
@@ -42,7 +56,7 @@ class Direct(unittest.TestCase):
         capture = io.StringIO()
         with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
             with patch.object(message.subprocess, "Popen", fake), contextlib.redirect_stdout(capture):
-                result = message.send(fields or request)
+                result = message.send(fields or request, profile)
             self.assertEqual(list(Path(directory).iterdir()), [])
         self.assertEqual(capture.getvalue(), "accepted\n" if result=="accepted" else "")
         return result
@@ -82,10 +96,10 @@ class Direct(unittest.TestCase):
             for k in ("thread","card","source","space"):
                 for val in ("--last",uid(2)+"\n",None,"",".","bad #!/bin/sh",uid(1)+";id"):
                     with self.assertRaises(ValueError):
-                        message.send(dict(request, **{k:val}))
+                        message.send(dict(request, **{k:val}),profile)
             for t in ("", "a\nb","/stop","x"*501,"https://example.org/","[ref]", "x\tz", "x\u202ey"):
-                with self.assertRaises(ValueError): message.send(dict(request,text=t))
-            with self.assertRaises(ValueError): message.send(dict(request,args=["--last"]))
+                with self.assertRaises(ValueError): message.send(dict(request,text=t),profile)
+            with self.assertRaises(ValueError): message.send(dict(request,args=["--last"]),profile)
             proc.assert_not_called()
 
     def test_conversation_sends_unchanged_text_and_no_internal_references(self):
@@ -95,6 +109,43 @@ class Direct(unittest.TestCase):
         for key in ("card", "source", "space"):
             with self.assertRaises(ValueError):
                 message.format_message({**note,key:uid(7)})
+
+
+    def test_truncated_header_is_retryable_until_another_uuid_is_known(self):
+        for cut in range(1,len(start)):
+            with self.subTest(cut=cut):
+                self.assertEqual(self.run_cli(start[:cut],"Connection reset by peer\n",255),"disconnected")
+        self.assertEqual(self.run_cli(start[:46],"",1),"unknown")
+        self.assertEqual(self.run_cli(start.replace(uid(1),uid(9)),"Connection reset\n",255),"wrong-target")
+
+    def test_stdout_errors_are_not_returned_or_retried_after_an_explicit_denial(self):
+        for data in [
+            dict(type="error",message="403 Forbidden"),
+            dict(type="error",message="permission denied"),
+            dict(type="turn.failed",error=dict(message="401 Unauthorized")),
+            dict(type="error",error=dict(status=403))]:
+            for prefix in ["",start]:
+                with self.subTest(variant=data["type"]):
+                    self.assertEqual(self.run_cli(prefix+json.dumps(data)+"\n","",1),"denied")
+        self.assertEqual(self.run_cli('{"type":"error","message":"403 Forbidden"}',"",1),"denied")
+
+    def test_native_minimum_is_communicated_without_other_output(self):
+        busy="Error: remote thread already has an active turn\n"
+        self.assertEqual(self.run_cli("","Retry-After: 35\n"+busy,1),"busy 35")
+        self.assertEqual(self.run_cli("","retry-after: 35\r\nRetry-After: 20\n"+busy,1),"busy 35")
+        self.assertEqual(self.run_cli("","429 Too Many Requests\nRetry-After: 120\n",1),"unknown 120")
+        self.assertEqual(self.run_cli(start[:43],"Retry-After: 65\nConnection reset\n",255),"disconnected 65")
+        self.assertEqual(self.run_cli('{"type":"error","message":"429 Retry-After: 74"}\n',"",1),"unknown 74")
+        self.assertEqual(self.run_cli("","403 Forbidden\nRetry-After: 75\n"+busy,1),"denied")
+        self.assertEqual(self.run_cli(start+turn+'{"type":"error","message":"403 Forbidden"}\n'),"accepted")
+
+    def test_delays_are_not_http_error_codes_and_dates_are_rounded_up(self):
+        busy = "Error: remote thread already has an active turn\n"
+        self.assertEqual(self.run_cli("", "Retry-After: 403\n" + busy, 1), "busy 403")
+        with patch("time.time",return_value=0.2):
+            self.assertEqual(message.retry_minimum("Retry-After: Thu, 01 Jan 1970 00:00:35 GMT"), 35)
+        self.assertEqual(message.retry_minimum("retry after 9.1 seconds"), 10)
+        self.assertEqual(message.retry_minimum("unrelated log 2026-01-01"),0)
 
     def test_reject_duplicate_keys(self):
         with self.assertRaises(ValueError):

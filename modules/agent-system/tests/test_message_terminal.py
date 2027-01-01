@@ -10,7 +10,7 @@ import tempfile
 import time
 import unittest
 
-from test_message import request, start, turn, message
+from test_message import request, start, turn, message, profile
 
 
 class Terminal(unittest.TestCase):
@@ -37,7 +37,7 @@ os.write(2,b"private diagnostic"*10000)
             unblock = os.open(Path(tmp, "release"),os.O_RDWR | os.O_NONBLOCK)
             env = {"PATH":tmp, "HOME":tmp, "LC_ALL":"C.UTF-8"}
             try:
-                with subprocess.Popen([sys.executable, "-IB", str(Path(message.__file__).resolve())],
+                with subprocess.Popen([sys.executable, "-IB", str(Path(message.__file__).resolve()), *profile],
                                       cwd=tmp, env=env, stdin=child, stdout=child, stderr=child,
                                       start_new_session=True) as proc:
                     def receive(token):

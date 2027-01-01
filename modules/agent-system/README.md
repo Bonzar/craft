@@ -5,21 +5,24 @@
 ## Одно сообщение
 
 ```sh
-python3 -IB modules/agent-system/lib/message.py
+python3 -IB modules/agent-system/lib/message.py "$CONFIG" "$HOST_ALIAS" "$CLI"
 ```
+
+Из доверенной среды передайте абсолютные пути к конфигурации (`CONFIG`) и `codex` (`CLI`), а также имя подключения (`HOST_ALIAS`). Они не входят в JSON.
 
 На входе одна строка JSON. Обязательны `thread` (UUID существующего чата) и `text` (одна строка обычного текста до 500 символов). Для ссылок передайте вместе три UUID в `space`, `card`, `source`. При совпадении двух последних формируется одна ссылка. Ввод не дублируется на экране. До запуска сверьте адресата и полномочия.
 
 Команда вызывает Codex CLI один раз. Вывод `accepted` требует событий `thread.started` с ожидаемым идентификатором и `turn.started`. Это означает начало хода. Финальный ответ программа не выводит. Дождитесь выхода процесса, даже если состояние уже напечатано.
 
-При `busy`, `disconnected` или `unknown` возможен повтор после сверки адреса и актуальности запроса. После обрыва адресат может получить две копии. При любом другом отказе программа прекращает отправку.
+При `busy`, `disconnected` или `unknown` возможен повтор после сверки адреса и актуальности запроса. Число после сигнала задаёт минимальную паузу в секундах. Например, `busy 35` означает ожидание не менее 35 секунд. После обрыва адресат может получить две копии. При любом другом отказе программа прекращает отправку.
 
 ## Проверка версии
 
 Фабрики `lib/review.js` и `lib/review-tools.js` принимают зависимости вызывающей сессии. По умолчанию выполняется только чтение.
 
 ```js
-const io = reviewTools(tools, {repo, space})
+const profile = [configPath, hostAlias, cliPath]
+const io = reviewTools(tools, {repo, space, profile})
 const review = makeReview(io, {board, staff, active, self})
 const request = {task, reviewer, question}
 const preview = await review(request)

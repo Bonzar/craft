@@ -45,8 +45,86 @@ def format_message(fields):
     return text
 
 
+def error_events(prefix):
+    """Extract diagnostics from typed, pre-start errors only."""
+    for line in prefix.splitlines():
+        try:
+            event, _ = json.JSONDecoder().raw_decode(line.decode("utf8", errors="replace").lstrip())
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict) or event.get("type") not in ("error", "turn.failed"):
+            continue
+        for obj in (event, event.get("error")):
+            if isinstance(obj, str):
+                yield obj
+            if isinstance(obj, dict):
+                for key in ("message", "code", "status", "status_code"):
+                    if isinstance(obj.get(key), (str, int)):
+                        yield str(obj[key])
+                for key in ("retry_after", "retry_after_seconds"):
+                    if type(obj.get(key)) is int:
+                        yield "Retry-After: " + str(obj[key])
+
+
+def retry_minimum(diagnostic):
+    """Round up rather than returning earlier than the service permits."""
+    import math
+    import time
+    from email.utils import parsedate_to_datetime
+
+    seconds = 0
+    for match in re.finditer(r"\bretry[- ]after[ \t]*:?[ \t]+([^\r\n]+)|"
+                             r"\bretry-after:(\d+(?:\.\d+)?)\b", diagnostic, re.I):
+        value = (match[1] or match[2]).strip()
+        delay = re.match(r"(\d+)(?:\.(\d+))?(?=\s|$|[,;])", value)
+        if delay:
+            amount = int(delay[1]) + int(bool((delay[2] or "").strip("0")))
+        else:
+            try:
+                date = parsedate_to_datetime(value)
+                if date.tzinfo is None:
+                    raise ValueError("missing timezone")
+                amount = math.ceil(date.timestamp() - time.time())
+            except (TypeError, ValueError, OSError, OverflowError):
+                continue
+        seconds = max(seconds, amount)
+    return seconds
+
+
+def outcome(target, out, err, code):
+    # A broken connection can split the header inside the ID. Only a complete
+    # different ID proves a wrong address. Keep untrusted text out of the result.
+    other = re.match(rb'^\s*\{\s*"type"\s*:\s*"thread\.started"\s*,\s*"thread_id"\s*:\s*"([^"]+)"',out)
+    if other:
+        value = other[1].decode("ascii", errors="replace")
+        if ID.fullmatch(value) and value.lower() != target.lower():
+            return "wrong-target"
+    diagnostic = "\n".join([err.decode("utf8", errors="replace"), *error_events(out)])
+    errors = re.sub(r"\bretry[- ]after[ \t]*:?[ \t]*\d+\b", "", diagnostic, flags=re.I)
+    if re.search(r"denied|forbidden|unauthori[sz]ed|not authorized|not logged in|"
+                 r"authentication failed|host key verification failed|host identification has changed|"
+                 r"\b40[13]\b", errors, re.I):
+        return "denied"
+    if "unexpected argument '--cloud'" in diagnostic:
+        return "unsupported"
+    wait = retry_minimum(diagnostic)
+    if re.search(r"\bremote thread already has an active turn\b", diagnostic, re.I):
+        status = "busy"
+    elif code == 255 and re.search(r"connection (reset|closed|timed out|refused)|"
+                                   r"broken pipe|network is unreachable|temporary failure", diagnostic, re.I):
+        status = "disconnected"
+    elif wait or re.search(r"\b(?:429|50[234]|rate limit|temporarily unavailable)\b", diagnostic, re.I):
+        status = "unknown"
+    elif code != 0 and diagnostic.strip():
+        return "stopped"
+    else:
+        status = "unknown"
+    return status if not wait else f"{status} {wait}"
+
+
 def observe(proc, target):
-    # Never log the conversation. Match just the ordered, target-bound prefix.
+    # Only inspect the bounded preamble. After the two start events, drain
+    # both descriptors without retaining the conversation or waiting to report.
     header = b'{"type":"thread.started","thread_id":"' + target.encode("ascii") + b'"}\n'
     begin = header + b'{"type":"turn.started"}\n'
     out, err = bytearray(), bytearray()
@@ -60,42 +138,44 @@ def observe(proc, target):
                 if not piece:
                     poll.unregister(key.fd)
                 elif admitted:
-                    continue  # drain to EOF without closing the CLI mid-turn
+                    continue
                 elif key.data is out:
-                    out.extend(piece[:len(begin) - len(out)])
+                    needed = max(0, len(begin)-len(out))
+                    out.extend(piece[:needed])
                     if out == begin:
                         admitted = True
                         print("accepted", flush=True)
+                        out.clear()
+                        err.clear()
+                    elif not begin.startswith(out):
+                        out.extend(piece[needed:needed+max(0,16384-len(out))])
                 else:
-                    err.extend(piece[-2048:])
-                    del err[:-2048]
+                    err.extend(piece)
+                    if len(err) > 16384:
+                        del err[8192:-8192]
     code = proc.wait()
-    if admitted:
-        return "accepted"
-    if out.startswith(b'{"type":"thread.started","thread_id":"') and not out.startswith(header):
-        return "wrong-target"
-    if re.search(rb"denied|forbidden|unauthori[sz]ed|not authorized|not logged in|"
-                 rb"authentication failed|host key verification failed|host identification has changed|"
-                 rb"\b40[13]\b", err, re.I):
-        return "denied"
-    if not out and b"unexpected argument '--cloud'" in err:
-        return "unsupported"
-    if not out and code == 1 and err.splitlines()[-1:] == [b"Error: remote thread already has an active turn"]:
-        return "busy"
-    if code == 255 and re.search(rb"connection (reset|closed|timed out|refused)|"
-                                 rb"broken pipe|network is unreachable|temporary failure", err, re.I):
-        return "disconnected"
-    if not out and err.strip() and code != 0:
-        return "stopped"
-    return "unknown"
+    return "accepted" if admitted else outcome(target, out, err, code)
 
 
-def send(fields):
+def checked_profile(args):
+    """Trusted execution arguments, separate from the request and its links."""
+    if not isinstance(args, (tuple, list)) or len(args) != 3 or not all(isinstance(x, str) for x in args):
+        raise ValueError("expected configuration, alias and CLI")
+    config, alias, cli = args
+    def path(value):
+        return (re.fullmatch(r"(?:/[A-Za-z0-9._-]+)+", value) and
+                not any(part in (".", "..") for part in value.split("/")))
+    if (not path(config) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", alias)
+            or not path(cli) or not cli.endswith("/codex")):
+        raise ValueError("invalid profile")
+    return config, alias, cli
+
+
+def send(fields, profile):
     data = format_message(fields).encode("utf-8")
     target = fields["thread"]
     # SSH joins its trailing arguments. Only a validated UUID can vary.
-    command = ["ssh", "-T", "-F", "/workspace/.craft-ssh/config", "craft-vm",
-               "/usr/local/bin/codex", "exec", "--skip-git-repo-check",
+    command = ["ssh", "-T", "-F", *checked_profile(profile), "exec", "--skip-git-repo-check",
                "resume", "--cloud", "--json", target, "-"]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc:
@@ -108,11 +188,12 @@ def send(fields):
 
 
 def main():
-    if len(sys.argv) != 1 or not sys.stdin.isatty():
+    if not sys.stdin.isatty():
         return "invalid"
+    profile = checked_profile(sys.argv[1:])
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
-        return send(parse(getpass.getpass("Сообщение в рабочий чат: ")))
+        return send(parse(getpass.getpass("Сообщение в рабочий чат: ")), profile)
 
 
 if __name__ == "__main__":
