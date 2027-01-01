@@ -96,6 +96,25 @@ class RetiringContact(unittest.TestCase):
                               input=" ".join(KEY), capture_output=True, text=True,
                               env=self.env, timeout=5)
 
+    def test_only_a_live_question_can_reach_a_consultation_address(self):
+        restricted = {**self.updated, "consult": {KEY[0]: uid(6)}}
+        self.install(restricted, contacts=True)
+        self.assertNotEqual(self.status().returncode, 0)
+        route = (*KEY, "--consult", "--sender", uid(6))
+        with self.composing(route, command="send", expected="unavailable"):
+            self.install(self.updated, contacts=True)
+        self.assertFalse(self.started.exists())
+        self.install(restricted, contacts=True)
+        with self.composing(route, command="send", expected="deliver"):
+            pass
+        self.assertTrue(self.started.exists())
+        result = subprocess.run([sys.executable, "-IB", str(self.client), "status"],
+                                input=" ".join((*route, "--outcome")), capture_output=True,
+                                text=True, env=self.env, timeout=5, check=True)
+        self.assertEqual(result.stdout.strip(), "accepted")
+        self.install(CFG, contacts=True)
+        self.assertEqual(self.status().stdout.strip(), "ready")
+
     def test_chat_retired_while_composing(self):
         with self.composing():
             self.install(self.updated, contacts=True)

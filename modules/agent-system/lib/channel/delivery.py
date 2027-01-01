@@ -250,7 +250,7 @@ def craft_id(value):
 def validate(config):
     craft_id(config["space"])
     if set(config) - {"space", "guide", "board", "contacts", "workguide",
-                      "inbox", "intake", "channels", "staff", "hr"}:
+                      "inbox", "intake", "channels", "consult", "staff", "hr"}:
         raise ValueError("unexpected directory field")
     pages = [craft_id(config[k]).lower() for k in ("guide", "board", "contacts")]
     pages.extend(craft_id(config[k]).lower() for k in ("workguide", "inbox", "staff") if k in config)
@@ -265,6 +265,13 @@ def validate(config):
         identifier(thread)
     if len(set(channels)) != len(channels):
         raise ValueError("ambiguous directory")
+    if "consult" in config:
+        limited = config["consult"]
+        if not isinstance(limited, dict) or not limited:
+            raise ValueError("invalid limited directory")
+        for thread, manager in limited.items():
+            if identifier(thread) in channels or identifier(manager) not in channels:
+                raise ValueError("ambiguous contact permission")
     if "inbox" in config or "intake" in config:
         if "inbox" not in config or identifier(config.get("intake")) not in channels:
             raise ValueError("unregistered intake desk")
@@ -274,11 +281,23 @@ def validate(config):
     return config
 
 
-def message(config, target, card, source, note=None, *, question=False):
+def message(config, target, card, source, note=None, *, question=False, consult=False, clarify=False):
     # Board and task can live in different Craft documents. Address the block
     # in its space, without assuming it belongs to the board's document.
     base = "craftdocs://open?spaceId=" + config["space"] + "&blockId="
     link = lambda label, ref: "[" + label + "](" + base + craft_id(ref) + ")"
+    if consult or clarify:
+        purpose = ('Это уточнение по уже принятому делу. Проверь, что оба участника ведут это дело '
+                   'и что работа, срок и полномочия остались прежними. Новых согласий здесь не давай.'
+                   if clarify else
+                   'Вопрос о готовности вправе задать только твой нынешний руководитель. '
+                   'Сверь обе карточки сотрудников, работу, срок и полномочия. Ответь только за себя.')
+        return (f'{link("Вопрос в исходном деле", source)}. {purpose} '
+                'Сверь адресата, подпись, версию и прежний результат. '
+                'При сомнении проверь авторство независимо по справочнику. '
+                'Если подтвердить условия нельзя, оставь вопрос открытым. '
+                'Ответ по существу оставь один раз в том же деле со ссылкой на вопрос. '
+                'Не начинай работу и не меняй назначения.')
     # Answering a question does not, by itself, put work in anyone's queue.
     commitment = "Если поручаешь работу коллеге, поставь её в его очередь и напиши ему. "
     if question:
@@ -738,17 +757,31 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
            elapsed=False, outcome=False, repeat=False, assign=False, pending_for=None, owner=None,
            revision=None, question=False,
            review=False, no_notice=False, recorded_only=False, snapshot=None,
-           can_launch=None, sender=None, discussion=False):
+           can_launch=None, sender=None, discussion=False, consult=False, clarify=False):
     target, card, source = key
     if op not in {"status", "send", "write"}:
         raise ValueError("unknown action")
     identifier(target)
     craft_id(card)
     craft_id(source)
-    if target not in validate(config)["channels"]:
+    validate(config)
+    if consult or clarify:
+        # --sender is only a claim. The recipient still checks the signed
+        # source and its author in Craft. Neither mode can carry a work order.
+        manager = config.get("consult", {}).get(target)
+        if (not manager or consult == clarify or op == "write" or question or discussion
+                or assign or review or recorded_only or no_notice or card.lower() == source.lower()
+                or identifier(sender) not in config["channels"] or (consult and sender != manager)
+                or any(x is not None for x in (owner, revision, pending_for, snapshot))):
+            raise ValueError("expected a limited contact and one specific question")
+        # Never reuse a receipt for a job, a different purpose, or a manager
+        # whose responsibilities were transferred to someone else.
+        prefix = "consult:" + manager if consult else "clarify:" + sender
+        key = target, card, prefix + ":" + source
+    elif target not in config["channels"]:
         raise ValueError("unregistered destination")
-    if sender is not None and (op == "send" or not (assign or review) or pending_for
-                               or identifier(sender) not in config["channels"] or sender == target):
+    elif sender is not None and (op == "send" or not (assign or review) or pending_for
+                                 or identifier(sender) not in config["channels"] or sender == target):
         raise ValueError("expected two different existing colleagues")
 
     if elapsed and (op != "status" or review):
@@ -760,7 +793,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
     if assign and (review or question or pending_for is not None or outcome or elapsed or
                    card in {config.get("inbox"), config.get("staff")}):
         raise ValueError("expected a work assignment")
-    material = (not (review or assign or question) and pending_for is None and
+    material = (not (review or assign or question or consult or clarify) and pending_for is None and
                 card != source and card not in {config.get("inbox"), config.get("staff")})
     if discussion and not (material and outcome):
         raise ValueError("discussion selects the outcome of an ordinary material link")
@@ -879,7 +912,7 @@ def action(config, state, op, key, now, *, interactive, execute, read_note=None,
             # The reservation is durable before invoking the interactive client.
             try:
                 receipt = launch(routing, execute, target, body or message(
-                    config, target, card, source, question=question))
+                    config, target, card, source, question=question, consult=consult, clarify=clarify))
                 if receipt != "accepted":
                     raise SubmissionUncertain()
             except SubmissionUncertain as exc:
@@ -956,6 +989,8 @@ def main():
     parser.add_argument("--discussion", action="store_true")
     parser.add_argument("--repeat", action="store_true")
     parser.add_argument("--question", action="store_true")
+    parser.add_argument("--consult", action="store_true")
+    parser.add_argument("--clarify", action="store_true")
     parser.add_argument("--review", action="store_true")
     parser.add_argument("--assign", action="store_true")
     parser.add_argument("--sender", metavar="THREAD")
@@ -993,6 +1028,7 @@ def run_cli(parser, op, launching, activation):
         config = validate(json.loads(bundle.read("directory.json")))
     if args.action == "check":
         if (args.key or args.elapsed or args.outcome or args.repeat or args.question or
+                args.consult or args.clarify or
                 args.review or args.assign or args.no_notice or args.discussion or
                 args.recorded_only or args.snapshot is not None or
                 any(x is not None for x in (args.pending_for, args.owner, args.revision, args.sender))
@@ -1007,7 +1043,7 @@ def run_cli(parser, op, launching, activation):
     # message to the client. Neither composing nor waiting for a reply blocks a release.
     print(action(config, state, args.action, tuple(args.key), lambda: int(time.time()),
                  elapsed=args.elapsed, outcome=args.outcome, repeat=args.repeat,
-                 discussion=args.discussion,
+                 discussion=args.discussion, consult=args.consult, clarify=args.clarify,
                  question=args.question, review=args.review, assign=args.assign, sender=args.sender,
                  pending_for=args.pending_for, no_notice=args.no_notice,
                  recorded_only=args.recorded_only, snapshot=args.snapshot,
