@@ -166,6 +166,15 @@ test("a closed standalone request from the delivery queue remains a scope check 
   await assert.rejects(f.scan({requests:[{card:id(20)}]}));
 });
 
+test("project replies stay in scope and inbox-only replies never become tasks",async()=>{
+  const f=setup();
+  const rows=await f.scan({requests:[{card:id(20),scope:"project"},{card:id(80),scope:"inbox"}]});
+  assert.equal(rows.length,1);has(rows,20,"scope");
+  for(const [card,scope] of [[20,"task"],[10,"project"],[30,"inbox"],[11,"project"],[20,"unknown"]]){
+    await assert.rejects(f.scan({requests:[{card:id(card),scope}]}));
+  }
+});
+
 test("business date, missing owner and missing start are independent observations",async()=>{
   const f=setup(),q={today:"2026-03-02"};
   Object.assign(f.task.properties,{started:"2026-02-31",owner:rel(),assignee:rel(1,2),due:q.today});

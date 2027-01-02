@@ -21,7 +21,7 @@
     // Optional read-only matches from outcomeQueue. Never call attempt().
     // 'today' is the caller's business date, not the terminal's local time.
     check(Array.isArray(requests) && requests.every(r=>valid(r?.card)));
-    const requested=new Set(requests.map(r=>key(r.card)));
+    const requested=new Set();
     const date=d=>typeof d==="string" && /^\d{4}-\d{2}-\d{2}$/.test(d) &&
       Number.isFinite(Date.parse(d)) && new Date(d).toISOString().slice(0,10)===d;
     check(today===undefined || date(today));
@@ -86,7 +86,12 @@
     const projectOf=connect(groups,tasks,"tasks","project",false);
     const parentOf=connect(groups,steps,"stages","project",true);
     const stageOf=connect(steps,tasks,"tasks","stage",false);
-    for(const t of requested)check(all.get(t)?.kind==="task");
+    for(const r of requests) {
+      const t=key(r.card),scope=r.scope??"task";
+      if(scope==="inbox"){check(!all.has(t)&&!collections.has(t)&&!index.has(t));continue;}
+      check(["task","project"].includes(scope) && all.get(t)?.kind===scope);
+      requested.add(t);
+    }
     for(const n of all.values()) {
       const s=status(n),p=n.properties;
       if(!states[n.kind].has(s))flag(n,"status");
@@ -111,7 +116,7 @@
       const work=[...n.tasks],active=work.some(t=>live.has(status(t)));
       const open=work.some(t=>live.has(status(t)) || status(t)===hold);
       if((s===running || s===hold) && !active)flag(n,"no-active-task");
-      if(s==="Завершён" || s==="Достигнут")flag(n,"scope");
+      if(s==="Завершён" || s==="Достигнут" || requested.has(key(n.id)))flag(n,"scope");
       if((s===hold || s===plan) && active)flag(n,"active-during-hold");
       if(["Завершён","Достигнут","Остановлен","Снят"].includes(s) &&
           (open || [...n.stages].some(t=>[hold,running].includes(status(t)))))flag(n,"open-work");

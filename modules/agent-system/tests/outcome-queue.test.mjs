@@ -31,7 +31,7 @@ function client(s,{response="accepted",onPrompt}={}) {
     mcp__codex_apps__craft_craft_read:async({command})=>({content:command.split("; ").map(cmd=>{
       const part=cmd.split(" ");
       // A detached card may still be readable by a direct link.
-      const b=[...s.docs.flatMap(p=>[p,...p.items]),s.job].find(p=>p.id===part[2]);
+      const b=[...s.docs.flatMap(p=>[p,...p.items]),s.job,s.project].find(p=>p.id===part[2]);
       assert.ok(b);
       const data=structuredClone(b);
       if(data.type==="collection"&&part[4]==="1")for(const t of data.items)delete t.content;
@@ -221,4 +221,199 @@ test("an explicit refusal is terminal and neither missing permissions nor replie
   const fresh=client(s);const [b]=await fresh.pending();
   assert.equal((await b.attempt(approve,"attempt")).kind,"changed");
   assert.equal(fresh.sent.length,0);
+});
+
+const ref=n=>"[ссылка](block://"+id(n)+")";
+const inspect=c=>({...approve(c),checked:c.references});
+const find=async(c,n=22)=>(await c.pending()).find(e=>e.request===id(n));
+function twoRequests() {
+  const s=fixture();
+  s.project.properties.owner=rel(20);
+  const other=text(22,"**Тест через Дота · Команде**\nКто отвечает за работу?");
+  const decision=text(23,"Утвердили состав "+ref(22));
+  const pending=item(24,{project:rel(6),owner:rel(21),status:"В плане",
+    result:link(25),source:link(22),version:"Материал другого дела"},
+    text(25,"Отложено"),decision);
+  s.docs[0].items.push(pending);
+  s.project.properties.tasks.relations.push({blockId:pending.id});
+  s.job.content.push(text(26,"Доставлено "+ref(10)+" "+ref(11)));
+  s.project.content.push(other,text(27,"Уточнить доставку "+ref(22)+" "+ref(23)));
+  return {...s,other,decision,pending};
+}
+test("the project owner's reply survives a deferred task and an unrelated successful delivery",async()=>{
+  const c=client(twoRequests()),entries=await c.pending();
+  assert.equal(entries.length,2);
+  const a=await find(c);
+  assert.equal(a.scope,"project");assert.equal(a.employee,id(20));
+  assert.equal(a.card,id(6));assert.equal(a.material,id(22));
+  assert.deepEqual(new Set(a.references),new Set([id(23),id(27)]));
+  assert.equal((await a.attempt(approve,"attempt")).kind,"changed");
+  assert.equal((await a.attempt(inspect,"attempt")).kind,"submitted");
+  assert.equal(c.sent.length,1);assert.equal(c.sent[0].source,id(22));
+  assert.equal(c.sent[0].card,id(6));assert.equal(c.sent[0].thread,id(40));
+  assert.doesNotMatch(c.sent[0].text,/состав|Тест|отложено|другого дела/);
+});
+test("a new pass recovers a lost handoff without waking the customer or changing an old plan",async()=>{
+  for(const response of ["busy","disconnected","unknown","accepted"]){
+    const s=twoRequests(),before=structuredClone(s.pending),first=client(s,{response});
+    const result=await (await find(first)).attempt(inspect,"attempt");
+    assert.equal(result.kind,response==="accepted"?"submitted":"retry");
+    const second=client(s);
+    assert.equal((await (await find(second)).attempt(inspect,"attempt")).kind,"submitted");
+    assert.deepEqual(first.sent,second.sent);
+    s.project.content.push(text(28,"Доставлено "+ref(22)+" "+ref(23)));
+    const third=client(s),b=await find(third);
+    assert.equal(await b.matches(id(28),id(23)),true);
+    assert.equal(await b.matches(id(26),id(11)),false);
+    assert.equal(await b.matches(id(28),id(25)),false);
+    assert.equal((await b.attempt(()=>false,"attempt")).kind,"changed");
+    assert.deepEqual(third.sent,[]);assert.deepEqual(s.pending,before);
+  }
+});
+test("a link pair is only a hint; neither a failed attempt nor an older version clears a request",async()=>{
+  const s=twoRequests(),c=client(s);
+  s.project.content.push(text(28,"Не дошло "+ref(10)+" "+ref(11)));
+  const a=await find(c,10);
+  assert.equal(await a.matches(id(28),id(11)),true);
+  assert.equal((await a.attempt(inspect,"attempt")).kind,"submitted");
+  s.job.properties.version="v8";
+  s.job.properties.result=link(29);s.job.content.push(text(29,"Обновлено"));
+  assert.equal(await a.matches(id(26),id(11)),false);
+  const b=await find(c,10);
+  assert.equal(await b.matches(id(26),id(11)),false);
+  assert.equal(await b.matches(id(26),id(29)),false);
+  assert.equal((await b.attempt(inspect)).kind,"preview");
+  assert.equal(c.sent.length,1);
+});
+test("identical requests to a project without task cards remain independent",async()=>{
+  for(const status of ["В работе","Ждём","Завершён","Остановлен"]){
+    const s=twoRequests();s.docs[0].items=[];
+    s.project.properties.status=status;delete s.project.properties.tasks;
+    s.project.content=[s.other,text(29,s.other.markdown)];
+    const c=client(s),entries=await c.pending();
+    assert.deepEqual(entries.map(a=>a.request),[id(22),id(29)]);
+    for(const a of entries)assert.equal((await a.attempt(inspect)).kind,"preview");
+    assert.equal(c.sent.length,0);
+  }
+});
+test("an employee's answer mentioning the customer in a sentence is not a new project request",async()=>{
+  const s=fixture();
+  s.project.properties.owner=rel(20);
+  s.answer.content.push(text(22,"**Прежний ответ** · Проверка идёт. От Теста ничего не требуется."),
+    text(24,"Увидел "+ref(22)));
+  assert.equal(await find(client(s)),undefined);
+});
+test("the owner sees promises before closing, across every handoff, without a send capability",async()=>{
+  for(const status of ["Назначена","В работе","На проверке","На решении","Ждём","Закрыта"]){
+    const s=twoRequests(),c=client(s);s.job.properties.status=status;
+    for(const card of [s.job.id,s.project.id]){
+      const entries=await c.pending({beforeClose:card});
+      const primary=entries.find(x=>x.request===s.request.id);
+      assert.equal(primary.card,s.job.id);assert.equal(primary.scope,"task");
+      assert.equal(typeof primary.attempt,"undefined");
+      assert.equal(await primary.matches(id(26),id(11)),true);
+      if(card===s.project.id)assert.equal(entries.find(x=>x.request===s.other.id).scope,"project");
+      assert.ok(entries.every(e=>!e.attempt));
+    }
+    await assert.rejects(c.pending({beforeClose:id(99)}));
+    await assert.rejects(c.pending({beforeClose:""}));
+    assert.deepEqual(c.sent,[]);
+  }
+});
+test("a later signed request survives an older internal Source on a task or in its linked case",async()=>{
+  for(const origin of ["task","row","project"]) {
+    const s=fixture(),c=client(s);
+    s.project.properties.owner=rel(20);
+    const part=text(22,"**Тест через Дота · 1 января.** Уточните вывод.");
+    if(origin==="task")s.job.content.push(part);
+    if(origin==="row"){s.answer.properties.work=link(5);s.answer.content.push(part)}
+    if(origin==="project")s.project.content.push(text(22,"**Просьба от Теста.** Уточните вывод."));
+    const a=await find(c);
+    assert.equal(a.card,id(origin==="project"?6:5));
+    assert.equal((await a.attempt(inspect)).kind,"preview");
+    const entries=await c.pending();
+    assert.equal(entries.length,2);
+    for(const e of entries)await e.attempt(inspect,"attempt");
+    assert.equal(c.sent.length,2);
+    assert.notDeepEqual(c.sent[0],c.sent[1]);
+  }
+});
+test("closing a child based on a director's brief exposes the parent promises without a new delivery",async()=>{
+  const s=twoRequests(),c=client(s);
+  const unrelated=item(50,{owner:rel(21),status:"Ждём"},text(51,"Тест через Дота · Другой вопрос"));
+  s.docs[1].items.push(unrelated);
+  s.docs[0].items.push(item(31,{status:"На решении",source:link(9),project:rel(6),owner:rel(20)}));
+  s.project.properties.tasks.relations.push({blockId:id(31)});
+  const pending=await c.pending({beforeClose:id(31)});
+  assert.deepEqual(pending.map(r=>r.request),[id(10),id(22)]);
+  assert.ok(pending.every(r=>!r.attempt));
+  assert.deepEqual(c.sent,[]);
+});
+test("a matching pair predating a revised decision or request cannot confirm the revision",async()=>{
+  for(const changed of ["request","result"]){
+    const s=twoRequests(),c=client(s);
+    s.job.content.at(-1).metadata={createdAt:"2026-03-19T13:00:00+03:00"};
+    s[changed].metadata={lastModifiedAt:"2026-03-19T10:01:00Z"};
+    const a=await find(c,10);
+    assert.equal(await a.matches(id(26),id(11)),false);
+    assert.equal((await a.attempt(inspect)).kind,"preview");
+  }
+});
+test("an outstanding request never authorizes acting on two conflicting project owners",async()=>{
+  const s=fixture(),c=client(s);
+  s.answer.properties.from="Пользователь";delete s.answer.properties.work;
+  s.project.properties.owner=rel(20);
+  s.docs[1].items.push(item(40,{source:link(9),status:"Ждём",owner:rel(21)}));
+  const entries=(await c.pending()).filter(e=>e.request===id(9));
+  assert.ok(entries.length>0&&entries.every(e=>e.kind==="check" && !e.attempt));
+});
+test("a new closure takes over; an old project check cannot race a fresh delivery or edit",async()=>{
+  for(const edit of [
+    s=>s.project.properties.owner=rel(21),
+    s=>s.project.content.push(text(28,"Передано "+ref(22)+" "+ref(23))),
+    s=>s.other.markdown+=" изменено",
+    s=>s.decision.markdown+=" изменено",
+    s=>s.pending.properties.status="Закрыта",
+    s=>s.docs[1].items=[],
+    s=>s.docs[0].items.pop()
+  ]){
+    const s=twoRequests(),c=client(s,{onPrompt:()=>edit(s)});
+    const a=await find(c);
+    assert.equal((await a.attempt(inspect,"attempt")).kind,"changed",String(edit));
+    assert.equal(c.sent.length,0);
+  }
+  const s=twoRequests();s.pending.properties.status="Закрыта";
+  const entries=(await client(s).pending()).filter(e=>e.request===s.other.id);
+  assert.equal(entries.length,1);assert.equal(entries[0].card,id(24));
+  assert.ok(entries[0].references.includes(id(27)));
+});
+test("a simple answer without a task still needs delivery and follows a later project link",async()=>{
+  const s=fixture(),letter=item(30,{from:"Инвестор",owner:rel(20),answer:"Решено"});
+  s.docs[2].items.push(letter);
+  const c=client(s),a=await find(c,30);
+  assert.equal(a.scope,"inbox");assert.equal(a.card,letter.id);
+  assert.equal((await a.attempt(inspect)).kind,"preview");
+  letter.properties.work=link(6);s.project.properties.owner=rel(21);
+  assert.equal((await a.attempt(inspect,"attempt")).kind,"changed");
+  const b=await find(c,30);
+  assert.equal(b.scope,"project");assert.equal(b.card,s.project.id);
+  assert.equal(b.employee,id(21));
+  delete letter.properties.work;delete letter.properties.answer;
+  assert.equal(await find(c,30),undefined);
+  letter.properties.answer="Ответ";letter.properties.from="Директор";
+  assert.equal(await find(c,30),undefined);assert.equal(c.sent.length,0);
+});
+test("uncertain project routing and incomplete collections cannot authorize a recovery",async()=>{
+  for(const edit of [s=>delete s.project.properties.owner,
+    s=>s.project.properties.owner.relations.push({blockId:id(21)}),
+    s=>s.project.properties.status="???",s=>s.other.indentationLevel=1]){
+    const s=twoRequests();edit(s);
+    const a=await find(client(s));
+    assert.equal(a.kind,"check");assert.equal(a.attempt,undefined);
+  }
+  for(const edit of [s=>delete s.project.content,s=>s.docs[0].view=id(100),
+    s=>s.project.content.push(s.request),s=>s.project.content.push(text(11,"same id"))]){
+    const s=twoRequests();edit(s);
+    await assert.rejects(client(s).pending(),/incomplete outcome/);
+  }
 });
