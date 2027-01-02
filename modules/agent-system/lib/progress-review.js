@@ -117,17 +117,23 @@
           (open || [...n.stages].some(t=>[hold,running].includes(status(t)))))flag(n,"open-work");
       if((s===running || s===hold) && blank(n.kind==="stage"?p.outcome:p.goal))flag(n,"outcome");
     }
+    // Build the complete index first. A decision may cite the result or
+    // review paragraph before its containing task appears on a later page.
+    // Resolve only actual children of these collections. Do not follow an
+    // arbitrary outbound Result field or count a link within its own case.
     for(const {card,block} of index.values()) {
       check(!all.has(key(block.id)));
       if(block.type!=="text")continue;
       check(typeof block.markdown==="string");
-      const refs=new Set(Array.from(block.markdown.matchAll(links),m=>key(m[1])));
-      for(const ref of refs) {
-        const n=all.get(ref);
-        if(n && n.id!==card) {
-          n.mentions.push({card,block:block.id});
-          if(n.kind==="task" && live.has(status(n)))flag(n,"cross-reference");
-        }
+      const targets=new Set();
+      for(const m of block.markdown.matchAll(links)) {
+        const ref=key(m[1]),parent=index.get(ref)?.card;
+        const target=all.get(parent?key(parent):ref);
+        if(target && target.id!==card)targets.add(target);
+      }
+      for(const n of targets) {
+        n.mentions.push({card,block:block.id});
+        if(n.kind==="task" && (live.has(status(n)) || status(n)===plan))flag(n,"cross-reference");
       }
     }
     // Return only in-scope handles. The reviewer must read current source

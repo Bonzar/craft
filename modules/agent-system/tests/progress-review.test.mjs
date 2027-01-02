@@ -99,6 +99,51 @@ test("a later edit or active assignment must not hide a change recorded elsewher
   assert.deepEqual(find(rows,10).mentions,[{card:id(11),block:id(61)}]);
 });
 
+test("a link to the current result identifies its owning task in either read order",async()=>{
+  for(const reversed of [false,true])for(const target of [10,41]) {
+    const f=setup();
+    f.task.properties.result={reference:{blockId:id(41)}};
+    f.task.content.push(text(41,note));
+    f.data[0].items.push(item(11,"В плане",{},[text(51,link(target))]));
+    if(reversed)f.data[0].items.reverse();
+    const rows=await f.scan();
+    has(rows,10,"cross-reference");
+    assert.deepEqual(find(rows,10).mentions,[{card:id(11),block:id(51)}]);
+  }
+});
+
+test("a planned item without an assignee is visible by reference without replaying it",async()=>{
+  for(const target of [11,41]) {
+    const f=setup();
+    f.data[0].items.push(item(11,"В плане",{result:{reference:{blockId:id(41)}}},[text(41,note)]));
+    assert.deepEqual(await f.scan(),[]);
+    f.project.content.push(text(52,link(target)));
+    const rows=await f.scan();
+    has(rows,11,"cross-reference");
+    assert.deepEqual(find(rows,11).mentions,[{card:id(20),block:id(52)}]);
+  }
+});
+
+test("links to a card and several of its paragraphs give one mention per source block",async()=>{
+  const f=setup();
+  f.task.content.push(text(41,note),text(42,link(41)));
+  f.data[0].items.push(item(11,"Закрыта",{},[
+    text(51,link(10)+" "+link(41)+" "+link(42)+" "+link(41)),text(52,link(42))
+  ]));
+  assert.deepEqual(find(await f.scan(),10).mentions,
+    [{card:id(11),block:id(51)},{card:id(11),block:id(52)}]);
+});
+
+test("an unresolved external result cannot redirect a mention into the assigned task",async()=>{
+  const f=setup();
+  f.task.properties.result={reference:{blockId:id(404)}};
+  f.project.content.push(text(51,link(404)));
+  assert.deepEqual(await f.scan(),[]);
+  f.task.content.push({id:id(404),type:"page",markdown:"result"});
+  const rows=await f.scan();
+  assert.deepEqual(find(rows,10).mentions,[{card:id(20),block:id(51)}]);
+});
+
 test("a busy stage cannot conceal a stalled sibling or a completed project with unresolved work",async()=>{
   const f=setup();
   f.data[2].items.push(item(31,"В работе",{project:rel(20),outcome:note}));
