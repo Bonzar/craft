@@ -151,9 +151,47 @@ test("the old link still working after removal or a move must not start a review
 
 test("a yearless promise cannot use quoted evidence, a look-alike or a misleading signature",async()=>{
   for(const edit of [s=>s.replace("Искра","Сосед"),s=>s.replace("\n","\n> "),
-    s=>s.replace("До 16:40","НеДо 16:40"),s=>s.replace("\n","\n`")+"`"]){
+    s=>s.replace("До 16:40","НеДо 16:40"),s=>s.replace("\n","\n`")+"`",
+    s=>s.replace("\n","\n~~Ранее. ")+"~~",s=>s.replace("\n","\n~Ранее. ")+"~"]){
     const f=setup(prefix+" Искра сверит условия.");
     const b=message();b.markdown=edit(b.markdown);f.job.content.push(b);
     assert.deepEqual(await f.scan(),[{kind:"check",card:f.job.id}]);
   }
+});
+
+test("styling either of two review years never resolves their ambiguity",async()=>{
+  const styles=[
+    s=>s, s=>"**"+s+"**", s=>"_"+s+"_", s=>s.replace("16:40","**16:40**"),
+    s=>s.replace("5 мая","*5 мая*"),s=>s.replaceAll(" ","\u00a0")
+  ];
+  for(const by of ["До","В"])for(const table of ["task","project"])
+    for(const style of styles)for(const order of [false,true])for(const offset of [0,1])
+      for(const emphasis of ["","**"]){
+      const f=setup(prefix.replace("До",by)+" Искра сверит условия.");
+      f.advance(20*60000);
+      if(table==="task")f.a.items.push(f.b.items.pop());
+      const variants=["2028-05-05","2029-05-05"].map((date,i)=>{
+        const b=message(date,30+i);
+        const [author,body]=b.markdown.replace("До",by).split("\n");
+        b.markdown=i===offset ? emphasis+author+emphasis+"\n"+style(body) : author+"\n"+body;
+        return b;
+      });
+      f.job.content=order?variants.reverse():variants;
+      assert.deepEqual(await f.scan(),[{kind:"check",card:f.job.id}]);
+      assert.deepEqual(f.sent,[]);
+    }
+});
+
+test("one clearly signed time survives emphasis and a late competing year stops a queued attempt",async()=>{
+  const f=setup(prefix+" Искра сверит условия.");
+  const a=message();
+  a.markdown=a.markdown.replace("До 16:40","**До 16:40**").replace("[Искра]","[**Искра**]");
+  f.job.content.push(a);
+  const [row]=await f.scan();assert.equal(row.at,time);
+  assert.equal((await row.attempt(accept)).kind,"preview");
+  const b=message("2029-05-05",31);
+  b.markdown=b.markdown.replace("До 16:40","**До 16:40")+"**";
+  f.job.content.push(b);
+  assert.equal((await row.attempt(accept,"attempt")).kind,"changed");
+  assert.equal(f.sent.length,0);
 });

@@ -32,11 +32,20 @@
       check(Array.isArray(row.content));
       const signature="["+p.name+"](block://"+p.employee+")";
       const before=by+" "+h+":"+m+" МСК ["+d+" "+month+"](date://";
-      const found=[];
+      const found=[],years=new Set();
       for(const b of row.content) {
         if(b.type!=="text" || typeof b.markdown!=="string")continue;
-        const text=b.markdown.replace(/\x60[^\x60]*\x60/g,"").replace(/^[ \t]*>.*$/gm,"");
-        if(!b.markdown.startsWith(signature))continue;
+        // Emphasis is presentation. Keep cancelled, quoted and code examples
+        // from becoming evidence just because they contain a matching date.
+        const plain=b.markdown.replace(/[*_]|==/g,"").replace(/[ \t\u00a0\u202f]+/g," ");
+        if(!plain.startsWith(signature))continue;
+        const text=plain.replace(/\x60[^\x60]*\x60/g," ").replace(/^[ \t]*>.*$/gm,"")
+          .replace(/~~[^~]*~~|~[^~]*~/g," ");
+        // A second plausible year must fail closed even when its surrounding
+        // text has formatting this reader does not understand.
+        for(const m of text.matchAll(/\]\(date:\/\/(\d{4})-(\d{2})-(\d{2})\)/g)) {
+          if(m[2]===mm && m[3]===dd)years.add(m[1]);
+        }
         const parts=text.split(before);
         for(let i=1;i<parts.length;i++) {
           const s=parts[i];
@@ -44,7 +53,8 @@
           found.push([s.slice(0,4),b.id]);
         }
       }
-      if(found.length!==1 || !uuid(found[0][1]) || [...scope,row.id,p.employee].includes(found[0][1]))return;
+      if(years.size!==1 || found.length!==1 || !years.has(found[0][0]) ||
+          !uuid(found[0][1]) || [...scope,row.id,p.employee].includes(found[0][1]))return;
       [year,source]=found[0];
     }
     const date=year+"-"+mm+"-"+dd;
