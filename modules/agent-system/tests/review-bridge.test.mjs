@@ -81,6 +81,218 @@ test("read throttling backs off, an explicit refusal is final",async()=>{
   assert.equal(g.read.length,1);
 });
 
+test("nested read denials stop every check, including the last read at an open terminal",async()=>{
+  const member=block(3,{title:"Peer",properties:{state:"Работает",availability:"Принимает задачи"},
+    content:[{id:id(23),type:"text",markdown:"[Написать в рабочий чат](https://chatgpt.com/local/"+id(40)+")"}]});
+  const team=row({id:staff,type:"collection",items:[member]});
+  const job=block(1,{properties:{},content:[]}),fresh=text(team+"\n\n"+row(job));
+  const req={staff,employee:reviewer,author:"Автор",card:task,source:task,text:question};
+  for(const mode of ["attempt","submit"])
+    for(const failure of [
+      new Error("connection reset",{cause:"User declined to run command"}),
+      new Error("connection reset",{cause:{statusCode:403}}),
+      new Error("429 Retry after 12 seconds",{cause:{cause:{code:"USER_ABORTED"}}}),
+      new Error("connection reset",{cause:{...text("connection reset"),isError:true,
+        structuredContent:{error:{statusCode:403}}}}),
+      new Error("connection reset",{cause:{...text("User declined to run command"),isError:true}}),
+      new Error("connection reset",{cause:text("User declined to run command")}),
+      new Error("connection reset",{cause:text(team+"\n\nUser declined to run command")}),
+      {...fresh,structuredContent:{error:{statusCode:403}}},
+      new Error("connection reset",{cause:{...text("User declined to run command"),isError:false}}),
+      new Error("connection reset",{cause:new AggregateError([text("403 Forbidden")],"network timeout")}),
+      new Error("connection reset",{cause:{response:{details:[text("approval required")]}}}),
+      {...text("connection reset"),cause:text("permission denied")},
+      {...text("connection reset"),isError:true,structuredContent:{error:{statusCode:403}}},
+      {...text("network timeout"),isError:true,cause:"approval required"}
+    ])for(const step of [0,1,2,3]){
+      const f=setup(),extra=text(row(job));
+      f.r=[fresh,extra,fresh,extra];
+      f.r.splice(step,0,failure);
+      f.s=[session(addr),end("accepted")];
+      await assert.rejects(f.port.send(req,async()=>{
+        await f.port.read([reads[0]]);
+        return true;
+      },mode),/^Error: read denied$/);
+      assert.equal(f.read.length,step+1);assert.deepEqual(f.wait,[]);
+      assert.equal(f.shell.length,step>=2?1:0);
+      assert.deepEqual(f.stdin.map(x=>x.chars),step>=2?["\x03"]:[]);
+    }
+});
+
+test("pagination stops at a nested read denial, transient read failures still recover",async()=>{
+  const f=setup(),b=block(1,{content:[block(8)]});
+  f.r=[text(row(b,"50:tail")),new Error("connection reset",{cause:{statusCode:403}}),
+    text(row(block(1,{content:[block(9)]})))];
+  await assert.rejects(f.port.read([reads[0]]),/read denied/);
+  assert.equal(f.read.length,2);assert.deepEqual(f.wait,[]);
+  const g=setup();
+  g.r=[new Error("connection reset",{cause:{code:"ECONNRESET"}}),
+    {...text("connection refused"),isError:true,structuredContent:{statusCode:503}},text(row(b))];
+  assert.deepEqual(await g.port.read([reads[0]]),[b]);assert.deepEqual(g.wait,[5,10]);
+});
+
+test("a denial on a continuation cancels retries on every other page",async()=>{
+  const first=text(row(block(1,{content:[block(8)]}),"a")+"\n\n"+row(block(4,{content:[block(9)]}),"b"));
+  const slow=new Error("connection reset"),stop=new Error("connection reset",{cause:{
+    ...text("connection reset"),isError:true,structuredContent:{error:{statusCode:403}}}});
+  for(const failures of [[slow,stop],[stop,slow]]){
+    const f=setup();f.r=[first,...failures];
+    await assert.rejects(f.port.read(reads.slice(0,2)),/read denied/);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(f.wait,[]);assert.equal(f.read.length,3);
+  }
+});
+
+test("nested diagnostics are checked on all batch pages without treating record text as tool errors",async()=>{
+  const first=text(row(block(1,{content:[block(8)]}),"a")+"\n\n"+row(block(4,{content:[block(9)]}),"b"));
+  const mixed={content:[{type:"text",text:row(block(29))},{type:"text",text:"User declined to run command"}]};
+  for(const envelope of [text("User declined to run command"),mixed,
+    {...text("connection reset"),structuredContent:{error:{message:"access refused"}}}]){
+    for(const reverse of [true,false]){
+      const failures=[Error("429 Retry-After: 29"),new Error("connection reset",{cause:envelope})];
+      const f=setup();f.r=[first,...(reverse?failures.reverse():failures)];
+      await assert.rejects(f.port.read(reads.slice(0,2)),/read denied/);
+      assert.deepEqual(f.wait,[]);assert.equal(f.read.length,3);
+    }
+  }
+  const g=setup(),ok=text(row(block(1,{content:[{markdown:"permission denied; Retry-After: 80"}]})));
+  g.r=[new Error("connection reset",{cause:ok}),ok];
+  assert.equal((await g.port.read([reads[0]]))[0].id,task);assert.deepEqual(g.wait,[5]);
+});
+test("a successful-looking data page cannot hide a separate diagnostic refusal",async()=>{
+  const b=block(1,{content:[{type:"text",text:"User declined to run command"}]});
+  const normal={...text(row(b)),structuredContent:{data:[b]}};
+  const f=setup();f.r=[normal];assert.deepEqual(await f.port.read([reads[0]]),[b]);
+  for(const denial of [{cause:text("permission denied")},{response:{status:403}},
+    {structuredContent:{data:[b],error:{cause:text("approval required")}}}]){
+    const g=setup();g.r=[{...normal,...denial}];
+    await assert.rejects(g.port.read([reads[0]]),/read denied/);assert.deepEqual(g.wait,[]);
+  }
+});
+test("diagnostics after a page are distinct from the words inside the page",async()=>{
+  const b=block(1,{content:[{type:"text",text:'"]} permission denied\n\nRetry-After: 65'}]});
+  const data=row(b),pretty=JSON.stringify({data:[b]},null,2);
+  const view="Collection: Tasks <"+board+">\nItems: 1\nFormat: markdown\n\n"+
+    JSON.stringify([{id:task,title:"User declined to run command",properties:{}}],null,2);
+  for(const payload of [data,pretty,view,"No matching items in the remaining rows.",data+"\n\n"+view]){
+    for(const separator of ["\n","\r\n\r\n"]){
+      for(const reason of ["User declined to run command","429 Retry-After: 29"]){
+        const inner=text(payload+separator+reason),deny=reason.startsWith("User");
+        for(const outer of [inner,new Error("connection reset, Retry-After: 11",{cause:inner})]){
+          const f=setup();f.r=[outer,text(data)];
+          if(deny)await assert.rejects(f.port.read([reads[0]]),/read denied/);
+          else assert.deepEqual(await f.port.read([reads[0]]),[b]);
+          assert.deepEqual(f.wait,deny?[]:[29]);
+        }
+      }
+    }
+  }
+});
+
+test("a structured failure discards adjacent data and delays every sibling by the longest minimum",async()=>{
+  const pages=reads.map(({id},i)=>({id,type:"page",content:[block(8+i)]}));
+  const first=text(pages.map((b,i)=>row(b,"cursor"+i)).join("\n\n"));
+  const tail=pages.map((b,i)=>({...b,content:[block(12+i)]}));
+  const fresh=text(tail.map(b=>row(b)).join("\n\n"));
+  const error={status:429,headers:{"Retry-After":"29"}};
+  for(const i of [0,1,2])for(const extra of [
+    {structuredContent:{error}},{response:{statusCode:503,retryAfter:29}},
+    {structuredContent:{errors:[{response:error}]}},{cause:text("429 Retry-After: 29")},
+    text(JSON.stringify({data:[tail[i]],error}))]){
+    const f=setup(),failures=[Error("429 Retry-After: 17"),Error("503 Retry-After: 13")];
+    failures.splice(i,0,{...text(row(tail[i])),...extra});
+    f.r=[first,...failures,fresh];
+    assert.deepEqual(await f.port.read(reads),tail);
+    assert.deepEqual(f.wait,[29]);assert.equal(f.read[0],f.read.at(-1));
+  }
+  for(const error of [{message:"Unexpected condition"},{status:404}]){
+    const f=setup();f.r=[{...fresh,structuredContent:{error}}];
+    await assert.rejects(f.port.read(reads));assert.deepEqual(f.wait,[]);
+  }
+});
+test("the largest nested retry hint survives read, launch, input and probe failures",async()=>{
+  for(const [cause,expected] of [
+    [text("429 Retry-After: 29"),29],
+    [{...text("429 Retry-After: 29"),isError:true},29],
+    [new AggregateError([text("Retry-After: 29"),Error("503 Retry after 38.2")],"timeout"),39],
+    [{structuredContent:{error:{response:{headers:{"retry-after":"43"}}}}},43],
+    [{response:{headers:{"Retry-After":"401"}}},401],
+    [{retryAfter:403},403],
+    [{response:{status:503},cause:text("retry-after: 8")},11]
+  ]){
+    const lost=new Error("connection reset, Retry-After: 11",{cause});
+    for(const failure of [lost,{...text("429 Retry after 11 seconds"),cause}]){
+      const f=setup();f.r=[failure,text(row(block(1)))];
+      await f.port.read([reads[0]]);assert.deepEqual(f.wait,[expected]);
+    }
+    for(const steps of [[lost],[session(addr),lost,Error("lost")],[session(addr),Error("connection reset"),lost]]){
+      const f=setup();f.s=steps;assert.deepEqual(await f.port.write(route,undefined,agreed),{kind:"unknown",retryAfter:expected});
+    }
+  }
+});
+test("a nested retry hint on one continuation governs the entire fresh batch",async()=>{
+  const first=text(row(block(1,{content:[block(8)]}),"a")+"\n\n"+row(block(4,{content:[block(9)]}),"b"));
+  const lost=Error("connection reset",{cause:text("429 Retry After: 29")});
+  for(const failures of [[lost,Error("429 Retry-After: 11")],[Error("429 Retry-After: 11"),lost]]){
+    const f=setup();f.r=[first,...failures,text(row(block(1))+"\n\n"+row(block(4)))];
+    assert.equal((await f.port.read(reads.slice(0,2))).length,2);
+    assert.deepEqual(f.wait,[29]);assert.equal(f.read.length,4);
+  }
+});
+test("losing a page discards all sibling pages before the next read",async()=>{
+  const root=n=>text(row(block(1,{content:[block(n)]}),"a")+"\n\n"+row(block(4,{content:[block(n+1)]}),"b"));
+  const tail=(n,k)=>text(row(block(n,{content:[block(k)]})));
+  const f=setup();
+  f.r=[root(10),Error("connection reset"),Error("429 Retry-After: 19"),
+       root(20),tail(1,22),Error("error(CURSOR_INVALID): Pagination cursor invalid: Space data changed. Restart without cursor."),
+       root(30),tail(1,32),tail(4,33)];
+  const [a,b]=await f.port.read(reads.slice(0,2));
+  assert.deepEqual([a.content,b.content],[[block(30),block(32)],[block(31),block(33)]]);
+  assert.deepEqual(f.wait,[19,10]);
+  assert.deepEqual(f.read.filter(x=>!x.includes("--cursor ")),Array(3).fill(f.read[0]));
+});
+
+test("a page retry cannot authorize a stale first-page address at the prompt",async()=>{
+  const member=n=>block(3,{title:"Peer",properties:{state:"Работает",availability:"Принимает задачи"},
+    content:[{id:id(23),type:"text",markdown:"[Написать в рабочий чат](https://chatgpt.com/local/"+id(n)+")"}]});
+  const current=row(block(1,{properties:{},content:[]}));
+  const team=(n,next)=>text(row({id:staff,type:"collection",items:[member(n)]},next)+"\n\n"+current);
+  const tail=text(row({id:staff,type:"collection",items:[block(99)]}));
+  const req={staff,employee:reviewer,author:"Автор",card:task,source:task,text:question};
+  for(const mode of ["attempt","submit"])for(const nextAddress of [40,41]){
+    const f=setup();
+    f.r=[team(40),team(40,"c"),Error("connection reset"),team(nextAddress,"d"),tail];
+    f.s=[session(addr),end("accepted")];
+    const live=nextAddress===40;
+    assert.equal((await f.port.send(req,agreed,mode)).kind,live?"submitted":"changed");
+    assert.deepEqual(f.wait,[5]);assert.equal(f.shell.length,1);
+    assert.equal(f.read[1],f.read[3]);assert.equal(f.stdin.length,1);
+    if(live)assert.equal(JSON.parse(f.stdin[0].chars).thread,id(40));
+    else assert.equal(f.stdin[0].chars,"\x03");
+  }
+});
+
+test("a delay while checking related decisions also invalidates the previously read roster",async()=>{
+  const member=n=>block(3,{title:"Peer",properties:{state:"Работает",availability:"Принимает задачи"},
+    content:[{id:id(23),type:"text",markdown:"[Написать в рабочий чат](https://chatgpt.com/local/"+id(n)+")"}]});
+  const current=row(block(1,{properties:{},content:[]}));
+  const team=n=>text(row({id:staff,type:"collection",items:[member(n)]})+"\n\n"+current);
+  const extra=text(row(block(2)));
+  const req={staff,employee:reviewer,author:"Автор",card:task,source:task,text:question};
+  for(const mode of ["attempt","submit"])for(const nextAddress of [40,41]){
+    const f=setup();
+    f.r=[team(40),extra,team(40),Error("connection reset"),extra,team(nextAddress),extra];
+    f.s=[session(addr),end("accepted")];
+    const live=nextAddress===40;
+    const result=await f.port.send(req,async()=>{await f.port.read([reads[2]]);return true;},mode);
+    assert.equal(result.kind,live?"submitted":"changed");
+    assert.deepEqual(f.wait,[5]);assert.equal(f.shell.length,1);
+    assert.equal(f.read[2],f.read[5]);assert.equal(f.stdin.length,1);
+    if(live)assert.equal(JSON.parse(f.stdin[0].chars).thread,id(40));
+    else assert.equal(f.stdin[0].chars,"\x03");
+  }
+});
+
 test("the active view returns typed rows, without loading closed work",async()=>{
   const f=setup(),active=id(88),rows=[{id:task,title:"Пример",properties:{status:"В работе"}}];
   const q=[reads[0],reads[1],{...reads[2],view:active}];
@@ -167,6 +379,122 @@ test("approval denial never falls back and unknown output never proves delivery"
     const f=setup();
     f.s=[session(addr),end(raw)];
     assert.notEqual((await f.port.write(route,undefined,agreed)).kind,"accepted");
+  }
+});
+
+test("a refusal identifies only the operation and explicit reason, never a guess or the raw exception",async()=>{
+  const secret="private instruction or connection";
+  for(const [cause,category] of [
+    ["auto review denied","auto-review"],["automatic approval review rejected","auto-review"],
+    ["automatic approval review blocked","auto-review"],["auto-review blocked","auto-review"],
+    ["blocked by automatic approval review","auto-review"],["automatic review has blocked","auto-review"],
+    ["confirmation required","approval"],["user confirmation is required","approval"],
+    ["User declined to run command","approval"],["The operation requires user confirmation","approval"],
+    ["User did not approve this command","approval"],["requires explicit user approval","approval"],
+    ["пользователь отменил операцию","approval"],["требуется подтверждение","approval"],
+    ["CONSENT_REQUIRED","approval"],["UserCancelled","approval"],
+    ["approval is required","approval"],["approval required, Retry-After: 30","approval"],
+    ["access forbidden 403","access"],["EACCES","access"],["approval required","approval"],
+    ["401 Unauthorized","authentication"],["denied","unspecified"]]){
+    for(const [steps,phase] of [[[],"launch"],[[session("")],"prompt"],[[session(addr)],"input"],
+      [[session(addr),session("")],"result"],[[session(addr),new Error("connection reset")],"probe"]]){
+      const f=setup();f.s=[...steps,new Error(cause+" "+secret)];
+      await assert.rejects(f.port.write(route,undefined,agreed),e=>{
+        assert.equal(e.phase,phase);assert.equal(e.category,category);
+        assert.ok(!JSON.stringify(e).includes(secret) && !e.stack.includes(secret));
+        return true;
+      });
+      assert.equal(f.shell.length,1);
+      assert.equal(f.stdin.length,steps.length);
+      assert.equal(f.stdin.filter(x=>x.chars).length,["input","result","probe"].includes(phase)?1:0);
+    }
+  }
+});
+
+test("a refusal or unexpected tool failure never re-enters a message after the handle disappears",async()=>{
+  const member=block(3,{title:"Peer",properties:{state:"Работает",availability:"Принимает задачи"},
+    content:[{id:id(23),type:"text",markdown:"[Написать в рабочий чат](https://chatgpt.com/local/"+id(40)+")"}]});
+  const team=row({id:staff,type:"collection",items:[member]});
+  const current=row(block(1,{properties:{},content:[]}));
+  const req={staff,employee:reviewer,author:"Автор",card:task,source:task,text:question};
+  for(const mode of ["attempt","submit"])
+    for(const cause of [new Error("User declined to run command"),new Error("The operation requires user confirmation"),
+      new Error("Action cancelled by the user, Retry-After: 30"),new Error("unrecognized tool failure"),
+      new Error("Lost local configuration"),new Error("connection reset: aborted by user"),
+      new Error("session not found: interrupted by the user"),new Error("User aborted: connection reset"),
+      new Error("connection reset: отменено пользователем"),
+      Object.assign(new Error("connection reset"),{code:"USER_ABORTED"}),
+      Object.assign(new Error("connection reset"),{code:"CANCELED_BY_USER"}),
+      Object.assign(new Error("response lost"),{name:"AbortError"}),
+      Object.assign(new Error("connection reset"),{code:"USER_DECLINED"}),
+      new Error("connection reset",{cause:"User declined to run command"}),
+      new Error("connection reset",{cause:{statusCode:403}}),
+      new Error("connection reset",{cause:{cause:{status:401}}}),
+      new Error("connection reset",{cause:new Error("session not found",{cause:"permission denied"})}),
+      new Error("response lost",{cause:{response:{status:403}}}),
+      new Error("connection reset",{cause:{code:"USER_ABORTED"}}),
+      new AggregateError([Error("connection reset"),"User denied the request"],"response lost"),
+      Object.assign(new Error("session not found"),{status:403})]){
+      for(const probe of [false,true]){
+        const f=setup();
+        f.r=Array(6).fill(text(team+"\n\n"+current));
+        f.s=[session(addr),...(probe?[Error("connection reset")]:[]),cause,
+          Error("session not found"),session(addr),end("accepted")];
+        await assert.rejects(f.port.send(req,agreed,mode),e=>{
+          assert.equal(e.phase,probe?"probe":"input");
+          assert.ok(!e.stack.includes(cause.message));
+          assert.equal(e.message,/^(unrecognized|Lost local)/.test(cause.message)?"terminal failed":"terminal denied");
+          return true;
+        });
+        assert.deepEqual(f.wait,[]);assert.equal(f.shell.length,1);
+        assert.equal(f.stdin.length,probe?2:1);assert.equal(f.stdin.filter(x=>x.chars).length,1);
+      }
+    }
+});
+
+test("nested causes preserve the explicit category without exposing details or stopping an ordinary retry",async()=>{
+  const loop={statusCode:403};loop.cause=loop;
+  for(const [cause,category] of [
+    ["User declined to run command","approval"],[loop,"access"],[{statusCode:401},"authentication"],
+    [new Error("network timeout",{cause:{code:"AUTO_REVIEW_DENIED"}}),"auto-review"],
+    [{cause:{reason:"User refused command"}},"unspecified"],
+    [{errors:[{message:"EPERM"}]},"access"]]){
+    const f=setup();
+    f.s=[new Error("connection reset PRIVATE",{cause})];
+    await assert.rejects(f.port.write(route,undefined,agreed),e=>{
+      assert.equal(e.category,category);assert.equal(e.phase,"launch");
+      assert.ok(!e.stack.includes("PRIVATE")&&!JSON.stringify(e).includes("PRIVATE"));
+      return true;
+    });
+    assert.equal(f.shell.length,1);assert.deepEqual(f.stdin,[]);
+  }
+  const loopback={code:"ECONNRESET"};loopback.cause=loopback;
+  for(const cause of [loopback,"connection refused",new Error("socket hang up"),{statusCode:503}]){
+    const f=setup();f.s=[session(addr),new Error("connection reset",{cause}),Error("session not found")];
+    assert.equal((await f.port.write(route,undefined,agreed)).kind,"unknown");
+    assert.equal(f.shell.length,1);assert.deepEqual(f.stdin.map(x=>!!x.chars),[true,false]);
+  }
+});
+
+test("delivery confirmation is distinct from permission to perform an operation",async()=>{
+  for(const loss of [
+    "connection reset while waiting for delivery confirmation",
+    "connection reset before confirmation of delivery",
+    "response lost awaiting receipt confirmation",
+    "network timeout while waiting for message acknowledgement",
+    "connection reset by peer", "session not found", "socket hang up"
+  ]){
+    for(const probe of [true,false]){
+      const f=setup();
+      f.s=[session(addr),Error(probe?"response lost":loss),Error(probe?loss:"session not found")];
+      assert.deepEqual(await f.port.write(route,undefined,agreed),{kind:"unknown"});
+      assert.equal(f.shell.length,1);assert.deepEqual(f.stdin.map(x=>!!x.chars),[true,false]);
+    }
+    for(const cause of [loss+": confirmation required",loss+": cancelled by the user",loss+": permission denied"]){
+      const f=setup();f.s=[session(addr),Error(cause),Error("session not found")];
+      await assert.rejects(f.port.write(route,undefined,agreed),/terminal denied/);
+      assert.equal(f.stdin.length,1);assert.equal(f.shell.length,1);
+    }
   }
 });
 

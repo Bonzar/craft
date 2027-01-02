@@ -66,6 +66,86 @@ test("the answer goes to the owner; ambiguous or stale material only invites ins
   assert.deepEqual(await fixture(jobs,6,[note(21),note(22,3,6,21)]).run(),[]);
 });
 
+test("a completed decision on this version cannot conceal the next request or its answer",async()=>{
+  const jobs=[row(11,"На решении",material)];
+  const old=[question,answer,note(24,3,23)];
+  const other=[note(32,8,3,6,21),note(33,6,32),note(34,3,33)];
+  const current=[note(42,8,3,6,21),note(43,6,42),note(44,3,43)];
+  for(const order of ["old-first","latest-first","mixed"])for(const n of [1,2,3]){
+    const active=current.slice(0,n);
+    const body=[note(21),...old,...other,...active];
+    if(order==="latest-first")body.reverse();
+    if(order==="mixed")body.sort((a,b)=>a.id.at(-1).localeCompare(b.id.at(-1)));
+    const before=structuredClone(body);
+    for(const employee of [3,4,5,6]){
+      const got=await fixture(jobs,employee,body).run();
+      const expected=n===1&&employee===6?[{task:id(11),source:id(42),kind:"question"}]:
+        n===2&&employee===3?[{task:id(11),source:id(43),kind:"answer"}]:[];
+      assert.deepEqual(got,expected);
+    }
+    assert.deepEqual(body,before);
+  }
+});
+
+test("a closed exchange never hides two remaining actions or an unclear author",async()=>{
+  const jobs=[row(11,"На решении",material)];
+  const done=[note(21),question,answer,note(24,3,23)];
+  const open=note(31,8,3,6,21),another=note(32,8,3,6,21);
+  for(const extra of [[another],[another,note(33,6,32)],[note(33,3,6,31)],
+    [note(33,6,31),note(34,6,31)],[note(35,6,22)]]){
+    for(const actor of [6,3]){
+      const result=await fixture(jobs,actor,[...done,open,...extra]).run();
+      assert.deepEqual(result,[{task:id(11),kind:"check"}]);
+    }
+  }
+});
+
+test("one reply mentioning another open question cannot settle both; the same holds for a shared action",async()=>{
+  const jobs=[row(11,"На решении",material)];
+  const other=note(32,8,3,6,21);
+  const mixed={...answer,markdown:answer.markdown+" Остаётся открытым "+ref(32)};
+  for(const order of ["ordered","reversed","mixed"])for(const actor of [3,6])
+    for(const tail of [[mixed],[mixed,note(24,3,23)],
+      [answer,note(33,6,32),note(34,3,23,33)],
+      [mixed,note(35,6,22),note(24,3,23)]]){
+      const body=[note(21),question,other,...tail];
+      if(order==="reversed")body.reverse();
+      if(order==="mixed")body.sort((a,b)=>a.id.at(-1).localeCompare(b.id.at(-1)));
+      const out=await fixture(jobs,actor,body).run();
+      assert.deepEqual(out,[{task:id(11),kind:"check"}]);
+    }
+});
+
+test("a caller waiting on its own message sees the remaining question and later owner action",async()=>{
+  const old=[question,answer,note(24,3,23)];
+  const notes=[note(21),...old,note(32,8,3,6,21)];
+  const jobs=[row(11,"На решении",material)],owner=fixture(jobs,3,notes),head=fixture(jobs,6,notes);
+  const seen=[];
+  const check=async f=>makeQueue(f.io,f.q).report(undefined,r=>seen.push(r.items));
+  await check(head);await check(owner);
+  notes.push(note(33,6,32));
+  await check(head);await check(owner);
+  notes.push(note(34,3,33));
+  await check(head);await check(owner);
+  assert.deepEqual(seen,[[{task:id(11),kind:"question",source:id(32)}],
+    [{task:id(11),kind:"answer",source:id(33)}]]);
+});
+
+test("the question must identify its author, and its own links cannot count as a separate action",async()=>{
+  const jobs=[row(11,"На решении",material)];
+  for(const other of [note(32,5,8,3,6,21),note(32,8,5,3,6,21),note(32,3,8,6,21,23)]){
+    const body=[note(21),question,answer,other];
+    for(const employee of [3,6]){
+      assert.deepEqual(await fixture(jobs,employee,body).run(),[{task:id(11),kind:"check"}]);
+    }
+  }
+  const other={...note("ab",8,3,6,21),markdown:ref(8)+" · "+ref(3)+" · "+ref(6)+" "+ref(21)};
+  const body=[note(21),other,note("cd",6,"AB")];
+  assert.deepEqual(await fixture(jobs,3,body).run(),[{task:id(11),kind:"answer",source:id("cd")}]);
+  body.push(note(50,3,"CD"));
+  assert.deepEqual(await fixture(jobs,3,body).run(),[]);
+});
+
 test("only my actionable cards, in view order; no unrelated document content",async()=>{
   const work=[
     row(11,"В работе"),row(12,"Назначена"),

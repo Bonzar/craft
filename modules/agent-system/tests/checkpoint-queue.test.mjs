@@ -65,6 +65,181 @@ test("an event, feedback, a due field, an archived case and dates in the body ar
   assert.equal(f.sent.length,0);
 });
 
+const inspect={inspectHolds:true};
+const act=({job,owner,related})=>({open:true,card:job.id,owner:owner.id,cause:"unassigned",
+  checked:related.map(t=>t.id)});
+function early(next=line){
+  const f=setup(next);
+  f.advance(-2*3600000);
+  f.a.items.push({id:id(70),type:"collectionItem",content:[],
+    properties:{project:{relations:[{blockId:id(20)}]},status:"В плане"}});
+  return f;
+}
+
+test("the reason for a hold can be checked immediately without advancing the scheduled reminder",async()=>{
+  const f=early(),before=structuredClone(f.b);
+  assert.deepEqual(await f.scan(),[]);
+  f.reads.length=0;
+  const [r]=await f.scan(inspect);
+  assert.equal(r.kind,"hold");assert.equal(r.card,f.job.id);
+  assert.equal(r.employee,id(10));assert.deepEqual(r.related,[id(70)]);
+  assert.equal(f.reads.length,1);assert.equal(f.reads[0].length,2);
+  assert.equal(JSON.stringify(r).includes(note),false);
+  for(const verdict of [()=>true,()=>false,accept,x=>({...act(x),cause:"deadline"}),
+    x=>({...act(x),checked:[]}),x=>({...act(x),checked:[id(71)]}),
+    x=>({...act(x),open:false}),x=>({...act(x),card:id(2)}),x=>({...act(x),owner:id(22)})]){
+    assert.equal((await r.attempt(verdict,"attempt")).kind,"changed");
+  }
+  for(const cause of ["unassigned","ready","decision"])
+    assert.equal((await r.attempt(x=>({...act(x),cause}))).kind,"preview");
+  assert.deepEqual(f.b,before);assert.equal(f.sent.length,0);
+  f.advance(2*3600000);
+  assert.equal((await r.attempt(act,"attempt")).kind,"changed");
+  assert.deepEqual((await f.scan(inspect)).map(t=>t.kind),["due"]);
+  assert.equal(f.sent.length,0);
+});
+
+test("the reason for a by-date hold does not depend on the owner's verb",async()=>{
+  for(const action of ["рассмотрит только новые отметки","проверит готовность","уточнит решение у коллег"]){
+    const f=early(prefix+" 2028 Искра "+action+".");
+    const normal=await f.scan();assert.ok(normal.every(x=>!x.attempt));
+    const [item]=await f.scan(inspect);
+    assert.equal(item.kind,"hold");assert.equal(item.employee,id(10));
+    assert.deepEqual(item.related,[id(70)]);
+    assert.equal((await item.attempt(()=>false,"attempt")).kind,"changed");
+    assert.equal((await item.attempt(accept,"attempt")).kind,"changed");
+    assert.equal((await item.attempt(act)).kind,"preview");
+    f.advance(3*3600000);
+    assert.ok((await f.scan()).every(x=>!x.attempt));
+    assert.equal((await f.scan(inspect))[0].kind,"hold");
+    f.a.items[0].properties.status="В работе";
+    assert.equal((await item.attempt(act,"attempt")).kind,"changed");
+    assert.deepEqual(f.sent,[]);
+  }
+});
+test("a nonstandard action must never bypass exact start, date or owner checks",async()=>{
+  const alt=line.replace("сверит","рассмотрит");
+  for(const next of [alt.replace("До","В"),alt.replace("5 мая","31 февраля"),
+    alt.replace("16:40","26:40"),alt.replace("МСК","UTC"),alt.replace(title,"Сосед"),
+    alt.replace(note+".",""),alt.replace("2028 ",""),alt.replace("2028","вчера")]){
+    const f=early(next);for(const opts of [{},inspect])assert.ok((await f.scan(opts)).every(x=>!x.attempt));
+  }
+});
+test("a real external event never produces a message merely because the owner has a review date",async()=>{
+  for(const next of ["При обычном отклике",line]){
+    const f=early(next),[r]=await f.scan(inspect);
+    assert.equal(r.kind,"hold");
+    const res=await r.attempt(({related})=>{
+      assert.equal(related[0].properties.status,"В плане");
+      return false;
+    },"attempt");
+    assert.equal(res.kind,"changed");assert.deepEqual(f.sent,[]);
+  }
+  const f=early(line.replace("До","В"));
+  assert.deepEqual(await f.scan(inspect),[]);
+  f.advance(140*60000);
+  assert.deepEqual((await f.scan(inspect)).map(t=>t.kind),["due"]);
+  await assert.rejects(f.scan({inspectHolds:"yes"}));
+  await assert.rejects(f.scan({unknown:true}));
+});
+
+test("the parent sees a waiting child with no owner without assigning work for it",async()=>{
+  const f=early();
+  f.a.items[0].properties.status="Ждём";
+  const [unassigned,project]=await f.scan(inspect);
+  assert.deepEqual(unassigned,{kind:"check",card:id(70)});
+  assert.equal(project.kind,"hold");
+  assert.equal((await project.attempt(({related})=>{
+    assert.equal(related[0].properties.status,"Ждём");
+    return false;
+  },"attempt")).kind,"changed");
+  assert.equal(f.sent.length,0);
+});
+
+test("a busy channel is retried by a new pass only while the same gap is present",async()=>{
+  const f=early();
+  f.retry({kind:"retry",detail:"busy",retryAfter:16});
+  const [first]=await f.scan(inspect);
+  assert.equal((await first.attempt(act,"attempt")).kind,"retry");
+  assert.equal(f.sent[0].text.includes(note),false);
+  assert.equal(f.sent[0].employee,id(10));
+  f.advance(600000);f.retry(null);
+  const [second]=await f.scan(inspect);
+  assert.equal((await second.attempt(act,"attempt")).kind,"submitted");
+  f.a.items[0].properties.status="На решении";
+  assert.equal((await second.attempt(act,"attempt")).kind,"changed");
+  const [third]=await f.scan(inspect);
+  assert.equal((await third.attempt(({related})=>related[0].properties.status==="На решении"?
+    false:assert.fail(),"attempt")).kind,"changed");
+  assert.equal(f.sent.length,2);
+});
+
+test("a new decision, a handoff, a missing case or work already started cancels the queued check",async()=>{
+  for(const edit of [
+    f=>f.job.properties.owner.relations[0].blockId=id(60),
+    f=>f.job.properties.status="В работе",f=>f.job.properties.next+=" Новые данные.",
+    f=>f.job.metadata={lastModifiedAt:"2028-05-05T13:00:00Z"},
+    f=>f.a.items[0].properties.status="В работе",
+    f=>f.a.items[0].properties.assignee={relations:[{blockId:id(85)}]},
+    f=>f.a.items.push({...structuredClone(f.a.items[0]),id:id(80)}),
+    f=>f.a.items.pop(),f=>f.b.items.pop(),f=>f.who.title="Сосед",f=>f.who.id=id(99)]){
+    const f=early(),[r]=await f.scan(inspect);edit(f);
+    assert.equal((await r.attempt(act,"attempt")).kind,"changed");
+    assert.equal(f.sent.length,0);
+  }
+});
+
+test("a paragraph-only decision on a related card invalidates an early reminder without a header edit",async()=>{
+  for(const edit of [
+    b=>b.content.push(message()),b=>b.content[0].markdown+=" Поручено.",
+    b=>b.content.pop(),b=>delete b.content,b=>b.content.push({...b.content[0]})]){
+    const f=early();
+    const child=f.a.items[0];
+    child.content.push(message("2028-05-05",91));
+    const [r]=await f.scan(inspect);
+    assert.equal((await r.attempt(input=>{
+      assert.equal(input.related[0].content[0].id,id(91));
+      return act(input);
+    })).kind,"preview");
+    edit(child);
+    assert.equal((await r.attempt(()=>assert.fail("outdated decision"),"attempt")).kind,"changed");
+    assert.equal(f.sent.length,0);
+  }
+});
+test("a partial read of related decisions is for inspection only",async()=>{
+  for(const edit of [b=>delete b.content,b=>b.content.push(message(),message())]){
+    const f=early();edit(f.a.items[0]);
+    const [r]=await f.scan(inspect);
+    assert.equal(r.kind,"check");assert.equal(r.attempt,undefined);
+  }
+});
+test("a waiting task requires a current decision on the parent and sibling work, ignoring unrelated edits",async()=>{
+  const f=early("Нужны ресурсы"),task=f.job;
+  const parent={id:id(72),type:"collectionItem",content:[],properties:{status:"В работе",
+    tasks:{relations:[{blockId:task.id},{blockId:id(70)}]}}};
+  f.a.items.push(f.b.items.pop());f.b.items.push(parent);
+  delete f.a.items[0].properties.project;
+  const other=make("Потом",74);other.properties.status="Закрыта";f.a.items.push(other);
+  const r=(await f.scan(inspect)).find(t=>t.card===task.id);
+  assert.deepEqual(new Set(r.related),new Set([parent.id,id(70)]));
+  other.properties.status="Отменена";
+  f.a.items.reverse();
+  assert.equal((await r.attempt(act)).kind,"preview");
+  parent.properties.status="Остановлен";
+  assert.equal((await r.attempt(act,"attempt")).kind,"changed");
+  assert.equal(f.sent.length,0);
+});
+
+test("invalid promises, absent owners and broken relationships cannot trigger an early contact",async()=>{
+  for(const edit of [f=>f.job.properties.next=line.replace("До","В").replace("2028","сегодня"),
+    f=>f.job.properties.next=line.replace(title,"Сосед"),
+    f=>delete f.job.properties.owner,f=>f.job.properties.owner.relations.push({blockId:id(50)}),
+    f=>f.job.properties.tasks={relations:[{blockId:id(999)}]}]){
+    const f=early();edit(f);
+    assert.ok((await f.scan(inspect)).every(t=>!t.attempt));
+  }
+});
+
 test("missing year needs the owner's single matching dated decision, never the current year",async()=>{
   const f=setup(prefix+" Искра сверит условия.");
   const passive=async()=>assert.equal((await f.scan())[0].attempt,undefined);

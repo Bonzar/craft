@@ -43,24 +43,143 @@
     return cmd;
   }
   const emptyView="No matching items in the remaining rows.";
-  function responses(res) {
-    check(Array.isArray(res?.content));
-    return res.content.flatMap(b=>{
-      check(b.type==="text" && typeof b.text==="string");
-      return b.text.trim().split(/\n+(?=\{"data":|Collection: |No matching items in the remaining rows\.(?:\n|$))/);
-    });
+  // One text part may contain multiple pages and a trailing error. Find
+  // the end of each JSON value before looking for diagnostic text. Braces,
+  // quotes or a refusal in a user's record are never transport signals.
+  function frames(value) {
+    let text=value.trim();
+    const parts=[];
+    while(text) {
+      check(parts.length<128,"too many response parts");
+      const start=text.match(/^Collection: [^\r\n]*\nItems: \d+\nFormat: markdown\n\n(?=\[)/)?.[0].length;
+      if(text===emptyView || text.startsWith(emptyView+"\n") || text.startsWith(emptyView+"\r\n")){
+        parts.push({page:emptyView});
+        text=text.slice(emptyView.length).trimStart();
+      }else if(start || text.startsWith("{")){
+        let depth=0,quoted=false,end;
+        for(let i=start||0;i<text.length;i++){
+          const c=text[i];
+          if(quoted && c==="\\"){i++;continue;}
+          if(c==='"')quoted=!quoted;
+          if(quoted)continue;
+          if(c==="{" || c==="[")depth++;
+          if((c==="}" || c==="]") && !--depth){end=i+1;break;}
+        }
+        check(end && (end===text.length || /\s/.test(text[end])),"broken response");
+        const page=text.slice(0,end),obj=JSON.parse(page.slice(start||0));
+        if(start)parts.push({page});
+        else parts.push({page:Array.isArray(obj?.data)?page:undefined,detail:obj});
+        text=text.slice(end).trimStart();
+      }else{
+        const next=text.search(/\n+(?=\{|Collection: |No matching items in the remaining rows\.)/);
+        parts.push({detail:next<0?text:text.slice(0,next).trimEnd()});
+        text=next<0?"":text.slice(next).trimStart();
+      }
+    }
+    return parts;
   }
   const retryHeader=()=>/\bretry[- ]after(?:[ \t]*:[ \t]*|[ \t]+)([A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT|\d+(?:\.\d+)?)/gi;
-  function denied(value) {
-    // "Connection refused" reports a failed transport. It can appear next
-    // to an explicit policy error; only remove the transport phrase itself.
-    const text=String(value).replace(retryHeader(),"")
+  function diagnostics(value,report) {
+    // Error.cause may be a string, a response, another Error, or an
+    // aggregate. Check each wrapper *before* accepting a network error.
+    // Never log a stack, a command or a whole response. Fail closed if
+    // the diagnostic chain cannot be inspected completely.
+    const pending=[value],seen=new Set(),details=[];
+    try {
+      for(let i=0;i<pending.length;i++){
+        if(i>=128)return;
+        const part=pending[i];
+        if(part==null || seen.has(part))continue;
+        if(typeof part!=="object"){
+          if(typeof part==="string" || typeof part==="number"){
+            details.push(part);
+            if(report && transient(String(part)))report.retry=true;
+          }
+          continue;
+        }
+        seen.add(part);
+        if(report && (part.isError || part.error || part.errors?.length || part.cause ||
+          [part.code,part.status,part.statusCode].some(s=>/^[45]\d\d$/.test(String(s)))))report.failure=true;
+        if(Array.isArray(part)){
+          if(part.length>128)return;
+          pending.push(...part);
+        }else for(const field of ["name","message","code","status","statusCode","reason",
+          "cause","error","errors","response","data","detail","details","description","structuredContent"]){
+          // A structured Craft page contains records, not diagnostics.
+          if(field==="data" && Array.isArray(part.data) &&
+             part.data.every(t=>uuid.test(t?.id) && typeof t.type==="string"))continue;
+          const nested=part[field];
+          if(nested!=null)pending.push(nested);
+        }
+        // The MCP error flag is optional. Only diagnostic text is relevant.
+        // In particular, do not interpret a task body or staff name in a
+        // successful data page as a denial or a wait time.
+        if(Array.isArray(part.content)){
+          if(part.content.length>128)return;
+          for(const b of part.content)if(b?.type==="text" && typeof b.text==="string")
+            for(const entry of frames(b.text)){
+              if(entry.detail!=null)pending.push(entry.detail);
+              if(report && part===value){
+                if(entry.page)report.pages.push(entry.page);
+                else if(typeof entry.detail==="string")report.errors.push(entry.detail);
+                else report.failure=true;
+              }
+            }
+        }
+        const hint=v=>{
+          if(typeof v==="number" || typeof v==="string")details.push("Retry-After: "+v);
+          else if(Array.isArray(v))for(const h of v)if(typeof h==="number" || typeof h==="string")
+            details.push("Retry-After: "+h);
+        };
+        for(const k of ["retryAfter","retryAfterSeconds","retry_after","retry-after","Retry-After"])hint(part[k]);
+        const headers=part.headers;
+        if(typeof Headers!=="undefined" && headers instanceof Headers)hint(headers.get("retry-after"));
+        else if(Array.isArray(headers)){
+          for(const pair of headers)if(Array.isArray(pair)&&/^retry-after$/i.test(pair[0]))hint(pair[1]);
+        }else if(headers && typeof headers==="object"){
+          for(const k of Object.keys(headers))if(/^retry-after$/i.test(k))hint(headers[k]);
+        }
+      }
+    }catch{return;}
+    return details.join(" | ");
+  }
+  function refusal(value) {
+    const raw=diagnostics(value);
+    if(raw===undefined)return "unspecified";
+    const text=raw.replace(retryHeader(),"")
+      .replace(/([a-z])([A-Z])/g,"$1 $2").replace(/[_-]+/g," ").replace(/\s+/g," ")
       .replace(/\b(?:connection (?:was )?refused|ECONNREFUSED)\b/gi,"");
-    return /denied|forbidden|unauthori[sz]ed|not authori[sz]ed|permission|refused|rejected|not (?:permitted|allowed)|blocked by policy|(?:approval|authentication) required|\b(?:EPERM|EACCES|40[13])\b|отказ|отклон|запрещ/i.test(text);
+    // Classification and retry prevention must use the same test. In
+    // particular, a lost terminal cannot turn a required approval into
+    // an unknown result that a later pass will automatically retry.
+    if(/\bauto(?:matic)?(?: approval)?[ -]review (?:has )?(?:denied|rejected|blocked)\b|\b(?:denied|rejected|blocked) by (?:the )?auto(?:matic)?(?: approval)?[ -]review\b/i.test(text))return "auto-review";
+    // A missing receipt is a delivery problem. Do not equate it with
+    // a prompt for the user's permission. Preserve any separate refusal.
+    const policy=text.replace(/\b(?:(?:delivery|receipt|submission|dispatch) confirmation|confirmation of (?:the )?(?:delivery|receipt|submission|dispatch))\b|подтверждени[ея] (?:доставки|получения)/gi,"");
+    if(/\b(?:approval|consent|declined|not approve[ds]?)\b|подтвержден|согласи[ея]/i.test(policy) ||
+       /\b(?:user confirmation|confirmation (?:is )?(?:required|needed|requested|pending|denied|rejected|blocked)|(?:requires?|needs?|requesting|awaiting|pending|waiting for) (?:explicit )?confirmation|please confirm)\b/i.test(policy))return "approval";
+    if(/\b(?:cancel(?:led|ed|lation)?|abort(?:ed|ing| error)?|interrupt(?:ed|ion)?)\b|отмен[аеёуи]|прерван/i.test(
+      text.replace(/\bconnection (?:was )?aborted(?: by peer)?\b(?! by (?:the )?user)/gi,"")))return "approval";
+    if(/unauthori[sz]ed|authentication (?:is )?required|\b401\b/i.test(text))return "authentication";
+    if(/\b(?:EPERM|EACCES|403|forbidden)\b|permission denied|access (denied|refused)/i.test(text))return "access";
+    if(/denied|forbidden|not authori[sz]ed|permission|refused|rejected|not (?:permitted|allowed)|blocked by policy|отказ|отклон|запрещ/i.test(text))return "unspecified";
+  }
+  const denied=value=>refusal(value)!==undefined;
+  // Only an identifiable transport loss can produce an uncertain
+  // delivery. New tool exceptions must not silently authorize another
+  // terminal just because a read of the previous terminal also failed.
+  function lostTransport(error,probe=false){
+    if(denied(error))return false;
+    const text=String(error?.message??error).trim();
+    // Only the read-back of a known interrupted terminal may report just "lost".
+    if(probe && /^lost$/i.test(text))return true;
+    return transient(text) || (/^retry[- ]after\b/i.test(text) && minimum(text)>0) ||
+      /^(?:(?:response|session|connection) lost|lost (?:response|session|connection)|session not found|unknown session|(?:an existing |TCP )?connection (?:was )?(?:refused|aborted)|(?:connect )?ECONN(?:REFUSED|RESET|ABORTED)|ETIMEDOUT|EPIPE|socket hang up|network error)\b/i.test(text) ||
+      /^(?:timed out|timeout|disconnected)$/i.test(text);
   }
   function minimum(value) {
     let seconds=0;
-    for (const [,hint] of String(value).matchAll(retryHeader())) {
+    for (const [,hint] of (diagnostics(value)??"").matchAll(retryHeader())) {
       const n=/^\d/.test(hint)?Number(hint):(Date.parse(hint)-Date.now())/1000;
       if (!Number.isNaN(n)) seconds=Math.max(seconds,Math.ceil(n));
     }
@@ -97,49 +216,78 @@
       return {block:page.data[0],cursor:page.nextCursor};
     });
   }
+  class ReadRetry extends Error {
+    constructor(after){super("incomplete read");this.after=after;}
+  }
   async function batch(qs,cursor) {
     const command=qs.map(q=>query(q,cursor)).join("; ");
-    let wait=5;
-    for (;;) {
-      let res;
-      try {res=await tools.mcp__codex_apps__craft_craft_read({command});}
-      catch(e) {
-        const text=String(e?.message??e);
-        if (denied(text)) throw Error("read denied");
-        if (!transient(text)) throw Error("read failed");
-        res={isError:true,content:[{type:"text",text}]};
+    let res;
+    try {res=await tools.mcp__codex_apps__craft_craft_read({command});}
+    catch(e) {
+      // Check the entire error before treating its message as a timeout.
+      if (denied(e))throw Error("read denied");
+      res={isError:true,cause:e,content:[{type:"text",text:String(e?.message??e)}]};
+    }
+    const report={pages:[],errors:[]},detail=diagnostics(res,report);
+    if(detail===undefined || denied(detail))throw Error("read denied");
+    const {pages,errors,failure,retry}=report;
+    check(res && (res.content==null || (Array.isArray(res.content) &&
+      res.content.every(b=>b?.type==="text" && typeof b.text==="string" && b.text.trim()))),"read failed");
+    if (!failure && !retry && !errors.length) return parse(qs,pages);
+    const expired=s=>cursor!=null && /^(?:McpServerError: )?error\(CURSOR_INVALID\): Pagination cursor invalid: Space data changed\. Restart without cursor\.?$/i.test(s);
+    check((errors.length || retry) && errors.every(e=>transient(e)||expired(e)),"read failed");
+    const after=minimum(detail);
+    check(Number.isSafeInteger(after) && after<=3600,"read throttled");
+    throw new ReadRetry(after);
+  }
+  function append(block,page) {
+    const key=block.type==="collection"?"items":"content";
+    const header=b=>Object.entries(b).filter(([name])=>name!==key).sort(([a],[b])=>a.localeCompare(b));
+    check(Array.isArray(block[key]) && Array.isArray(page.block[key]) && page.block[key].length &&
+      JSON.stringify(header(block))===JSON.stringify(header(page.block)),"page changed");
+    block[key].push(...page.block[key]);
+    check(new Set(block[key].map(b=>b.id)).size===block[key].length,"overlapping pages");
+  }
+  async function snapshot(qs) {
+    const pages=await batch(qs);
+    const seen=qs.map(()=>new Set());
+    // Complete one round at a time. Never let a sibling retry on its
+    // own before a denial from this round has been taken into account.
+    for(;;) {
+      const active=pages.flatMap((p,i)=>p.cursor==null?[]:[i]);
+      if(!active.length)return pages.map(p=>p.block);
+      for(const i of active){
+        check(!seen[i].has(pages[i].cursor),"repeated cursor");
+        seen[i].add(pages[i].cursor);
       }
-      const parts=responses(res);
-      const errors=parts.filter(p=>!p.startsWith("{") && !p.startsWith("Collection: ") && p!==emptyView);
-      if (!res.isError && !errors.length) return parse(qs,parts);
-      if (errors.some(denied)) throw Error("read denied");
-      check(errors.length && errors.every(transient),"read failed");
-      const after=errors.reduce((max,s)=>Math.max(max,minimum(s)),0);
-      check(Number.isSafeInteger(after) && after<=3600,"read throttled");
-      await pause(Math.max(wait,after));
-      wait=Math.min(60,wait*2);
+      const round=await Promise.allSettled(active.map(i=>batch([qs[i]],pages[i].cursor)));
+      const errors=round.filter(r=>r.status==="rejected").map(r=>r.reason);
+      if(errors.some(denied))throw Error("read denied");
+      if(errors.length){
+        const failure=errors.find(e=>!(e instanceof ReadRetry));
+        if(failure)throw failure;
+        throw new ReadRetry(Math.max(...errors.map(e=>e.after)));
+      }
+      for(const [j,i] of active.entries()) {
+        const [part]=round[j].value;
+        append(pages[i].block,part);
+        pages[i].cursor=part.cursor;
+      }
     }
   }
-  async function complete(q,{block,cursor}) {
-    const seen=new Set();
-    while (cursor!=null) {
-      check(!seen.has(cursor),"repeated cursor");
-      seen.add(cursor);
-      const [page]=await batch([q],cursor);
-      const key=block.type==="collection"?"items":"content";
-      const header=b=>Object.entries(b).filter(([name])=>name!==key).sort(([a],[b])=>a.localeCompare(b));
-      check(Array.isArray(block[key]) && Array.isArray(page.block[key]) && page.block[key].length &&
-        JSON.stringify(header(block))===JSON.stringify(header(page.block)),"page changed");
-      block[key].push(...page.block[key]);
-      check(new Set(block[key].map(b=>b.id)).size===block[key].length,"overlapping pages");
-      cursor=page.cursor;
-    }
-    return block;
-  }
+  let readRevision=0;
   async function read(qs) {
     check(Array.isArray(qs) && qs.length>0 && qs.length<=3);
-    const pages=await batch(qs);
-    return Promise.all(pages.map((page,i)=>complete(qs[i],page)));
+    let wait=5;
+    for(;;) {
+      try {return await snapshot(qs);}
+      catch(e){
+        if(!(e instanceof ReadRetry))throw e;
+        await pause(Math.max(wait,e.after));
+        readRevision++;
+        wait=Math.min(60,wait*2);
+      }
+    }
   }
 
   async function write(r,previous,verify) {
@@ -157,10 +305,14 @@
     return terminal({thread:target,space,card,source,text},reason,previous,verify);
   }
 
-  function terminalError(error) {
+  function terminalError(error,phase) {
     // A tool exception can include the command, the prompt or connection details.
-    if (!denied(error)) return Error("terminal failed");
-    return Error(/auto review denied/i.test(String(error))?"auto review denied":"terminal denied");
+    // Report where the call stopped, without forwarding the exception or
+    // assuming a generic denial was an automatic approval decision.
+    const category=refusal(error);
+    if (!category) return Object.assign(Error("terminal failed"),{phase});
+    const message=category==="auto-review"?"auto review denied":"terminal denied";
+    return Object.assign(Error(message),{phase,category});
   }
 
   async function terminal(body,reason,previous,verify) {
@@ -183,7 +335,7 @@
         " с. Условия перепроверены. Возможен повтор сообщения и дополнительный ход.";
     }
     const justification=reason+retry+
-      " Только существующий чат, без чтения истории, установки и изменения прав.";
+      " Одно внутреннее сообщение в существующий рабочий чат. Запуск хода получателя через codex exec resume --cloud. Перед вводом повторная сверка назначения. Без чтения истории, установки и изменения прав.";
     let sent=false, output="", empty=0, retryFloor=0;
     const interrupted=(kind="unknown",seconds=0)=>{
       const retryAfter=Math.max(retryFloor,seconds);
@@ -196,7 +348,7 @@
         workdir:repo,tty:true,sandbox_permissions:"require_escalated",justification,
         yield_time_ms:1300,max_output_tokens:130});
     } catch (e) {
-      if (denied(e) || !transient(String(e))) throw terminalError(e);
+      if (denied(e) || !transient(String(e))) throw terminalError(e,"launch");
       return interrupted("unknown",minimum(e));
     }
     const failure=signal=>{
@@ -210,7 +362,7 @@
     const prompt="Сообщение в рабочий чат: ";
     const cancel=async()=>{
       try {await tools.write_stdin({session_id:t.session_id,chars:"\u0003",yield_time_ms:1000});}
-      catch(error) {throw terminalError(error);}
+      catch(error) {throw terminalError(error,"cancel");}
     };
     let received;
     for (;;) {
@@ -248,7 +400,8 @@
         t=await tools.write_stdin({session_id,chars,
           yield_time_ms:chars?5000:10000,max_output_tokens:100});
       } catch (error) {
-        if (!sent || denied(error)) throw terminalError(error);
+        if (!sent || !lostTransport(error)) throw terminalError(error,!sent?"prompt":chars?"input":"result");
+        if (denied(signal))return {kind:"denied"};
         retryFloor=Math.max(retryFloor,minimum(error));
         const lost=()=>{
           if (received) return failure(received);
@@ -262,7 +415,7 @@
         try {
           t=await tools.write_stdin({session_id,chars:"",yield_time_ms:10000,max_output_tokens:100});
         } catch (probe) {
-          if (denied(probe)) throw terminalError(probe);
+          if (!lostTransport(probe,true)) throw terminalError(probe,"probe");
           retryFloor=Math.max(retryFloor,minimum(probe));
           return lost();
         }
@@ -378,8 +531,9 @@
       return parties.includes(self) && parties.includes(employee);
     }
     let route,target,by,recipient;
-    async function verify() {
+    async function inspect() {
       const [team,job]=await read(queries);
+      const revision=readRevision;
       check(team.type==="collection" && Array.isArray(team.items),"incomplete staff");
       const people=team.items.filter(p=>p.id===employee);
       if(people.length!==1 || people[0].type!=="collectionItem")return false;
@@ -402,7 +556,15 @@
       if(route!==undefined && mark!==route)return false;
       if(await current(job,person)!==true)return false;
       route=mark;target=links[0];by=name;recipient=person.title;
-      return true;
+      return revision===readRevision?true:"refresh";
+    }
+    async function verify() {
+      // The caller can read related decisions after the roster. If that
+      // read suspended, recheck the roster and assignment as well.
+      for(;;) {
+        const state=await inspect();
+        if(state!=="refresh")return state;
+      }
     }
     if (mode==="preview") return {kind:await verify()?"preview":"changed"};
     return enqueue(employee,async turn=>{
