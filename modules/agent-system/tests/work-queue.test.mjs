@@ -100,6 +100,22 @@ test("a closed exchange never hides two remaining actions or an unclear author",
   }
 });
 
+test("one reply mentioning another open question cannot settle both; the same holds for a shared action",async()=>{
+  const jobs=[row(11,"На решении",material)];
+  const other=note(32,8,3,6,21);
+  const mixed={...answer,markdown:answer.markdown+" Остаётся открытым "+ref(32)};
+  for(const order of ["ordered","reversed","mixed"])for(const actor of [3,6])
+    for(const tail of [[mixed],[mixed,note(24,3,23)],
+      [answer,note(33,6,32),note(34,3,23,33)],
+      [mixed,note(35,6,22),note(24,3,23)]]){
+      const body=[note(21),question,other,...tail];
+      if(order==="reversed")body.reverse();
+      if(order==="mixed")body.sort((a,b)=>a.id.at(-1).localeCompare(b.id.at(-1)));
+      const out=await fixture(jobs,actor,body).run();
+      assert.deepEqual(out,[{task:id(11),kind:"check"}]);
+    }
+});
+
 test("a caller waiting on its own message sees the remaining question and later owner action",async()=>{
   const old=[question,answer,note(24,3,23)];
   const notes=[note(21),...old,note(32,8,3,6,21)];
@@ -113,6 +129,21 @@ test("a caller waiting on its own message sees the remaining question and later 
   await check(head);await check(owner);
   assert.deepEqual(seen,[[{task:id(11),kind:"question",source:id(32)}],
     [{task:id(11),kind:"answer",source:id(33)}]]);
+});
+
+test("the question must identify its author, and its own links cannot count as a separate action",async()=>{
+  const jobs=[row(11,"На решении",material)];
+  for(const other of [note(32,5,8,3,6,21),note(32,8,5,3,6,21),note(32,3,8,6,21,23)]){
+    const body=[note(21),question,answer,other];
+    for(const employee of [3,6]){
+      assert.deepEqual(await fixture(jobs,employee,body).run(),[{task:id(11),kind:"check"}]);
+    }
+  }
+  const other={...note("ab",8,3,6,21),markdown:ref(8)+" · "+ref(3)+" · "+ref(6)+" "+ref(21)};
+  const body=[note(21),other,note("cd",6,"AB")];
+  assert.deepEqual(await fixture(jobs,3,body).run(),[{task:id(11),kind:"answer",source:id("cd")}]);
+  body.push(note(50,3,"CD"));
+  assert.deepEqual(await fixture(jobs,3,body).run(),[]);
 });
 
 test("only my actionable cards, in view order; no unrelated document content",async()=>{

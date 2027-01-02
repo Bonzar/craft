@@ -93,7 +93,7 @@
   }
   async function collections(inspect) {
     const seen=new Set(scope.map(s=>s.toLowerCase()));
-    const data=await io.read([board,projects].map(id=>inspect?{id,depth:1,metadata:true}:{id,depth:1}));
+    const data=await io.read([board,projects].map(id=>inspect?{id,depth:2,metadata:true}:{id,depth:1}));
     check(Array.isArray(data) && data.length===2);
     for(const [i,set] of data.entries()) {
       check(set?.type==="collection" && set.id===scope[i] &&
@@ -136,12 +136,22 @@
       }
     }
     related.delete(card);
+    // Craft may change a decision paragraph without updating the row's
+    // fields or modification time. Require the actual decision text.
+    const seen=new Set();
+    for(const entry of [row,...related.values()]){
+      if(!Array.isArray(entry.content))return;
+      for(const b of entry.content){
+        if(!uuid(b?.id) || seen.has(b.id.toLowerCase()))return;
+        seen.add(b.id.toLowerCase());
+      }
+    }
     return {row,related:[...related.values()].sort((a,b)=>a.id.localeCompare(b.id))};
   }
   const ordered=v=>Array.isArray(v)?v.map(ordered):v && typeof v==="object"?
     Object.fromEntries(Object.keys(v).sort().map(k=>[k,ordered(v[k])])):v;
   const version=row=>[row.id,row.title,row.metadata?.lastModifiedAt,ordered(row.properties)];
-  const mark=({row,related})=>JSON.stringify([version(row),related.map(version)]);
+  const mark=({row,related})=>JSON.stringify([row,...related].map(t=>[version(t),ordered(t.content)]));
   function hold(data,collection,card,slot) {
     const group=family(data,collection,card),people=group?.row.properties.owner?.relations;
     const owner=Array.isArray(people) && people.length===1 && people[0],employee=owner?.blockId;

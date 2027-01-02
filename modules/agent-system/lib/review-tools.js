@@ -51,13 +51,21 @@
     });
   }
   const retryHeader=()=>/\bretry[- ]after(?:[ \t]*:[ \t]*|[ \t]+)([A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT|\d+(?:\.\d+)?)/gi;
-  function denied(value) {
+  function refusal(value) {
     // "Connection refused" reports a failed transport. It can appear next
     // to an explicit policy error; only remove the transport phrase itself.
     const text=String(value).replace(retryHeader(),"")
       .replace(/\b(?:connection (?:was )?refused|ECONNREFUSED)\b/gi,"");
-    return /denied|forbidden|unauthori[sz]ed|not authori[sz]ed|permission|refused|rejected|not (?:permitted|allowed)|blocked by policy|(?:approval|authentication) required|\b(?:EPERM|EACCES|40[13])\b|отказ|отклон|запрещ/i.test(text);
+    // Classification and retry prevention must use the same test. In
+    // particular, a lost terminal cannot turn a required approval into
+    // an unknown result that a later pass will automatically retry.
+    if(/\bauto(?:matic)?(?: approval)?[ -]review (?:has )?(?:denied|rejected|blocked)\b|\b(?:denied|rejected|blocked) by (?:the )?auto(?:matic)?(?: approval)?[ -]review\b/i.test(text))return "auto-review";
+    if(/\b(?:approval|confirmation) (?:is )?(?:required|denied|rejected|blocked)\b/i.test(text))return "approval";
+    if(/unauthori[sz]ed|authentication (?:is )?required|\b401\b/i.test(text))return "authentication";
+    if(/\b(?:EPERM|EACCES|403|forbidden)\b|permission denied|access (denied|refused)/i.test(text))return "access";
+    if(/denied|forbidden|not authori[sz]ed|permission|refused|rejected|not (?:permitted|allowed)|blocked by policy|отказ|отклон|запрещ/i.test(text))return "unspecified";
   }
+  const denied=value=>refusal(value)!==undefined;
   function minimum(value) {
     let seconds=0;
     for (const [,hint] of String(value).matchAll(retryHeader())) {
@@ -161,13 +169,8 @@
     // A tool exception can include the command, the prompt or connection details.
     // Report where the call stopped, without forwarding the exception or
     // assuming a generic denial was an automatic approval decision.
-    if (!denied(error)) return Object.assign(Error("terminal failed"),{phase});
-    const text=String(error).replace(retryHeader(),"");
-    const category=/\bauto(?:matic)?(?: approval)? review (?:has )?(?:denied|rejected|blocked)\b/i.test(text)?"auto-review":
-      /\b(?:approval|confirmation) (?:required|denied|rejected)\b/i.test(text)?"approval":
-      /unauthori[sz]ed|authentication required|\b401\b/i.test(text)?"authentication":
-      /\b(?:EPERM|EACCES|403|forbidden)\b|permission denied|access (denied|refused)/i.test(text)?"access":
-      "unspecified";
+    const category=refusal(error);
+    if (!category) return Object.assign(Error("terminal failed"),{phase});
     const message=category==="auto-review"?"auto review denied":"terminal denied";
     return Object.assign(Error(message),{phase,category});
   }

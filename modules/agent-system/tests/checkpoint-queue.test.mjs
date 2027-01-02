@@ -71,7 +71,7 @@ const act=({job,owner,related})=>({open:true,card:job.id,owner:owner.id,cause:"u
 function early(next=line){
   const f=setup(next);
   f.advance(-2*3600000);
-  f.a.items.push({id:id(70),type:"collectionItem",
+  f.a.items.push({id:id(70),type:"collectionItem",content:[],
     properties:{project:{relations:[{blockId:id(20)}]},status:"В плане"}});
   return f;
 }
@@ -163,9 +163,33 @@ test("a new decision, a handoff, a missing case or work already started cancels 
   }
 });
 
+test("a paragraph-only decision on a related card invalidates an early reminder without a header edit",async()=>{
+  for(const edit of [
+    b=>b.content.push(message()),b=>b.content[0].markdown+=" Поручено.",
+    b=>b.content.pop(),b=>delete b.content,b=>b.content.push({...b.content[0]})]){
+    const f=early();
+    const child=f.a.items[0];
+    child.content.push(message("2028-05-05",91));
+    const [r]=await f.scan(inspect);
+    assert.equal((await r.attempt(input=>{
+      assert.equal(input.related[0].content[0].id,id(91));
+      return act(input);
+    })).kind,"preview");
+    edit(child);
+    assert.equal((await r.attempt(()=>assert.fail("outdated decision"),"attempt")).kind,"changed");
+    assert.equal(f.sent.length,0);
+  }
+});
+test("a partial read of related decisions is for inspection only",async()=>{
+  for(const edit of [b=>delete b.content,b=>b.content.push(message(),message())]){
+    const f=early();edit(f.a.items[0]);
+    const [r]=await f.scan(inspect);
+    assert.equal(r.kind,"check");assert.equal(r.attempt,undefined);
+  }
+});
 test("a waiting task requires a current decision on the parent and sibling work, ignoring unrelated edits",async()=>{
   const f=early("Нужны ресурсы"),task=f.job;
-  const parent={id:id(72),type:"collectionItem",properties:{status:"В работе",
+  const parent={id:id(72),type:"collectionItem",content:[],properties:{status:"В работе",
     tasks:{relations:[{blockId:task.id},{blockId:id(70)}]}}};
   f.a.items.push(f.b.items.pop());f.b.items.push(parent);
   delete f.a.items[0].properties.project;

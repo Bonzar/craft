@@ -174,6 +174,10 @@ test("a refusal identifies only the operation and explicit reason, never a guess
   const secret="private instruction or connection";
   for(const [cause,category] of [
     ["auto review denied","auto-review"],["automatic approval review rejected","auto-review"],
+    ["automatic approval review blocked","auto-review"],["auto-review blocked","auto-review"],
+    ["blocked by automatic approval review","auto-review"],["automatic review has blocked","auto-review"],
+    ["confirmation required","approval"],["user confirmation is required","approval"],
+    ["approval is required","approval"],["approval required, Retry-After: 30","approval"],
     ["access forbidden 403","access"],["EACCES","access"],["approval required","approval"],
     ["401 Unauthorized","authentication"],["denied","unspecified"]]){
     for(const [steps,phase] of [[[],"launch"],[[session("")],"prompt"],[[session(addr)],"input"],
@@ -185,6 +189,7 @@ test("a refusal identifies only the operation and explicit reason, never a guess
         return true;
       });
       assert.equal(f.shell.length,1);
+      assert.equal(f.stdin.length,steps.length);
       assert.equal(f.stdin.filter(x=>x.chars).length,["input","result","probe"].includes(phase)?1:0);
     }
   }
