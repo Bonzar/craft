@@ -851,6 +851,93 @@ test("a resource question citing a child result cannot claim a distinct project 
       assert.deepEqual(c.sent,[]);
     }
 });
+function continuation(){
+  const s=fixture();
+  s.project.properties.owner=rel(20);
+  s.project.properties.tasks.relations.push(...rel(30).relations);
+  s.next=item(30,{project:rel(6),source:link(10),owner:rel(20),assignee:rel(21),
+    status:"В работе"},text(31,"Продолжить по "+ref(10)));
+  s.job.content.push(text(32,"Ответ "+ref(10)+" "+ref(11)));
+  s.docs[0].items.push(s.next);return s;
+}
+test("successive tasks for one project owner keep each reply tied to its material",async()=>{
+  for(const reversed of [true,false])for(const status of ["Назначена","В работе","На проверке","На решении","Ждём","Закрыта"]){
+    const s=continuation();s.next.properties.status=status;
+    if(reversed)s.docs[0].items.reverse();
+    const c=client(s);
+    for(const step of [0,1,2]){
+      if(step===1){s.next.properties.result=link(33);s.next.content.push(text(33,"Новый результат"))}
+      if(step===2)s.project.content.push(text(34,"Новый ответ "+ref(10)+" "+ref(33)));
+      for(const row of [null,s.project,s.job,s.next]){
+        const [q,...rest]=await c.pending(row?{beforeClose:row.id}:{});
+        assert.deepEqual(rest,[]);assert.equal(q.kind,"outcome");assert.equal(q.card,s.project.id);
+        assert.equal(q.material,s.request.id);assert.equal(q.employee,id(20));
+        assert.deepEqual(q.tasks,[{card:id(5),result:id(11)},{card:id(30),result:step?id(33):null}]);
+        assert.equal(await q.matches(id(32),id(11)),true);
+        assert.equal(await q.matches(id(32),id(33)),false);
+        assert.equal(await q.matches(id(34),id(11)),false);
+        assert.equal(await q.matches(id(34),id(33)),step===2);
+        if(row)assert.equal(q.attempt,undefined);
+        else assert.equal((await q.attempt(x=>{assert.deepEqual(x.tasks,q.tasks);return inspect(x)})).kind,"preview");
+      }
+    }
+    assert.deepEqual(c.sent,[]);
+  }
+});
+test("a second task may not hide a change of owner, version, membership or decision during a transfer",async()=>{
+  for(const edit of [
+    s=>s.project.properties.owner=rel(21),s=>s.next.properties.owner=rel(21),
+    s=>delete s.job.properties.owner,s=>s.next.properties.project=rel(35),
+    s=>s.job.properties.version="v8",s=>s.job.content[0].markdown+=" изм.",
+    s=>s.next.properties.source=link(36),s=>s.next.properties.result=link(37),
+    s=>s.next.properties.status="неизвестно",s=>s.docs[0].items.pop(),
+    s=>s.docs[1].items.push(item(35,{status:"В работе",tasks:rel(30),owner:rel(20)})),
+    s=>s.docs[0].items.push(item(35,{status:"В плане",owner:rel(20),project:rel(6),source:link(10)}))
+  ]){
+    const s=continuation(),c=client(s,{onPrompt:()=>edit(s)});
+    const [q]=await c.pending();assert.equal(q.kind,"outcome");
+    assert.equal((await q.attempt(inspect,"attempt")).kind,"changed");
+    assert.equal(await q.matches(id(32),id(11)),false);
+    assert.deepEqual(c.sent,[]);
+  }
+});
+test("a shared project question still needs review for different owners or ambiguous records",async()=>{
+  for(const edit of [s=>s.next.properties.owner=rel(21),s=>delete s.job.properties.owner,
+    s=>s.project.properties.owner=rel(21),s=>s.next.properties.owner.relations.push(...rel(21).relations),
+    s=>s.next.properties.project=rel(40),s=>s.next.properties.result=link(11),
+    s=>s.next.properties.status="broken",s=>s.project.properties.status="broken",
+    s=>s.docs[1].items.push(item(35,{status:"В работе",tasks:rel(30),owner:rel(20)}))]){
+    const s=continuation();edit(s);const c=client(s);
+    const [q,...rest]=await c.pending();assert.deepEqual(rest,[]);assert.equal(q.kind,"check");
+    assert.equal(q.matches,undefined);assert.equal(q.attempt,undefined);assert.equal(q.employee,undefined);
+    assert.ok([5,30].every(n=>q.conflicts.some(t=>t.card===id(n))));
+    assert.deepEqual(c.sent,[]);
+  }
+});
+test("a mixed citation survives unrelated mentions and disappearance of the other decision",async()=>{
+  for(const status of ["Назначена","В работе","На проверке","На решении","В плане","Закрыта"])
+    for(const where of ["job","project","answer"])for(const question of [false,true])
+      for(const missing of [false,true])for(const reversed of [true,false]){
+        const s=fixture();s.job.properties.status=status;s.project.properties.owner=rel(21);
+        const sent=text(35,"Ответ "+ref(10)+" "+ref(11));
+        if(!missing)s.project.content.push(text(34,"Решение по "+ref(10)+" с расчётом "+ref(11)));
+        s[where].content.push(sent);
+        const c=client(s,{onPrompt:()=>{
+          sent.markdown+=" "+ref(34);
+          if(question)s.job.content.push(text(36,"Когда срок по "+ref(10)+"?"));
+          if(reversed)for(const card of [s.job,s.project,s.answer])card.content.reverse();
+        }});
+        const [prev]=await c.pending();assert.equal(prev.employee,id(20));
+        assert.equal((await prev.attempt(inspect,"attempt")).kind,"changed");
+        for(const row of [null,s.project,s.job]){
+          const [q,...rest]=await c.pending(row?{beforeClose:row.id}:{});
+          assert.deepEqual(rest,[]);assert.equal(q.kind,"check");
+          assert.equal(q.attempt,undefined);assert.equal(q.matches,undefined);assert.equal(q.employee,undefined);
+          assert.deepEqual(new Set(q.conflicts.map(t=>t.card)),new Set([s.job.id,s.project.id]));
+        }
+        assert.deepEqual(c.sent,[]);
+      }
+});
 test("a calculation attached to a separate decision cannot silently reassign the request",async()=>{
   for(const status of ["Назначена","В работе","На проверке","На решении","В плане"])
     for(const reversed of [true,false])for(const where of ["job","project","answer"])

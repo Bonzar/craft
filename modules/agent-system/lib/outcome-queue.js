@@ -91,6 +91,29 @@
       const source=link(t.properties.source);
       return id(source)?letters.get(key(source)):undefined;
     };
+    // Work on a project brief can continue after an earlier answer. Group
+    // the brief only when *every* assignment has the same project and owner.
+    // Never use a shared employee name, assignee, or a link in free text.
+    const series=new Map();
+    for(const project of cases)for(const request of project.content.filter(explicit)){
+      const tasks=work.filter(t=>link(t.properties.source)===request.id)
+        .sort((a,b)=>a.id.localeCompare(b.id));
+      if(tasks.length<2)continue;
+      const owner=one(project.properties.owner);
+      const consistent=id(owner) && !seen.has(key(owner)) && projectStates.has(project.properties.status) &&
+        tasks.every(t=>one(t.properties.project)===project.id && one(t.properties.owner)===owner &&
+          taskStates.has(t.properties.status) && (t.properties.result==null ||
+            t.content.some(b=>b.id===link(t.properties.result))) &&
+          !cases.some(p=>p!==project && Array.isArray(p.properties.tasks?.relations) &&
+            p.properties.tasks.relations.some(x=>resolve(x?.blockId)===t.id))) &&
+        (assignments.get(request.id)??[]).every(t=>t.group===project.id);
+      series.set(request.id,tasks);
+      if(consistent)continue;
+      const parent={request:request.id,scope:"project",card:project.id,group:project.id};
+      claims.set(request.id,new Map([[project.id,parent]]));
+      for(const row of assignments.get(request.id)??[])claims.get(request.id).set(row.card,{...row,request:request.id});
+      entries.push({...parent,kind:"check"});
+    }
     // Sharing a record for evidence does not assign every request in it.
     // Only a reference to the record itself or Work owns the whole case.
     // A reference to a paragraph can claim precisely that paragraph.
@@ -110,6 +133,8 @@
     // when the writer filed them under an older, deferred task. A link
     // outside this set is never followed or treated as live evidence.
     function add(scope,job,project,request,{ambiguous,needsCitation}={}) {
+      const children=series.get(request.id);
+      if(children && scope==="task")return;
       const card=job.id,p=job.properties,employee=one(p.owner);
       const result=scope==="task" && p.result!=null;
       const material=result?link(p.result):job.content.includes(request)?request.id:card;
@@ -134,7 +159,15 @@
       // Closing a card may expand visibility, never change ownership.
       const inParent=scope==="task" && project?.content.includes(request) && explicit(request);
       const sharedResult=inParent && result && id(material) && refs.length && refs.every(b=>cites(b,material));
-      if(inParent && taskStates.has(p.status) && !stopped.has(p.status) && !sharedResult)return;
+      // Check each mixed citation on its own. A question elsewhere in the
+      // project cannot disambiguate it. When owners differ, even a missing
+      // third target may have been the decision to which the result was attached.
+      const different=inParent && one(project.properties.owner)!==employee;
+      const mixed=(sharedResult || different) && result && id(material) && refs.some(b=>cites(b,material) &&
+        Array.from(b.markdown.matchAll(/\]\(block:\/\/([\da-f-]{36})\)/gi),m=>resolve(m[1]))
+          .some(k=>k && k!==request.id && k!==material && k!==b.id &&
+            (different || parts.some(t=>t.id===k))));
+      if(inParent && taskStates.has(p.status) && !stopped.has(p.status) && !sharedResult && !mixed)return;
       // Register claims even when the new claimant has no receipt or
       // decision yet. Such a change must invalidate an in-flight attempt.
       if(!claims.has(request.id))claims.set(request.id,new Map());
@@ -142,8 +175,7 @@
       // The calculation may just be attached to a separate decision.
       // Never resolve competing material by the number or order of
       // links. Keep both records visible, with no transfer capability.
-      if(sharedResult && refs.some(b=>parts.some(other=>other!==request && other!==b &&
-          other.id!==material && cites(b,other.id)))){
+      if(mixed){
         claims.get(request.id).set(project.id,{scope:"project",card:project.id,group:project.id,request:request.id});
         entries.push({...item,kind:"check"});return;
       }
@@ -163,7 +195,9 @@
       const relevant=[...cards].filter(t=>t===job || t===project || t===request ||
         link(t.properties.source)===request.id || sourceRow(t)?.content.some(b=>refs.includes(b)) ||
         t.content.some(b=>b===request||refs.includes(b)||linked.includes(b)));
-      const stamp=snapshot([scope,relevant.map(header),request,refs,linked]);
+      if(children)item.tasks=children.map(t=>({card:t.id,result:link(t.properties.result)??null}));
+      const stamp=snapshot([scope,relevant.map(header),request,refs,linked,
+        children?.map(t=>[header(t),t.content])]);
       entries.push({...item,kind:"outcome",job,project,origin:request,stamp,refs,linked,references,result});
     }
     for(const job of work) {
@@ -203,7 +237,8 @@
         // decision. Include work moved back to plan after starting, or
         // when a response was filed on any task of this same project.
         const forwarded=assigned.length && request.type==="text" && !signed.test(byline(request));
-        const deferred=assigned.some(t=>t.properties.status==="В плане" && t.properties.started);
+        const deferred=assigned.some(t=>t.properties.status==="В плане" && t.properties.started ||
+          series.has(request.id) && stopped.has(t.properties.status));
         const letter=letters.get(key(request.id));
         const answered=letter?.properties.answer?.trim?.();
         const route=letter?.properties.work;
@@ -297,7 +332,8 @@
           if(before!==undefined&&revision!==before)return false;
           before=revision;
           const {origin,project,references}=now;
-          const verdict=await current({scope,job,owner,request:origin,project,material,references:[...references]});
+          const verdict=await current({scope,job,owner,request:origin,project,material,references:[...references],
+            ...(now.tasks?{tasks:now.tasks.map(t=>({...t}))}:{})});
           if(verdict?.open!==true || key(verdict.request)!==key(request) || key(verdict.material)!==key(material))return false;
           if(!references.length)return true;
           if(!Array.isArray(verdict.checked) || verdict.checked.length!==references.length)return false;
@@ -306,6 +342,7 @@
         },mode);
     }
     const item={scope,card,request,employee,material,kind,references:[...entry.references],matches};
+    if(entry.tasks)item.tasks=entry.tasks.map(t=>({...t}));
     return beforeClose===undefined?{...item,attempt}:item;
   }
   return async(options={})=>{
