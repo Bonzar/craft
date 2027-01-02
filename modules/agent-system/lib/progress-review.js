@@ -21,7 +21,7 @@
     // Optional read-only matches from outcomeQueue. Never call attempt().
     // 'today' is the caller's business date, not the terminal's local time.
     check(Array.isArray(requests) && requests.every(r=>valid(r?.card)));
-    const requested=new Set();
+    const requested=new Set(),disputed=new Set();
     const date=d=>typeof d==="string" && /^\d{4}-\d{2}-\d{2}$/.test(d) &&
       Number.isFinite(Date.parse(d)) && new Date(d).toISOString().slice(0,10)===d;
     check(today===undefined || date(today));
@@ -86,11 +86,17 @@
     const projectOf=connect(groups,tasks,"tasks","project",false);
     const parentOf=connect(groups,steps,"stages","project",true);
     const stageOf=connect(steps,tasks,"tasks","stage",false);
-    for(const r of requests) {
-      const t=key(r.card),scope=r.scope??"task";
-      if(scope==="inbox"){check(!all.has(t)&&!collections.has(t)&&!index.has(t));continue;}
-      check(["task","project"].includes(scope) && all.get(t)?.kind===scope);
-      requested.add(t);
+    for(const record of requests) {
+      const {conflicts}=record;
+      if(conflicts!==undefined)check(record.kind==="check" && Array.isArray(conflicts) && conflicts.length>1);
+      for(const r of [record,...(conflicts??[])]) {
+        check(valid(r?.card));
+        const t=key(r.card),scope=r.scope??"task";
+        if(scope==="inbox"){check(!all.has(t)&&!collections.has(t)&&!index.has(t));continue;}
+        check(["task","project"].includes(scope) && all.get(t)?.kind===scope);
+        requested.add(t);
+        if(conflicts)disputed.add(t);
+      }
     }
     for(const n of all.values()) {
       const s=status(n),p=n.properties;
@@ -109,8 +115,8 @@
         if(s===plan && (p.assignee?.relations?.length || p.started || p.priority==="Высокий"))flag(n,"planned");
         const source=p.source?.reference?.blockId;
         const origin=valid(source) && index.get(key(source));
-        if((s==="Закрыта" || s==="Отменена") && (requested.has(key(n.id)) ||
-            (origin && all.get(key(origin.card)).kind==="project")))flag(n,"scope");
+        if(disputed.has(key(n.id)) || ((s==="Закрыта" || s==="Отменена") && (requested.has(key(n.id)) ||
+            (origin && all.get(key(origin.card)).kind==="project"))))flag(n,"scope");
         continue;
       }
       const work=[...n.tasks],active=work.some(t=>live.has(status(t)));

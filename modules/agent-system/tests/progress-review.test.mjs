@@ -166,6 +166,17 @@ test("a closed standalone request from the delivery queue remains a scope check 
   await assert.rejects(f.scan({requests:[{card:id(20)}]}));
 });
 
+test("one disputed reply surfaces all claimants including active work without contacting them",async()=>{
+  const f=setup();
+  f.data[0].items.push(item(11,"Закрыта"));
+  const conflicts=[10,11].map(n=>({scope:"task",card:id(n)}));
+  const requests=[{...conflicts[1],kind:"check",conflicts}];
+  const result=await f.scan({requests});
+  assert.equal(result.length,2);
+  has(result,10,"scope");has(result,11,"scope");
+  conflicts[0].card=id(98);
+  await assert.rejects(f.scan({requests}),/incomplete/);
+});
 test("project replies stay in scope and inbox-only replies never become tasks",async()=>{
   const f=setup();
   const rows=await f.scan({requests:[{card:id(20),scope:"project"},{card:id(80),scope:"inbox"}]});

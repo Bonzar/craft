@@ -70,7 +70,12 @@
       check(id(block?.id)&&!seen.has(key(block.id)));
       seen.add(key(block.id));
     }
-    const entries=[];
+    const entries=[],claims=new Map(),letters=new Map();
+    for(const row of incoming)for(const b of [row,...row.content])letters.set(key(b.id),row);
+    const sourceRow=t=>{
+      const source=link(t.properties.source);
+      return id(source)?letters.get(key(source)):undefined;
+    };
     // Include decisions and possible receipts from the same project even
     // when the writer filed them under an older, deferred task. A link
     // outside this set is never followed or treated as live evidence.
@@ -78,21 +83,29 @@
       const card=job.id,p=job.properties,employee=one(p.owner);
       const result=scope==="task" && p.result!=null;
       const material=result?link(p.result):job.content.includes(request)?request.id:card;
-      const item={scope,card,request:request.id,employee,material,group:project?.id};
+      const letter=letters.get(key(request.id));
+      const item={scope,card,request:request.id,employee,material,group:project?.id,letter:letter?.id};
+      // Register claims even when the new claimant has no receipt or
+      // decision yet. Such a change must invalidate an in-flight attempt.
+      if(!claims.has(request.id))claims.set(request.id,new Map());
+      claims.get(request.id).set(card,item);
       const cards=new Set([job]);
       if(project){
         cards.add(project);
         for(const t of work)if(one(t.properties.project)===project.id)cards.add(t);
       }
       const workIds=new Set([...cards].map(t=>t.id));
-      for(const row of incoming)if(row===request || row.content.includes(request) ||
+      const sources=new Set([...cards].map(sourceRow).filter(Boolean));
+      for(const row of incoming)if(row===letter || sources.has(row) ||
         workIds.has(link(row.properties.work)))cards.add(row);
       const parts=[...cards].flatMap(t=>t.content);
       const refs=parts.filter(b=>b.id!==request.id && cites(b,request.id));
       // Use exactly the same evidence for qualification, review and
       // terminal rechecks. A status change must not narrow the search.
       if(needsCitation && !refs.length)return;
-      if(ambiguous || direct(request)==="check" || !id(employee) || seen.has(key(employee)) ||
+      const inconsistent=[...sources].some(t=>t.properties.work!=null &&
+        !workIds.has(link(t.properties.work)) && t.content.some(b=>refs.includes(b)));
+      if(ambiguous || inconsistent || direct(request)==="check" || !id(employee) || seen.has(key(employee)) ||
          !id(material) || (result && !job.content.some(b=>b.id===material))){
         entries.push({...item,kind:"check"});return;
       }
@@ -101,7 +114,8 @@
         m=>key(m[1]))));
       const linked=parts.filter(b=>targets.has(key(b.id)));
       const relevant=[...cards].filter(t=>t===job || t===project || t===request ||
-        link(t.properties.source)===request.id || t.content.some(b=>b===request||refs.includes(b)||linked.includes(b)));
+        link(t.properties.source)===request.id || sourceRow(t)?.content.some(b=>refs.includes(b)) ||
+        t.content.some(b=>b===request||refs.includes(b)||linked.includes(b)));
       const stamp=snapshot([scope,relevant.map(header),request,refs,linked]);
       entries.push({...item,kind:"outcome",job,project,origin:request,stamp,refs,linked,references,result});
     }
@@ -139,7 +153,7 @@
     const handled=new Set(entries.map(t=>t.request));
     for(const project of cases) {
       const related=incoming.filter(t=>link(t.properties.work)===project.id ||
-        (t.properties.work==null && link(project.properties.source)===t.id));
+        (t.properties.work==null && sourceRow(project)===t));
       // The project can owe a separate decision even when no task has
       // finished. Don't turn a mere mention in a colleague's note into one.
       const candidates=[...project.content,...related.flatMap(t=>t.content)];
@@ -172,15 +186,23 @@
         add("inbox",row,undefined,request,{ambiguous:p.work!=null});
       }
     }
-    const disputed=new Set();
-    for(const entry of entries)if(entry.scope==="project" &&
-      entries.some(t=>t!==entry && t.request===entry.request))disputed.add(entry.request);
-    return entries.filter(t=>beforeClose===undefined || t.card===beforeClose ||
-      (parent && t.group===parent) || t.request===beforeClose).map(t=>{
-        if(!disputed.has(t.request))return t;
-        const {scope,card,request}=t;
-        return {scope,card,request,kind:"check"};
-      });
+    const visible=t=>beforeClose===undefined || t.card===beforeClose ||
+      (parent && t.group===parent) || t.request===beforeClose || t.letter===beforeClose;
+    const reviewed=new Set(),results=[];
+    for(const entry of entries){
+      const {request}=entry,owners=claims.get(request);
+      if(owners.size===1){if(visible(entry))results.push(entry);continue;}
+      if(reviewed.has(request))continue;
+      reviewed.add(request);
+      const all=[...owners.values()].sort((a,b)=>a.card.localeCompare(b.card));
+      const local=all.find(visible);
+      if(!local)continue;
+      // One read-only review per disputed request, even on a reversed
+      // page order. Never pick an employee from the order of the rows.
+      const conflicts=all.map(({scope,card})=>({scope,card}));
+      results.push({scope:local.scope,card:local.card,request,kind:"check",conflicts});
+    }
+    return results;
   }
   function prepare(entry,beforeClose) {
     if(entry.kind==="check")return entry;

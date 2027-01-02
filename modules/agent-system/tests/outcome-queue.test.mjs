@@ -533,6 +533,87 @@ test("an isolated clarification can have a direct answer without any project or 
   assert.equal((await find(c,32))?.attempt,undefined);
   assert.deepEqual(c.sent,[]);
 });
+test("a reply in an incoming record linked only by Source survives interruption and resumption",async()=>{
+  for(const status of ["В плане","В работе","Назначена","На проверке","На решении"])
+    for(const source of ["record","child","project","peer"]){
+      const s=fixture();
+      s.request.markdown="Поручение от Теста · 12:10";
+      s.project.content=[];s.job.content.push(s.request);
+      delete s.answer.properties.work;delete s.project.properties.source;
+      s.answer.content.push(text(33,"Вводное письмо"),text(34,"Решение "+ref(10)));
+      const sibling=item(35,{project:rel(6),status:"В плане"});
+      s.docs[0].items.push(sibling);
+      const row=source==="project"?s.project:source==="peer"?sibling:s.job;
+      row.properties.source=link(source==="child"?33:9);
+      s.job.properties.status="Ждём";
+      const busy=client(s,{response:"busy"}),old=await find(busy,10);
+      assert.deepEqual(old.references,[id(34)]);
+      assert.equal((await old.attempt(inspect,"attempt")).kind,"retry");
+      s.job.properties.status=status;
+      const c=client(s),b=await find(c,10);
+      assert.equal(b?.card,s.job.id);assert.deepEqual(b.references,[id(34)]);
+      assert.equal((await b.attempt(inspect)).kind,"preview");
+      delete row.properties.source;
+      assert.equal((await b.attempt(inspect,"attempt")).kind,"changed");
+      assert.equal(await find(c,10),undefined);assert.deepEqual(c.sent,[]);
+    }
+});
+test("a conflicting reverse link cannot silently redirect evidence filed through Source",async()=>{
+  const s=fixture();
+  s.project.content=[];s.job.content.push(s.request);
+  s.job.properties.status="В работе";s.job.properties.source=link(9);
+  s.answer.content.push(text(33,"Решение "+ref(10)));
+  delete s.answer.properties.work;
+  const c=client(s,{onPrompt:()=>{s.answer.properties.work=link(50)}});
+  const old=await find(c,10);
+  assert.equal((await old.attempt(inspect,"attempt")).kind,"changed");
+  const changed=await find(c,10);
+  assert.equal(changed.kind,"check");assert.equal(changed.attempt,undefined);
+  assert.deepEqual(c.sent,[]);
+});
+test("a request filed under an incoming record stays visible through a project's direct paragraph link",async()=>{
+  const s=fixture();s.docs[0].items=[];
+  s.project.properties.source=link(10);s.project.properties.owner=rel(20);
+  s.project.content=[text(33,"Решение "+ref(10))];
+  s.answer.content.push(s.request);
+  delete s.answer.properties.work;delete s.answer.properties.answer;
+  const c=client(s),b=await find(c,10);
+  assert.equal(b.scope,"project");assert.deepEqual(b.references,[id(33)]);
+  assert.equal((await b.attempt(inspect)).kind,"preview");
+  const [closure]=await c.pending({beforeClose:s.answer.id});
+  assert.equal(closure.request,id(10));assert.equal(closure.attempt,undefined);
+  s.docs[1].items.push(item(40,{source:link(9),status:"Ждём",owner:rel(21)}));
+  assert.equal((await b.attempt(inspect,"attempt")).kind,"changed");
+  const results=await c.pending();
+  assert.equal(results.length,1);assert.equal(results[0].kind,"check");
+  assert.deepEqual(c.sent,[]);
+});
+test("another task claiming the same request cancels an in-flight send and yields one review",async()=>{
+  for(const status of ["В плане","В работе","Ждём","Закрыта"])
+    for(const sameProject of [true,false])for(const by of ["record","child"])for(const reverse of [true,false]){
+      const s=fixture();s.project.content=[text(30,"Решение "+ref(10))];
+      s.project.properties.owner=rel(20);
+      delete s.answer.properties.work;delete s.answer.properties.answer;
+      s.answer.content.push(s.request);s.job.properties.source=link(9);
+      s.job.properties.status="Ждём";
+      const b=item(31,{status,owner:rel(21),source:link(33),project:rel(sameProject?6:34)});
+      if(!sameProject)s.docs[1].items.push(item(34,{status:"В работе",owner:rel(21)}));
+      s.docs[0].items.push(b);if(reverse)s.docs[0].items.reverse();
+      const c=client(s,{onPrompt:()=>{b.properties.source=link(by==="record"?9:10)}});
+      const a=await find(c,10);assert.equal(a.kind,"outcome");
+      assert.equal((await a.attempt(inspect,"attempt")).kind,"changed");
+      assert.deepEqual(c.sent,[]);
+      for(const opt of [{},{beforeClose:s.job.id},{beforeClose:b.id},{beforeClose:s.answer.id}]){
+        const all=(await c.pending(opt)).filter(t=>t.request===id(10));
+        assert.equal(all.length,1);const [review]=all;
+        assert.equal(review.kind,"check");assert.equal(review.attempt,undefined);
+        assert.equal(review.matches,undefined);assert.equal(review.employee,undefined);
+        assert.deepEqual(new Set(review.conflicts.map(t=>t.card)),new Set([s.job.id,b.id]));
+      }
+      delete b.properties.source;
+      assert.equal((await find(c,10)).employee,id(20));
+    }
+});
 test("uncertain project routing and incomplete collections cannot authorize a recovery",async()=>{
   for(const edit of [s=>delete s.project.properties.owner,
     s=>s.project.properties.owner.relations.push({blockId:id(21)}),
