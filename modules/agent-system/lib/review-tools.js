@@ -43,17 +43,43 @@
     return cmd;
   }
   const emptyView="No matching items in the remaining rows.";
-  function responses(res) {
-    check(Array.isArray(res?.content));
-    return res.content.flatMap(b=>{
-      check(b.type==="text" && typeof b.text==="string");
-      return b.text.trim().split(/\n+(?=\{"data":|Collection: |No matching items in the remaining rows\.(?:\n|$))/);
-    });
+  // One text part may contain multiple pages and a trailing error. Find
+  // the end of each JSON value before looking for diagnostic text. Braces,
+  // quotes or a refusal in a user's record are never transport signals.
+  function frames(value) {
+    let text=value.trim();
+    const parts=[];
+    while(text) {
+      check(parts.length<128,"too many response parts");
+      const start=text.match(/^Collection: [^\r\n]*\nItems: \d+\nFormat: markdown\n\n(?=\[)/)?.[0].length;
+      if(text===emptyView || text.startsWith(emptyView+"\n") || text.startsWith(emptyView+"\r\n")){
+        parts.push({page:emptyView});
+        text=text.slice(emptyView.length).trimStart();
+      }else if(start || text.startsWith("{")){
+        let depth=0,quoted=false,end;
+        for(let i=start||0;i<text.length;i++){
+          const c=text[i];
+          if(quoted && c==="\\"){i++;continue;}
+          if(c==='"')quoted=!quoted;
+          if(quoted)continue;
+          if(c==="{" || c==="[")depth++;
+          if((c==="}" || c==="]") && !--depth){end=i+1;break;}
+        }
+        check(end && (end===text.length || /\s/.test(text[end])),"broken response");
+        const page=text.slice(0,end),obj=JSON.parse(page.slice(start||0));
+        if(start)parts.push({page});
+        else parts.push({page:Array.isArray(obj?.data)?page:undefined,detail:obj});
+        text=text.slice(end).trimStart();
+      }else{
+        const next=text.search(/\n+(?=\{|Collection: |No matching items in the remaining rows\.)/);
+        parts.push({detail:next<0?text:text.slice(0,next).trimEnd()});
+        text=next<0?"":text.slice(next).trimStart();
+      }
+    }
+    return parts;
   }
   const retryHeader=()=>/\bretry[- ]after(?:[ \t]*:[ \t]*|[ \t]+)([A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT|\d+(?:\.\d+)?)/gi;
-  function diagnostics(value) {
-    // "Connection refused" reports a failed transport. It can appear next
-    // to an explicit policy error; only remove the transport phrase itself.
+  function diagnostics(value,report) {
     // Error.cause may be a string, a response, another Error, or an
     // aggregate. Check each wrapper *before* accepting a network error.
     // Never log a stack, a command or a whole response. Fail closed if
@@ -65,10 +91,15 @@
         const part=pending[i];
         if(part==null || seen.has(part))continue;
         if(typeof part!=="object"){
-          if(typeof part==="string" || typeof part==="number")details.push(part);
+          if(typeof part==="string" || typeof part==="number"){
+            details.push(part);
+            if(report && transient(String(part)))report.retry=true;
+          }
           continue;
         }
         seen.add(part);
+        if(report && (part.isError || part.error || part.errors?.length || part.cause ||
+          [part.code,part.status,part.statusCode].some(s=>/^[45]\d\d$/.test(String(s)))))report.failure=true;
         if(Array.isArray(part)){
           if(part.length>128)return;
           pending.push(...part);
@@ -85,10 +116,15 @@
         // successful data page as a denial or a wait time.
         if(Array.isArray(part.content)){
           if(part.content.length>128)return;
-          for(const b of part.content)if(b?.type==="text" && typeof b.text==="string"){
-            const text=b.text.trim();
-            if(!text.startsWith('{"data":') && !text.startsWith("Collection: ") && text!==emptyView)pending.push(text);
-          }
+          for(const b of part.content)if(b?.type==="text" && typeof b.text==="string")
+            for(const entry of frames(b.text)){
+              if(entry.detail!=null)pending.push(entry.detail);
+              if(report && part===value){
+                if(entry.page)report.pages.push(entry.page);
+                else if(typeof entry.detail==="string")report.errors.push(entry.detail);
+                else report.failure=true;
+              }
+            }
         }
         const hint=v=>{
           if(typeof v==="number" || typeof v==="string")details.push("Retry-After: "+v);
@@ -192,14 +228,15 @@
       if (denied(e))throw Error("read denied");
       res={isError:true,cause:e,content:[{type:"text",text:String(e?.message??e)}]};
     }
-    if(denied(res))throw Error("read denied");
-    const parts=responses(res);
-    const errors=parts.filter(p=>!p.startsWith("{") && !p.startsWith("Collection: ") && p!==emptyView);
-    if (!res.isError && !errors.length) return parse(qs,parts);
-    if (errors.some(denied))throw Error("read denied");
+    const report={pages:[],errors:[]},detail=diagnostics(res,report);
+    if(detail===undefined || denied(detail))throw Error("read denied");
+    const {pages,errors,failure,retry}=report;
+    check(res && (res.content==null || (Array.isArray(res.content) &&
+      res.content.every(b=>b?.type==="text" && typeof b.text==="string" && b.text.trim()))),"read failed");
+    if (!failure && !retry && !errors.length) return parse(qs,pages);
     const expired=s=>cursor!=null && /^(?:McpServerError: )?error\(CURSOR_INVALID\): Pagination cursor invalid: Space data changed\. Restart without cursor\.?$/i.test(s);
-    check(errors.length && errors.every(e=>transient(e)||expired(e)),"read failed");
-    const after=errors.reduce((max,s)=>Math.max(max,minimum(s)),minimum(res));
+    check((errors.length || retry) && errors.every(e=>transient(e)||expired(e)),"read failed");
+    const after=minimum(detail);
     check(Number.isSafeInteger(after) && after<=3600,"read throttled");
     throw new ReadRetry(after);
   }

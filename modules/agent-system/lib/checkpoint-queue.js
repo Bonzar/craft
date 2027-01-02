@@ -7,19 +7,24 @@
   const scope=[board,projects,staff];
   check(scope.every(uuid) && new Set(scope.map(s=>s.toLowerCase())).size===3);
   const months="января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split(" ");
-  const pattern=/^(До|В) ([01]\d|2[0-3]):([0-5]\d) МСК ([1-9]|[12]\d|3[01]) ([а-я]+)(?: (2\d{3}))? (\p{L}[\p{L}\d-]{0,47}) сверит \S/u;
+  const pattern=/^(До|В) ([01]\d|2[0-3]):([0-5]\d) МСК ([1-9]|[12]\d|3[01]) ([а-я]+)(?: (2\d{3}))? (\p{L}[\p{L}\d-]{0,47}) (\p{L}{2,48}) \S/u;
   const time=()=>{const t=now();check(Number.isSafeInteger(t));return t;};
   const item=row=>row?.type==="collectionItem" && uuid(row.id) &&
     row.properties && typeof row.properties==="object" && !Array.isArray(row.properties);
-  function plan(row) {
+  function plan(row,inspect=false) {
     const {status,owner,next}=row.properties;
     if(status!=="Ждём" || typeof next!=="string")return;
     const match=next.match(pattern),people=owner?.relations;
     if(!match || !Array.isArray(people) || people.length!==1)return;
-    const [,by,h,m,d,month,year,name]=match;
+    const [,by,h,m,d,month,year,name,action]=match;
+    // A natural by-date phrase can be inspected for a *separate* gap.
+    // Keep timed notifications opt-in. Do not infer the year or relax
+    // the exact-start rule for an unfamiliar action.
+    const reasonOnly=action!=="сверит";
+    if(reasonOnly && (!inspect || by!=="До" || !year))return;
     const person=people[0],employee=person?.blockId;
     if(!uuid(employee) || person.title!==name || !months.includes(month))return;
-    return {employee,name,next,by,h,m,d,month,year};
+    return {employee,name,next,by,h,m,d,month,year,reasonOnly};
   }
   // Old entries can omit the year. A matching time followed immediately
   // by a Craft date in one signed decision is required in that case.
@@ -187,7 +192,7 @@
     const data=await collections(inspect);
     for(const set of data) {
       for(const row of set.items) {
-        const p=plan(row);
+        const p=plan(row,inspect);
         const card=row.id;
         if(!p) {
           if(row.properties.status!=="Ждём")continue;
@@ -211,6 +216,7 @@
         }
         const slot=resolve(material,p);
         if(!slot)result.push({kind:"check",card});
+        else if(p.reasonOnly)result.push(hold(data,set.id,card));
         else if(instant>=slot.start)result.push(prepare(set.id,card,p,slot));
         else if(inspect && p.by==="До")result.push(hold(data,set.id,card,slot));
       }

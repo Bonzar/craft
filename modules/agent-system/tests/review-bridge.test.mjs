@@ -96,6 +96,8 @@ test("nested read denials stop every check, including the last read at an open t
         structuredContent:{error:{statusCode:403}}}}),
       new Error("connection reset",{cause:{...text("User declined to run command"),isError:true}}),
       new Error("connection reset",{cause:text("User declined to run command")}),
+      new Error("connection reset",{cause:text(team+"\n\nUser declined to run command")}),
+      {...fresh,structuredContent:{error:{statusCode:403}}},
       new Error("connection reset",{cause:{...text("User declined to run command"),isError:false}}),
       new Error("connection reset",{cause:new AggregateError([text("403 Forbidden")],"network timeout")}),
       new Error("connection reset",{cause:{response:{details:[text("approval required")]}}}),
@@ -165,6 +167,47 @@ test("a successful-looking data page cannot hide a separate diagnostic refusal",
     {structuredContent:{data:[b],error:{cause:text("approval required")}}}]){
     const g=setup();g.r=[{...normal,...denial}];
     await assert.rejects(g.port.read([reads[0]]),/read denied/);assert.deepEqual(g.wait,[]);
+  }
+});
+test("diagnostics after a page are distinct from the words inside the page",async()=>{
+  const b=block(1,{content:[{type:"text",text:'"]} permission denied\n\nRetry-After: 65'}]});
+  const data=row(b),pretty=JSON.stringify({data:[b]},null,2);
+  const view="Collection: Tasks <"+board+">\nItems: 1\nFormat: markdown\n\n"+
+    JSON.stringify([{id:task,title:"User declined to run command",properties:{}}],null,2);
+  for(const payload of [data,pretty,view,"No matching items in the remaining rows.",data+"\n\n"+view]){
+    for(const separator of ["\n","\r\n\r\n"]){
+      for(const reason of ["User declined to run command","429 Retry-After: 29"]){
+        const inner=text(payload+separator+reason),deny=reason.startsWith("User");
+        for(const outer of [inner,new Error("connection reset, Retry-After: 11",{cause:inner})]){
+          const f=setup();f.r=[outer,text(data)];
+          if(deny)await assert.rejects(f.port.read([reads[0]]),/read denied/);
+          else assert.deepEqual(await f.port.read([reads[0]]),[b]);
+          assert.deepEqual(f.wait,deny?[]:[29]);
+        }
+      }
+    }
+  }
+});
+
+test("a structured failure discards adjacent data and delays every sibling by the longest minimum",async()=>{
+  const pages=reads.map(({id},i)=>({id,type:"page",content:[block(8+i)]}));
+  const first=text(pages.map((b,i)=>row(b,"cursor"+i)).join("\n\n"));
+  const tail=pages.map((b,i)=>({...b,content:[block(12+i)]}));
+  const fresh=text(tail.map(b=>row(b)).join("\n\n"));
+  const error={status:429,headers:{"Retry-After":"29"}};
+  for(const i of [0,1,2])for(const extra of [
+    {structuredContent:{error}},{response:{statusCode:503,retryAfter:29}},
+    {structuredContent:{errors:[{response:error}]}},{cause:text("429 Retry-After: 29")},
+    text(JSON.stringify({data:[tail[i]],error}))]){
+    const f=setup(),failures=[Error("429 Retry-After: 17"),Error("503 Retry-After: 13")];
+    failures.splice(i,0,{...text(row(tail[i])),...extra});
+    f.r=[first,...failures,fresh];
+    assert.deepEqual(await f.port.read(reads),tail);
+    assert.deepEqual(f.wait,[29]);assert.equal(f.read[0],f.read.at(-1));
+  }
+  for(const error of [{message:"Unexpected condition"},{status:404}]){
+    const f=setup();f.r=[{...fresh,structuredContent:{error}}];
+    await assert.rejects(f.port.read(reads));assert.deepEqual(f.wait,[]);
   }
 });
 test("the largest nested retry hint survives read, launch, input and probe failures",async()=>{

@@ -99,6 +99,32 @@ test("the reason for a hold can be checked immediately without advancing the sch
   assert.equal(f.sent.length,0);
 });
 
+test("the reason for a by-date hold does not depend on the owner's verb",async()=>{
+  for(const action of ["рассмотрит только новые отметки","проверит готовность","уточнит решение у коллег"]){
+    const f=early(prefix+" 2028 Искра "+action+".");
+    const normal=await f.scan();assert.ok(normal.every(x=>!x.attempt));
+    const [item]=await f.scan(inspect);
+    assert.equal(item.kind,"hold");assert.equal(item.employee,id(10));
+    assert.deepEqual(item.related,[id(70)]);
+    assert.equal((await item.attempt(()=>false,"attempt")).kind,"changed");
+    assert.equal((await item.attempt(accept,"attempt")).kind,"changed");
+    assert.equal((await item.attempt(act)).kind,"preview");
+    f.advance(3*3600000);
+    assert.ok((await f.scan()).every(x=>!x.attempt));
+    assert.equal((await f.scan(inspect))[0].kind,"hold");
+    f.a.items[0].properties.status="В работе";
+    assert.equal((await item.attempt(act,"attempt")).kind,"changed");
+    assert.deepEqual(f.sent,[]);
+  }
+});
+test("a nonstandard action must never bypass exact start, date or owner checks",async()=>{
+  const alt=line.replace("сверит","рассмотрит");
+  for(const next of [alt.replace("До","В"),alt.replace("5 мая","31 февраля"),
+    alt.replace("16:40","26:40"),alt.replace("МСК","UTC"),alt.replace(title,"Сосед"),
+    alt.replace(note+".",""),alt.replace("2028 ",""),alt.replace("2028","вчера")]){
+    const f=early(next);for(const opts of [{},inspect])assert.ok((await f.scan(opts)).every(x=>!x.attempt));
+  }
+});
 test("a real external event never produces a message merely because the owner has a review date",async()=>{
   for(const next of ["При обычном отклике",line]){
     const f=early(next),[r]=await f.scan(inspect);
