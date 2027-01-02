@@ -177,6 +177,10 @@ test("a refusal identifies only the operation and explicit reason, never a guess
     ["automatic approval review blocked","auto-review"],["auto-review blocked","auto-review"],
     ["blocked by automatic approval review","auto-review"],["automatic review has blocked","auto-review"],
     ["confirmation required","approval"],["user confirmation is required","approval"],
+    ["User declined to run command","approval"],["The operation requires user confirmation","approval"],
+    ["User did not approve this command","approval"],["requires explicit user approval","approval"],
+    ["пользователь отменил операцию","approval"],["требуется подтверждение","approval"],
+    ["CONSENT_REQUIRED","approval"],["UserCancelled","approval"],
     ["approval is required","approval"],["approval required, Retry-After: 30","approval"],
     ["access forbidden 403","access"],["EACCES","access"],["approval required","approval"],
     ["401 Unauthorized","authentication"],["denied","unspecified"]]){
@@ -193,6 +197,34 @@ test("a refusal identifies only the operation and explicit reason, never a guess
       assert.equal(f.stdin.filter(x=>x.chars).length,["input","result","probe"].includes(phase)?1:0);
     }
   }
+});
+
+test("a refusal or unexpected tool failure never re-enters a message after the handle disappears",async()=>{
+  const member=block(3,{title:"Peer",properties:{state:"Работает",availability:"Принимает задачи"},
+    content:[{id:id(23),type:"text",markdown:"[Написать в рабочий чат](https://chatgpt.com/local/"+id(40)+")"}]});
+  const team=row({id:staff,type:"collection",items:[member]});
+  const current=row(block(1,{properties:{},content:[]}));
+  const req={staff,employee:reviewer,author:"Автор",card:task,source:task,text:question};
+  for(const mode of ["attempt","submit"])
+    for(const cause of [new Error("User declined to run command"),new Error("The operation requires user confirmation"),
+      new Error("Action cancelled by the user, Retry-After: 30"),new Error("unrecognized tool failure"),
+      Object.assign(new Error("connection reset"),{code:"USER_DECLINED"}),
+      Object.assign(new Error("session not found"),{status:403})]){
+      for(const probe of [false,true]){
+        const f=setup();
+        f.r=Array(6).fill(text(team+"\n\n"+current));
+        f.s=[session(addr),...(probe?[Error("connection reset")]:[]),cause,
+          Error("session not found"),session(addr),end("accepted")];
+        await assert.rejects(f.port.send(req,agreed,mode),e=>{
+          assert.equal(e.phase,probe?"probe":"input");
+          assert.ok(!e.stack.includes(cause.message));
+          assert.equal(e.message,cause.message.startsWith("unrecognized")?"terminal failed":"terminal denied");
+          return true;
+        });
+        assert.deepEqual(f.wait,[]);assert.equal(f.shell.length,1);
+        assert.equal(f.stdin.length,probe?2:1);assert.equal(f.stdin.filter(x=>x.chars).length,1);
+      }
+    }
 });
 
 test("only validated local timing reaches authorization and no retry metadata reaches the chat",async()=>{

@@ -54,18 +54,29 @@
   function refusal(value) {
     // "Connection refused" reports a failed transport. It can appear next
     // to an explicit policy error; only remove the transport phrase itself.
-    const text=String(value).replace(retryHeader(),"")
+    const text=[value?.name,value?.message??value,value?.code,value?.status,value?.statusCode]
+      .filter(x=>x!=null).join(" ").replace(retryHeader(),"")
+      .replace(/([a-z])([A-Z])/g,"$1 $2").replace(/[_-]+/g," ").replace(/\s+/g," ")
       .replace(/\b(?:connection (?:was )?refused|ECONNREFUSED)\b/gi,"");
     // Classification and retry prevention must use the same test. In
     // particular, a lost terminal cannot turn a required approval into
     // an unknown result that a later pass will automatically retry.
     if(/\bauto(?:matic)?(?: approval)?[ -]review (?:has )?(?:denied|rejected|blocked)\b|\b(?:denied|rejected|blocked) by (?:the )?auto(?:matic)?(?: approval)?[ -]review\b/i.test(text))return "auto-review";
-    if(/\b(?:approval|confirmation) (?:is )?(?:required|denied|rejected|blocked)\b/i.test(text))return "approval";
+    if(/\b(?:approval|confirmation|consent|declined|not approve[ds]?)\b|user (?:has )?cancel+ed|cancel+ed by (?:the )?user|подтвержден|согласи[ея]|пользователь отменил/i.test(text))return "approval";
     if(/unauthori[sz]ed|authentication (?:is )?required|\b401\b/i.test(text))return "authentication";
     if(/\b(?:EPERM|EACCES|403|forbidden)\b|permission denied|access (denied|refused)/i.test(text))return "access";
     if(/denied|forbidden|not authori[sz]ed|permission|refused|rejected|not (?:permitted|allowed)|blocked by policy|отказ|отклон|запрещ/i.test(text))return "unspecified";
   }
   const denied=value=>refusal(value)!==undefined;
+  // Only an identifiable transport loss can produce an uncertain
+  // delivery. New tool exceptions must not silently authorize another
+  // terminal just because a read of the previous terminal also failed.
+  function lostTransport(error){
+    if(denied(error))return false;
+    const text=String(error?.message??error);
+    return transient(text) || /^retry[- ]after\b/i.test(text.trim()) ||
+      /^(?:lost|response lost|session not found|unknown session|connection (?:was )?refused|(?:an existing |TCP )connection (?:was )?refused|connect ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|network error|timed out|timeout|disconnected)\b/i.test(text.trim());
+  }
   function minimum(value) {
     let seconds=0;
     for (const [,hint] of String(value).matchAll(retryHeader())) {
@@ -260,7 +271,8 @@
         t=await tools.write_stdin({session_id,chars,
           yield_time_ms:chars?5000:10000,max_output_tokens:100});
       } catch (error) {
-        if (!sent || denied(error)) throw terminalError(error,!sent?"prompt":chars?"input":"result");
+        if (!sent || !lostTransport(error)) throw terminalError(error,!sent?"prompt":chars?"input":"result");
+        if (denied(signal))return {kind:"denied"};
         retryFloor=Math.max(retryFloor,minimum(error));
         const lost=()=>{
           if (received) return failure(received);
@@ -274,7 +286,7 @@
         try {
           t=await tools.write_stdin({session_id,chars:"",yield_time_ms:10000,max_output_tokens:100});
         } catch (probe) {
-          if (denied(probe)) throw terminalError(probe,"probe");
+          if (!lostTransport(probe)) throw terminalError(probe,"probe");
           retryFloor=Math.max(retryFloor,minimum(probe));
           return lost();
         }
