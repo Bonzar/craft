@@ -11,6 +11,7 @@
   const link=x=>x?.reference?.blockId;
   const one=x=>x?.relations?.length===1?x.relations[0]?.blockId:undefined;
   const stopped=new Set(["Закрыта","Ждём","Отменена"]);
+  const taskStates=new Set([...stopped,"В плане","Назначена","В работе","На проверке","На решении"]);
   const projectStates=new Set(["В работе","Ждём","Завершён","Остановлен"]);
   const roles=new Set([customer,customer+" через Дота","Пользователь","Инвестор"]);
   // A heading is a search hint, never a sender credential. The caller
@@ -73,24 +74,28 @@
     // Include decisions and possible receipts from the same project even
     // when the writer filed them under an older, deferred task. A link
     // outside this set is never followed or treated as live evidence.
-    function add(scope,job,project,request,ambiguous=false) {
+    function add(scope,job,project,request,{ambiguous,needsCitation}={}) {
       const card=job.id,p=job.properties,employee=one(p.owner);
       const result=scope==="task" && p.result!=null;
       const material=result?link(p.result):job.content.includes(request)?request.id:card;
       const item={scope,card,request:request.id,employee,material,group:project?.id};
-      if(ambiguous || direct(request)==="check" || !id(employee) || seen.has(key(employee)) ||
-         !id(material) || (result && !job.content.some(b=>b.id===material))){
-        entries.push({...item,kind:"check"});return;
-      }
       const cards=new Set([job]);
       if(project){
         cards.add(project);
         for(const t of work)if(one(t.properties.project)===project.id)cards.add(t);
       }
+      const workIds=new Set([...cards].map(t=>t.id));
       for(const row of incoming)if(row===request || row.content.includes(request) ||
-        link(row.properties.work)===card || (project && link(row.properties.work)===project.id))cards.add(row);
+        workIds.has(link(row.properties.work)))cards.add(row);
       const parts=[...cards].flatMap(t=>t.content);
       const refs=parts.filter(b=>b.id!==request.id && cites(b,request.id));
+      // Use exactly the same evidence for qualification, review and
+      // terminal rechecks. A status change must not narrow the search.
+      if(needsCitation && !refs.length)return;
+      if(ambiguous || direct(request)==="check" || !id(employee) || seen.has(key(employee)) ||
+         !id(material) || (result && !job.content.some(b=>b.id===material))){
+        entries.push({...item,kind:"check"});return;
+      }
       const references=refs.map(b=>b.id);
       const targets=new Set(refs.flatMap(b=>Array.from(b.markdown.matchAll(/\]\(block:\/\/([\da-f-]{36})\)/gi),
         m=>key(m[1]))));
@@ -112,26 +117,23 @@
       const matches=incoming.filter(t=>roles.has(t.properties.from) &&
         (t.id===origin || link(t.properties.work)===card));
       // A linked question in an older, internally filed case has its own author.
-      const additions=incoming.filter(t=>link(t.properties.work)===card ||
-          (project&&link(t.properties.work)===project.id))
-        .flatMap(t=>t.content.filter(b=>(b.id===origin && direct(b)) ||
-          (link(t.properties.work)===card && explicit(b))));
+      const additions=incoming.flatMap(t=>t.content.filter(b=>(b.id===origin && direct(b)) ||
+        ((link(t.properties.work)===card || (t.id===origin && !(project && link(t.properties.work)===project.id)))
+          && explicit(b))));
       const sources=new Set([...directRequests,...job.content.filter(explicit),...additions,...matches]);
       for(const request of sources){
         // A task can resume, or return to the plan, while the sender is
         // waiting for an available channel. Retain its own answered
         // requests. Separate project decisions are handled below.
         const letter=incoming.find(t=>t===request || t.content.includes(request));
-        if(!inspectAll){
-          if(project?.content.includes(request) || (project && link(letter?.properties.work)===project.id))continue;
-          const answered=letter?.properties.answer?.trim?.();
-          const deferred=p.status==="В плане" && p.started;
-          if(!answered && !deferred && ![...job.content,...(letter?.content??[]),...(project?.content??[])]
-            .some(b=>b!==request && cites(b,request.id)))continue;
-        }
         const route=link(letter?.properties.work);
+        if(!inspectAll && project && (project.content.includes(request)||route===project.id))continue;
+        const deferred=p.status==="В плане" && p.started;
         const mismatch=letter?.properties.work!=null && (!id(route) || (route!==card && route!==project?.id));
-        add("task",job,project,request,mismatch || (p.project!=null && !project));
+        add("task",job,project,request,{
+          ambiguous:mismatch || (p.project!=null && !project) || !taskStates.has(p.status),
+          needsCitation:!inspectAll && !deferred && !letter?.properties.answer?.trim?.()
+        });
       }
     }
     const handled=new Set(entries.map(t=>t.request));
@@ -148,22 +150,27 @@
         // A forwarded brief attached to a future task alone is not a
         // decision. Include work moved back to plan after starting, or
         // when a response was filed on any task of this same project.
-        if(assigned.length && request.type==="text" && !signed.test(byline(request))){
-          const deferred=assigned.some(t=>t.properties.status==="В плане" && t.properties.started);
-          const discussed=candidates.some(b=>b!==request && cites(b,request.id)) ||
-            work.some(t=>one(t.properties.project)===project.id && t.content.some(b=>cites(b,request.id)));
-          if(!deferred&&!discussed)continue;
-        }
+        const forwarded=assigned.length && request.type==="text" && !signed.test(byline(request));
+        const deferred=assigned.some(t=>t.properties.status==="В плане" && t.properties.started);
+        const answered=related.some(t=>t.content.includes(request) && t.properties.answer?.trim?.());
         const conflict=assigned.some(t=>one(t.properties.project)!==project.id);
-        add("project",project,project,request,conflict||!projectStates.has(project.properties.status));
+        add("project",project,project,request,{
+          ambiguous:conflict||!projectStates.has(project.properties.status),
+          needsCitation:forwarded && !deferred && !answered
+        });
       }
     }
-    // A short answer can legitimately have no Work and no task.
+    // A short answer can legitimately have no Work and no task, even
+    // when an employee opened the case before the customer's follow-up.
     for(const row of incoming){
       const p=row.properties;
-      if(!roles.has(p.from) || !p.answer?.trim?.() || entries.some(e=>e.request===row.id))continue;
-      if(p.work && work.some(t=>t.id===link(p.work)))continue;
-      add("inbox",row,undefined,row,p.work!=null);
+      if(!p.answer?.trim?.())continue;
+      const sources=row.content.filter(explicit);
+      if(roles.has(p.from))sources.push(row);
+      for(const request of sources){
+        if(entries.some(e=>e.request===request.id))continue;
+        add("inbox",row,undefined,request,{ambiguous:p.work!=null});
+      }
     }
     const disputed=new Set();
     for(const entry of entries)if(entry.scope==="project" &&

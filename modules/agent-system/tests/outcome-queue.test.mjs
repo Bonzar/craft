@@ -458,6 +458,81 @@ test("a future linked request without a response stays out of delivery, and edit
   assert.equal((await later.attempt(inspect,"attempt")).kind,"changed");
   assert.deepEqual(c.sent,[]);
 });
+test("the same direct citation counts at closure and after restart anywhere in the case",async()=>{
+  for(const origin of ["task","project","letter"])
+    for(const evidence of ["task","project","letter","project-letter","sibling","sibling-letter"])
+      for(const status of ["В плане","В работе","Назначена","На проверке","На решении"]){
+        const s=fixture(),proof=text(28,"Решение "+ref(10));
+        s.request.markdown="Поручение от Теста · 12:10";
+        s.project.content=[];s.project.properties.owner=rel(20);
+        const sibling=item(24,{project:rel(6),status:"В плане"});
+        const caseNote=item(25,{from:"Директор",work:link(6)});
+        const linked=item(26,{from:"Директор",work:link(24)});
+        s.docs[0].items.push(sibling);s.docs[2].items.push(caseNote,linked);
+        s.answer.properties.work=link(5);
+        const cards={task:s.job,project:s.project,letter:s.answer,sibling,
+          "project-letter":caseNote,"sibling-letter":linked};
+        cards[origin].content.push(s.request);
+        cards[evidence].content.push(proof);
+        s.job.properties.status="Ждём";
+        const first=client(s,{response:"busy"}),old=await find(first,10);
+        assert.deepEqual(old.references,[proof.id],evidence);
+        assert.equal((await old.attempt(inspect,"attempt")).kind,"retry");
+        s.job.properties.status=status;
+        const fresh=client(s),entries=await fresh.pending();
+        assert.equal(entries.length,1,[origin,evidence,status].join(" "));
+        const [row]=entries;
+        assert.equal(row.employee,id(20));assert.deepEqual(row.references,[proof.id]);
+        const atClose=await fresh.pending({beforeClose:s.project.id});
+        assert.equal(atClose.length,1);assert.deepEqual(atClose[0].references,row.references);
+        assert.equal(atClose[0].attempt,undefined);
+        assert.equal((await row.attempt(approve,"attempt")).kind,"changed");
+        assert.equal((await row.attempt(inspect)).kind,"preview");
+        assert.deepEqual(fresh.sent,[]);
+      }
+});
+test("a detached or unrelated reply cannot activate a planned job or keep an old send valid",async()=>{
+  const s=fixture();s.job.properties.status="В плане";s.project.content=[];
+  s.job.content.push(s.request);
+  const other=item(30,{from:"Директор",work:link(31),answer:"Подтверждено"},text(32,"Ответ "+ref(10)));
+  s.docs[2].items.push(other);s.docs[0].items.push(item(31,{status:"В работе",owner:rel(21)}));
+  const c=client(s);assert.deepEqual(await c.pending(),[]);
+  other.properties.work=link(5);
+  const answer=await find(c,10);assert.deepEqual(answer.references,[id(32)]);
+  other.properties.work=link(31);
+  assert.equal((await answer.attempt(inspect,"attempt")).kind,"changed");
+  assert.deepEqual(await c.pending(),[]);assert.deepEqual(c.sent,[]);
+});
+test("a one-way reference to a later request survives without trusting a conflicting Work or status",async()=>{
+  const s=fixture();s.project.content=[];s.answer.content.push(s.request);
+  delete s.answer.properties.work;
+  const c=client(s);
+  for(const source of [s.request,s.answer]){
+    s.job.properties.source=link(source===s.request?10:9);
+    const r=await find(c,10);
+    assert.equal(r?.card,s.job.id);
+    s.answer.properties.work=link(999);
+    assert.equal((await r.attempt(inspect,"attempt")).kind,"changed");
+    assert.equal((await find(c,10))?.kind,"check");
+    delete s.answer.properties.work;
+  }
+  s.job.properties.status="???";
+  assert.equal((await find(c,10))?.attempt,undefined);
+  assert.deepEqual(c.sent,[]);
+});
+test("an isolated clarification can have a direct answer without any project or task",async()=>{
+  const s=fixture(),letter=item(31,{from:"Директор",answer:"Есть ответ",owner:rel(21)},
+    text(32,"Уточнение от Теста. Каков вывод?"),text(33,"Решение "+ref(32)));
+  s.docs[2].items.push(letter);
+  const c=client(s),b=await find(c,32);
+  assert.equal(b?.scope,"inbox");assert.equal(b.employee,id(21));
+  assert.equal(b.material,id(32));assert.deepEqual(b.references,[id(33)]);
+  assert.equal((await b.attempt(inspect)).kind,"preview");
+  letter.properties.work=link(99);
+  assert.equal((await b.attempt(inspect,"attempt")).kind,"changed");
+  assert.equal((await find(c,32))?.attempt,undefined);
+  assert.deepEqual(c.sent,[]);
+});
 test("uncertain project routing and incomplete collections cannot authorize a recovery",async()=>{
   for(const edit of [s=>delete s.project.properties.owner,
     s=>s.project.properties.owner.relations.push({blockId:id(21)}),
