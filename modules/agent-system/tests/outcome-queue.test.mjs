@@ -693,6 +693,61 @@ test("an assignment on a project and its own task is a single route, even with m
     assert.deepEqual(c.sent,[]);
   }
 });
+test("a paragraph assignment cannot absorb a different request in the same letter",async()=>{
+  for(const first of ["task","project"])for(const second of ["task","project"])
+    for(const reversed of [false,true])for(const old of [false,true])for(const via of ["Директор","Инвестор"]){
+      const s=sharedCase(first,second,reversed);
+      s.letter.properties.from=via;
+      s.letter.content.push(text("bf","Тест через Дота · Другой вопрос."));
+      if(reversed)s.letter.content.reverse();
+      s.a.properties.source=link("AF");
+      s.right.content=[text("af2","Решение по второй просьбе "+ref("bf"))];
+      if(old){s.a.properties.status="Ждём";s.b.properties.status="Ждём";}
+      const c=client(s);
+      const [a,...rest]=await c.pending();
+      assert.equal(a.request,id("af"));assert.equal(a.card,s.a.id);assert.deepEqual(rest,[]);
+      assert.equal((await a.attempt(inspect)).kind,"preview");
+      s.b.properties.source=link("bf");
+      const both=await c.pending();
+      assert.equal(both.length,2);
+      for(const [req,row,parent,employee,decision] of [
+        ["af",s.a,s.left,20,"af1"],["bf",s.b,s.right,21,"af2"]]){
+        const one=both.find(t=>t.request===id(req));
+        assert.equal(one.kind,"outcome");assert.equal(one.employee,id(employee));
+        assert.equal(one.card,row.id);assert.deepEqual(one.references,[id(decision)]);
+        assert.equal((await one.attempt(inspect)).kind,"preview");
+        for(const target of [row,parent]){
+          const scoped=await c.pending({beforeClose:target.id});
+          assert.deepEqual(scoped.map(t=>t.request),[id(req)]);
+          assert.ok(!scoped[0].attempt);
+        }
+      }
+      assert.equal((await c.pending({beforeClose:s.letter.id})).length,2);
+      assert.deepEqual(c.sent,[]);
+    }
+});
+test("the project and its own task agree before deciding whether a response is due",async()=>{
+  for(const job of ["af","ad"])for(const group of ["af","ad"])
+    for(const status of ["Назначена","В работе","На проверке","На решении","В плане"]){
+      const s=sharedCase("task","project");
+      s.a.properties.source=link(job);s.a.properties.status=status;
+      s.left.properties.source=link(group);s.left.properties.status="В работе";
+      const proof=s.left.content.pop(),c=client(s);
+      assert.deepEqual(await c.pending(),[]);
+      const before=await c.pending({beforeClose:s.a.id});
+      assert.equal(before.length,1);assert.equal(before[0].kind,"outcome");
+      assert.equal(before[0].scope,"task");assert.equal(before[0].card,s.a.id);
+      assert.ok(!before[0].attempt);
+      s.left.content.push(proof);
+      const entries=await c.pending();
+      assert.equal(entries.length,1);
+      const [a]=entries;
+      assert.equal(a.scope,"task");assert.equal(a.card,s.a.id);assert.equal(a.employee,id(20));
+      s.left.content.pop();
+      assert.equal((await a.attempt(inspect,"attempt")).kind,"changed");
+      assert.deepEqual(c.sent,[]);
+    }
+});
 test("uncertain project routing and incomplete collections cannot authorize a recovery",async()=>{
   for(const edit of [s=>delete s.project.properties.owner,
     s=>s.project.properties.owner.relations.push({blockId:id(21)}),

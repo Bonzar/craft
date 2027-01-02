@@ -91,6 +91,22 @@
       const source=link(t.properties.source);
       return id(source)?letters.get(key(source)):undefined;
     };
+    // Sharing a record for evidence does not assign every request in it.
+    // Only a reference to the record itself or Work owns the whole case.
+    // A reference to a paragraph can claim precisely that paragraph.
+    function incomingRequests(job,parent) {
+      const source=link(job.properties.source),out=new Set();
+      for(const row of incoming){
+        const route=link(row.properties.work);
+        const whole=route===job.id || source===row.id;
+        if(whole && roles.has(row.properties.from))out.add(row);
+        const follow=route===job.id || (source===row.id && !(parent && route===parent.id));
+        for(const b of row.content){
+          if((b.id===source && direct(b)) || (follow && explicit(b)))out.add(b);
+        }
+      }
+      return out;
+    }
     // Include decisions and possible receipts from the same project even
     // when the writer filed them under an older, deferred task. A link
     // outside this set is never followed or treated as live evidence.
@@ -143,13 +159,7 @@
       // Follow the task's own source first, including later instructions
       // in projects that originally came from someone else.
       const directRequests=[...job.content,...(project?.content??[])].filter(t=>t.id===origin && direct(t));
-      const matches=incoming.filter(t=>roles.has(t.properties.from) &&
-        (t.id===origin || link(t.properties.work)===card));
-      // A linked question in an older, internally filed case has its own author.
-      const additions=incoming.flatMap(t=>t.content.filter(b=>(b.id===origin && direct(b)) ||
-        ((link(t.properties.work)===card || (t.id===origin && !(project && link(t.properties.work)===project.id)))
-          && explicit(b))));
-      const sources=new Set([...directRequests,...job.content.filter(explicit),...additions,...matches]);
+      const sources=new Set([...directRequests,...job.content.filter(explicit),...incomingRequests(job,project)]);
       for(const request of sources){
         // A task can resume, or return to the plan, while the sender is
         // waiting for an available channel. Retain its own answered
@@ -166,26 +176,24 @@
       }
     }
     for(const project of cases) {
-      const children=new Set(work.filter(t=>one(t.properties.project)===project.id).map(t=>t.id));
-      const related=incoming.filter(t=>link(t.properties.work)===project.id ||
-        (sourceRow(project)===t && !children.has(link(t.properties.work))));
       // The project can owe a separate decision even when no task has
       // finished. Don't turn a mere mention in a colleague's note into one.
-      const candidates=[...project.content,...related.flatMap(t=>t.content)];
-      const notes=candidates.filter(explicit);
-      for(const request of [...notes,...related.filter(r=>roles.has(r.properties.from))]){
-        // A task represents its own project only. Another project pointing
-        // to the same letter or paragraph is a separate claim, even when
-        // the task's decision was discovered first.
-        if(entries.some(t=>t.scope==="task" && t.group===project.id && t.request===request.id))continue;
+      const sources=new Set([...project.content.filter(explicit),...incomingRequests(project)]);
+      for(const request of sources){
+        // Resolve assignments before testing for a decision. A task in
+        // this project represents it even when its answer isn't ready.
+        // A task in a different project cannot mask this project's claim.
+        const assignedHere=claims.get(request.id);
+        if(assignedHere && [...assignedHere.values()].some(t=>t.group===project.id))continue;
         const assigned=work.filter(t=>link(t.properties.source)===request.id);
         // A forwarded brief attached to a future task alone is not a
         // decision. Include work moved back to plan after starting, or
         // when a response was filed on any task of this same project.
         const forwarded=assigned.length && request.type==="text" && !signed.test(byline(request));
         const deferred=assigned.some(t=>t.properties.status==="В плане" && t.properties.started);
-        const answered=related.some(t=>t.content.includes(request) && t.properties.answer?.trim?.());
-        const route=letters.get(key(request.id))?.properties.work;
+        const letter=letters.get(key(request.id));
+        const answered=letter?.properties.answer?.trim?.();
+        const route=letter?.properties.work;
         const conflict=(route!=null && link(route)!==project.id) ||
           assigned.some(t=>one(t.properties.project)!==project.id);
         add("project",project,project,request,{
