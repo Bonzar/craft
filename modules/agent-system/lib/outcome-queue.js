@@ -130,8 +130,15 @@
       for(const request of [...notes,...related.filter(r=>roles.has(r.properties.from))]){
         if(handled.has(request.id))continue;
         const assigned=work.filter(t=>link(t.properties.source)===request.id);
-        if(assigned.length && !signed.test(byline(request)) && request.type==="text" &&
-           !candidates.some(t=>t!==request && cites(t,request.id)))continue;
+        // A forwarded brief attached to a future task alone is not a
+        // decision. Include work moved back to plan after starting, or
+        // when a response was filed on any task of this same project.
+        if(assigned.length && request.type==="text" && !signed.test(byline(request))){
+          const deferred=assigned.some(t=>t.properties.status==="В плане" && t.properties.started);
+          const discussed=candidates.some(b=>b!==request && cites(b,request.id)) ||
+            work.some(t=>one(t.properties.project)===project.id && t.content.some(b=>cites(b,request.id)));
+          if(!deferred&&!discussed)continue;
+        }
         const conflict=assigned.some(t=>one(t.properties.project)!==project.id);
         add("project",project,project,request,conflict||!projectStates.has(project.properties.status));
       }

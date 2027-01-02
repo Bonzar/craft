@@ -270,6 +270,21 @@ test("a new pass recovers a lost handoff without waking the customer or changing
     assert.deepEqual(third.sent,[]);assert.deepEqual(s.pending,before);
   }
 });
+test("a forwarded request is still owed if the only decision sits inside deferred work",async()=>{
+  for(const heading of ["**Поручение от Теста · 12:10**","**[2 января](date://2027-01-02) · Уточнение от Теста.**"])
+    for(const mode of ["decision","started","neither"]){
+      const s=twoRequests(),c=client(s);
+      s.other.markdown=heading+" Передайте итог.";
+      s.project.content=s.project.content.filter(b=>b.id!==id(27));
+      if(mode!=="decision")s.pending.content=s.pending.content.filter(b=>b.id!==id(23));
+      if(mode==="started")s.pending.properties.started="2027-01-01";
+      const a=await find(c);
+      if(mode==="neither"){assert.equal(a,undefined);continue}
+      assert.equal(a.scope,"project");assert.equal(a.employee,id(20));
+      assert.equal((await a.attempt(inspect)).kind,"preview");
+      assert.deepEqual(c.sent,[]);
+    }
+});
 test("a link pair is only a hint; neither a failed attempt nor an older version clears a request",async()=>{
   const s=twoRequests(),c=client(s);
   s.project.content.push(text(28,"Не дошло "+ref(10)+" "+ref(11)));
