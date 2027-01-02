@@ -51,7 +51,7 @@
     });
   }
   const retryHeader=()=>/\bretry[- ]after(?:[ \t]*:[ \t]*|[ \t]+)([A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT|\d+(?:\.\d+)?)/gi;
-  function refusal(value) {
+  function diagnostics(value) {
     // "Connection refused" reports a failed transport. It can appear next
     // to an explicit policy error; only remove the transport phrase itself.
     // Error.cause may be a string, a response, another Error, or an
@@ -61,7 +61,7 @@
     const pending=[value],seen=new Set(),details=[];
     try {
       for(let i=0;i<pending.length;i++){
-        if(i>=128)return "unspecified";
+        if(i>=128)return;
         const part=pending[i];
         if(part==null || seen.has(part))continue;
         if(typeof part!=="object"){
@@ -70,23 +70,47 @@
         }
         seen.add(part);
         if(Array.isArray(part)){
-          if(part.length>128)return "unspecified";
+          if(part.length>128)return;
           pending.push(...part);
         }else for(const field of ["name","message","code","status","statusCode","reason",
-          "cause","error","errors","response","data","detail","description","structuredContent"]){
+          "cause","error","errors","response","data","detail","details","description","structuredContent"]){
+          // A structured Craft page contains records, not diagnostics.
+          if(field==="data" && Array.isArray(part.data) &&
+             part.data.every(t=>uuid.test(t?.id) && typeof t.type==="string"))continue;
           const nested=part[field];
           if(nested!=null)pending.push(nested);
         }
-        if(part.isError && Array.isArray(part.content)){
-          if(part.content.length>128)return "unspecified";
+        // The MCP error flag is optional. Only diagnostic text is relevant.
+        // In particular, do not interpret a task body or staff name in a
+        // successful data page as a denial or a wait time.
+        if(Array.isArray(part.content)){
+          if(part.content.length>128)return;
           for(const b of part.content)if(b?.type==="text" && typeof b.text==="string"){
             const text=b.text.trim();
-            if(!text.startsWith('{"data":') && !text.startsWith("Collection: "))pending.push(text);
+            if(!text.startsWith('{"data":') && !text.startsWith("Collection: ") && text!==emptyView)pending.push(text);
           }
         }
+        const hint=v=>{
+          if(typeof v==="number" || typeof v==="string")details.push("Retry-After: "+v);
+          else if(Array.isArray(v))for(const h of v)if(typeof h==="number" || typeof h==="string")
+            details.push("Retry-After: "+h);
+        };
+        for(const k of ["retryAfter","retryAfterSeconds","retry_after","retry-after","Retry-After"])hint(part[k]);
+        const headers=part.headers;
+        if(typeof Headers!=="undefined" && headers instanceof Headers)hint(headers.get("retry-after"));
+        else if(Array.isArray(headers)){
+          for(const pair of headers)if(Array.isArray(pair)&&/^retry-after$/i.test(pair[0]))hint(pair[1]);
+        }else if(headers && typeof headers==="object"){
+          for(const k of Object.keys(headers))if(/^retry-after$/i.test(k))hint(headers[k]);
+        }
       }
-    }catch{return "unspecified";}
-    const text=details.join(" | ").replace(retryHeader(),"")
+    }catch{return;}
+    return details.join(" | ");
+  }
+  function refusal(value) {
+    const raw=diagnostics(value);
+    if(raw===undefined)return "unspecified";
+    const text=raw.replace(retryHeader(),"")
       .replace(/([a-z])([A-Z])/g,"$1 $2").replace(/[_-]+/g," ").replace(/\s+/g," ")
       .replace(/\b(?:connection (?:was )?refused|ECONNREFUSED)\b/gi,"");
     // Classification and retry prevention must use the same test. In
@@ -119,7 +143,7 @@
   }
   function minimum(value) {
     let seconds=0;
-    for (const [,hint] of String(value).matchAll(retryHeader())) {
+    for (const [,hint] of (diagnostics(value)??"").matchAll(retryHeader())) {
       const n=/^\d/.test(hint)?Number(hint):(Date.parse(hint)-Date.now())/1000;
       if (!Number.isNaN(n)) seconds=Math.max(seconds,Math.ceil(n));
     }
@@ -166,15 +190,16 @@
     catch(e) {
       // Check the entire error before treating its message as a timeout.
       if (denied(e))throw Error("read denied");
-      res={isError:true,content:[{type:"text",text:String(e?.message??e)}]};
+      res={isError:true,cause:e,content:[{type:"text",text:String(e?.message??e)}]};
     }
+    if(denied(res))throw Error("read denied");
     const parts=responses(res);
     const errors=parts.filter(p=>!p.startsWith("{") && !p.startsWith("Collection: ") && p!==emptyView);
     if (!res.isError && !errors.length) return parse(qs,parts);
-    if (errors.some(denied) || denied(res))throw Error("read denied");
+    if (errors.some(denied))throw Error("read denied");
     const expired=s=>cursor!=null && /^(?:McpServerError: )?error\(CURSOR_INVALID\): Pagination cursor invalid: Space data changed\. Restart without cursor\.?$/i.test(s);
     check(errors.length && errors.every(e=>transient(e)||expired(e)),"read failed");
-    const after=errors.reduce((max,s)=>Math.max(max,minimum(s)),0);
+    const after=errors.reduce((max,s)=>Math.max(max,minimum(s)),minimum(res));
     check(Number.isSafeInteger(after) && after<=3600,"read throttled");
     throw new ReadRetry(after);
   }

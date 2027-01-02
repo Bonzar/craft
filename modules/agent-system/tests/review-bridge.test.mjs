@@ -95,6 +95,11 @@ test("nested read denials stop every check, including the last read at an open t
       new Error("connection reset",{cause:{...text("connection reset"),isError:true,
         structuredContent:{error:{statusCode:403}}}}),
       new Error("connection reset",{cause:{...text("User declined to run command"),isError:true}}),
+      new Error("connection reset",{cause:text("User declined to run command")}),
+      new Error("connection reset",{cause:{...text("User declined to run command"),isError:false}}),
+      new Error("connection reset",{cause:new AggregateError([text("403 Forbidden")],"network timeout")}),
+      new Error("connection reset",{cause:{response:{details:[text("approval required")]}}}),
+      {...text("connection reset"),cause:text("permission denied")},
       {...text("connection reset"),isError:true,structuredContent:{error:{statusCode:403}}},
       {...text("network timeout"),isError:true,cause:"approval required"}
     ])for(const step of [0,1,2,3]){
@@ -136,6 +141,61 @@ test("a denial on a continuation cancels retries on every other page",async()=>{
   }
 });
 
+test("nested diagnostics are checked on all batch pages without treating record text as tool errors",async()=>{
+  const first=text(row(block(1,{content:[block(8)]}),"a")+"\n\n"+row(block(4,{content:[block(9)]}),"b"));
+  const mixed={content:[{type:"text",text:row(block(29))},{type:"text",text:"User declined to run command"}]};
+  for(const envelope of [text("User declined to run command"),mixed,
+    {...text("connection reset"),structuredContent:{error:{message:"access refused"}}}]){
+    for(const reverse of [true,false]){
+      const failures=[Error("429 Retry-After: 29"),new Error("connection reset",{cause:envelope})];
+      const f=setup();f.r=[first,...(reverse?failures.reverse():failures)];
+      await assert.rejects(f.port.read(reads.slice(0,2)),/read denied/);
+      assert.deepEqual(f.wait,[]);assert.equal(f.read.length,3);
+    }
+  }
+  const g=setup(),ok=text(row(block(1,{content:[{markdown:"permission denied; Retry-After: 80"}]})));
+  g.r=[new Error("connection reset",{cause:ok}),ok];
+  assert.equal((await g.port.read([reads[0]]))[0].id,task);assert.deepEqual(g.wait,[5]);
+});
+test("a successful-looking data page cannot hide a separate diagnostic refusal",async()=>{
+  const b=block(1,{content:[{type:"text",text:"User declined to run command"}]});
+  const normal={...text(row(b)),structuredContent:{data:[b]}};
+  const f=setup();f.r=[normal];assert.deepEqual(await f.port.read([reads[0]]),[b]);
+  for(const denial of [{cause:text("permission denied")},{response:{status:403}},
+    {structuredContent:{data:[b],error:{cause:text("approval required")}}}]){
+    const g=setup();g.r=[{...normal,...denial}];
+    await assert.rejects(g.port.read([reads[0]]),/read denied/);assert.deepEqual(g.wait,[]);
+  }
+});
+test("the largest nested retry hint survives read, launch, input and probe failures",async()=>{
+  for(const [cause,expected] of [
+    [text("429 Retry-After: 29"),29],
+    [{...text("429 Retry-After: 29"),isError:true},29],
+    [new AggregateError([text("Retry-After: 29"),Error("503 Retry after 38.2")],"timeout"),39],
+    [{structuredContent:{error:{response:{headers:{"retry-after":"43"}}}}},43],
+    [{response:{headers:{"Retry-After":"401"}}},401],
+    [{retryAfter:403},403],
+    [{response:{status:503},cause:text("retry-after: 8")},11]
+  ]){
+    const lost=new Error("connection reset, Retry-After: 11",{cause});
+    for(const failure of [lost,{...text("429 Retry after 11 seconds"),cause}]){
+      const f=setup();f.r=[failure,text(row(block(1)))];
+      await f.port.read([reads[0]]);assert.deepEqual(f.wait,[expected]);
+    }
+    for(const steps of [[lost],[session(addr),lost,Error("lost")],[session(addr),Error("connection reset"),lost]]){
+      const f=setup();f.s=steps;assert.deepEqual(await f.port.write(route,undefined,agreed),{kind:"unknown",retryAfter:expected});
+    }
+  }
+});
+test("a nested retry hint on one continuation governs the entire fresh batch",async()=>{
+  const first=text(row(block(1,{content:[block(8)]}),"a")+"\n\n"+row(block(4,{content:[block(9)]}),"b"));
+  const lost=Error("connection reset",{cause:text("429 Retry After: 29")});
+  for(const failures of [[lost,Error("429 Retry-After: 11")],[Error("429 Retry-After: 11"),lost]]){
+    const f=setup();f.r=[first,...failures,text(row(block(1))+"\n\n"+row(block(4)))];
+    assert.equal((await f.port.read(reads.slice(0,2))).length,2);
+    assert.deepEqual(f.wait,[29]);assert.equal(f.read.length,4);
+  }
+});
 test("losing a page discards all sibling pages before the next read",async()=>{
   const root=n=>text(row(block(1,{content:[block(n)]}),"a")+"\n\n"+row(block(4,{content:[block(n+1)]}),"b"));
   const tail=(n,k)=>text(row(block(n,{content:[block(k)]})));
