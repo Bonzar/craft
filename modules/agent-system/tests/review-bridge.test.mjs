@@ -81,6 +81,46 @@ test("read throttling backs off, an explicit refusal is final",async()=>{
   assert.equal(g.read.length,1);
 });
 
+test("nested read denials stop every check, including the last read at an open terminal",async()=>{
+  const member=block(3,{title:"Peer",properties:{state:"Работает",availability:"Принимает задачи"},
+    content:[{id:id(23),type:"text",markdown:"[Написать в рабочий чат](https://chatgpt.com/local/"+id(40)+")"}]});
+  const team=row({id:staff,type:"collection",items:[member]});
+  const job=block(1,{properties:{},content:[]}),fresh=text(team+"\n\n"+row(job));
+  const req={staff,employee:reviewer,author:"Автор",card:task,source:task,text:question};
+  for(const mode of ["attempt","submit"])
+    for(const failure of [
+      new Error("connection reset",{cause:"User declined to run command"}),
+      new Error("connection reset",{cause:{statusCode:403}}),
+      new Error("429 Retry after 12 seconds",{cause:{cause:{code:"USER_ABORTED"}}}),
+      {...text("connection reset"),isError:true,structuredContent:{error:{statusCode:403}}},
+      {...text("network timeout"),isError:true,cause:"approval required"}
+    ])for(const step of [0,1,2,3]){
+      const f=setup(),extra=text(row(job));
+      f.r=[fresh,extra,fresh,extra];
+      f.r.splice(step,0,failure);
+      f.s=[session(addr),end("accepted")];
+      await assert.rejects(f.port.send(req,async()=>{
+        await f.port.read([reads[0]]);
+        return true;
+      },mode),/^Error: read denied$/);
+      assert.equal(f.read.length,step+1);assert.deepEqual(f.wait,[]);
+      assert.equal(f.shell.length,step>=2?1:0);
+      assert.deepEqual(f.stdin.map(x=>x.chars),step>=2?["\x03"]:[]);
+    }
+});
+
+test("pagination stops at a nested read denial, transient read failures still recover",async()=>{
+  const f=setup(),b=block(1,{content:[block(8)]});
+  f.r=[text(row(b,"50:tail")),new Error("connection reset",{cause:{statusCode:403}}),
+    text(row(block(1,{content:[block(9)]})))];
+  await assert.rejects(f.port.read([reads[0]]),/read denied/);
+  assert.equal(f.read.length,2);assert.deepEqual(f.wait,[]);
+  const g=setup();
+  g.r=[new Error("connection reset",{cause:{code:"ECONNRESET"}}),
+    {...text("connection refused"),isError:true,structuredContent:{statusCode:503}},text(row(b))];
+  assert.deepEqual(await g.port.read([reads[0]]),[b]);assert.deepEqual(g.wait,[5,10]);
+});
+
 test("the active view returns typed rows, without loading closed work",async()=>{
   const f=setup(),active=id(88),rows=[{id:task,title:"Пример",properties:{status:"В работе"}}];
   const q=[reads[0],reads[1],{...reads[2],view:active}];

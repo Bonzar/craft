@@ -156,15 +156,20 @@
       let res;
       try {res=await tools.mcp__codex_apps__craft_craft_read({command});}
       catch(e) {
+        // Inspect the entire diagnostic chain before extracting the
+        // transient message. A re-read at the terminal is a permission
+        // boundary too, including pagination and related-card lookups.
+        if (denied(e)) throw Error("read denied");
         const text=String(e?.message??e);
-        if (denied(text)) throw Error("read denied");
         if (!transient(text)) throw Error("read failed");
         res={isError:true,content:[{type:"text",text}]};
       }
+      const readRefused=()=>denied(res) || denied(res?.structuredContent);
+      if (res?.isError && readRefused())throw Error("read denied");
       const parts=responses(res);
       const errors=parts.filter(p=>!p.startsWith("{") && !p.startsWith("Collection: ") && p!==emptyView);
       if (!res.isError && !errors.length) return parse(qs,parts);
-      if (errors.some(denied)) throw Error("read denied");
+      if (errors.some(denied) || (!res.isError && readRefused())) throw Error("read denied");
       check(errors.length && errors.every(transient),"read failed");
       const after=errors.reduce((max,s)=>Math.max(max,minimum(s)),0);
       check(Number.isSafeInteger(after) && after<=3600,"read throttled");
