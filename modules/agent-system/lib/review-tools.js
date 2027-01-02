@@ -54,7 +54,8 @@
   function refusal(value) {
     // "Connection refused" reports a failed transport. It can appear next
     // to an explicit policy error; only remove the transport phrase itself.
-    const text=[value?.name,value?.message??value,value?.code,value?.status,value?.statusCode]
+    const text=[value?.name,value?.message??value,value?.code,value?.status,value?.statusCode,
+      value?.cause?.name,value?.cause?.message,value?.cause?.code,value?.cause?.status]
       .filter(x=>x!=null).join(" ").replace(retryHeader(),"")
       .replace(/([a-z])([A-Z])/g,"$1 $2").replace(/[_-]+/g," ").replace(/\s+/g," ")
       .replace(/\b(?:connection (?:was )?refused|ECONNREFUSED)\b/gi,"");
@@ -62,7 +63,13 @@
     // particular, a lost terminal cannot turn a required approval into
     // an unknown result that a later pass will automatically retry.
     if(/\bauto(?:matic)?(?: approval)?[ -]review (?:has )?(?:denied|rejected|blocked)\b|\b(?:denied|rejected|blocked) by (?:the )?auto(?:matic)?(?: approval)?[ -]review\b/i.test(text))return "auto-review";
-    if(/\b(?:approval|confirmation|consent|declined|not approve[ds]?)\b|user (?:has )?cancel+ed|cancel+ed by (?:the )?user|подтвержден|согласи[ея]|пользователь отменил/i.test(text))return "approval";
+    // A missing receipt is a delivery problem. Do not equate it with
+    // a prompt for the user's permission. Preserve any separate refusal.
+    const policy=text.replace(/\b(?:(?:delivery|receipt|submission|dispatch) confirmation|confirmation of (?:the )?(?:delivery|receipt|submission|dispatch))\b|подтверждени[ея] (?:доставки|получения)/gi,"");
+    if(/\b(?:approval|consent|declined|not approve[ds]?)\b|подтвержден|согласи[ея]/i.test(policy) ||
+       /\b(?:user confirmation|confirmation (?:is )?(?:required|needed|requested|pending|denied|rejected|blocked)|(?:requires?|needs?|requesting|awaiting|pending|waiting for) (?:explicit )?confirmation|please confirm)\b/i.test(policy))return "approval";
+    if(/\b(?:cancel(?:led|ed|lation)?|abort(?:ed|ing| error)?|interrupt(?:ed|ion)?)\b|отмен[аеёуи]|прерван/i.test(
+      text.replace(/\bconnection (?:was )?aborted(?: by peer)?\b(?! by (?:the )?user)/gi,"")))return "approval";
     if(/unauthori[sz]ed|authentication (?:is )?required|\b401\b/i.test(text))return "authentication";
     if(/\b(?:EPERM|EACCES|403|forbidden)\b|permission denied|access (denied|refused)/i.test(text))return "access";
     if(/denied|forbidden|not authori[sz]ed|permission|refused|rejected|not (?:permitted|allowed)|blocked by policy|отказ|отклон|запрещ/i.test(text))return "unspecified";
@@ -71,11 +78,14 @@
   // Only an identifiable transport loss can produce an uncertain
   // delivery. New tool exceptions must not silently authorize another
   // terminal just because a read of the previous terminal also failed.
-  function lostTransport(error){
+  function lostTransport(error,probe=false){
     if(denied(error))return false;
-    const text=String(error?.message??error);
-    return transient(text) || /^retry[- ]after\b/i.test(text.trim()) ||
-      /^(?:lost|response lost|session not found|unknown session|connection (?:was )?refused|(?:an existing |TCP )connection (?:was )?refused|connect ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|network error|timed out|timeout|disconnected)\b/i.test(text.trim());
+    const text=String(error?.message??error).trim();
+    // Only the read-back of a known interrupted terminal may report just "lost".
+    if(probe && /^lost$/i.test(text))return true;
+    return transient(text) || (/^retry[- ]after\b/i.test(text) && minimum(text)>0) ||
+      /^(?:(?:response|session|connection) lost|lost (?:response|session|connection)|session not found|unknown session|(?:an existing |TCP )?connection (?:was )?(?:refused|aborted)|(?:connect )?ECONN(?:REFUSED|RESET|ABORTED)|ETIMEDOUT|EPIPE|socket hang up|network error)\b/i.test(text) ||
+      /^(?:timed out|timeout|disconnected)$/i.test(text);
   }
   function minimum(value) {
     let seconds=0;
@@ -286,7 +296,7 @@
         try {
           t=await tools.write_stdin({session_id,chars:"",yield_time_ms:10000,max_output_tokens:100});
         } catch (probe) {
-          if (!lostTransport(probe)) throw terminalError(probe,"probe");
+          if (!lostTransport(probe,true)) throw terminalError(probe,"probe");
           retryFloor=Math.max(retryFloor,minimum(probe));
           return lost();
         }

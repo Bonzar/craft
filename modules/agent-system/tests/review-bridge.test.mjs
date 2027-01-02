@@ -208,6 +208,12 @@ test("a refusal or unexpected tool failure never re-enters a message after the h
   for(const mode of ["attempt","submit"])
     for(const cause of [new Error("User declined to run command"),new Error("The operation requires user confirmation"),
       new Error("Action cancelled by the user, Retry-After: 30"),new Error("unrecognized tool failure"),
+      new Error("Lost local configuration"),new Error("connection reset: aborted by user"),
+      new Error("session not found: interrupted by the user"),new Error("User aborted: connection reset"),
+      new Error("connection reset: отменено пользователем"),
+      Object.assign(new Error("connection reset"),{code:"USER_ABORTED"}),
+      Object.assign(new Error("connection reset"),{code:"CANCELED_BY_USER"}),
+      Object.assign(new Error("response lost"),{name:"AbortError"}),
       Object.assign(new Error("connection reset"),{code:"USER_DECLINED"}),
       Object.assign(new Error("session not found"),{status:403})]){
       for(const probe of [false,true]){
@@ -218,13 +224,35 @@ test("a refusal or unexpected tool failure never re-enters a message after the h
         await assert.rejects(f.port.send(req,agreed,mode),e=>{
           assert.equal(e.phase,probe?"probe":"input");
           assert.ok(!e.stack.includes(cause.message));
-          assert.equal(e.message,cause.message.startsWith("unrecognized")?"terminal failed":"terminal denied");
+          assert.equal(e.message,/^(unrecognized|Lost local)/.test(cause.message)?"terminal failed":"terminal denied");
           return true;
         });
         assert.deepEqual(f.wait,[]);assert.equal(f.shell.length,1);
         assert.equal(f.stdin.length,probe?2:1);assert.equal(f.stdin.filter(x=>x.chars).length,1);
       }
     }
+});
+
+test("delivery confirmation is distinct from permission to perform an operation",async()=>{
+  for(const loss of [
+    "connection reset while waiting for delivery confirmation",
+    "connection reset before confirmation of delivery",
+    "response lost awaiting receipt confirmation",
+    "network timeout while waiting for message acknowledgement",
+    "connection reset by peer", "session not found", "socket hang up"
+  ]){
+    for(const probe of [true,false]){
+      const f=setup();
+      f.s=[session(addr),Error(probe?"response lost":loss),Error(probe?loss:"session not found")];
+      assert.deepEqual(await f.port.write(route,undefined,agreed),{kind:"unknown"});
+      assert.equal(f.shell.length,1);assert.deepEqual(f.stdin.map(x=>!!x.chars),[true,false]);
+    }
+    for(const cause of [loss+": confirmation required",loss+": cancelled by the user",loss+": permission denied"]){
+      const f=setup();f.s=[session(addr),Error(cause),Error("session not found")];
+      await assert.rejects(f.port.write(route,undefined,agreed),/terminal denied/);
+      assert.equal(f.stdin.length,1);assert.equal(f.shell.length,1);
+    }
+  }
 });
 
 test("only validated local timing reaches authorization and no retry metadata reaches the chat",async()=>{
