@@ -215,6 +215,13 @@ test("a refusal or unexpected tool failure never re-enters a message after the h
       Object.assign(new Error("connection reset"),{code:"CANCELED_BY_USER"}),
       Object.assign(new Error("response lost"),{name:"AbortError"}),
       Object.assign(new Error("connection reset"),{code:"USER_DECLINED"}),
+      new Error("connection reset",{cause:"User declined to run command"}),
+      new Error("connection reset",{cause:{statusCode:403}}),
+      new Error("connection reset",{cause:{cause:{status:401}}}),
+      new Error("connection reset",{cause:new Error("session not found",{cause:"permission denied"})}),
+      new Error("response lost",{cause:{response:{status:403}}}),
+      new Error("connection reset",{cause:{code:"USER_ABORTED"}}),
+      new AggregateError([Error("connection reset"),"User denied the request"],"response lost"),
       Object.assign(new Error("session not found"),{status:403})]){
       for(const probe of [false,true]){
         const f=setup();
@@ -231,6 +238,30 @@ test("a refusal or unexpected tool failure never re-enters a message after the h
         assert.equal(f.stdin.length,probe?2:1);assert.equal(f.stdin.filter(x=>x.chars).length,1);
       }
     }
+});
+
+test("nested causes preserve the explicit category without exposing details or stopping an ordinary retry",async()=>{
+  const loop={statusCode:403};loop.cause=loop;
+  for(const [cause,category] of [
+    ["User declined to run command","approval"],[loop,"access"],[{statusCode:401},"authentication"],
+    [new Error("network timeout",{cause:{code:"AUTO_REVIEW_DENIED"}}),"auto-review"],
+    [{cause:{reason:"User refused command"}},"unspecified"],
+    [{errors:[{message:"EPERM"}]},"access"]]){
+    const f=setup();
+    f.s=[new Error("connection reset PRIVATE",{cause})];
+    await assert.rejects(f.port.write(route,undefined,agreed),e=>{
+      assert.equal(e.category,category);assert.equal(e.phase,"launch");
+      assert.ok(!e.stack.includes("PRIVATE")&&!JSON.stringify(e).includes("PRIVATE"));
+      return true;
+    });
+    assert.equal(f.shell.length,1);assert.deepEqual(f.stdin,[]);
+  }
+  const loopback={code:"ECONNRESET"};loopback.cause=loopback;
+  for(const cause of [loopback,"connection refused",new Error("socket hang up"),{statusCode:503}]){
+    const f=setup();f.s=[session(addr),new Error("connection reset",{cause}),Error("session not found")];
+    assert.equal((await f.port.write(route,undefined,agreed)).kind,"unknown");
+    assert.equal(f.shell.length,1);assert.deepEqual(f.stdin.map(x=>!!x.chars),[true,false]);
+  }
 });
 
 test("delivery confirmation is distinct from permission to perform an operation",async()=>{

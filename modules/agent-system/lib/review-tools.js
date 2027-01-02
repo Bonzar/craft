@@ -54,9 +54,32 @@
   function refusal(value) {
     // "Connection refused" reports a failed transport. It can appear next
     // to an explicit policy error; only remove the transport phrase itself.
-    const text=[value?.name,value?.message??value,value?.code,value?.status,value?.statusCode,
-      value?.cause?.name,value?.cause?.message,value?.cause?.code,value?.cause?.status]
-      .filter(x=>x!=null).join(" ").replace(retryHeader(),"")
+    // Error.cause may be a string, a response, another Error, or an
+    // aggregate. Check each wrapper *before* accepting a network error.
+    // Never log a stack, a command or a whole response. Fail closed if
+    // the diagnostic chain cannot be inspected completely.
+    const pending=[value],seen=new Set(),details=[];
+    try {
+      for(let i=0;i<pending.length;i++){
+        if(i>=128)return "unspecified";
+        const part=pending[i];
+        if(part==null || seen.has(part))continue;
+        if(typeof part!=="object"){
+          if(typeof part==="string" || typeof part==="number")details.push(part);
+          continue;
+        }
+        seen.add(part);
+        if(Array.isArray(part)){
+          if(part.length>128)return "unspecified";
+          pending.push(...part);
+        }else for(const field of ["name","message","code","status","statusCode","reason",
+          "cause","error","errors","response","data","detail","description"]){
+          const nested=part[field];
+          if(nested!=null)pending.push(nested);
+        }
+      }
+    }catch{return "unspecified";}
+    const text=details.join(" | ").replace(retryHeader(),"")
       .replace(/([a-z])([A-Z])/g,"$1 $2").replace(/[_-]+/g," ").replace(/\s+/g," ")
       .replace(/\b(?:connection (?:was )?refused|ECONNREFUSED)\b/gi,"");
     // Classification and retry prevention must use the same test. In
