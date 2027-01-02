@@ -4,12 +4,10 @@
   // edit a card, infer delivery from an answer, or replay free-form text.
   const id=s=>typeof s==="string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(s);
   function check(ok){if(!ok)throw Error("incomplete outcome queue");}
-  const key=s=>s?.toLowerCase();
+  const key=s=>typeof s==="string"?s.toLowerCase():undefined;
   const roots=[board,projects,inbox,staff];
   check(roots.every(id) && new Set(roots.map(key)).size===4);
   check([customer,from].every(n=>typeof n==="string" && /^[\p{L}][\p{L}-]{0,47}$/u.test(n)));
-  const link=x=>x?.reference?.blockId;
-  const one=x=>x?.relations?.length===1?x.relations[0]?.blockId:undefined;
   const stopped=new Set(["Закрыта","Ждём","Отменена"]);
   const taskStates=new Set([...stopped,"В плане","Назначена","В работе","На проверке","На решении"]);
   const projectStates=new Set(["В работе","Ждём","Завершён","Остановлен"]);
@@ -40,8 +38,8 @@
     return hint.test(header)?"check":false;
   }
   const explicit=b=>direct(b)&&(signed.test(byline(b))||forwarded.test(byline(b)));
-  function rows(block,key) {
-    check(block?.id===key && block.type==="collection" && block.view==null && Array.isArray(block.items) &&
+  function rows(block,root) {
+    check(key(block?.id)===key(root) && block.type==="collection" && block.view==null && Array.isArray(block.items) &&
       block.items.every(t=>id(t?.id) && t.type==="collectionItem" && Array.isArray(t.content) &&
         t.properties && typeof t.properties==="object" && !Array.isArray(t.properties)));
     return block.items;
@@ -61,17 +59,34 @@
       {id:inbox,depth:2,metadata:true}
     ]);
     const cases=rows(groups,projects),incoming=rows(requests,inbox),work=rows(tasks,board);
-    if(beforeClose!==undefined)check([...work,...cases,...incoming].some(t=>t.id===beforeClose));
+    // Resolve every typed reference to the record as returned by Craft.
+    // Preserve the record's original spelling for direct reads and sends.
+    const seen=new Map(roots.map(s=>[key(s),s]));
+    for(const row of [...work,...cases,...incoming])for(const block of [row,...row.content]){
+      check(id(block?.id)&&!seen.has(key(block.id)));
+      seen.set(key(block.id),block.id);
+    }
+    const resolve=v=>id(v)?seen.get(key(v))??key(v):undefined;
+    const link=x=>resolve(x?.reference?.blockId);
+    const one=x=>x?.relations?.length===1?resolve(x.relations[0]?.blockId):undefined;
+    if(beforeClose!==undefined){
+      beforeClose=resolve(beforeClose);
+      check([...work,...cases,...incoming].some(t=>t.id===beforeClose));
+    }
     const target=work.find(t=>t.id===beforeClose);
     const parent=target?one(target.properties.project):beforeClose;
     if(target?.properties.project!=null)check(cases.some(t=>t.id===parent));
-    const seen=new Set(roots.map(key));
-    for(const row of [...work,...cases,...incoming])for(const block of [row,...row.content]){
-      check(id(block?.id)&&!seen.has(key(block.id)));
-      seen.add(key(block.id));
-    }
-    const entries=[],claims=new Map(),letters=new Map();
+    const entries=[],claims=new Map(),letters=new Map(),assignments=new Map();
     for(const row of incoming)for(const b of [row,...row.content])letters.set(key(b.id),row);
+    // Keep an independent index of *assignments*, including references
+    // which do not yet qualify for delivery. Work can be missing or stale.
+    for(const [scope,rows] of [["task",work],["project",cases]])for(const t of rows){
+      const source=link(t.properties.source);
+      if(!source)continue;
+      if(!assignments.has(source))assignments.set(source,[]);
+      const group=scope==="task"?one(t.properties.project):t.id;
+      assignments.get(source).push({scope,card:t.id,group});
+    }
     const sourceRow=t=>{
       const source=link(t.properties.source);
       return id(source)?letters.get(key(source)):undefined;
@@ -150,16 +165,19 @@
         });
       }
     }
-    const handled=new Set(entries.map(t=>t.request));
     for(const project of cases) {
+      const children=new Set(work.filter(t=>one(t.properties.project)===project.id).map(t=>t.id));
       const related=incoming.filter(t=>link(t.properties.work)===project.id ||
-        (t.properties.work==null && sourceRow(project)===t));
+        (sourceRow(project)===t && !children.has(link(t.properties.work))));
       // The project can owe a separate decision even when no task has
       // finished. Don't turn a mere mention in a colleague's note into one.
       const candidates=[...project.content,...related.flatMap(t=>t.content)];
       const notes=candidates.filter(explicit);
       for(const request of [...notes,...related.filter(r=>roles.has(r.properties.from))]){
-        if(handled.has(request.id))continue;
+        // A task represents its own project only. Another project pointing
+        // to the same letter or paragraph is a separate claim, even when
+        // the task's decision was discovered first.
+        if(entries.some(t=>t.scope==="task" && t.group===project.id && t.request===request.id))continue;
         const assigned=work.filter(t=>link(t.properties.source)===request.id);
         // A forwarded brief attached to a future task alone is not a
         // decision. Include work moved back to plan after starting, or
@@ -167,7 +185,9 @@
         const forwarded=assigned.length && request.type==="text" && !signed.test(byline(request));
         const deferred=assigned.some(t=>t.properties.status==="В плане" && t.properties.started);
         const answered=related.some(t=>t.content.includes(request) && t.properties.answer?.trim?.());
-        const conflict=assigned.some(t=>one(t.properties.project)!==project.id);
+        const route=letters.get(key(request.id))?.properties.work;
+        const conflict=(route!=null && link(route)!==project.id) ||
+          assigned.some(t=>one(t.properties.project)!==project.id);
         add("project",project,project,request,{
           ambiguous:conflict||!projectStates.has(project.properties.status),
           needsCitation:forwarded && !deferred && !answered
@@ -184,6 +204,18 @@
       for(const request of sources){
         if(entries.some(e=>e.request===request.id))continue;
         add("inbox",row,undefined,request,{ambiguous:p.work!=null});
+      }
+    }
+    // A reference may point directly into a different task or project.
+    // Never follow it to authorize a send. Surface competing assignments
+    // before choosing a local view, including on the terminal recheck.
+    for(const [request,owners] of claims){
+      const letter=letters.get(key(request))?.id;
+      const named=new Set([...(assignments.get(request)??[]),...(assignments.get(letter)??[])]);
+      for(const row of named) {
+        if(owners.has(row.card) || owners.has(row.group))continue;
+        if(row.scope==="project" && [...owners.values()].some(t=>t.group===row.card))continue;
+        owners.set(row.card,{...row,request,letter});
       }
     }
     const visible=t=>beforeClose===undefined || t.card===beforeClose ||
@@ -214,11 +246,11 @@
     // Only checks the two links on a current record. A failed transfer
     // can have the same links. The operator must verify actual delivery.
     async function matches(receipt,decision){
-      if(!id(receipt)||!id(decision)||new Set([receipt,decision,request]).size!==3 ||
-         (entry.result && decision!==material))return false;
+      if(!id(receipt)||!id(decision)||new Set([receipt,decision,request].map(key)).size!==3 ||
+         (entry.result && key(decision)!==key(material)))return false;
       const now=await fresh();
-      const note=now?.refs.find(b=>b.id===receipt && cites(b,decision));
-      const outcome=now?.linked.find(b=>b.id===decision);
+      const note=now?.refs.find(b=>key(b.id)===key(receipt) && cites(b,decision));
+      const outcome=now?.linked.find(b=>key(b.id)===key(decision));
       if(!note || !outcome)return false;
       const when=note.metadata?.createdAt;
       // Editing an old receipt cannot renew an obsolete delivery.
@@ -236,7 +268,7 @@
         async(job,owner)=>{
           if(job?.id!==card || owner?.id!==employee || job.type!=="collectionItem" ||
             !Array.isArray(job.content)||!job.content.every(t=>id(t?.id))||
-            new Set(job.content.map(t=>t.id)).size!==job.content.length ||
+            new Set(job.content.map(t=>key(t.id))).size!==job.content.length ||
             (material!==card&&!job.content.some(t=>t.id===material)))return false;
           const now=await fresh();
           if(!now || snapshot(header(job))!==snapshot(header(entry.job)))return false;
@@ -245,9 +277,11 @@
           before=revision;
           const {origin,project,references}=now;
           const verdict=await current({scope,job,owner,request:origin,project,material,references:[...references]});
-          if(verdict?.open!==true || verdict.request!==request || verdict.material!==material)return false;
-          return !references.length || (Array.isArray(verdict.checked) &&
-            verdict.checked.length===references.length && references.every(x=>verdict.checked.includes(x)));
+          if(verdict?.open!==true || key(verdict.request)!==key(request) || key(verdict.material)!==key(material))return false;
+          if(!references.length)return true;
+          if(!Array.isArray(verdict.checked) || verdict.checked.length!==references.length)return false;
+          const checked=new Set(verdict.checked.map(key));
+          return references.every(x=>checked.has(key(x)));
         },mode);
     }
     const item={scope,card,request,employee,material,kind,references:[...entry.references],matches};

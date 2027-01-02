@@ -614,6 +614,85 @@ test("another task claiming the same request cancels an in-flight send and yield
       assert.equal((await find(c,10)).employee,id(20));
     }
 });
+// The same incoming request may be assigned by a link to the whole case or
+// to its paragraph. Project and task assignments are independent of page order.
+function sharedCase(first,second,reverse=false){
+  const request=text("af","**Тест через Дота.** Нужен вывод.");
+  const letter=item("ad",{from:"Директор"},request);
+  const left=item("a1",{status:"Ждём",owner:rel(20)},text("af1","Решение "+ref("af")));
+  const right=item("b1",{status:"В работе",owner:rel(21)},text("af2","Решение "+ref("af")));
+  const tasks=[],projects=[left,right];
+  function add(kind,parent,n,owner) {
+    if(kind==="project")return parent;
+    const task=item(n,{status:"В работе",owner:rel(owner),project:rel(parent.id.slice(-2))});
+    tasks.push(task);return task;
+  }
+  const a=add(first,left,"a2",20),b=add(second,right,"b2",21);
+  if(reverse){tasks.reverse();projects.reverse();}
+  return {a,b,left,right,request,letter,docs:[collection(1,...tasks),collection(2,...projects),
+    collection(3,letter),collection(4,staff(20),staff(21))]};
+}
+test("a task cannot hide a different project's assignment at the terminal or before closure",async()=>{
+  for(const first of ["task","project"])for(const second of ["task","project"])
+    for(const byA of ["af","ad"])for(const byB of ["af","ad"])
+      for(const upper of [false,true])for(const reverse of [false,true])for(const routed of [false,true]){
+        const s=sharedCase(first,second,reverse);
+        s.a.properties.source=link(byA);
+        if(routed)s.letter.properties.work={reference:{blockId:s.a.id.toUpperCase()}};
+        const c=client(s,{onPrompt:()=>{s.b.properties.source=link(upper?byB.toUpperCase():byB)}});
+        const old=await find(c,"af");
+        assert.equal(old.kind,"outcome");assert.equal(old.card,s.a.id);
+        const context=[first,second,byA,byB,upper,reverse,routed].join("/");
+        assert.equal((await old.attempt(inspect,"attempt")).kind,"changed",context);
+        assert.deepEqual(c.sent,[]);
+        for(const row of [null,s.a,s.b,s.left,s.right,s.letter]){
+          const all=await c.pending(row?{beforeClose:row.id.toUpperCase()}:{});
+          assert.equal(all.length,1,context);const [review]=all;
+          assert.equal(review.kind,"check");assert.equal(review.request,s.request.id);
+          assert.ok(!review.attempt && !review.employee && !review.matches);
+          assert.deepEqual(review.conflicts,[{scope:first,card:s.a.id},{scope:second,card:s.b.id}],context);
+        }
+        delete s.a.properties.source;
+        if(routed)delete s.letter.properties.work;
+        const fresh=await find(c,"af");assert.equal(fresh.card,s.b.id);
+        assert.equal(fresh.employee,id(21));assert.equal((await fresh.attempt(inspect)).kind,"preview");
+      }
+});
+test("a new direct claim on a request inside another case requires review, never a cross-case send",async()=>{
+  for(const first of ["task","project"])for(const second of ["task","project"]){
+    const s=sharedCase(first,second);
+    s.a.content.push(s.letter.content.pop());
+    const c=client(s,{onPrompt:()=>{s.b.properties.source=link("AF")}});
+    const old=await find(c,"af");
+    assert.equal((await old.attempt(inspect,"attempt")).kind,"changed");
+    for(const card of [s.a.id,s.b.id]){
+      const [r]=await c.pending({beforeClose:card});
+      assert.equal(r.kind,"check");
+      assert.deepEqual(r.conflicts.map(t=>t.card),[s.a.id,s.b.id]);
+      assert.ok(!r.attempt && !r.matches);
+    }
+    assert.deepEqual(c.sent,[]);
+  }
+});
+test("an assignment on a project and its own task is a single route, even with mixed-case links",async()=>{
+  for(const mode of ["source","work","direct"]) {
+    const s=sharedCase("task","project");
+    s.a.properties.source=link("AD");
+    s.a.properties.project=rel("A1");
+    if(mode==="source")s.left.properties.source=link("AF");
+    if(mode==="work")s.letter.properties.work=link("A2");
+    if(mode==="direct")s.a.properties.source=link("AF");
+    s.a.properties.result=link("C0");
+    s.a.content.push(text("c0","Результат"),text("d0","Отправка "+ref("AF")+" "+ref("C0")));
+    const c=client(s),entries=await c.pending();
+    assert.equal(entries.length,1,mode);const [a]=entries;
+    assert.equal(a.kind,"outcome",mode);assert.equal(a.card,s.a.id);
+    assert.equal(a.material,id("c0"));
+    assert.equal(await a.matches(id("D0"),id("C0")),true);
+    assert.equal((await a.attempt(inspect)).kind,"preview");
+    assert.deepEqual(c.sent,[]);
+  }
+});
 test("uncertain project routing and incomplete collections cannot authorize a recovery",async()=>{
   for(const edit of [s=>delete s.project.properties.owner,
     s=>s.project.properties.owner.relations.push({blockId:id(21)}),
