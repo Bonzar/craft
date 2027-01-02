@@ -914,6 +914,59 @@ test("a shared project question still needs review for different owners or ambig
     assert.deepEqual(c.sent,[]);
   }
 });
+test("a confirmed staff signature is not another decision on the request",async()=>{
+  for(const name of [20,21,22])for(const where of ["job","project","answer"])
+    for(const status of ["Назначена","В работе","На проверке","На решении","В плане","Закрыта"])
+      for(const leading of [false,true]){
+        const s=fixture();s.job.properties.status=status;s.project.properties.owner=rel(21);
+        s.docs[3].items.push(staff(22));
+        const signature="[Peer"+name+"](block://"+id(name)+")";
+        const msg="Ответ "+ref(10)+" "+ref(11);
+        const receipt=text(35,leading?signature+" · "+msg:msg+" · "+signature);
+        s[where].content.push(receipt);
+        const c=client(s);
+        for(const row of [null,s.project,s.job]){
+          const [q,...rest]=await c.pending(row?{beforeClose:row.id}:{});
+          assert.deepEqual(rest,[]);assert.equal(q.kind,"outcome");assert.equal(q.employee,id(20));
+          assert.equal(await q.matches(id(35),id(11)),true);
+          assert.equal(await q.matches(id(35),id(name)),false);
+          if(row)assert.equal(q.attempt,undefined);
+          else assert.equal((await q.attempt(inspect)).kind,"preview");
+        }
+        receipt.markdown+=" "+ref(98);
+        const [q]=await c.pending();assert.equal(q.kind,"check");
+        assert.deepEqual(new Set(q.conflicts.map(t=>t.card)),new Set([s.job.id,s.project.id]));
+        assert.deepEqual(c.sent,[]);
+      }
+});
+test("a name cannot stand in for the staff record and a missing target stays disputed",async()=>{
+  for(const edit of [s=>s.docs[3].items.pop(),s=>s.receipt.markdown+=" "+ref(42),
+    s=>s.receipt.markdown=s.receipt.markdown.replace(id(22),id(42))]){
+    const s=fixture();s.job.properties.status="В работе";s.project.properties.owner=rel(21);
+    s.docs[3].items.push(staff(22));
+    s.receipt=text(35,"[Peer22](block://"+id(22)+") · Передал "+ref(10)+" "+ref(11));
+    s.job.content.push(s.receipt);
+    const c=client(s,{onPrompt:()=>edit(s)});
+    const [old]=await c.pending();assert.equal(old.kind,"outcome");
+    assert.equal((await old.attempt(inspect,"attempt")).kind,"changed");
+    const [q]=await c.pending();assert.equal(q.kind,"check");
+    assert.equal(q.attempt,undefined);assert.equal(q.matches,undefined);assert.deepEqual(c.sent,[]);
+  }
+});
+test("the receipt's own project, task and signers do not conceal a distinct decision",async()=>{
+  const s=fixture();s.job.properties.status="На проверке";s.project.properties.owner=rel(21);
+  const note=text(35,ref(20)+" · "+ref(6)+" · "+ref(5)+" · "+ref(21)+" ответ "+ref(10)+" "+ref(11));
+  s.job.content.push(note);const c=client(s);
+  const [q]=await c.pending();assert.equal(q.kind,"outcome");assert.equal(q.employee,id(20));
+  assert.equal(await q.matches(id(35),id(11)),true);
+  note.markdown+=" "+ref(36);
+  for(const present of [false,true]){
+    if(present)s.project.content.push(text(36,"Решение "+ref(10)));
+    const [review]=await c.pending();assert.equal(review.kind,"check");
+    assert.equal(review.attempt,undefined);
+  }
+  assert.deepEqual(c.sent,[]);
+});
 test("a mixed citation survives unrelated mentions and disappearance of the other decision",async()=>{
   for(const status of ["Назначена","В работе","На проверке","На решении","В плане","Закрыта"])
     for(const where of ["job","project","answer"])for(const question of [false,true])

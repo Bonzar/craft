@@ -129,10 +129,29 @@
       }
       return out;
     }
+    // A linked name can be the signer, not a second decision. Resolve
+    // IDs against the staff collection only on demand. No arbitrary
+    // links, staff conversations or document labels are consulted.
+    let people;
+    async function staffLink(k){
+      if(seen.has(key(k)))return false;
+      if(!people){
+        const [directory]=await io.read([{id:staff,depth:1}]);
+        check(key(directory?.id)===key(staff) && directory.type==="collection" &&
+          directory.view==null && Array.isArray(directory.items));
+        people=new Set();
+        for(const t of directory.items){
+          const employee=key(t?.id);
+          check(t?.type==="collectionItem" && id(employee) && !seen.has(employee) && !people.has(employee));
+          people.add(employee);
+        }
+      }
+      return people.has(key(k));
+    }
     // Include decisions and possible receipts from the same project even
     // when the writer filed them under an older, deferred task. A link
     // outside this set is never followed or treated as live evidence.
-    function add(scope,job,project,request,{ambiguous,needsCitation}={}) {
+    async function add(scope,job,project,request,{ambiguous,needsCitation}={}) {
       const children=series.get(request.id);
       if(children && scope==="task")return;
       const card=job.id,p=job.properties,employee=one(p.owner);
@@ -163,10 +182,18 @@
       // project cannot disambiguate it. When owners differ, even a missing
       // third target may have been the decision to which the result was attached.
       const different=inParent && one(project.properties.owner)!==employee;
-      const mixed=(sharedResult || different) && result && id(material) && refs.some(b=>cites(b,material) &&
-        Array.from(b.markdown.matchAll(/\]\(block:\/\/([\da-f-]{36})\)/gi),m=>resolve(m[1]))
-          .some(k=>k && k!==request.id && k!==material && k!==b.id &&
-            (different || parts.some(t=>t.id===k))));
+      let mixed=false;
+      if((sharedResult || different) && result && id(material)){
+        review:for(const b of refs)if(cites(b,material)){
+          for(const m of b.markdown.matchAll(/\]\(block:\/\/([\da-f-]{36})\)/gi)){
+            const k=resolve(m[1]);
+            if(!k || k===request.id || k===material || k===b.id || k===job.id || k===project.id)continue;
+            if(parts.some(t=>t.id===k) || (different && !await staffLink(k))){
+              mixed=true;break review;
+            }
+          }
+        }
+      }
       if(inParent && taskStates.has(p.status) && !stopped.has(p.status) && !sharedResult && !mixed)return;
       // Register claims even when the new claimant has no receipt or
       // decision yet. Such a change must invalidate an in-flight attempt.
@@ -216,7 +243,7 @@
         const route=link(letter?.properties.work);
         const deferred=p.status==="В плане" && p.started;
         const mismatch=letter?.properties.work!=null && (!id(route) || (route!==card && route!==project?.id));
-        add("task",job,project,request,{
+        await add("task",job,project,request,{
           ambiguous:mismatch || (p.project!=null && !project) || !taskStates.has(p.status),
           needsCitation:!inspectAll && !deferred && !letter?.properties.answer?.trim?.()
         });
@@ -244,7 +271,7 @@
         const route=letter?.properties.work;
         const conflict=(route!=null && link(route)!==project.id) ||
           assigned.some(t=>one(t.properties.project)!==project.id);
-        add("project",project,project,request,{
+        await add("project",project,project,request,{
           ambiguous:conflict||!projectStates.has(project.properties.status),
           needsCitation:beforeClose===undefined && forwarded && !deferred && !answered
         });
@@ -259,7 +286,7 @@
       if(roles.has(p.from))sources.push(row);
       for(const request of sources){
         if(entries.some(e=>e.request===request.id))continue;
-        add("inbox",row,undefined,request,{ambiguous:p.work!=null});
+        await add("inbox",row,undefined,request,{ambiguous:p.work!=null});
       }
     }
     // A reference may point directly into a different task or project.
