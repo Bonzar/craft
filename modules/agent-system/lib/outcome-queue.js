@@ -115,10 +115,6 @@
       const material=result?link(p.result):job.content.includes(request)?request.id:card;
       const letter=letters.get(key(request.id));
       const item={scope,card,request:request.id,employee,material,group:project?.id,letter:letter?.id};
-      // Register claims even when the new claimant has no receipt or
-      // decision yet. Such a change must invalidate an in-flight attempt.
-      if(!claims.has(request.id))claims.set(request.id,new Map());
-      claims.get(request.id).set(card,item);
       const cards=new Set([job]);
       if(project){
         cards.add(project);
@@ -130,6 +126,19 @@
         workIds.has(link(row.properties.work)))cards.add(row);
       const parts=[...cards].flatMap(t=>t.content);
       const refs=parts.filter(b=>b.id!==request.id && cites(b,request.id));
+      // The parent can owe a separate decision on a paragraph in its
+      // own body even when a child uses it as background. Retain the
+      // task's own handoff when the references point exclusively to its
+      // result. A question naming that result among other decisions is
+      // insufficient to transfer the whole project request to the task.
+      // Closing a card may expand visibility, never change ownership.
+      if(scope==="task" && project?.content.includes(request) && explicit(request) &&
+         taskStates.has(p.status) && !stopped.has(p.status) &&
+         !(result && id(material) && refs.length && refs.every(b=>cites(b,material))))return;
+      // Register claims even when the new claimant has no receipt or
+      // decision yet. Such a change must invalidate an in-flight attempt.
+      if(!claims.has(request.id))claims.set(request.id,new Map());
+      claims.get(request.id).set(card,item);
       // Use exactly the same evidence for qualification, review and
       // terminal rechecks. A status change must not narrow the search.
       if(needsCitation && !refs.length)return;
@@ -152,9 +161,7 @@
     for(const job of work) {
       const p=job.properties,card=job.id,origin=link(p.source);
       const project=cases.find(t=>t.id===one(p.project));
-      const reviewing=beforeClose!==undefined && (beforeClose===card ||
-        (project && parent===project.id && p.status!=="В плане"));
-      const inspectAll=stopped.has(p.status)||reviewing;
+      const inspectAll=stopped.has(p.status)||beforeClose!==undefined;
       // Follow the task's own source first, including later instructions
       // in projects that originally came from someone else.
       const directRequests=[...job.content,...(project?.content??[])].filter(t=>t.id===origin && direct(t));
@@ -165,17 +172,11 @@
         // requests. Separate project decisions are handled below.
         const letter=incoming.find(t=>t===request || t.content.includes(request));
         const route=link(letter?.properties.work);
-        // The parent can owe a separate decision on a paragraph in its
-        // own body. A reverse link to that parent on an incoming letter
-        // never revokes this task's explicit assignment of the request.
-        if(!inspectAll && project?.content.includes(request))continue;
-        const closingCase=beforeClose!==undefined &&
-          (beforeClose===letter?.id || (project && parent===project.id));
         const deferred=p.status==="В плане" && p.started;
         const mismatch=letter?.properties.work!=null && (!id(route) || (route!==card && route!==project?.id));
         add("task",job,project,request,{
           ambiguous:mismatch || (p.project!=null && !project) || !taskStates.has(p.status),
-          needsCitation:!inspectAll && !closingCase && !deferred && !letter?.properties.answer?.trim?.()
+          needsCitation:!inspectAll && !deferred && !letter?.properties.answer?.trim?.()
         });
       }
     }
@@ -202,7 +203,7 @@
           assigned.some(t=>one(t.properties.project)!==project.id);
         add("project",project,project,request,{
           ambiguous:conflict||!projectStates.has(project.properties.status),
-          needsCitation:forwarded && !deferred && !answered
+          needsCitation:beforeClose===undefined && forwarded && !deferred && !answered
         });
       }
     }

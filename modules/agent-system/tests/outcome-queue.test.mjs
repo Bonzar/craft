@@ -791,6 +791,66 @@ test("an assignment added before input cancels the parent check and preserves se
     assert.deepEqual((await c.pending()).map(e=>e.request),[id("cf")]);
   }
 });
+test("reading before closure cannot move a project decision to a task's unrelated calculation",async()=>{
+  for(const status of ["Назначена","В работе","На проверке","На решении","В плане"])
+    for(const by of ["Тест через Дота · Просьба","Запрос от Теста. Что решили?"])
+      for(const sibling of [true,false])for(const reversed of [true,false]){
+        const s=fixture(),c=client(s);
+        s.request.markdown=by;
+        s.job.properties.status=status;
+        s.project.properties.owner=rel(21);
+        const decision=text(30,"Решение "+ref(10));
+        const receipt=text(31,"Передано "+ref(10)+" "+ref(30));
+        s.project.content.push(decision,receipt);
+        if(reversed)s.project.content.reverse();
+        if(!sibling){s.docs[2].items=[];delete s.project.properties.source;}
+        for(const beforeClose of [null,s.project.id,s.job.id]){
+          const [e,...extra]=await c.pending(beforeClose?{beforeClose}:{});
+          assert.deepEqual(extra,[]);assert.equal(e.scope,"project");
+          assert.equal(e.card,s.project.id);assert.equal(e.employee,id(21));
+          assert.equal(e.material,id(10));
+          assert.equal(await e.matches(id(31),id(30)),true);
+          assert.equal(await e.matches(id(31),id(11)),false);
+          assert.equal(typeof e.attempt,beforeClose?"undefined":"function");
+        }
+        assert.deepEqual(c.sent,[]);
+      }
+});
+test("a reference to this task's request and result stays with the task in all views",async()=>{
+  for(const where of ["job","project","answer"])for(const status of ["В работе","В плане","На проверке"]){
+    const s=fixture(),c=client(s);
+    s.project.properties.owner=rel(21);s.job.properties.status=status;
+    s[where].content.push(text(30,"Передано "+ref(10)+" "+ref(11)));
+    const [active]=await c.pending();
+    for(const beforeClose of [null,s.project.id,s.job.id]){
+      const [e,...extra]=beforeClose?await c.pending({beforeClose}):[active];
+      assert.deepEqual(extra,[]);assert.equal(e.scope,"task");
+      assert.equal(e.card,s.job.id);assert.equal(e.employee,id(20));
+      assert.equal(await e.matches(id(30),id(11)),true);
+    }
+    s[where].content.pop();
+    assert.equal((await active.attempt(inspect,"attempt")).kind,"changed");
+    assert.deepEqual(c.sent,[]);
+  }
+});
+test("a resource question citing a child result cannot claim a distinct project decision",async()=>{
+  for(const status of ["Назначена","В работе","На проверке","На решении","В плане"])
+    for(const recorded of [true,false]){
+      const s=twoRequests(),c=client(s);
+      s.pending.properties.status=status;
+      s.pending.content.push(text(35,"Вопрос коллеге по "+ref(25)+" в рамках "+ref(22)));
+      if(recorded)s.project.content.push(text(36,"Отправлено "+ref(22)+" "+ref(23)));
+      for(const row of [null,s.project,s.pending]){
+        const q=await c.pending(row?{beforeClose:row.id}:{});
+        const result=q.filter(e=>e.request===id(22));
+        assert.equal(result.length,1);const [e]=result;
+        assert.equal(e.scope,"project");assert.equal(e.employee,id(20));
+        assert.equal(await e.matches(id(36),id(23)),recorded);
+        assert.equal(typeof e.attempt,row?"undefined":"function");
+      }
+      assert.deepEqual(c.sent,[]);
+    }
+});
 test("uncertain project routing and incomplete collections cannot authorize a recovery",async()=>{
   for(const edit of [s=>delete s.project.properties.owner,
     s=>s.project.properties.owner.relations.push({blockId:id(21)}),
