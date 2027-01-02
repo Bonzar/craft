@@ -95,8 +95,8 @@
       const targets=new Set(refs.flatMap(b=>Array.from(b.markdown.matchAll(/\]\(block:\/\/([\da-f-]{36})\)/gi),
         m=>key(m[1]))));
       const linked=parts.filter(b=>targets.has(key(b.id)));
-      const relevant=[...cards].filter(t=>t===job || t===project || link(t.properties.source)===request.id ||
-        t.content.some(b=>refs.includes(b)||linked.includes(b)));
+      const relevant=[...cards].filter(t=>t===job || t===project || t===request ||
+        link(t.properties.source)===request.id || t.content.some(b=>b===request||refs.includes(b)||linked.includes(b)));
       const stamp=snapshot([scope,relevant.map(header),request,refs,linked]);
       entries.push({...item,kind:"outcome",job,project,origin:request,stamp,refs,linked,references,result});
     }
@@ -105,7 +105,7 @@
       const project=cases.find(t=>t.id===one(p.project));
       const reviewing=beforeClose!==undefined && (beforeClose===card ||
         (project && parent===project.id && p.status!=="В плане"));
-      if(!stopped.has(p.status) && !reviewing)continue;
+      const inspectAll=stopped.has(p.status)||reviewing;
       // Follow the task's own source first, including later instructions
       // in projects that originally came from someone else.
       const directRequests=[...job.content,...(project?.content??[])].filter(t=>t.id===origin && direct(t));
@@ -117,7 +117,22 @@
         .flatMap(t=>t.content.filter(b=>(b.id===origin && direct(b)) ||
           (link(t.properties.work)===card && explicit(b))));
       const sources=new Set([...directRequests,...job.content.filter(explicit),...additions,...matches]);
-      for(const request of sources)add("task",job,project,request,p.project!=null&&!project);
+      for(const request of sources){
+        // A task can resume, or return to the plan, while the sender is
+        // waiting for an available channel. Retain its own answered
+        // requests. Separate project decisions are handled below.
+        const letter=incoming.find(t=>t===request || t.content.includes(request));
+        if(!inspectAll){
+          if(project?.content.includes(request) || (project && link(letter?.properties.work)===project.id))continue;
+          const answered=letter?.properties.answer?.trim?.();
+          const deferred=p.status==="В плане" && p.started;
+          if(!answered && !deferred && ![...job.content,...(letter?.content??[]),...(project?.content??[])]
+            .some(b=>b!==request && cites(b,request.id)))continue;
+        }
+        const route=link(letter?.properties.work);
+        const mismatch=letter?.properties.work!=null && (!id(route) || (route!==card && route!==project?.id));
+        add("task",job,project,request,mismatch || (p.project!=null && !project));
+      }
     }
     const handled=new Set(entries.map(t=>t.request));
     for(const project of cases) {

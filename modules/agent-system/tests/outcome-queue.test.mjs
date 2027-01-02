@@ -418,6 +418,46 @@ test("a simple answer without a task still needs delivery and follows a later pr
   letter.properties.answer="Ответ";letter.properties.from="Директор";
   assert.equal(await find(c,30),undefined);assert.equal(c.sent.length,0);
 });
+test("an answer or decision inside a task remains visible after a busy handoff and a status change",async()=>{
+  for(const status of ["В плане","Назначена","В работе","На проверке","На решении"])
+    for(const place of ["letter","follow-up","task"]){
+      const s=fixture();
+      s.job.properties.status="Ждём";
+      s.project.content=[];s.answer.properties.work=link(5);
+      if(place==="letter"){
+        s.answer.properties.from="Пользователь";s.job.properties.source=link(9);
+      }else{
+        const parts=place==="task"?s.job.content:s.answer.content;
+        parts.push(s.request,text(23,"Уточнили "+ref(10)));
+      }
+      const n=place==="letter"?9:10;
+      const first=client(s,{response:"busy"}),old=await find(first,n);
+      assert.equal((await old.attempt(inspect,"attempt")).kind,"retry");
+      s.job.properties.status=status;
+      assert.equal((await old.attempt(inspect,"attempt")).kind,"changed");
+      const next=client(s),b=await find(next,n);
+      assert.equal(b?.employee,id(20),place+" "+status);
+      const [scope]=await next.pending({beforeClose:s.project.id});
+      assert.equal(scope.request,b.request);assert.equal(scope.attempt,undefined);
+      assert.equal((await b.attempt(inspect)).kind,"preview");
+      assert.deepEqual(next.sent,[]);
+    }
+});
+test("a future linked request without a response stays out of delivery, and edits invalidate an old answer",async()=>{
+  const s=fixture();
+  s.project.content=[];s.answer.properties.work=link(5);s.answer.properties.from="Инвестор";
+  s.job.properties.source=link(9);s.job.properties.status="В плане";
+  delete s.answer.properties.answer;
+  const c=client(s);
+  assert.deepEqual(await c.pending(),[]);
+  s.answer.properties.answer="Перенос";
+  const prior=await find(c,9);assert.equal(prior?.card,s.job.id);
+  s.answer.properties.answer="Другая рекомендация";
+  assert.equal((await prior.attempt(inspect,"attempt")).kind,"changed");
+  const later=await find(c,9);s.answer.properties.work=link(6);
+  assert.equal((await later.attempt(inspect,"attempt")).kind,"changed");
+  assert.deepEqual(c.sent,[]);
+});
 test("uncertain project routing and incomplete collections cannot authorize a recovery",async()=>{
   for(const edit of [s=>delete s.project.properties.owner,
     s=>s.project.properties.owner.relations.push({blockId:id(21)}),
