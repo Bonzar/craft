@@ -32,20 +32,24 @@
       check(Array.isArray(row.content));
       const signature="["+p.name+"](block://"+p.employee+")";
       const before=by+" "+h+":"+m+" МСК ["+d+" "+month+"](date://";
-      const found=[],years=new Set();
+      // Check raw date targets throughout the card first. Any conflicting
+      // year can veto an inference, even under an unfamiliar wrapper or in
+      // a child. Only a signed first-level decision can support a send.
+      const years=new Set();
+      for(const date of JSON.stringify(row.content).matchAll(/date:\/\/(\d{4})-(\d\d)-(\d\d)(?!\d)/g)) {
+        if(date[2]===mm && date[3]===dd)years.add(date[1]);
+      }
+      if(years.size!==1)return;
+      const found=[];
       for(const b of row.content) {
         if(b.type!=="text" || typeof b.markdown!=="string")continue;
         // Emphasis is presentation. Keep cancelled, quoted and code examples
         // from becoming evidence just because they contain a matching date.
-        const plain=b.markdown.replace(/[*_]|==/g,"").replace(/[ \t\u00a0\u202f]+/g," ");
+        const plain=b.markdown.replace(/<\/?(?:callout|caption|highlight|color|mark|span|b|i|strong|em)(?:\s[^<>]*)?>/gi,"")
+          .replace(/[*_]|==/g,"").replace(/[ \t\u00a0\u202f]+/g," ").trim();
         if(!plain.startsWith(signature))continue;
         const text=plain.replace(/\x60[^\x60]*\x60/g," ").replace(/^[ \t]*>.*$/gm,"")
           .replace(/~~[^~]*~~|~[^~]*~/g," ");
-        // A second plausible year must fail closed even when its surrounding
-        // text has formatting this reader does not understand.
-        for(const m of text.matchAll(/\]\(date:\/\/(\d{4})-(\d{2})-(\d{2})\)/g)) {
-          if(m[2]===mm && m[3]===dd)years.add(m[1]);
-        }
         const parts=text.split(before);
         for(let i=1;i<parts.length;i++) {
           const s=parts[i];
@@ -53,7 +57,7 @@
           found.push([s.slice(0,4),b.id]);
         }
       }
-      if(years.size!==1 || found.length!==1 || !years.has(found[0][0]) ||
+      if(found.length!==1 || !years.has(found[0][0]) ||
           !uuid(found[0][1]) || [...scope,row.id,p.employee].includes(found[0][1]))return;
       [year,source]=found[0];
     }
@@ -107,7 +111,7 @@
         check(![...scope,card].includes(p.employee));
         let material=row;
         if(!p.year) {
-          const extra=await io.read([{id:card,depth:1}]);
+          const extra=await io.read([{id:card,depth:-1}]);
           check(Array.isArray(extra) && extra.length===1 && item(extra[0]) && extra[0].id===card);
           material=extra[0];
           if(!same(p,plan(material)))continue;

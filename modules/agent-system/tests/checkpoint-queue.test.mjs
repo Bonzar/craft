@@ -195,3 +195,42 @@ test("one clearly signed time survives emphasis and a late competing year stops 
   assert.equal((await row.attempt(accept,"attempt")).kind,"changed");
   assert.equal(f.sent.length,0);
 });
+
+test("a conflicting calendar year vetoes both discovery and retry before any styling or signature check",async()=>{
+  const styles=[
+    s=>"<callout>"+s+"</callout>",s=>"<caption>"+s+"</caption>",
+    s=>s.replace("Искра","<color value=\"red\">Искра</color>"),
+    s=>s.replace("[Искра]","==[Искра]=="),
+    s=>"<highlight color=\"blue\">"+s+"</highlight>",
+    s=>"  <callout>\n**"+s+"**\n</callout>",s=>"### "+s,
+    s=>"<unknown>"+s+"</unknown>",s=>s.replace(id(10),id(99)),s=>"> "+s
+  ];
+  for(const by of ["До","В"])for(const table of ["task","project"])
+    for(const style of styles)for(const order of [false,true])for(const offset of [0,1]){
+      const f=setup(prefix.replace("До",by)+" Искра сверит условия.");
+      if(table==="task")f.a.items.push(f.b.items.pop());
+      f.advance(20*60000);
+      const a=message(),b=message("2029-05-05",31);
+      for(const block of [a,b])block.markdown=block.markdown.replace("До",by);
+      f.job.content=[a];
+      const [row]=await f.scan();assert.equal(row.kind,"due");
+      const changed=[a,b][offset];changed.markdown=style(changed.markdown);
+      f.job.content=order?[b,a]:[a,b];
+      assert.deepEqual(await f.scan(),[{kind:"check",card:f.job.id}]);
+      assert.equal((await row.attempt(accept,"attempt")).kind,"changed");
+      assert.deepEqual(f.sent,[]);
+    }
+});
+
+test("one visible signed callout supports a review, another year in a child allows inspection only",async()=>{
+  const f=setup(prefix+" Искра сверит условия.");
+  const a=message();
+  a.markdown="<callout>\n"+a.markdown.replace("[Искра]","[<color value=\"red\">Искра</color>]")+"\n</callout>";
+  f.job.content.push(a);
+  const [row]=await f.scan();assert.equal(row.at,time);
+  assert.equal((await row.attempt(accept)).kind,"preview");
+  f.job.content.push({type:"page",id:id(70),content:[message("2029-05-05",31)]});
+  assert.deepEqual(await f.scan(),[{kind:"check",card:f.job.id}]);
+  assert.equal((await row.attempt(accept,"attempt")).kind,"changed");
+  assert.equal(f.sent.length,0);
+});
