@@ -851,6 +851,34 @@ test("a resource question citing a child result cannot claim a distinct project 
       assert.deepEqual(c.sent,[]);
     }
 });
+test("a calculation attached to a separate decision cannot silently reassign the request",async()=>{
+  for(const status of ["Назначена","В работе","На проверке","На решении","В плане"])
+    for(const reversed of [true,false])for(const where of ["job","project","answer"])
+      for(const citesRequest of [true,false]){
+        const s=fixture();
+        s.project.properties.owner=rel(21);s.job.properties.status=status;
+        const discussion=text(33,"Вопрос "+ref(10)+" "+ref(11));
+        const decision=text(34,"Решение "+(citesRequest?ref(10):"")+" "+ref(11));
+        const receipt=text(35,"Ответ "+ref(10)+" "+ref(34)+" с расчётом");
+        s.job.content.push(discussion);s.project.content.push(decision);
+        s[where].content.push(receipt);
+        if(reversed)for(const card of [s.job,s.project,s.answer])card.content.reverse();
+        const c=client(s,{onPrompt:()=>{receipt.markdown+=" "+ref(11)}});
+        const [old]=await c.pending();
+        assert.equal(old.scope,"project");assert.equal(old.employee,id(21));
+        assert.equal(await old.matches(id(35),id(34)),true);
+        assert.equal((await old.attempt(inspect,"attempt")).kind,"changed");
+        assert.equal(await old.matches(id(35),id(34)),false);
+        for(const beforeClose of [null,s.project.id,s.job.id]){
+          const [review,...rest]=await c.pending(beforeClose?{beforeClose}:{});
+          assert.deepEqual(rest,[]);assert.equal(review.kind,"check");
+          assert.equal(review.attempt,undefined);assert.equal(review.employee,undefined);
+          assert.equal(review.matches,undefined);
+          assert.deepEqual(new Set(review.conflicts.map(x=>x.card)),new Set([s.job.id,s.project.id]));
+        }
+        assert.deepEqual(c.sent,[]);
+      }
+});
 test("uncertain project routing and incomplete collections cannot authorize a recovery",async()=>{
   for(const edit of [s=>delete s.project.properties.owner,
     s=>s.project.properties.owner.relations.push({blockId:id(21)}),

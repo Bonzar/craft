@@ -132,13 +132,21 @@
       // result. A question naming that result among other decisions is
       // insufficient to transfer the whole project request to the task.
       // Closing a card may expand visibility, never change ownership.
-      if(scope==="task" && project?.content.includes(request) && explicit(request) &&
-         taskStates.has(p.status) && !stopped.has(p.status) &&
-         !(result && id(material) && refs.length && refs.every(b=>cites(b,material))))return;
+      const inParent=scope==="task" && project?.content.includes(request) && explicit(request);
+      const sharedResult=inParent && result && id(material) && refs.length && refs.every(b=>cites(b,material));
+      if(inParent && taskStates.has(p.status) && !stopped.has(p.status) && !sharedResult)return;
       // Register claims even when the new claimant has no receipt or
       // decision yet. Such a change must invalidate an in-flight attempt.
       if(!claims.has(request.id))claims.set(request.id,new Map());
       claims.get(request.id).set(card,item);
+      // The calculation may just be attached to a separate decision.
+      // Never resolve competing material by the number or order of
+      // links. Keep both records visible, with no transfer capability.
+      if(sharedResult && refs.some(b=>parts.some(other=>other!==request && other!==b &&
+          other.id!==material && cites(b,other.id)))){
+        claims.get(request.id).set(project.id,{scope:"project",card:project.id,group:project.id,request:request.id});
+        entries.push({...item,kind:"check"});return;
+      }
       // Use exactly the same evidence for qualification, review and
       // terminal rechecks. A status change must not narrow the search.
       if(needsCitation && !refs.length)return;
