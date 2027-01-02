@@ -157,10 +157,19 @@
     return terminal({thread:target,space,card,source,text},reason,previous,verify);
   }
 
-  function terminalError(error) {
+  function terminalError(error,phase) {
     // A tool exception can include the command, the prompt or connection details.
-    if (!denied(error)) return Error("terminal failed");
-    return Error(/auto review denied/i.test(String(error))?"auto review denied":"terminal denied");
+    // Report where the call stopped, without forwarding the exception or
+    // assuming a generic denial was an automatic approval decision.
+    if (!denied(error)) return Object.assign(Error("terminal failed"),{phase});
+    const text=String(error).replace(retryHeader(),"");
+    const category=/\bauto(?:matic)?(?: approval)? review (?:has )?(?:denied|rejected|blocked)\b/i.test(text)?"auto-review":
+      /\b(?:approval|confirmation) (?:required|denied|rejected)\b/i.test(text)?"approval":
+      /unauthori[sz]ed|authentication required|\b401\b/i.test(text)?"authentication":
+      /\b(?:EPERM|EACCES|403|forbidden)\b|permission denied|access (denied|refused)/i.test(text)?"access":
+      "unspecified";
+    const message=category==="auto-review"?"auto review denied":"terminal denied";
+    return Object.assign(Error(message),{phase,category});
   }
 
   async function terminal(body,reason,previous,verify) {
@@ -183,7 +192,7 @@
         " с. Условия перепроверены. Возможен повтор сообщения и дополнительный ход.";
     }
     const justification=reason+retry+
-      " Только существующий чат, без чтения истории, установки и изменения прав.";
+      " Одно внутреннее сообщение в существующий рабочий чат. Запуск хода получателя через codex exec resume --cloud. Перед вводом повторная сверка назначения. Без чтения истории, установки и изменения прав.";
     let sent=false, output="", empty=0, retryFloor=0;
     const interrupted=(kind="unknown",seconds=0)=>{
       const retryAfter=Math.max(retryFloor,seconds);
@@ -196,7 +205,7 @@
         workdir:repo,tty:true,sandbox_permissions:"require_escalated",justification,
         yield_time_ms:1300,max_output_tokens:130});
     } catch (e) {
-      if (denied(e) || !transient(String(e))) throw terminalError(e);
+      if (denied(e) || !transient(String(e))) throw terminalError(e,"launch");
       return interrupted("unknown",minimum(e));
     }
     const failure=signal=>{
@@ -210,7 +219,7 @@
     const prompt="Сообщение в рабочий чат: ";
     const cancel=async()=>{
       try {await tools.write_stdin({session_id:t.session_id,chars:"\u0003",yield_time_ms:1000});}
-      catch(error) {throw terminalError(error);}
+      catch(error) {throw terminalError(error,"cancel");}
     };
     let received;
     for (;;) {
@@ -248,7 +257,7 @@
         t=await tools.write_stdin({session_id,chars,
           yield_time_ms:chars?5000:10000,max_output_tokens:100});
       } catch (error) {
-        if (!sent || denied(error)) throw terminalError(error);
+        if (!sent || denied(error)) throw terminalError(error,!sent?"prompt":chars?"input":"result");
         retryFloor=Math.max(retryFloor,minimum(error));
         const lost=()=>{
           if (received) return failure(received);
@@ -262,7 +271,7 @@
         try {
           t=await tools.write_stdin({session_id,chars:"",yield_time_ms:10000,max_output_tokens:100});
         } catch (probe) {
-          if (denied(probe)) throw terminalError(probe);
+          if (denied(probe)) throw terminalError(probe,"probe");
           retryFloor=Math.max(retryFloor,minimum(probe));
           return lost();
         }

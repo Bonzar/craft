@@ -170,6 +170,26 @@ test("approval denial never falls back and unknown output never proves delivery"
   }
 });
 
+test("a refusal identifies only the operation and explicit reason, never a guess or the raw exception",async()=>{
+  const secret="private instruction or connection";
+  for(const [cause,category] of [
+    ["auto review denied","auto-review"],["automatic approval review rejected","auto-review"],
+    ["access forbidden 403","access"],["EACCES","access"],["approval required","approval"],
+    ["401 Unauthorized","authentication"],["denied","unspecified"]]){
+    for(const [steps,phase] of [[[],"launch"],[[session("")],"prompt"],[[session(addr)],"input"],
+      [[session(addr),session("")],"result"],[[session(addr),new Error("connection reset")],"probe"]]){
+      const f=setup();f.s=[...steps,new Error(cause+" "+secret)];
+      await assert.rejects(f.port.write(route,undefined,agreed),e=>{
+        assert.equal(e.phase,phase);assert.equal(e.category,category);
+        assert.ok(!JSON.stringify(e).includes(secret) && !e.stack.includes(secret));
+        return true;
+      });
+      assert.equal(f.shell.length,1);
+      assert.equal(f.stdin.filter(x=>x.chars).length,["input","result","probe"].includes(phase)?1:0);
+    }
+  }
+});
+
 test("only validated local timing reaches authorization and no retry metadata reaches the chat",async()=>{
   const f=setup();
   f.s=[session(addr),end("accepted")];

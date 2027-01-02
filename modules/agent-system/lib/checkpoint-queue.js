@@ -91,9 +91,9 @@
     }
     return {kind:"due",card,employee,source,at,attempt};
   }
-  return async function pending() {
-    const instant=time(),result=[],seen=new Set(scope.map(s=>s.toLowerCase()));
-    const data=await io.read([board,projects].map(id=>({id,depth:1})));
+  async function collections(inspect) {
+    const seen=new Set(scope.map(s=>s.toLowerCase()));
+    const data=await io.read([board,projects].map(id=>inspect?{id,depth:1,metadata:true}:{id,depth:1}));
     check(Array.isArray(data) && data.length===2);
     for(const [i,set] of data.entries()) {
       check(set?.type==="collection" && set.id===scope[i] &&
@@ -101,11 +101,94 @@
       for(const row of set.items) {
         check(item(row) && !seen.has(row.id.toLowerCase()));
         seen.add(row.id.toLowerCase());
+      }
+    }
+    return data;
+  }
+  // Read both sides of the relationship. A task may already have handed a
+  // decision to the director, even while its parent still says "waiting".
+  function family(data,collection,card) {
+    const [tasks,groups]=data.map(c=>new Map(c.items.map(t=>[t.id,t])));
+    const row=(collection===board?tasks:groups).get(card);
+    if(!row)return;
+    const links=(t,field)=>{
+      const prop=t.properties[field];
+      if(prop==null)return [];
+      const refs=prop.relations;
+      if(!Array.isArray(refs) || !refs.every(t=>uuid(t?.blockId)))return [null];
+      return refs.map(t=>t.blockId);
+    };
+    const parents=t=>new Set([...links(t,"project"),...[...groups.values()]
+      .filter(g=>links(g,"tasks").includes(t.id)).map(g=>g.id)]);
+    const roots=collection===projects?new Set([card]):parents(row);
+    const [root]=roots;
+    if(roots.size>1 || (roots.size && !groups.has(root)))return;
+    const related=new Map();
+    if(root){
+      const project=groups.get(root);
+      related.set(root,project);
+      const children=new Set([...links(project,"tasks"),...[...tasks.values()]
+        .filter(t=>links(t,"project").includes(root)).map(t=>t.id)]);
+      for(const child of children){
+        const t=tasks.get(child);
+        if(!t || parents(t).size!==1)return;
+        related.set(child,t);
+      }
+    }
+    related.delete(card);
+    return {row,related:[...related.values()].sort((a,b)=>a.id.localeCompare(b.id))};
+  }
+  const ordered=v=>Array.isArray(v)?v.map(ordered):v && typeof v==="object"?
+    Object.fromEntries(Object.keys(v).sort().map(k=>[k,ordered(v[k])])):v;
+  const version=row=>[row.id,row.title,row.metadata?.lastModifiedAt,ordered(row.properties)];
+  const mark=({row,related})=>JSON.stringify([version(row),related.map(version)]);
+  function hold(data,collection,card,slot) {
+    const group=family(data,collection,card),people=group?.row.properties.owner?.relations;
+    const owner=Array.isArray(people) && people.length===1 && people[0],employee=owner?.blockId;
+    if(!uuid(employee) || typeof owner.title!=="string" || !owner.title.trim() ||
+      scope.includes(employee) || data.some(c=>c.items.some(t=>t.id===employee)))
+      return {kind:"check",card};
+    const stamp=mark(group),related=group.related.map(t=>t.id);
+    // This is a separate, opt-in review. Time, absence of an assignee,
+    // and the text of Next can never authorize it on their own.
+    async function attempt(current,mode="preview"){
+      check(typeof current==="function" && ["preview","attempt"].includes(mode));
+      return io.send({staff,employee,card,source:card,author:"Доставка поручений",
+        text:"Сверь препятствие в деле. Выполни доступный шаг сейчас. Если нужен ресурс или решение, сразу передай вопрос ответственному. Продолжай независимую часть. Сохрани ограничения."},
+        async(job,person)=>{
+          if(!item(job) || job.id!==card || person?.id!==employee || person.title!==owner.title ||
+              JSON.stringify(version(job))!==JSON.stringify(version(group.row)))return false;
+          if(slot && time()>=slot.start)return false;
+          const live=family(await collections(true),collection,card);
+          if(!live || mark(live)!==stamp)return false;
+          const ok=await current({job,owner:person,related:live.related});
+          return ok?.open===true && ok.card===card && ok.owner===employee &&
+            ["unassigned","ready","decision"].includes(ok.cause) &&
+            Array.isArray(ok.checked) && ok.checked.length===related.length &&
+            related.every(k=>ok.checked.includes(k)) && (!slot || time()<slot.start);
+        },mode);
+    }
+    return {kind:"hold",card,employee,related:[...related],attempt};
+  }
+  return async function pending(options={}) {
+    check(options && typeof options==="object" && !Array.isArray(options) &&
+      Object.keys(options).every(k=>k==="inspectHolds" && typeof options[k]==="boolean"));
+    const inspect=options.inspectHolds===true,instant=time(),result=[];
+    const data=await collections(inspect);
+    for(const set of data) {
+      for(const row of set.items) {
         const p=plan(row);
         const card=row.id;
         if(!p) {
-          if(row.properties.status==="Ждём" && typeof row.properties.next==="string" &&
-            /^(До|В) \d{1,2}:\d{2}/u.test(row.properties.next))result.push({kind:"check",card});
+          if(row.properties.status!=="Ждём")continue;
+          const next=row.properties.next;
+          if(typeof next==="string" && /^(До|В) \d{1,2}:\d{2}/u.test(next))
+            result.push({kind:"check",card});
+          else if(inspect) {
+            if(typeof next!=="string" || !next.trim() || /^\s*(?:до|в)\s+\d/iu.test(next))
+              result.push({kind:"check",card});
+            else result.push(hold(data,set.id,card));
+          }
           continue;
         }
         check(![...scope,card].includes(p.employee));
@@ -119,6 +202,7 @@
         const slot=resolve(material,p);
         if(!slot)result.push({kind:"check",card});
         else if(instant>=slot.start)result.push(prepare(set.id,card,p,slot));
+        else if(inspect && p.by==="До")result.push(hold(data,set.id,card,slot));
       }
     }
     return result;

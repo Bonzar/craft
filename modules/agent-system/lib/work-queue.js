@@ -31,18 +31,26 @@
       // Both ordinary decisions and questions for a unit head use the
       // same status. A title, a mention or an assignee alone is insufficient.
       const questions=body.filter(b=>b.id!==result && has(b,rule,owner,head,result));
-      if (questions.length>1) return choose("check");
-      const [question]=questions;
-      if (question) {
-        const responses=body.filter(b=>b.id!==question.id && has(b,head,question.id));
-        if (responses.length>1) return choose("check");
-        if (responses.length) {
+      if (questions.length) {
+        // A task can require several decisions on the same result. Pair
+        // each with its signed reply and the owner's action on that reply.
+        // Never choose by position, time, or the latest writer.
+        const remaining=[];
+        for(const question of questions) {
+          const responses=body.filter(b=>!questions.includes(b) && has(b,head,question.id));
+          if (responses.length>1) return choose("check");
           const [reply]=responses;
+          if (!reply) {
+            remaining.push({by:head,kind:"question",source:question.id});
+            continue;
+          }
           if (!signed(reply,head)) return choose("check");
-          if (body.some(b=>signed(b,owner) && has(b,reply.id))) return;
-          return owner===self && choose("answer",reply.id);
+          if (!body.some(b=>b!==reply && signed(b,owner) && has(b,reply.id)))
+            remaining.push({by:owner,kind:"answer",source:reply.id});
         }
-        return self===head && choose("question",question.id);
+        if (remaining.length>1) return choose("check");
+        const [step]=remaining;
+        return step?.by===self && choose(step.kind,step.source);
       }
       if (owner!==self) return;
       if (!p.review) return choose("decision",result);
