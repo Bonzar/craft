@@ -748,6 +748,49 @@ test("the project and its own task agree before deciding whether a response is d
       assert.deepEqual(c.sent,[]);
     }
 });
+test("Work naming the parent does not override the task's assignment of an incoming request",async()=>{
+  for(const route of ["A1","A2",null])for(const job of ["af","ad"])for(const group of ["af","ad"])
+    for(const status of ["Назначена","В работе","На проверке","На решении","В плане"]){
+      const s=sharedCase("task","project");
+      s.a.properties.source=link(job);s.a.properties.status=status;
+      s.left.properties.source=link(group);s.left.properties.status="В работе";
+      s.left.properties.owner=rel(21);
+      if(route)s.letter.properties.work=link(route);
+      const proof=s.left.content.pop(),c=client(s);
+      for(const row of [s.a,s.left,s.letter]){
+        const closed=await c.pending({beforeClose:row.id});
+        assert.deepEqual(closed.map(t=>[t.card,t.employee,t.attempt]),[[s.a.id,id(20),undefined]]);
+      }
+      assert.deepEqual(await c.pending(),[]);
+      s.a.content.push(proof);
+      const [entry,...rest]=await c.pending();
+      assert.deepEqual(rest,[]);assert.equal(entry.card,s.a.id);
+      assert.equal(entry.employee,id(20));assert.equal(entry.scope,"task");
+      assert.equal((await entry.attempt(inspect,"attempt")).kind,"submitted");
+      assert.equal(c.sent.length,1);assert.equal(c.sent[0].thread,id(40));
+      s.a.content.pop();
+      assert.equal((await entry.attempt(inspect,"attempt")).kind,"changed");
+      assert.equal(c.sent.length,1);assert.deepEqual(await c.pending(),[]);
+    }
+});
+test("an assignment added before input cancels the parent check and preserves separate requests",async()=>{
+  for(const reversed of [true,false]){
+    const s=sharedCase("task","project",reversed);
+    s.left.properties.owner=rel(21);
+    s.letter.properties.work=link("A1");
+    s.letter.content.push(text("cf","Тест через Дота · Отдельный вопрос"));
+    if(reversed)s.letter.content.reverse();
+    const c=client(s,{onPrompt:()=>{s.a.properties.source=link("AF")}});
+    const prior=await find(c,"af");
+    assert.equal(prior.employee,id(21));
+    assert.equal((await prior.attempt(inspect,"attempt")).kind,"changed");
+    assert.deepEqual(c.sent,[]);
+    assert.equal((await find(c,"af")).employee,id(20));
+    assert.equal((await find(c,"cf")).employee,id(21));
+    s.left.content=[];
+    assert.deepEqual((await c.pending()).map(e=>e.request),[id("cf")]);
+  }
+});
 test("uncertain project routing and incomplete collections cannot authorize a recovery",async()=>{
   for(const edit of [s=>delete s.project.properties.owner,
     s=>s.project.properties.owner.relations.push({blockId:id(21)}),

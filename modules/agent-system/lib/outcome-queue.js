@@ -94,15 +94,14 @@
     // Sharing a record for evidence does not assign every request in it.
     // Only a reference to the record itself or Work owns the whole case.
     // A reference to a paragraph can claim precisely that paragraph.
-    function incomingRequests(job,parent) {
+    function incomingRequests(job) {
       const source=link(job.properties.source),out=new Set();
       for(const row of incoming){
         const route=link(row.properties.work);
         const whole=route===job.id || source===row.id;
         if(whole && roles.has(row.properties.from))out.add(row);
-        const follow=route===job.id || (source===row.id && !(parent && route===parent.id));
         for(const b of row.content){
-          if((b.id===source && direct(b)) || (follow && explicit(b)))out.add(b);
+          if((b.id===source && direct(b)) || (whole && explicit(b)))out.add(b);
         }
       }
       return out;
@@ -159,19 +158,24 @@
       // Follow the task's own source first, including later instructions
       // in projects that originally came from someone else.
       const directRequests=[...job.content,...(project?.content??[])].filter(t=>t.id===origin && direct(t));
-      const sources=new Set([...directRequests,...job.content.filter(explicit),...incomingRequests(job,project)]);
+      const sources=new Set([...directRequests,...job.content.filter(explicit),...incomingRequests(job)]);
       for(const request of sources){
         // A task can resume, or return to the plan, while the sender is
         // waiting for an available channel. Retain its own answered
         // requests. Separate project decisions are handled below.
         const letter=incoming.find(t=>t===request || t.content.includes(request));
         const route=link(letter?.properties.work);
-        if(!inspectAll && project && (project.content.includes(request)||route===project.id))continue;
+        // The parent can owe a separate decision on a paragraph in its
+        // own body. A reverse link to that parent on an incoming letter
+        // never revokes this task's explicit assignment of the request.
+        if(!inspectAll && project?.content.includes(request))continue;
+        const closingCase=beforeClose!==undefined &&
+          (beforeClose===letter?.id || (project && parent===project.id));
         const deferred=p.status==="В плане" && p.started;
         const mismatch=letter?.properties.work!=null && (!id(route) || (route!==card && route!==project?.id));
         add("task",job,project,request,{
           ambiguous:mismatch || (p.project!=null && !project) || !taskStates.has(p.status),
-          needsCitation:!inspectAll && !deferred && !letter?.properties.answer?.trim?.()
+          needsCitation:!inspectAll && !closingCase && !deferred && !letter?.properties.answer?.trim?.()
         });
       }
     }
