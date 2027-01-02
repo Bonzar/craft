@@ -92,6 +92,9 @@ test("nested read denials stop every check, including the last read at an open t
       new Error("connection reset",{cause:"User declined to run command"}),
       new Error("connection reset",{cause:{statusCode:403}}),
       new Error("429 Retry after 12 seconds",{cause:{cause:{code:"USER_ABORTED"}}}),
+      new Error("connection reset",{cause:{...text("connection reset"),isError:true,
+        structuredContent:{error:{statusCode:403}}}}),
+      new Error("connection reset",{cause:{...text("User declined to run command"),isError:true}}),
       {...text("connection reset"),isError:true,structuredContent:{error:{statusCode:403}}},
       {...text("network timeout"),isError:true,cause:"approval required"}
     ])for(const step of [0,1,2,3]){
@@ -119,6 +122,72 @@ test("pagination stops at a nested read denial, transient read failures still re
   g.r=[new Error("connection reset",{cause:{code:"ECONNRESET"}}),
     {...text("connection refused"),isError:true,structuredContent:{statusCode:503}},text(row(b))];
   assert.deepEqual(await g.port.read([reads[0]]),[b]);assert.deepEqual(g.wait,[5,10]);
+});
+
+test("a denial on a continuation cancels retries on every other page",async()=>{
+  const first=text(row(block(1,{content:[block(8)]}),"a")+"\n\n"+row(block(4,{content:[block(9)]}),"b"));
+  const slow=new Error("connection reset"),stop=new Error("connection reset",{cause:{
+    ...text("connection reset"),isError:true,structuredContent:{error:{statusCode:403}}}});
+  for(const failures of [[slow,stop],[stop,slow]]){
+    const f=setup();f.r=[first,...failures];
+    await assert.rejects(f.port.read(reads.slice(0,2)),/read denied/);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(f.wait,[]);assert.equal(f.read.length,3);
+  }
+});
+
+test("losing a page discards all sibling pages before the next read",async()=>{
+  const root=n=>text(row(block(1,{content:[block(n)]}),"a")+"\n\n"+row(block(4,{content:[block(n+1)]}),"b"));
+  const tail=(n,k)=>text(row(block(n,{content:[block(k)]})));
+  const f=setup();
+  f.r=[root(10),Error("connection reset"),Error("429 Retry-After: 19"),
+       root(20),tail(1,22),Error("error(CURSOR_INVALID): Pagination cursor invalid: Space data changed. Restart without cursor."),
+       root(30),tail(1,32),tail(4,33)];
+  const [a,b]=await f.port.read(reads.slice(0,2));
+  assert.deepEqual([a.content,b.content],[[block(30),block(32)],[block(31),block(33)]]);
+  assert.deepEqual(f.wait,[19,10]);
+  assert.deepEqual(f.read.filter(x=>!x.includes("--cursor ")),Array(3).fill(f.read[0]));
+});
+
+test("a page retry cannot authorize a stale first-page address at the prompt",async()=>{
+  const member=n=>block(3,{title:"Peer",properties:{state:"Работает",availability:"Принимает задачи"},
+    content:[{id:id(23),type:"text",markdown:"[Написать в рабочий чат](https://chatgpt.com/local/"+id(n)+")"}]});
+  const current=row(block(1,{properties:{},content:[]}));
+  const team=(n,next)=>text(row({id:staff,type:"collection",items:[member(n)]},next)+"\n\n"+current);
+  const tail=text(row({id:staff,type:"collection",items:[block(99)]}));
+  const req={staff,employee:reviewer,author:"Автор",card:task,source:task,text:question};
+  for(const mode of ["attempt","submit"])for(const nextAddress of [40,41]){
+    const f=setup();
+    f.r=[team(40),team(40,"c"),Error("connection reset"),team(nextAddress,"d"),tail];
+    f.s=[session(addr),end("accepted")];
+    const live=nextAddress===40;
+    assert.equal((await f.port.send(req,agreed,mode)).kind,live?"submitted":"changed");
+    assert.deepEqual(f.wait,[5]);assert.equal(f.shell.length,1);
+    assert.equal(f.read[1],f.read[3]);assert.equal(f.stdin.length,1);
+    if(live)assert.equal(JSON.parse(f.stdin[0].chars).thread,id(40));
+    else assert.equal(f.stdin[0].chars,"\x03");
+  }
+});
+
+test("a delay while checking related decisions also invalidates the previously read roster",async()=>{
+  const member=n=>block(3,{title:"Peer",properties:{state:"Работает",availability:"Принимает задачи"},
+    content:[{id:id(23),type:"text",markdown:"[Написать в рабочий чат](https://chatgpt.com/local/"+id(n)+")"}]});
+  const current=row(block(1,{properties:{},content:[]}));
+  const team=n=>text(row({id:staff,type:"collection",items:[member(n)]})+"\n\n"+current);
+  const extra=text(row(block(2)));
+  const req={staff,employee:reviewer,author:"Автор",card:task,source:task,text:question};
+  for(const mode of ["attempt","submit"])for(const nextAddress of [40,41]){
+    const f=setup();
+    f.r=[team(40),extra,team(40),Error("connection reset"),extra,team(nextAddress),extra];
+    f.s=[session(addr),end("accepted")];
+    const live=nextAddress===40;
+    const result=await f.port.send(req,async()=>{await f.port.read([reads[2]]);return true;},mode);
+    assert.equal(result.kind,live?"submitted":"changed");
+    assert.deepEqual(f.wait,[5]);assert.equal(f.shell.length,1);
+    assert.equal(f.read[2],f.read[5]);assert.equal(f.stdin.length,1);
+    if(live)assert.equal(JSON.parse(f.stdin[0].chars).thread,id(40));
+    else assert.equal(f.stdin[0].chars,"\x03");
+  }
 });
 
 test("the active view returns typed rows, without loading closed work",async()=>{

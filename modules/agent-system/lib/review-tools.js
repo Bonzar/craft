@@ -73,9 +73,16 @@
           if(part.length>128)return "unspecified";
           pending.push(...part);
         }else for(const field of ["name","message","code","status","statusCode","reason",
-          "cause","error","errors","response","data","detail","description"]){
+          "cause","error","errors","response","data","detail","description","structuredContent"]){
           const nested=part[field];
           if(nested!=null)pending.push(nested);
+        }
+        if(part.isError && Array.isArray(part.content)){
+          if(part.content.length>128)return "unspecified";
+          for(const b of part.content)if(b?.type==="text" && typeof b.text==="string"){
+            const text=b.text.trim();
+            if(!text.startsWith('{"data":') && !text.startsWith("Collection: "))pending.push(text);
+          }
         }
       }
     }catch{return "unspecified";}
@@ -149,54 +156,76 @@
       return {block:page.data[0],cursor:page.nextCursor};
     });
   }
+  class ReadRetry extends Error {
+    constructor(after){super("incomplete read");this.after=after;}
+  }
   async function batch(qs,cursor) {
     const command=qs.map(q=>query(q,cursor)).join("; ");
-    let wait=5;
-    for (;;) {
-      let res;
-      try {res=await tools.mcp__codex_apps__craft_craft_read({command});}
-      catch(e) {
-        // Inspect the entire diagnostic chain before extracting the
-        // transient message. A re-read at the terminal is a permission
-        // boundary too, including pagination and related-card lookups.
-        if (denied(e)) throw Error("read denied");
-        const text=String(e?.message??e);
-        if (!transient(text)) throw Error("read failed");
-        res={isError:true,content:[{type:"text",text}]};
+    let res;
+    try {res=await tools.mcp__codex_apps__craft_craft_read({command});}
+    catch(e) {
+      // Check the entire error before treating its message as a timeout.
+      if (denied(e))throw Error("read denied");
+      res={isError:true,content:[{type:"text",text:String(e?.message??e)}]};
+    }
+    const parts=responses(res);
+    const errors=parts.filter(p=>!p.startsWith("{") && !p.startsWith("Collection: ") && p!==emptyView);
+    if (!res.isError && !errors.length) return parse(qs,parts);
+    if (errors.some(denied) || denied(res))throw Error("read denied");
+    const expired=s=>cursor!=null && /^(?:McpServerError: )?error\(CURSOR_INVALID\): Pagination cursor invalid: Space data changed\. Restart without cursor\.?$/i.test(s);
+    check(errors.length && errors.every(e=>transient(e)||expired(e)),"read failed");
+    const after=errors.reduce((max,s)=>Math.max(max,minimum(s)),0);
+    check(Number.isSafeInteger(after) && after<=3600,"read throttled");
+    throw new ReadRetry(after);
+  }
+  function append(block,page) {
+    const key=block.type==="collection"?"items":"content";
+    const header=b=>Object.entries(b).filter(([name])=>name!==key).sort(([a],[b])=>a.localeCompare(b));
+    check(Array.isArray(block[key]) && Array.isArray(page.block[key]) && page.block[key].length &&
+      JSON.stringify(header(block))===JSON.stringify(header(page.block)),"page changed");
+    block[key].push(...page.block[key]);
+    check(new Set(block[key].map(b=>b.id)).size===block[key].length,"overlapping pages");
+  }
+  async function snapshot(qs) {
+    const pages=await batch(qs);
+    const seen=qs.map(()=>new Set());
+    // Complete one round at a time. Never let a sibling retry on its
+    // own before a denial from this round has been taken into account.
+    for(;;) {
+      const active=pages.flatMap((p,i)=>p.cursor==null?[]:[i]);
+      if(!active.length)return pages.map(p=>p.block);
+      for(const i of active){
+        check(!seen[i].has(pages[i].cursor),"repeated cursor");
+        seen[i].add(pages[i].cursor);
       }
-      const readRefused=()=>denied(res) || denied(res?.structuredContent);
-      if (res?.isError && readRefused())throw Error("read denied");
-      const parts=responses(res);
-      const errors=parts.filter(p=>!p.startsWith("{") && !p.startsWith("Collection: ") && p!==emptyView);
-      if (!res.isError && !errors.length) return parse(qs,parts);
-      if (errors.some(denied) || (!res.isError && readRefused())) throw Error("read denied");
-      check(errors.length && errors.every(transient),"read failed");
-      const after=errors.reduce((max,s)=>Math.max(max,minimum(s)),0);
-      check(Number.isSafeInteger(after) && after<=3600,"read throttled");
-      await pause(Math.max(wait,after));
-      wait=Math.min(60,wait*2);
+      const round=await Promise.allSettled(active.map(i=>batch([qs[i]],pages[i].cursor)));
+      const errors=round.filter(r=>r.status==="rejected").map(r=>r.reason);
+      if(errors.some(denied))throw Error("read denied");
+      if(errors.length){
+        const failure=errors.find(e=>!(e instanceof ReadRetry));
+        if(failure)throw failure;
+        throw new ReadRetry(Math.max(...errors.map(e=>e.after)));
+      }
+      for(const [j,i] of active.entries()) {
+        const [part]=round[j].value;
+        append(pages[i].block,part);
+        pages[i].cursor=part.cursor;
+      }
     }
   }
-  async function complete(q,{block,cursor}) {
-    const seen=new Set();
-    while (cursor!=null) {
-      check(!seen.has(cursor),"repeated cursor");
-      seen.add(cursor);
-      const [page]=await batch([q],cursor);
-      const key=block.type==="collection"?"items":"content";
-      const header=b=>Object.entries(b).filter(([name])=>name!==key).sort(([a],[b])=>a.localeCompare(b));
-      check(Array.isArray(block[key]) && Array.isArray(page.block[key]) && page.block[key].length &&
-        JSON.stringify(header(block))===JSON.stringify(header(page.block)),"page changed");
-      block[key].push(...page.block[key]);
-      check(new Set(block[key].map(b=>b.id)).size===block[key].length,"overlapping pages");
-      cursor=page.cursor;
-    }
-    return block;
-  }
+  let readRevision=0;
   async function read(qs) {
     check(Array.isArray(qs) && qs.length>0 && qs.length<=3);
-    const pages=await batch(qs);
-    return Promise.all(pages.map((page,i)=>complete(qs[i],page)));
+    let wait=5;
+    for(;;) {
+      try {return await snapshot(qs);}
+      catch(e){
+        if(!(e instanceof ReadRetry))throw e;
+        await pause(Math.max(wait,e.after));
+        readRevision++;
+        wait=Math.min(60,wait*2);
+      }
+    }
   }
 
   async function write(r,previous,verify) {
@@ -440,8 +469,9 @@
       return parties.includes(self) && parties.includes(employee);
     }
     let route,target,by,recipient;
-    async function verify() {
+    async function inspect() {
       const [team,job]=await read(queries);
+      const revision=readRevision;
       check(team.type==="collection" && Array.isArray(team.items),"incomplete staff");
       const people=team.items.filter(p=>p.id===employee);
       if(people.length!==1 || people[0].type!=="collectionItem")return false;
@@ -464,7 +494,15 @@
       if(route!==undefined && mark!==route)return false;
       if(await current(job,person)!==true)return false;
       route=mark;target=links[0];by=name;recipient=person.title;
-      return true;
+      return revision===readRevision?true:"refresh";
+    }
+    async function verify() {
+      // The caller can read related decisions after the roster. If that
+      // read suspended, recheck the roster and assignment as well.
+      for(;;) {
+        const state=await inspect();
+        if(state!=="refresh")return state;
+      }
     }
     if (mode==="preview") return {kind:await verify()?"preview":"changed"};
     return enqueue(employee,async turn=>{
